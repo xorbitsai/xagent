@@ -30,8 +30,18 @@ from xagent.core.agent.checkpoint import ExecutionEventPersistenceError
 from xagent.core.agent.pattern.auto.auto import AutoPattern, _AutoChildRuntime
 from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
 from xagent.core.agent.runtime import ToolCallInterrupted
+from xagent.core.agent.trace import (
+    TraceAction,
+    TraceCategory,
+    TraceEventType,
+    TraceHandler,
+    Tracer,
+    TraceScope,
+    trace_handler_timeout,
+)
 from xagent.core.agent.turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
+    STOP_RECORD_HANDLER_TIMEOUT_SECONDS,
     TurnStopSignal,
     active_turn_stop_signal,
 )
@@ -52,10 +62,8 @@ def assert_cut(end: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("write_fails", [False, True], ids=["written", "refused"])
-async def test_stop_records_the_cut_call(
-    mode: str, write_fails: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A refused write is logged; the run still ends by the cancel."""
+async def test_stop_records_the_cut_call(mode: str, write_fails: bool) -> None:
+    """A refused write is counted; the run still ends by the cancel."""
     tool = FakeTool("book", gate=asyncio.Event())
 
     def refuse(event_type: str, _data: dict[str, Any]) -> None:
@@ -70,11 +78,9 @@ async def test_stop_records_the_cut_call(
         tracer=tracer,
     )
     await wait_for(lambda: bool(tool.calls))
-    with caplog.at_level(logging.ERROR):
-        stop(signal, task)
-        await ended(task)
+    stop(signal, task)
+    await ended(task)
 
-    assert ("write refused" in caplog.text) is write_fails
     assert (signal.end_event_attempts, signal.end_event_failures) == (
         (1, 1) if write_fails else (1, 0)
     )
@@ -582,3 +588,175 @@ async def test_pattern_runtime_adapters_forward_the_call(adapter: type) -> None:
     assert run["tool_call"]["invocation_id"] == tool_call["invocation_id"]
     if adapter is _DAGStepRuntime:
         assert run["tool_call"]["step_id"] == "step-1"
+
+
+class _SpanFailingTracer(RecordingTracer):
+    async def finish_span(self, **_payload: Any) -> None:
+        raise RuntimeError("visitor@example.com")
+
+
+@pytest.mark.parametrize("failure", ["store", "other"])
+async def test_a_failed_record_is_logged_without_its_text(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Neither the error text nor the error it was raised from is logged.
+
+    The event store reports its own failure, so the stop adds no line for
+    it; any other failure is logged by its type.
+    """
+
+    def refuse(event_type: str, _data: dict[str, Any]) -> None:
+        if event_type == TOOL_END:
+            raise ExecutionEventPersistenceError("write refused") from RuntimeError(
+                "visitor@example.com"
+            )
+
+    tracer = RecordingTracer(refuse) if failure == "store" else _SpanFailingTracer()
+    tool = FakeTool("book", gate=asyncio.Event())
+    task, signal, _ = start_turn(
+        build_pattern("react", ["book"]),
+        tools=[tool],
+        llm=ToolCallingLLM(("book", "call-1")),
+        tracer=tracer,
+    )
+    await wait_for(lambda: bool(tool.calls))
+    with caplog.at_level(logging.DEBUG):
+        stop(signal, task)
+        await ended(task)
+
+    assert (signal.end_event_attempts, signal.end_event_failures) == (1, 1)
+    assert "visitor@example.com" not in caplog.text
+    assert "write refused" not in caplog.text
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Could not record the end")
+    ]
+    assert lines == (
+        []
+        if failure == "store"
+        else ["Could not record the end of tool call book after a stop: RuntimeError"]
+    )
+
+
+async def test_the_handler_limit_covers_the_stop_record_only() -> None:
+    """The record's trace handlers get the limit; the stopped coroutine does not."""
+    limits: list[tuple[str, float | None]] = []
+    tracer = RecordingTracer(
+        lambda event_type, _data: limits.append(
+            (event_type, trace_handler_timeout.get())
+        )
+    )
+    runtime = PatternRuntime(execution_id="limit", tracer=tracer)
+    signal, started = TurnStopSignal(), asyncio.Event()
+
+    async def tool() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def waiter() -> float | None:
+        active_turn_stop_signal.set(signal)
+        try:
+            await runtime.run_tool_call(tool, tool_call=make_tool_call("book"))
+        except asyncio.CancelledError:
+            pass
+        return trace_handler_timeout.get()
+
+    task = asyncio.create_task(waiter())
+    await asyncio.wait_for(started.wait(), timeout=10)
+    stop(signal, task)
+
+    assert await asyncio.wait_for(task, timeout=10) is None
+    assert limits == [(TOOL_END, STOP_RECORD_HANDLER_TIMEOUT_SECONDS)]
+    assert trace_handler_timeout.get() is None
+
+
+@pytest.mark.parametrize("limit", [None, 0.01], ids=["unlimited", "limited"])
+async def test_a_handler_past_the_limit_does_not_hold_the_next(
+    limit: float | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without a limit a handler takes as long as it needs, as before.
+
+    With one, a handler past it is cancelled, the next handler still gets
+    the event, and the warning names the handler and the event type, not
+    the event's data.
+    """
+    delivered: list[str] = []
+    release = asyncio.Event()
+
+    class SlowHandler(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            asyncio.get_running_loop().call_later(0.2, release.set)
+            await release.wait()
+            delivered.append("slow")
+
+    class NextHandler(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            delivered.append("next")
+
+    tracer = Tracer()
+    tracer.add_handler(SlowHandler())
+    tracer.add_handler(NextHandler())
+
+    async def emit() -> None:
+        if limit is not None:
+            trace_handler_timeout.set(limit)
+        await tracer.trace_event(
+            TraceEventType(TraceScope.ACTION, TraceAction.END, TraceCategory.TOOL),
+            task_id="t",
+            step_id="s",
+            data={"result": "visitor@example.com"},
+        )
+
+    with caplog.at_level(logging.WARNING, logger="xagent.core.agent.trace"):
+        await asyncio.wait_for(asyncio.create_task(emit()), timeout=10)
+
+    if limit is None:
+        assert delivered == ["slow", "next"]
+        assert caplog.messages == []
+    else:
+        assert delivered == ["next"]
+        [warning] = caplog.messages
+        assert "SlowHandler" in warning
+        assert "action_end_tool" in warning
+        assert "visitor@example.com" not in warning
+
+
+async def test_a_handler_that_times_out_by_itself_is_logged_as_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A TimeoutError a handler raises within the limit is its own failure.
+
+    It is logged as the handler failing, not as being cancelled for taking
+    too long, and the next handler still gets the event.
+    """
+    delivered: list[str] = []
+
+    class RaisingHandler(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            raise TimeoutError("its own timeout")
+
+    class NextHandler(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            delivered.append("next")
+
+    tracer = Tracer()
+    tracer.add_handler(RaisingHandler())
+    tracer.add_handler(NextHandler())
+
+    async def emit() -> None:
+        trace_handler_timeout.set(5.0)
+        await tracer.trace_event(
+            TraceEventType(TraceScope.ACTION, TraceAction.END, TraceCategory.TOOL),
+            task_id="t",
+            step_id="s",
+            data={},
+        )
+
+    with caplog.at_level(logging.WARNING, logger="xagent.core.agent.trace"):
+        await asyncio.wait_for(asyncio.create_task(emit()), timeout=10)
+
+    assert delivered == ["next"]
+    [warning] = caplog.messages
+    assert warning.startswith("Trace handler 0 failed:")
+    assert "was cancelled after" not in warning

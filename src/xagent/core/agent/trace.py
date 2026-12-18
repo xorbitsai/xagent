@@ -1,10 +1,12 @@
 """Generic tracing module for tracking events in the xagent system."""
 
+import asyncio
 import inspect
 import json
 import logging
 import re
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, cast
@@ -1415,6 +1417,21 @@ class DatabaseTraceHandler(BaseTraceHandler):
         logger.debug(f"[DB] System event: {event.event_type.value}")
 
 
+# How long ``Tracer.trace_event`` lets each handler take with one event, in
+# seconds. ``None``, the default, sets no limit. The event writer runs before
+# the handlers and is never limited. A handler past the limit is cancelled,
+# and one that lets the cancellation through is counted as failed and
+# logged; a handler that swallows the cancellation and returns is not. The
+# next handler gets the event as usual. A handler that finishes its work
+# before it lets a cancellation through, as the web task's database trace
+# handler does with its insert, still finishes it. Set only for work that a
+# slow handler must not hold, such as the end event a stop writes while the
+# run unwinds.
+trace_handler_timeout: ContextVar[float | None] = ContextVar(
+    "trace_handler_timeout", default=None
+)
+
+
 class Tracer:
     """Main tracing class that manages trace events and handlers."""
 
@@ -1492,18 +1509,24 @@ class Tracer:
             "Notifying %s handlers for event %s", len(self.handlers), event_type.value
         )
         handler_errors: List[Exception] = []
+        limit = trace_handler_timeout.get()
         # Snapshot: a handler removed mid-dispatch must not shift its
         # successors out of this iteration.
         with observe_duration("xagent.trace.dispatch.duration"):
             for i, handler in enumerate(list(self.handlers)):
                 handler_name = type(handler).__name__
+                deadline: asyncio.Timeout | None = None
                 try:
                     logger.debug("Calling handler %s: %s", i, handler_name)
                     with observe_duration(
                         "xagent.trace.handler.duration",
                         attributes={"handler": handler_name},
                     ):
-                        await handler.handle_event(event)
+                        if limit is None:
+                            await handler.handle_event(event)
+                        else:
+                            async with asyncio.timeout(limit) as deadline:
+                                await handler.handle_event(event)
                     logger.debug("Handler %s completed successfully", i)
                 except Exception as e:
                     increment_counter(
@@ -1512,6 +1535,15 @@ class Tracer:
                     )
                     if require_persisted:
                         handler_errors.append(e)
+                    elif deadline is not None and deadline.expired():
+                        logger.warning(
+                            "Trace handler %s (%s) was cancelled after %ss "
+                            "with event %s",
+                            i,
+                            handler_name,
+                            limit,
+                            event_type.value,
+                        )
                     else:
                         logger.warning(f"Trace handler {i} failed: {e}")
 

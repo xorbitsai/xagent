@@ -16,10 +16,20 @@ besides the records:
   left to resume, and the call gets one end event, not a pause's and a
   stop's.
 - The mark is never cleared. If a tool swallows the stop's cancellation and
-  the run goes on, the turn still counts as stopped: a later pause also ends
-  as a cancellation, and a call cut later by any cancel is recorded with an
-  unknown outcome. The cancel waits for the continued run to end, and only
-  then settles the task as stopped.
+  the run goes on, the turn still counts as stopped: a later pause that cuts
+  a tool wait ends as a cancellation, and a call cut later by any cancel is
+  recorded with an unknown outcome. A later pause anywhere else, such as
+  during a model call, is still a pause the run can resume from. The cancel
+  waits for the continued run to end, and cancels it again if it outlasts
+  the cancel's wait. If that run completes, fails or pauses first, the
+  cancel finds the task changed and is rejected as stale, as it is without
+  a stop; if it ends cancelled, the cancel takes that settlement as its own.
+
+Each trace handler gets at most ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS``
+with the end event a stop writes, so a client that stops reading cannot hold
+the stop. Storing the event has no time limit: an event writer stores it
+before any handler runs, and without one the default trace store, itself a
+handler, finishes its insert before it lets the cancellation through.
 
 A stop is not a pause: ``PatternRuntime.request_interrupt`` unwinds the run to
 a resumable result, a stop never does.
@@ -36,6 +46,13 @@ STOP_CUT_UNKNOWN_MESSAGE = (
     "whether it took effect is unknown."
 )
 
+# How long each trace handler may take with the end event a stop writes.
+# Storing the event is not limited (see the module docstring); a handler
+# past the limit is cancelled, and whatever it has not yet delivered of that
+# event is not delivered. The web task service bounds the notice of a
+# deferred delivery by its own constant, also five seconds.
+STOP_RECORD_HANDLER_TIMEOUT_SECONDS = 5.0
+
 
 @dataclass
 class TurnStopSignal:
@@ -48,7 +65,10 @@ class TurnStopSignal:
     stop's log line: ``end_event_attempts`` counts the end events written
     for the stop, and ``end_event_failures`` those
     whose write raised. The default trace store logs a failed write and does
-    not raise, so an attempt is not proof that the event was stored.
+    not raise, so an attempt is not proof that the event was stored. A trace
+    handler cancelled at ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` is not a
+    failed write either; a default-store insert that outlasts that limit
+    and then fails is logged only as that cancellation.
     Event-loop thread only.
     """
 

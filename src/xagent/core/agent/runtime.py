@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Coroutine, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -25,6 +25,7 @@ from ..agent.trace import (
     TraceEventType,
     TraceScope,
     normalize_llm_trace_payload,
+    trace_handler_timeout,
 )
 from ..context_materializer import (
     ContextReferenceResolver,
@@ -96,6 +97,7 @@ from .result import normalize_tool_failure_code, tool_result_succeeded
 from .streaming import merge_streamed_tool_call_arguments
 from .turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
+    STOP_RECORD_HANDLER_TIMEOUT_SECONDS,
     active_turn_stop_signal,
     stop_requested,
 )
@@ -652,8 +654,13 @@ class PatternRuntime:
         wait was cancelled, so this is the only one.
 
         The write runs as its own task, so a further cancellation of this one
-        does not cut it short. A failed write is logged and otherwise ignored,
-        and the cancellation goes on as it would have.
+        does not cut it short. Storing the event has no time limit, and each
+        trace handler gets at most ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS``
+        with it (see ``turn_stop``), so a client that stops reading does not
+        hold the stop. A write that raises is counted, and the cancellation
+        goes on as it would have. A failed commit of the event store is left
+        to the store's own report; any other failure is logged here by its
+        type only, without its text.
         """
         signal = active_turn_stop_signal.get()
         if (
@@ -664,37 +671,39 @@ class PatternRuntime:
         ):
             return
         error = None if task.cancelled() else task.exception()
-        write: asyncio.Future[None]
+        record: Coroutine[Any, Any, None]
         if not task.cancelled() and error is None:
-            write = asyncio.ensure_future(
-                self.on_tool_end(tool_call=tool_call, result=task.result())
-            )
+            record = self.on_tool_end(tool_call=tool_call, result=task.result())
         elif isinstance(error, Exception) and not isinstance(
             error, (ToolCallInterrupted, ExecutionEventPersistenceError)
         ):
             # The same callback and payload as a call that raises without a
             # stop (``ReActPattern``'s tool execution).
-            write = asyncio.ensure_future(
-                self.on_tool_error(
-                    tool_call=tool_call,
-                    error=error,
-                    result={
-                        "success": False,
-                        "error": str(error),
-                        "tool_name": tool_call.get("name"),
-                    },
-                )
+            record = self.on_tool_error(
+                tool_call=tool_call,
+                error=error,
+                result={
+                    "success": False,
+                    "error": str(error),
+                    "tool_name": tool_call.get("name"),
+                },
             )
         else:
             # Cancelled, interrupted, or ended without an ordinary result or
             # error: nothing says whether the call took effect.
-            write = asyncio.ensure_future(
-                self.on_tool_cancelled(
-                    tool_call=tool_call,
-                    reason=STOP_CUT_UNKNOWN_MESSAGE,
-                    outcome_unknown=True,
-                )
+            record = self.on_tool_cancelled(
+                tool_call=tool_call,
+                reason=STOP_CUT_UNKNOWN_MESSAGE,
+                outcome_unknown=True,
             )
+        # The task copies the current context as it is created, so the limit
+        # applies to this write alone and is gone before this coroutine
+        # traces anything else.
+        limit = trace_handler_timeout.set(STOP_RECORD_HANDLER_TIMEOUT_SECONDS)
+        try:
+            write = asyncio.ensure_future(record)
+        finally:
+            trace_handler_timeout.reset(limit)
         signal.end_event_attempts += 1
         while not write.done():
             try:
@@ -705,11 +714,17 @@ class PatternRuntime:
                 break
         if write.cancelled() or write.exception() is not None:
             signal.end_event_failures += 1
-            logger.error(
-                "Could not record the end of tool call %s after a stop",
-                tool_call.get("name"),
-                exc_info=None if write.cancelled() else write.exception(),
-            )
+            failure = None if write.cancelled() else write.exception()
+            # A failed commit of the event store is reported by the store
+            # itself, so it is not logged again here. Any other failure is
+            # logged by its type only: its text, or the error it was raised
+            # from, can carry task content.
+            if not isinstance(failure, ExecutionEventPersistenceError):
+                logger.error(
+                    "Could not record the end of tool call %s after a stop: %s",
+                    tool_call.get("name"),
+                    "cancelled" if failure is None else type(failure).__name__,
+                )
 
     async def _before_work_call(self) -> bool:
         # Budget admission is separate from interruption polling: a response

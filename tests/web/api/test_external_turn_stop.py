@@ -24,7 +24,8 @@ from tests.core.agent.turn_stop_harness import (
     wait_for,
 )
 from xagent.core.agent import PatternRuntime
-from xagent.core.agent.trace import Tracer
+from xagent.core.agent import runtime as agent_runtime
+from xagent.core.agent.trace import TraceHandler, Tracer
 from xagent.core.agent.turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
     TurnStopSignal,
@@ -387,6 +388,86 @@ async def test_stop_cancels_in_the_same_loop_turn_and_waits_for_the_record() -> 
     assert task.cancelled()
     assert release.is_set()
     assert [record["outcome_unknown"] for record in records] == [True]
+
+
+async def test_a_held_live_handler_does_not_hold_the_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that stops reading does not hold the stop.
+
+    The event writer stores the record before any handler runs, however long
+    that takes. A live handler that never returns is cancelled at its limit,
+    and the stop and the run then end.
+    """
+    monkeypatch.setattr(agent_runtime, "STOP_RECORD_HANDLER_TIMEOUT_SECONDS", 0.05)
+    loop = asyncio.get_running_loop()
+    tool_started = loop.create_future()
+    stored: list[dict[str, Any]] = []
+    handler_reached = asyncio.Event()
+
+    async def store(event: Any) -> None:
+        # Slower than the handler limit: storing is not limited.
+        await asyncio.sleep(0.1)
+        stored.append(event.data)
+
+    class HeldLiveHandler(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            if event.data.get("outcome_unknown"):
+                handler_reached.set()
+                await asyncio.Event().wait()
+
+    # The run's checkpoints are accepted only by a tracer that can read them.
+    class CheckpointReader(TraceHandler):
+        async def handle_event(self, event: Any) -> None:
+            return None
+
+        async def load_latest_checkpoint(self, _execution_id: str) -> None:
+            return None
+
+    tracer = Tracer()
+    tracer.event_writer = store
+    tracer.add_handler(CheckpointReader())
+    tracer.add_handler(HeldLiveHandler())
+
+    class StartingTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            tool_started.set_result(None)
+            return await super().execute(**kwargs)
+
+    registry, signal = BackgroundTaskManager(), TurnStopSignal()
+    tool = StartingTool("book", gate=asyncio.Event())
+
+    async def run() -> None:
+        active_turn_stop_signal.set(signal)
+        registry.attach_stop_signal(7, signal)
+        await run_pattern(
+            build_pattern("react", ["book"]),
+            tools=[tool],
+            llm=ToolCallingLLM(("book", "call-1")),
+            runtime=PatternRuntime(execution_id="7", tracer=tracer),
+        )
+
+    task = asyncio.create_task(run())
+
+    async def hard_cancel(_task_id: int, **_kwargs: Any) -> None:
+        task.cancel()
+        await asyncio.wait([task])
+
+    registry.cancel_task = hard_cancel  # type: ignore[method-assign,assignment]
+    await asyncio.wait(
+        {task, tool_started}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+    )
+    if task.done():
+        await task
+    await asyncio.wait_for(
+        external_task_cancel._stop_and_cancel_running_turn(registry, 7), timeout=2
+    )
+
+    assert handler_reached.is_set()
+    assert task.cancelled()
+    [end] = [data for data in stored if "outcome_unknown" in data]
+    assert end["outcome_unknown"] is True
+    assert (signal.end_event_attempts, signal.end_event_failures) == (1, 0)
 
 
 @pytest.mark.usefixtures("_test_db")

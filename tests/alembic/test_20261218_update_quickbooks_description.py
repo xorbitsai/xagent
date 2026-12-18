@@ -169,3 +169,131 @@ def test_down_revision_matches_the_previous_head():
     migration = _load_migration_module()
 
     assert migration.down_revision == "20261217_tool_call_durations"
+
+
+def _offline_context(dialect: str, output):
+    return MigrationContext.configure(
+        dialect_name=dialect,
+        opts={"as_sql": True, "output_buffer": output},
+    )
+
+
+def test_offline_upgrade_renders_the_guarded_update(tmp_path):
+    """``alembic upgrade --sql`` has no connection to inspect, so the guard is
+    the statement itself: only the still-seeded description is rewritten."""
+    import sqlite3
+    from io import StringIO
+
+    migration = _load_migration_module()
+    output = StringIO()
+    with Operations.context(_offline_context("sqlite", output)):
+        migration.upgrade()
+
+    sql = output.getvalue()
+    assert "UPDATE public_mcp_apps SET description=" in sql
+    assert migration.APP_ID in sql
+    assert "%(" not in sql
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE public_mcp_apps (app_id TEXT, description TEXT)")
+    connection.executemany(
+        "INSERT INTO public_mcp_apps VALUES (?, ?)",
+        [
+            ("quickbooks", migration.PREVIOUS_DESCRIPTION),
+            ("quickbooks-custom", "untouched"),
+            ("quickbooks", "Our bookkeeping connector"),
+        ],
+    )
+    connection.executescript(sql)
+    rows = connection.execute(
+        "SELECT description FROM public_mcp_apps ORDER BY rowid"
+    ).fetchall()
+    connection.close()
+
+    assert rows == [
+        (migration.CURRENT_DESCRIPTION,),
+        ("untouched",),
+        ("Our bookkeeping connector",),
+    ]
+
+
+def test_offline_downgrade_renders_the_reverse_update(tmp_path):
+    import sqlite3
+    from io import StringIO
+
+    migration = _load_migration_module()
+    output = StringIO()
+    with Operations.context(_offline_context("postgresql", output)):
+        migration.downgrade()
+
+    sql = output.getvalue()
+    assert "UPDATE public_mcp_apps SET description=" in sql
+    assert "%(" not in sql
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE public_mcp_apps (app_id TEXT, description TEXT)")
+    connection.execute(
+        "INSERT INTO public_mcp_apps VALUES (?, ?)",
+        (migration.APP_ID, migration.CURRENT_DESCRIPTION),
+    )
+    connection.executescript(sql)
+    (description,) = connection.execute(
+        "SELECT description FROM public_mcp_apps"
+    ).fetchone()
+    connection.close()
+
+    assert description == migration.PREVIOUS_DESCRIPTION
+
+
+def _alembic_config():
+    from alembic.config import Config
+
+    config = Config()
+    config.set_main_option("sqlalchemy.url", "postgresql://user@localhost/db")
+    config.set_main_option(
+        "script_location",
+        str(Path(__file__).parent.parent.parent / "src/xagent/migrations"),
+    )
+    return config
+
+
+def test_incremental_offline_upgrade_renders_sql():
+    """The documented ``--sql`` workflow renders this revision alone, from its
+    predecessor, instead of failing on the un-inspectable mock connection."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from alembic import command
+
+    migration = _load_migration_module()
+    output = StringIO()
+    with redirect_stdout(output):
+        command.upgrade(
+            _alembic_config(),
+            f"{migration.down_revision}:{migration.revision}",
+            sql=True,
+        )
+
+    sql = output.getvalue()
+    assert f"Running upgrade {migration.down_revision} -> {migration.revision}" in sql
+    assert "UPDATE public_mcp_apps SET description=" in sql
+
+
+def test_incremental_offline_downgrade_renders_sql():
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from alembic import command
+
+    migration = _load_migration_module()
+    output = StringIO()
+    with redirect_stdout(output):
+        command.downgrade(
+            _alembic_config(),
+            f"{migration.revision}:{migration.down_revision}",
+            sql=True,
+        )
+
+    sql = output.getvalue()
+    assert f"Running downgrade {migration.revision} -> {migration.down_revision}" in sql
+    assert "UPDATE public_mcp_apps SET description=" in sql

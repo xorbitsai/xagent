@@ -11,6 +11,11 @@ text, so an operator's own description is left alone. No table, column,
 constraint or index change, no backfill, and no lock of its own beyond the
 single-row update.
 
+Offline rendering (``alembic upgrade --sql``) has no connection to inspect, so
+the existence and column checks of the online path cannot run there; the guard
+moves into the statement itself, which keeps the same "only the seeded text"
+condition in both directions.
+
 Revision ID: 20261218_update_quickbooks_description
 Revises: 20261217_tool_call_durations
 Create Date: 2026-12-18
@@ -111,11 +116,37 @@ def _set_description_if_unchanged(
     )
 
 
+def _set_description_in_sql(expected_current: str, new_value: str) -> None:
+    """Render the guarded UPDATE for offline (``--sql``) mode.
+
+    There is no connection to inspect offline, so the same "still the seeded
+    text" condition is emitted as the statement's own guard, with the app id
+    and both texts inline: the rendered SQL rewrites the row only when it can
+    still be the seeded one.
+    """
+    op.execute(
+        sa.update(PUBLIC_MCP_APPS_TABLE)
+        .where(
+            PUBLIC_MCP_APPS_TABLE.c.app_id == op.inline_literal(APP_ID),
+            PUBLIC_MCP_APPS_TABLE.c.description == op.inline_literal(expected_current),
+        )
+        .values(description=op.inline_literal(new_value))
+    )
+
+
 def upgrade() -> None:
-    bind = op.get_bind()
-    _set_description_if_unchanged(bind, PREVIOUS_DESCRIPTION, CURRENT_DESCRIPTION)
+    if op.get_context().as_sql:
+        _set_description_in_sql(PREVIOUS_DESCRIPTION, CURRENT_DESCRIPTION)
+        return
+    _set_description_if_unchanged(
+        op.get_bind(), PREVIOUS_DESCRIPTION, CURRENT_DESCRIPTION
+    )
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    _set_description_if_unchanged(bind, CURRENT_DESCRIPTION, PREVIOUS_DESCRIPTION)
+    if op.get_context().as_sql:
+        _set_description_in_sql(CURRENT_DESCRIPTION, PREVIOUS_DESCRIPTION)
+        return
+    _set_description_if_unchanged(
+        op.get_bind(), CURRENT_DESCRIPTION, PREVIOUS_DESCRIPTION
+    )

@@ -1765,6 +1765,7 @@ const zh = {
           success: "已停止团队共享",
           alreadyStopped: "这个连接器已不再与团队共享。",
           adminsOnly: "只有团队管理员可以停止共享。",
+          timedOut: "服务器没有及时答复，共享可能已经停止，也可能没有。请再试一次确认。",
         },
       },
       form: {

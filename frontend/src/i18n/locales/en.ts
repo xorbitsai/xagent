@@ -1767,6 +1767,7 @@ Build when you need.`,
           success: "No longer shared with the team",
           alreadyStopped: "This connector is no longer shared with the team.",
           adminsOnly: "Only team admins can stop sharing it.",
+          timedOut: "The server took too long to answer, so the sharing may or may not have stopped. Try again to check.",
         },
       },
       form: {

@@ -178,6 +178,19 @@ describe("ToolsPage team connector the viewer does not own", () => {
     expect(requested("/api/custom-apis/")).toHaveLength(0)
   })
 
+  it("offers the connector's settings to the keyboard only when its card opens", async () => {
+    installApiMock(
+      [server(), server({ id: 10, name: "Mail" })],
+      { "mcp:9": adminStatus, "mcp:10": { ...adminStatus, can_unshare: false } },
+    )
+    await renderPage()
+    await waitFor(() => expect(screen.getAllByText(TEAM_TOOL)).toHaveLength(2))
+
+    expect(screen.queryByRole("button", { name: "Mail" })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Slack" }))
+    expect(await screen.findAllByRole("dialog")).toHaveLength(1)
+  })
+
   it("does not call a team-owned oauth connector reconnectable", async () => {
     installApiMock(
       [server({ transport: "oauth", app_id: "slack", connection_status: "needs_reconnect" })],

@@ -1101,7 +1101,12 @@ function ToolsPageContent() {
         <div className="mb-1 truncate text-[9.5px] font-bold uppercase tracking-[0.07em] text-muted-foreground">
           {server.transport}
         </div>
-        <h3 className="mb-2 truncate text-[14px] font-bold tracking-[-0.02em] text-foreground">{server.name}</h3>
+        <h3 className="mb-2 truncate text-[14px] font-bold tracking-[-0.02em] text-foreground">
+          {/* The keyboard's way into a team connector; its click bubbles to the card. */}
+          {canOpenTeamConnector ? (
+            <button type="button" className="max-w-full cursor-pointer truncate outline-none focus-visible:underline">{server.name}</button>
+          ) : server.name}
+        </h3>
         <p className="flex-1 break-words text-[12px] leading-[1.5] text-muted-foreground line-clamp-3">
           {server.description || t('tools.list.noDescription')}
         </p>

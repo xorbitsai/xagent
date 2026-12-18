@@ -26,6 +26,10 @@ import { useOAuthAccountStep } from "./oauth-account-dialog"
 
 export type { AppIntegration }
 
+// A sub-dialog stays locked while its request is in flight, so that request
+// gets a deadline: the same 30s the picker gives its connect request.
+const SUB_DIALOG_REQUEST_TIMEOUT_MS = 30_000
+
 // The one confirmation or list shown over this dialog while a connector is
 // being unshared; at most one is open at a time. Each carries the connector it
 // was opened for, whose name titles it and which the request is sent for.
@@ -219,6 +223,11 @@ export function OfficialMcpSettingsDialog({
   // The open/connector check covers a response that arrives after the render
   // that closes or moves the dialog but before the effect above takes a new
   // number.
+  // A request sent from a sub-dialog has a deadline; when it passes the
+  // sub-dialog unlocks and says the outcome is unknown. A success, or an
+  // unshare answered 404, always shows its toast and refreshes the list, but
+  // closes this dialog and the sub-dialog only while they are still showing the
+  // connector it was sent for.
   // The body states allow_delete: false whenever the button was shown on the
   // backend's own can_unshare answer, so a backend that cannot honour the field
   // refuses the request instead of deleting without the confirmation. A button
@@ -236,6 +245,12 @@ export function OfficialMcpSettingsDialog({
     const action = share ? "share" : "unshare"
     const isOwner = appToShare.is_owner === true
     let usageMayBeStale = detachAgentIds !== undefined
+    const signal = fromSubDialog ? AbortSignal.timeout(SUB_DIALOG_REQUEST_TIMEOUT_MS) : undefined
+    // Whether the dialog is open on the connector this request was sent for.
+    const isShowing = () =>
+      liveRef.current.open &&
+      liveRef.current.appId === appToShare.id &&
+      liveRef.current.serverId === appToShare.server_id
     if (fromSubDialog) setDetaching(true)
     try {
       const url = `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`
@@ -248,11 +263,10 @@ export function OfficialMcpSettingsDialog({
             }
           : null
       const response = body
-        ? await api.post(url, body)
-        : await apiRequest(url, { method: "POST" })
+        ? await api.post(url, body, { signal })
+        : await apiRequest(url, { method: "POST", signal })
       if (response.ok || (!share && response.status === 404)) {
         usageMayBeStale = false
-        setSubDialog(null)
         toast.success(
           share
             ? t('tools.mcp.sharing.shared')
@@ -261,15 +275,17 @@ export function OfficialMcpSettingsDialog({
               : t('tools.mcp.sharing.stop.alreadyStopped'),
         )
         if (onSuccess) onSuccess()
-        onOpenChange(false)
+        // A late answer must not close the dialog of another connector.
+        if (isShowing()) {
+          setSubDialog(null)
+          onOpenChange(false)
+        }
       } else if (!share) {
         const responseBody = await response.json().catch(() => null)
+        // A body cut off by the deadline is not a refusal.
+        signal?.throwIfAborted()
         const classified = classifyTeamReferenceResponse(response.status, responseBody)
-        const isCurrent = () =>
-          request === shareRequestRef.current &&
-          liveRef.current.open &&
-          liveRef.current.appId === appToShare.id &&
-          liveRef.current.serverId === appToShare.server_id
+        const isCurrent = () => request === shareRequestRef.current && isShowing()
         if (classified.kind === "references") {
           if (isCurrent()) {
             setSubDialog({ kind: "references", app: appToShare, conflict: classified })
@@ -291,7 +307,9 @@ export function OfficialMcpSettingsDialog({
       }
     } catch (error) {
       console.error("Failed to toggle connector sharing:", error)
-      toast.error(t('tools.mcp.alerts.saveFailed'))
+      // Giving up on the answer does not undo what the server may have done.
+      // Trying again is safe: a share that did stop answers 404.
+      toast.error(t(signal?.aborted ? 'tools.mcp.sharing.stop.timedOut' : 'tools.mcp.alerts.saveFailed'))
     } finally {
       // A superseded request changes nothing here: closing or moving the dialog
       // already cleared the flag, and the usage list now on screen belongs to

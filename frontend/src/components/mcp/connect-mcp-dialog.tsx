@@ -196,6 +196,7 @@ export function ConnectMcpDialog({
   const [customApiEditBaseline, setCustomApiEditBaseline] = useState<CustomApiDetail | null>(null)
   const [mcpEditBaseline, setMcpEditBaseline] = useState<McpServerDetail | null>(null)
   const connectorEditRequestRef = React.useRef(0)
+  const sharingStatusRequestRef = React.useRef(0)
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -361,6 +362,7 @@ export function ConnectMcpDialog({
     if (!inTeam) return
     const refs = list.map(connectorRef).filter((r): r is { type: string; id: number } => r !== null)
     if (refs.length === 0) return
+    const request = ++sharingStatusRequestRef.current
     try {
       const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
         method: "POST",
@@ -369,21 +371,24 @@ export function ConnectMcpDialog({
       })
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
-      setApps((prev) =>
-        prev.map((app) => {
-          const ref = connectorRef(app)
-          const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
-          return s
-            ? {
-                ...app,
-                shared: s.shared,
-                is_owner: s.is_owner,
-                needs_config: s.needs_config,
-                can_unshare: s.can_unshare,
-              }
-            : app
-        }),
-      )
+      // Only the latest read may set the status.
+      if (request !== sharingStatusRequestRef.current) return
+      const withStatus = (app: AppIntegration): AppIntegration => {
+        const ref = connectorRef(app)
+        const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
+        return s
+          ? {
+              ...app,
+              shared: s.shared,
+              is_owner: s.is_owner,
+              needs_config: s.needs_config,
+              can_unshare: s.can_unshare,
+            }
+          : app
+      }
+      setApps((prev) => prev.map(withStatus))
+      // The settings dialog may have been opened before this answer arrived.
+      setSelectedApp((prev) => prev && withStatus(prev))
     } catch (error) {
       console.error("Failed to load connector sharing status:", error)
     }

@@ -15,8 +15,9 @@ const translateMock = vi.hoisted(() => (key: string) => key)
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
   api: {
-    post: (url: string, data?: unknown) =>
+    post: (url: string, data?: unknown, options?: RequestInit) =>
       apiRequestMock(url, {
+        ...options,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: data ? JSON.stringify(data) : undefined,
@@ -1158,7 +1159,7 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
         if (!next) throw new Error("Unexpected extra unshare request")
         return next instanceof Error ? Promise.reject(next) : Promise.resolve(next)
       }
-      if (url === USAGE_URL) return Promise.resolve(new Response("{}", { status: 200 }))
+      if (url.endsWith("/usage")) return Promise.resolve(new Response("{}", { status: 200 }))
       throw new Error(`Unhandled apiRequest: ${init?.method ?? "GET"} ${url}`)
     })
   }
@@ -1521,6 +1522,75 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       fireEvent.keyDown(sub(), { key: "Escape" })
       expect(unshareCalls()).toHaveLength(earlier + 1)
       expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+    })
+  })
+
+  describe("an answer that never comes, or comes after the dialog moved on", () => {
+    it.each([
+      ["the request itself", "request"],
+      ["the body of a refusal", "body"],
+    ])("releases the confirmation and says the outcome is unknown when %s times out", async (_name, stalled) => {
+      const deadline = new AbortController()
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)
+      const untilDeadline = () =>
+        new Promise<never>((_resolve, reject) =>
+          deadline.signal.addEventListener("abort", () => reject(deadline.signal.reason)),
+        )
+      try {
+        const refused = { ok: false, status: 409, json: untilDeadline } as unknown as Response
+        routeRequests([
+          stalled === "body" ? refused : untilDeadline(),
+          new Response(null, { status: 404 }),
+        ])
+        const onOpenChange = vi.fn()
+        renderDialog({ app: teamConnector(), onOpenChange })
+        fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+        fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+        await vi.waitFor(() =>
+          expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeDisabled(),
+        )
+
+        await act(async () =>
+          deadline.abort(new DOMException("The operation timed out.", "TimeoutError")),
+        )
+
+        expect(unshareCalls()[0][1].signal).toBe(deadline.signal)
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(`${STOP}timedOut`)
+        expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeEnabled()
+        // Trying again settles it: a stop that did go through answers 404.
+        fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+        await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+        expect(toast.success).toHaveBeenCalledWith(`${STOP}alreadyStopped`)
+      } finally {
+        timeout.mockRestore()
+      }
+    })
+
+    it.each([204, 404])("a late %s for one connector refreshes the list but leaves another one's dialog open", async (status) => {
+      let answer!: (response: Response) => void
+      routeRequests([new Promise<Response>((resolve) => { answer = resolve })])
+      const onSuccess = vi.fn()
+      const onOpenChange = vi.fn()
+      const show = (target: AppIntegration) => (
+        <OfficialMcpSettingsDialog
+          open
+          onOpenChange={onOpenChange}
+          onSuccess={onSuccess}
+          app={target}
+          isGloballyConnected
+        />
+      )
+      const view = render(show(teamConnector({ id: "other", name: "Other", server_id: 9, is_owner: true })))
+      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(1))
+      view.rerender(show(teamConnector({ server_id: 10 })))
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+
+      await act(async () => answer(new Response(null, { status })))
+
+      expect(onSuccess).toHaveBeenCalledTimes(1)
+      expect(onOpenChange).not.toHaveBeenCalled()
+      expect(within(sub()).getByText(`${STOP}title`)).toBeInTheDocument()
     })
   })
 

@@ -119,6 +119,21 @@ def test_parameters_out_of_range_are_refused(
     assert client.get(PATH, params=params).status_code == 422
 
 
+def test_a_tool_name_with_a_nul_character_is_refused_before_the_query(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PostgreSQL text cannot hold NUL: the driver would refuse the filter.
+    queried: list[int] = []
+    monkeypatch.setattr(
+        monitor_module, "load_tool_duration_stats", lambda *_, **__: queried.append(1)
+    )
+
+    response = client.get(PATH, params={"tool_name": "a\x00b"})
+
+    assert response.status_code == 422
+    assert queried == []
+
+
 def test_other_users_are_refused_before_the_query(
     client: TestClient, viewer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

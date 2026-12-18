@@ -28,6 +28,7 @@ from ..services.task_event_metrics import monitoring_trace_source
 from ..services.tool_durations import (
     TOOL_DURATION_MAX_MIN_SAMPLES,
     TOOL_DURATION_MAX_WINDOW_DAYS,
+    TOOL_NAME_FILTER_PATTERN,
     TOOL_NAME_MAX_LENGTH,
     load_tool_duration_stats,
 )
@@ -891,7 +892,10 @@ def _compute_tool_durations(
 async def get_tool_durations(
     window_days: Annotated[int, Query(ge=1, le=TOOL_DURATION_MAX_WINDOW_DAYS)] = 7,
     min_samples: Annotated[int, Query(ge=1, le=TOOL_DURATION_MAX_MIN_SAMPLES)] = 1,
-    tool_name: Annotated[str | None, Query(max_length=TOOL_NAME_MAX_LENGTH)] = None,
+    tool_name: Annotated[
+        str | None,
+        Query(max_length=TOOL_NAME_MAX_LENGTH, pattern=TOOL_NAME_FILTER_PATTERN),
+    ] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -899,6 +903,7 @@ async def get_tool_durations(
 
     Administrators only: the numbers cover every user, and tool names can
     contain connector names users chose. An empty ``tool_name`` means no filter.
+    One that contains a NUL character is refused with 422 before any query.
 
     A duration is the wall-clock time the model waited for the tool, including
     any wait for a free worker thread. Failed calls are part of the samples,

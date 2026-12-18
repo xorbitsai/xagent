@@ -131,6 +131,7 @@ from .services.conversation_storage_rollout import (
     report_unobserved_execution_events,
     validate_conversation_storage_rollout_at_startup,
 )
+from .services.db_runtime import caller_is_cancelling
 from .services.generation import start_allowed, tick_allowed, wait_tick
 from .services.interaction_rollout import (
     get_interaction_rollout_policy,
@@ -1494,8 +1495,7 @@ async def stop_tool_duration_prune_task(app_instance: FastAPI) -> None:
     try:
         await task
     except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if caller_is_cancelling():
             raise
     except Exception as exc:
         logger.error("Tool duration prune loop stopped after failure", exc_info=exc)

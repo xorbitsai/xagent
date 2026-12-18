@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,9 @@ TOOL_DURATION_RETENTION = timedelta(days=30)
 TOOL_DURATION_MAX_WINDOW_DAYS = TOOL_DURATION_RETENTION.days
 TOOL_DURATION_PRUNE_INTERVAL_SECONDS = 60 * 60
 TOOL_NAME_MAX_LENGTH = 255
+# PostgreSQL text cannot hold NUL, so psycopg refuses to send a filter that
+# contains one.
+TOOL_NAME_FILTER_PATTERN = r"^[^\x00]*$"
 # No tool has more samples than the table has rows, and row ids are signed
 # 64-bit, so a larger minimum could never match. SQLite cannot even bind one.
 TOOL_DURATION_MAX_MIN_SAMPLES = 2**63 - 1
@@ -134,6 +138,11 @@ def load_tool_duration_stats(
         raise ValueError(
             f"min_samples must be from 1 to {TOOL_DURATION_MAX_MIN_SAMPLES}"
         )
+    if (
+        tool_name is not None
+        and re.fullmatch(TOOL_NAME_FILTER_PATTERN, tool_name) is None
+    ):
+        raise ValueError("tool_name must not contain NUL characters")
     until = _as_utc(now if now is not None else datetime.now(timezone.utc))
 
     grouped_query = (
@@ -262,27 +271,38 @@ async def run_tool_duration_prune_loop(
     ``wait_tick`` returns at once in the serving generation, so it only paces
     the ticks this process must skip. A pass that fails is logged and the next
     one follows the same interval.
+
+    However the loop ends, it sets ``stop_event`` on the way out, so a pass
+    still running in its worker thread starts no further batch. A startup that
+    fails after this loop started never runs shutdown or the stop function,
+    the other places the event is set: ``asyncio.run`` cancels the loop and
+    then waits for the thread.
     """
-    while not stop_event.is_set():
-        if not await tick_allowed("tool-duration-prune"):
-            await wait_tick(
-                "tool-duration-prune",
-                TOOL_DURATION_PRUNE_INTERVAL_SECONDS,
-                stop_event=stop_event,
-            )
-            continue
-        try:
-            await run_tracked(
-                delete_expired_tool_durations,
-                session_factory,
-                now=datetime.now(timezone.utc),
-                should_continue=lambda: not stop_event.is_set(),
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("Tool duration prune failed", exc_info=True)
-        try:
-            await asyncio.wait_for(
-                stop_event.wait(), timeout=TOOL_DURATION_PRUNE_INTERVAL_SECONDS
-            )
-        except TimeoutError:
-            continue
+    try:
+        while not stop_event.is_set():
+            if not await tick_allowed("tool-duration-prune"):
+                await wait_tick(
+                    "tool-duration-prune",
+                    TOOL_DURATION_PRUNE_INTERVAL_SECONDS,
+                    stop_event=stop_event,
+                )
+                continue
+            try:
+                await run_tracked(
+                    delete_expired_tool_durations,
+                    session_factory,
+                    now=datetime.now(timezone.utc),
+                    should_continue=lambda: not stop_event.is_set(),
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Tool duration prune failed", exc_info=True)
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=TOOL_DURATION_PRUNE_INTERVAL_SECONDS
+                )
+            except TimeoutError:
+                continue
+    finally:
+        # A cancel does not stop the worker thread; it checks this event
+        # before each batch.
+        stop_event.set()

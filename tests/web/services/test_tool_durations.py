@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
@@ -396,6 +397,15 @@ def test_invalid_arguments_are_refused(
         load_tool_duration_stats(db, **arguments)
 
 
+def test_a_tool_name_with_a_nul_character_is_refused_before_the_query() -> None:
+    session = Mock(spec=Session)
+
+    with pytest.raises(ValueError, match="tool_name"):
+        load_tool_duration_stats(session, tool_name="a\x00b")
+
+    session.execute.assert_not_called()
+
+
 # --- expiry ----------------------------------------------------------------
 
 
@@ -590,3 +600,64 @@ async def test_another_generation_serving_deletes_nothing(
     await asyncio.wait_for(loop, timeout=5)
 
     assert passes == []
+
+
+@pytest.mark.asyncio
+async def test_a_loop_cancelled_mid_batch_starts_no_further_batch(
+    factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What a failed startup does: shutdown never runs, so nothing else sets the
+    # event; asyncio.run cancels the loop and then waits for its worker thread.
+    monkeypatch.delenv(generation.GENERATION_ENV, raising=False)
+    expired = datetime.now(timezone.utc) - timedelta(days=40)
+    _add(factory, [1, 2, 3], finished_at=expired)
+    real_delete = tool_durations.delete_expired_tool_durations
+    event_loop = asyncio.get_running_loop()
+    in_flight = asyncio.Event()
+    release, pass_ended = threading.Event(), threading.Event()
+    batches: list[int] = []
+
+    def held_session() -> Session:
+        batches.append(1)
+        if len(batches) == 1:
+            event_loop.call_soon_threadsafe(in_flight.set)
+            assert release.wait(10)
+        return factory()
+
+    def one_row_batches(_factory: Any, **kwargs: Any) -> int:
+        try:
+            return real_delete(held_session, batch_size=1, **kwargs)
+        finally:
+            pass_ended.set()
+
+    monkeypatch.setattr(
+        tool_durations, "delete_expired_tool_durations", one_row_batches
+    )
+    stop = asyncio.Event()
+    loop = asyncio.create_task(run_tool_duration_prune_loop(factory, stop_event=stop))
+    await asyncio.wait_for(in_flight.wait(), timeout=10)
+
+    loop.cancel()
+    await asyncio.wait({loop}, timeout=5)
+    release.set()
+    assert await asyncio.to_thread(pass_ended.wait, 10)
+
+    assert loop.cancelled()
+    assert batches == [1]
+    assert len(_rows(factory)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_raises_sets_its_stop_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(_name: str) -> bool:
+        raise RuntimeError("generation lookup failed")
+
+    monkeypatch.setattr(tool_durations, "tick_allowed", broken)
+    stop = asyncio.Event()
+
+    with pytest.raises(RuntimeError):
+        await run_tool_duration_prune_loop(None, stop_event=stop)  # type: ignore[arg-type]
+
+    assert stop.is_set()

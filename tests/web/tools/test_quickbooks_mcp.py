@@ -1178,3 +1178,182 @@ def test_a_line_product_beyond_currency_range_is_refused(composio):
     assert result["status"] == "error"
     assert "lines[1]" in result["message"]
     assert composio.calls == []
+
+
+# --- An oversized payload is not proof of non-execution (finding 1) -------------
+
+
+def test_an_oversized_payload_leaves_an_email_unknown(composio):
+    """Composio documents 413 for a request or response over its size limits,
+    which can arrive after QuickBooks sent the email."""
+    composio.refuse(413, "Request or response payload exceeds size limits")
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145", "ap@acme.example"))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "was not sent" not in message
+    assert "safe to retry" not in message
+    assert "outcome is not known" in message
+    assert "do not send it again" in message
+
+
+def test_an_oversized_payload_keeps_an_invoice_create_unknown(composio):
+    composio.refuse(413, "Request or response payload exceeds size limits")
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "was not created" not in message
+    assert "safe to retry" not in message
+    assert "outcome is not known" in message
+    assert 'request_id="invoice-2026-0007"' in message
+
+
+def test_a_timeout_status_is_still_unknown(composio):
+    composio.refuse(408, "the request timed out")
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme Pty Ltd"))
+
+    assert result["status"] == "error"
+    assert "was not created" not in result["message"]
+    assert "outcome is not known" in result["message"]
+
+
+def test_an_explicit_rejection_is_still_proven_not_run(composio):
+    """A rejection Composio makes before the tool runs keeps its old meaning."""
+    composio.refuse(422, "invalid arguments")
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145"))
+
+    assert result["status"] == "error"
+    assert "was not sent" in result["message"]
+    assert "safe to retry" in result["message"]
+
+
+# --- Created records need a usable id (finding 2) ------------------------------
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"DisplayName": "Acme Pty Ltd"},
+        {"Id": None},
+        {"Id": True},
+        {"Id": ""},
+        {"Id": "   "},
+        {"Id": {"value": "58"}},
+        {"Id": ["58"]},
+        {"Id": "5\n8"},
+        {"Id": "5 8"},
+        {"Id": "5\x008"},
+        {"Id": "9" * 65},
+    ],
+)
+def test_a_created_customer_without_a_usable_id_is_unknown(composio, record):
+    composio.answer({"Customer": record})
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme Pty Ltd"))
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+    assert "quickbooks_query_customers" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"SyncToken": "0", "DocNumber": "1007"},
+        {"Id": None},
+        {"Id": False},
+        {"Id": " "},
+        {"Id": 4.5},
+    ],
+)
+def test_a_created_invoice_without_a_usable_id_is_unknown(composio, record):
+    composio.answer({"Invoice": record})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+    assert 'request_id="invoice-2026-0007"' in result["message"]
+
+
+def test_a_wrapped_numeric_record_id_is_accepted(composio):
+    """QuickBooks documents Id as a string, but a JSON number names the same
+    record, and both are sent back as given."""
+    composio.answer({"Customer": {"Id": 58, "DisplayName": "Acme Pty Ltd"}})
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme Pty Ltd"))
+
+    assert result["status"] == "success"
+    assert result["result"] == {"Id": 58, "DisplayName": "Acme Pty Ltd"}
+
+
+# --- A sent invoice must be the one that was asked for (finding 2) -------------
+
+
+def test_a_send_of_another_invoice_is_unknown(composio):
+    composio.answer({"Invoice": {"Id": "999", "EmailStatus": "EmailSent"}})
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145", "ap@acme.example"))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "145" in message
+    assert "999" in message
+    assert "outcome is not known" in message
+    assert "do not send it again" in message
+
+
+def test_an_unwrapped_send_of_another_invoice_is_unknown(composio):
+    composio.answer({"Id": "999", "EmailStatus": "EmailSent"})
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145"))
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+
+
+def test_an_unwrapped_send_of_the_requested_invoice_is_a_success(composio):
+    composio.answer({"Id": "145", "EmailStatus": "EmailSent"})
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145"))
+
+    assert result["status"] == "success"
+    assert result["result"] == {"Id": "145", "EmailStatus": "EmailSent"}
+
+
+def test_the_requested_invoice_id_is_normalized_before_matching(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(quickbooks.quickbooks_send_invoice(" 145 "))
+
+    assert result["status"] == "success"
+    assert composio.arguments() == {"invoice_id": "145"}
+
+
+# --- The invoice query example is the documented clause (finding 3) ------------
+
+
+def test_the_invoice_query_example_starts_with_where():
+    """Composio's QUICKBOOKS_QUERY_INVOICES takes a query clause that begins
+    with WHERE, unlike the customer and item tools' full SELECT statement."""
+    doc = quickbooks.quickbooks_query_invoices.__doc__ or ""
+
+    assert "\"WHERE TxnDate >= '2026-01-01'" in doc
+    assert '"TxnDate >=' not in doc

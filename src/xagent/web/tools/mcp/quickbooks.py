@@ -91,6 +91,8 @@ MAX_QUERY_CHARS = 4000
 MAX_DISPLAY_NAME_CHARS = 100
 MAX_REQUEST_ID_CHARS = 50
 _MAX_EMAIL_CHARS = 254
+# QuickBooks' own limit on an entity Id, as its tools take one.
+_MAX_ID_CHARS = 64
 
 # QuickBooks takes a line's amount as currency: two decimal places. A line's
 # quantity and unit price may carry more, and the amount is checked against
@@ -100,6 +102,8 @@ _CENT = Decimal("0.01")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Everything but a line break or a tab, which a note may hold.
 _NON_TEXT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# An id is one token: no whitespace and no control characters inside it.
+_NOT_IN_ID_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _EMAIL_RE = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
 
 DateMacro = Literal[
@@ -337,12 +341,14 @@ def _composio_failure_outcome(
 ) -> _Outcome:
     """Whether Composio's own refusal proves the tool never ran.
 
-    A 4xx is Composio rejecting the call before execution, apart from a 408,
-    which is a timeout and can arrive after the tool ran. A 5xx, a redirect
-    or an unreachable Composio leaves the outcome unknown.
+    A 4xx is Composio rejecting the call before execution, apart from two
+    statuses where it may already have run: a 408 (a timeout) and a 413, which
+    Composio documents for a request *or response* payload over its size
+    limits, so the answer that was too large may describe work already done. A
+    5xx, a redirect or an unreachable Composio leaves the outcome unknown too.
     """
     status = exc.status
-    if status is not None and 400 <= status < 500 and status != 408:
+    if status is not None and 400 <= status < 500 and status not in (408, 413):
         return "not_run"
     return "unknown"
 
@@ -361,6 +367,27 @@ def _decode(data: Any) -> Any:
     return data
 
 
+def _usable_id(value: Any) -> str | None:
+    """A record id as text, when the value can be one.
+
+    QuickBooks documents ``Id`` as a string; a JSON number names the same
+    record. Anything else -- missing, null, a boolean, blank, a nested value
+    or one with control characters -- is not an id.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    identifier = value.strip()
+    if not identifier or len(identifier) > _MAX_ID_CHARS:
+        return None
+    if _NOT_IN_ID_RE.search(identifier):
+        return None
+    return identifier
+
+
 def _document(
     document: Any, key: str, *, identified: bool = True
 ) -> dict[str, Any] | None:
@@ -370,24 +397,26 @@ def _document(
     tools, as the record itself (``{"Id": "145", ...}``); both are read, and
     the clock is dropped. None for everything that is not a record: null, an
     empty or clock-only document, a JSON string that is not a document, the
-    wrong resource (a ``Customer`` where an invoice belongs) and, for a
-    record that carries an id (``identified``), a wrapper with no record in it.
+    wrong resource (a ``Customer`` where an invoice belongs) and, when the
+    record is identified (``identified``), a record whose own ``Id`` is not a
+    usable one, wrapped or not. A company document is not identified by its
+    ``Id`` and is checked by name instead (``quickbooks_company_info_valid``).
     """
     if not isinstance(document, dict):
         return None
     data = {name: value for name, value in document.items() if name != "time"}
     if not data:
         return None
-    inner = data.get(key)
-    if isinstance(inner, dict):
-        return inner or None
     if key in data:
-        return None
-    if identified:
-        identifier = data.get("Id")
-        if isinstance(identifier, bool) or not isinstance(identifier, (str, int)):
+        inner = data[key]
+        if not isinstance(inner, dict) or not inner:
             return None
-    return data
+        record = inner
+    else:
+        record = data
+    if identified and _usable_id(record.get("Id")) is None:
+        return None
+    return record
 
 
 def _missing_record(noun: str) -> QuickBooksError:
@@ -577,7 +606,7 @@ def _text(value: str, name: str, *, limit: int) -> str:
 
 def _identifier(value: str, name: str) -> str:
     """A QuickBooks record id, as a query returned it."""
-    return _text(value, name, limit=64)
+    return _text(value, name, limit=_MAX_ID_CHARS)
 
 
 def _email_address(value: str, name: str) -> str:
@@ -767,9 +796,9 @@ def quickbooks_query_invoices(
     """
     List or search QuickBooks invoices, with pagination.
 
-    query: an optional QuickBooks query (WHERE, ORDERBY, and the operators of
-      QuickBooks' query language) on the Invoice entity, e.g.
-      "TxnDate >= '2026-01-01' AND TotalAmt > '1000' ORDERBY TxnDate DESC".
+    query: an optional clause of QuickBooks' query language, starting with
+      WHERE (no SELECT and no FROM), e.g.
+      "WHERE TxnDate >= '2026-01-01' AND TotalAmt > '1000' ORDERBY TxnDate DESC".
       A query replaces the convenience filters below.
     status: "Paid", "Unpaid" or "Overdue". "Overdue" only selects a positive
       balance, so add a due date condition with query for invoices that are
@@ -1068,14 +1097,24 @@ def quickbooks_send_invoice(invoice_id: str, send_to: str | None = None) -> str:
     """
 
     def call() -> str:
+        requested = _identifier(invoice_id, "invoice_id")
         arguments = _arguments(
-            invoice_id=_identifier(invoice_id, "invoice_id"),
+            invoice_id=requested,
             send_to=None if send_to is None else _email_address(send_to, "send_to"),
         )
         document = _execute(QUICKBOOKS_TOOLS_SLUGS["send_invoice"], arguments)
         invoice = _document(document, "Invoice")
         if invoice is None:
             raise _missing_record("invoice")
+        returned = _usable_id(invoice.get("Id"))
+        if returned != requested:
+            # The answer is about another invoice, so whether this one was
+            # emailed is not something it proves.
+            raise QuickBooksError(
+                f"Composio returned invoice {returned} for a send of invoice "
+                f"{requested}.",
+                outcome="unknown",
+            )
         return _result(invoice)
 
     return _run("invoice email", call, write=_SEND_INVOICE)

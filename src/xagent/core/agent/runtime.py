@@ -97,6 +97,7 @@ from .streaming import merge_streamed_tool_call_arguments
 from .turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
     active_turn_stop_signal,
+    stop_requested,
     tool_call_stop_key,
 )
 
@@ -638,34 +639,28 @@ class PatternRuntime:
                 self.active_turn_id = self._dag_turn_id(context)
         return applied
 
-    async def park_if_stopping(self) -> None:
-        """Once the turn is asked to stop, wait here for the cancel that ends it.
+    @staticmethod
+    def _raise_if_stopped() -> None:
+        """Raise ``CancelledError`` once the turn has been stopped.
 
-        Returns at once when no stop was requested, and when this task is
-        already being cancelled, so its cleanup is not held up.
+        Guards the points where new work is admitted: ``_before_work_call``,
+        ``on_tool_start``, ``on_llm_start``, ``on_dag_step_start`` and
+        ``send_message``. A stop is marked just before the run is cancelled,
+        so this only ends a little earlier what that cancel ends anyway: a
+        parallel step the cancel has not reached yet, or a run that goes on
+        because a tool swallowed the cancellation. Without a stop it does
+        nothing.
         """
-        signal = active_turn_stop_signal.get()
-        if signal is not None and signal.requested and not self._caller_cancelled():
-            await signal.park()
+        if stop_requested():
+            raise asyncio.CancelledError()
 
-    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
-        """Tell a pending stop that this call has nothing left to record.
+    async def _record_cut_tool_call(self, tool_call: dict[str, Any] | None) -> None:
+        """Write the end event of a call that a stop's cancellation cut.
 
-        Idempotent. Whoever passes ``tool_call`` to :meth:`run_tool_call` calls
-        this on every exit, after the call's end event is written.
-        """
-        signal = active_turn_stop_signal.get()
-        key = tool_call_stop_key(tool_call)
-        if signal is not None and key is not None:
-            signal.release_call(key)
-
-    async def _park_cut_tool_call(self, tool_call: dict[str, Any] | None) -> None:
-        """Record a call that a stop cut, release it, then park.
-
-        Returns without doing anything when the cancellation is not a stop's.
-        Recording comes before the release, so the stop waits for the write.
-        A failed write is logged and otherwise ignored: it must not turn the
-        stop into a failed run.
+        Called once the tool has finished unwinding. The write runs as its own
+        task, so a further cancellation of this one does not cut it short. A
+        failed write is logged and otherwise ignored, and the cancellation goes
+        on as it would have.
         """
         signal = active_turn_stop_signal.get()
         if (
@@ -673,26 +668,34 @@ class PatternRuntime:
             or not signal.requested
             or tool_call is None
             or tool_call_stop_key(tool_call) is None
-            or self._caller_cancelled()
         ):
             return
-        try:
-            await self.on_tool_cancelled(
+        write = asyncio.ensure_future(
+            self.on_tool_cancelled(
                 tool_call=tool_call,
                 reason=STOP_CUT_UNKNOWN_MESSAGE,
                 outcome_unknown=True,
             )
-        except Exception:  # noqa: BLE001
+        )
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001
+                break
+        if write.cancelled() or write.exception() is not None:
+            signal.cut_call_record_failures += 1
             logger.error(
                 "Could not record tool call %s cut by a stop",
                 tool_call.get("name"),
-                exc_info=True,
+                exc_info=None if write.cancelled() else write.exception(),
             )
-        self.release_tool_call(tool_call)
-        await signal.park()
+        else:
+            signal.cut_calls_recorded += 1
 
     async def _before_work_call(self) -> bool:
-        await self.park_if_stopping()
+        self._raise_if_stopped()
         # Budget admission is separate from interruption polling: a response
         # already paid for may still be delivered, including a final answer
         # that crosses the limit. Only additional work is refused.
@@ -716,9 +719,6 @@ class PatternRuntime:
             self.budget_stopped = True
             self.interrupt_reason = "Execution stopped at the token budget limit."
             return True
-        # The checks above can yield too. The caller starts its work without
-        # yielding again, so a stop either parks it here or finds it running.
-        await self.park_if_stopping()
         return False
 
     async def _send_budget_warning(self, budget: ExecutionBudget) -> bool:
@@ -834,11 +834,10 @@ class PatternRuntime:
     ) -> Any:
         """Run a tool call as a cancellable subtask owned by this runtime.
 
-        ``tool_call`` lets a stop of the turn cut this call alone: the call is
-        then recorded with an unknown outcome and this method does not return,
-        it waits for the run to be cancelled. The caller must pass the same
-        call to :meth:`release_tool_call` once its outcome is recorded. Without
-        ``tool_call`` only an interrupt or a cancel of the run ends the call.
+        With ``tool_call``, a call that the cancel of a stopped turn cuts is
+        recorded with an unknown outcome once the tool has finished unwinding,
+        and the cancellation then goes on. A tool that swallows the
+        cancellation and returns is recorded with what it returned.
         """
 
         if await self._before_work_call():
@@ -860,10 +859,7 @@ class PatternRuntime:
 
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
-        signal = active_turn_stop_signal.get()
-        stop_key = tool_call_stop_key(tool_call)
-        if signal is not None and stop_key is not None:
-            signal.register_call(stop_key, task)
+        cut = False
         try:
             await self._sync_cache_phase(expected_wait_ms)
             result = await task
@@ -871,8 +867,9 @@ class PatternRuntime:
                 sample.finish(result)
             return result
         except asyncio.CancelledError as exc:
-            await self._park_cut_tool_call(tool_call)
-            if self._interrupt_requested:
+            cut = True
+            # A stop outranks a pause that came first: the run is cancelled.
+            if self._interrupt_requested and not stop_requested():
                 raise ToolCallInterrupted(
                     self.interrupt_reason or "interrupted during tool call"
                 ) from exc
@@ -887,6 +884,8 @@ class PatternRuntime:
                     sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
+                if cut:
+                    await self._record_cut_tool_call(tool_call)
 
     async def stream_final_answer(
         self, llm: Any, *, preemptible: bool = False, **kwargs: Any
@@ -1693,6 +1692,7 @@ class PatternRuntime:
     ) -> dict[str, Any]:
         """Emit an agent-to-user message through the runtime boundary."""
 
+        self._raise_if_stopped()
         outbound_metadata = dict(metadata or {})
         if message_type != RESULT_CARD_MESSAGE_TYPE:
             # Only a message of the card type can carry card metadata.
@@ -1738,9 +1738,8 @@ class PatternRuntime:
                 )
                 outbound_metadata = {}
                 message_type = "info"
-        # A stop can arrive while the message is being reviewed, or on the way
-        # here. A stopped turn sends nothing.
-        await self.park_if_stopping()
+            # The review can take a while; a stop may have come meanwhile.
+            self._raise_if_stopped()
         step_id = (
             outbound_metadata.get("step_id")
             or outbound_metadata.get("dag_step_id")
@@ -1805,18 +1804,10 @@ class PatternRuntime:
 
         return payload
 
-    def _detach_stop_signal(self) -> None:
-        stop_signal = active_turn_stop_signal.get()
-        if stop_signal is not None:
-            stop_signal.detach(self)
-
     async def on_pattern_start(self, *, context: Any, pattern: Any) -> None:
         if not self._cache_pattern_count and self._cache_session.phase == "finished":
             self._cache_session = AgentCacheSession()
         self._cache_pattern_count += 1
-        stop_signal = active_turn_stop_signal.get()
-        if stop_signal is not None:
-            stop_signal.attach(self)
         if pattern.__class__.__name__ == "ReActPattern":
             self.active_react_step_id = f"react_{uuid4().hex[:8]}"
             self.active_turn_id = self._dag_turn_id(context)
@@ -1876,7 +1867,6 @@ class PatternRuntime:
                     )
                 )
         finally:
-            self._detach_stop_signal()
             await self._cache_pattern_finished()
 
     async def on_pattern_error(
@@ -1941,7 +1931,6 @@ class PatternRuntime:
                         "finish_trace failed while reporting a pattern error"
                     )
         finally:
-            self._detach_stop_signal()
             await self._cache_pattern_finished()
 
     async def load_committed_tool_outcome(
@@ -1959,10 +1948,7 @@ class PatternRuntime:
         )
 
     async def on_tool_start(self, *, tool_call: dict[str, Any]) -> None:
-        # A call can still be on its way here when a stop arrives, for example
-        # behind a checkpoint write. It is neither metered nor announced then:
-        # it would never run, and nothing would end its step.
-        await self.park_if_stopping()
+        self._raise_if_stopped()
         # Count one billable action per tool invocation, at invocation time.
         # Deliberately NOT gated on tool success: success is derived from the
         # tool's own return value, and custom MCP tools are user-controlled, so
@@ -2231,8 +2217,7 @@ class PatternRuntime:
         tools: list[dict[str, Any]] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        # A stopped turn announces no model call through here.
-        await self.park_if_stopping()
+        self._raise_if_stopped()
         event_metadata = metadata or {}
         tracing = callable(getattr(self.tracer, "trace_event", None))
         run_id = inference_diagnostics.run_id()
@@ -2784,6 +2769,7 @@ class PatternRuntime:
         step_id: str,
         data: dict[str, Any] | None = None,
     ) -> None:
+        self._raise_if_stopped()
         await self._emit_trace_event(
             TraceEventType(TraceScope.STEP, TraceAction.START, TraceCategory.DAG),
             task_id=self._task_id(context),

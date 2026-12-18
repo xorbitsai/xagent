@@ -45,8 +45,8 @@ flag never changes observable results, only latency:
   observed, so ``concurrency_safe`` is an explicit idempotency contract as well
   as a concurrency contract. A crash before backfill leaves the whole segment
   pending for resume under the same contract. A stop of the turn (see
-  ``turn_stop.py``) is not an interrupt: the batch parks until the run is
-  cancelled, so it is never backfilled and leaves no call to resume.
+  ``turn_stop.py``) is a cancel, not an interrupt: each cut call records its
+  own end event, and nothing is backfilled or left to resume.
 - I6 (trace pairing): tool trace spans pair START with END/ERROR by
   ``tool_call_id`` rather than tool name, so concurrent same-name calls do not
   cross-attribute (see ``tracing/langfuse/handler.py``).
@@ -1241,10 +1241,6 @@ class ReActPattern(AgentPattern):
                 iteration, runtime=runtime, context=context
             ):
                 break
-            # A stopped turn takes in no live user message, so one that is still
-            # waiting is handed back when the run ends, and this loop writes no
-            # further checkpoint.
-            await runtime.park_if_stopping()
             self.current_iteration = iteration
             if self.pending_tool_calls:
                 self._ensure_pending_tool_call_envelope(context)
@@ -6355,9 +6351,6 @@ class ReActPattern(AgentPattern):
                 )
         successful_tool_result = False
         while self.pending_tool_calls:
-            # Control tools do not go through ``run_tool_call``, so a stopped
-            # turn has to be held here to not answer, ask or send anything.
-            await runtime.park_if_stopping()
             interrupted = await self._interrupt_if_requested(
                 runtime=runtime,
                 context=context,
@@ -7425,48 +7418,6 @@ class ReActPattern(AgentPattern):
         return tool_call
 
     async def _execute_tool_safely(
-        self,
-        tool_call: dict[str, Any],
-        tools: list[Any],
-        runtime: PatternRuntime,
-        *,
-        context: Any = None,
-        llm: Any = None,
-    ) -> Any:
-        """Run one tool call and release it from a pending stop of the turn.
-
-        The body writes the call's end event before it returns or raises, so
-        the stop waits for that write on every exit. A call that returned
-        then parks: its result is recorded, but a stopped turn must not act on
-        it, for example by asking the user. An exception is raised as usual.
-        Control tools never register with the stop.
-        """
-        if tool_call["name"] in CONTROL_TOOL_NAMES:
-            return await self._execute_tool_safely_body(
-                tool_call, tools, runtime, context=context, llm=llm
-            )
-        # Released under the identity the body registers it with.
-        tool_call = self._prepare_tool_call_identity(tool_call)
-        try:
-            result = await self._execute_tool_safely_body(
-                tool_call, tools, runtime, context=context, llm=llm
-            )
-        except ExecutionEventPersistenceError:
-            # In a concurrent batch a stop can cancel the run before this
-            # reaches anyone who would report it.
-            logger.error(
-                "Tool call %s could not persist an execution event",
-                tool_call["name"],
-                exc_info=True,
-            )
-            raise
-        finally:
-            runtime.release_tool_call(tool_call)
-        # Only after the release: the stop waits for every registered call.
-        await runtime.park_if_stopping()
-        return result
-
-    async def _execute_tool_safely_body(
         self,
         tool_call: dict[str, Any],
         tools: list[Any],

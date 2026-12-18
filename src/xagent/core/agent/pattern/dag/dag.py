@@ -44,7 +44,6 @@ from ...runtime import (
     PatternRuntime,
     prepare_llm_for_context,
 )
-from ...turn_stop import active_turn_stop_signal, register_parallel_step
 from ..base import AgentPattern, PatternResult, RequiredToolCallError
 from ..final_answer_stream import FinalAnswerStreamSession, ToolCallStringFieldStreamer
 from ..partial_delivery import request_partial_delivery
@@ -176,12 +175,6 @@ class _DAGStepRuntime:
         if tool_call is not None:
             tool_call = self._with_step(tool_call)
         return await self.parent.run_tool_call(invoke, tool_call=tool_call, **kwargs)
-
-    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
-        self.parent.release_tool_call(tool_call)
-
-    async def park_if_stopping(self) -> None:
-        await self.parent.park_if_stopping()
 
     async def run_streaming_llm_call(
         self,
@@ -855,7 +848,7 @@ class DAGPattern(AgentPattern):
 
         tasks = {
             asyncio.create_task(
-                self._execute_parallel_step(
+                self._execute_step(
                     step=step,
                     root_context=root_context,
                     tools=tools,
@@ -901,7 +894,7 @@ class DAGPattern(AgentPattern):
                 self._mark_step_active(ready_step.id)
                 ready_step.status = "running"
                 task = asyncio.create_task(
-                    self._execute_parallel_step(
+                    self._execute_step(
                         step=ready_step,
                         root_context=root_context,
                         tools=tools,
@@ -939,20 +932,9 @@ class DAGPattern(AgentPattern):
                 # a ``set`` happens to iterate first.
                 completed_results: list[tuple[asyncio.Task[Any], dict[str, Any]]] = []
                 for task in done:
-                    if task.cancelled():
-                        # The stop ended this step; the turn goes on until the
-                        # others have recorded their cut calls.
-                        await runtime.park_if_stopping()
                     result = task.result()
                     if result is not None:
                         completed_results.append((task, result))
-
-                # A stopped turn acts on none of these results: failing the
-                # batch would cancel a sibling that is still recording the
-                # tool call the stop cut. A storage fault seen here first still
-                # fails the run; one that comes after the turn is held is only
-                # logged.
-                await runtime.park_if_stopping()
 
                 # A batch containing a failed step fails fast, before any
                 # winner is chosen: a DAG that is already doomed must not
@@ -1092,14 +1074,6 @@ class DAGPattern(AgentPattern):
         finally:
             self._live_step_tasks.clear()
         return None
-
-    async def _execute_parallel_step(
-        self, *, step: PlanStep, runtime: PatternRuntime, **kwargs: Any
-    ) -> dict[str, Any] | None:
-        # A stop that came before this task began could not cancel it.
-        await runtime.park_if_stopping()
-        register_parallel_step()
-        return await self._execute_step(step=step, runtime=runtime, **kwargs)
 
     async def _execute_step(
         self, *, step: PlanStep, **kwargs: Any
@@ -2732,13 +2706,11 @@ class DAGPattern(AgentPattern):
         steps_by_id: dict[str, PlanStep] | None = None,
     ) -> None:
         cancelled_step_ids: list[str] = []
-        stop_signal = active_turn_stop_signal.get()
         for task in pending:
             step_id = step_ids_by_task.get(task) if step_ids_by_task else None
             if step_id is not None:
                 cancelled_step_ids.append(step_id)
-            if stop_signal is None or task not in stop_signal.cancelled_steps:
-                task.cancel()
+            task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         for step_id in cancelled_step_ids:

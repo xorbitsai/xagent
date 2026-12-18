@@ -62,7 +62,6 @@ class _Turn:
         self,
         monkeypatch: pytest.MonkeyPatch,
         mode: str,
-        runtime_class: type[PatternRuntime] = PatternRuntime,
     ) -> None:
         self.agent_id, owner_user_id = _create_agent()
         self.task_id = _create_task(
@@ -85,7 +84,7 @@ class _Turn:
                     build_pattern(mode, ["book"]),
                     tools=[self.tool],
                     llm=self.llm,
-                    runtime=runtime_class(
+                    runtime=PatternRuntime(
                         execution_id=str(self.task_id), tracer=tracer
                     ),
                 )
@@ -154,7 +153,6 @@ async def test_stop_signal_reaches_runtime_via_web_entry(
     await wait_for(lambda: bool(turn.tool.calls))
     signal = manager.stop_signal(turn.task_id)
     assert signal is not None
-    assert signal.running_count == 1
 
     await turn.cancel()
 
@@ -181,46 +179,57 @@ async def test_stop_signal_reaches_runtime_via_web_entry(
 
 
 @pytest.mark.usefixtures("_test_db")
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("parked_at", ["before_model_call", "cut_tool_call"])
-async def test_hard_cancel_not_swallowed_while_parked(
-    monkeypatch: pytest.MonkeyPatch, mode: str, parked_at: str
+async def test_hard_cancel_reaches_a_cleaning_tool_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A parked run ends by the cancel, settled exactly as before."""
-    parks: list[TurnStopSignal] = []
-    announced: list[str] = []
-    park = TurnStopSignal.park
-    hard_cancel = manager.cancel_task
+    """A tool that cleans up for longer than the cancel's wait still finishes.
 
-    async def record_park(signal: TurnStopSignal) -> None:
-        parks.append(signal)
-        await park(signal)
+    The hard cancel logs that its wait ran out and goes on waiting; it does not
+    cancel the tool a second time. The cut call is recorded before settlement.
+    """
+    cancels: list[str] = []
+    cleaned = asyncio.Event()
 
-    async def cancel_once_parked(*args: Any, **kwargs: Any) -> Any:
-        await wait_for(lambda: bool(parks))
-        return await hard_cancel(*args, **kwargs)
+    class SlowCleanupTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancels.append("cut")
+                try:
+                    await asyncio.sleep(0.3)
+                except asyncio.CancelledError:
+                    cancels.append("cleanup cut")
+                    raise
+                cleaned.set()
+                raise
 
-    class HoldAnnouncedModelCall(PatternRuntime):
-        async def on_llm_start(self, **kwargs: Any) -> None:
-            await super().on_llm_start(**kwargs)
-            if parked_at == "before_model_call" and any(
-                schema["function"]["name"] == "book" for schema in kwargs["tools"] or []
-            ):
-                announced.append("model call")
-                signal = manager.stop_signal(int(self.execution_id or 0))
-                assert signal is not None
-                await wait_for(lambda: signal.requested)
+    monkeypatch.setattr(external_task_cancel, "EXTERNAL_CANCEL_WAIT_SECONDS", 0.05)
+    turn = _Turn(monkeypatch, "react")
+    turn.tool = SlowCleanupTool("book")
+    await wait_for(lambda: bool(turn.tool.calls))
+    with caplog.at_level(logging.INFO):
+        await turn.cancel()
 
-    monkeypatch.setattr(TurnStopSignal, "park", record_park)
-    monkeypatch.setattr(manager, "cancel_task", cancel_once_parked)
-    turn = _Turn(monkeypatch, mode, HoldAnnouncedModelCall)
-    await wait_for(lambda: bool(announced or turn.tool.calls))
-
-    await turn.cancel()
-
+    assert cancels == ["cut"]
+    assert cleaned.is_set()
+    assert f"Cancellation timeout for task {turn.task_id}" in caplog.text
+    assert "cut_calls_recorded=1 cut_call_record_failures=0" in caplog.text
     turn.assert_settled_once()
-    assert turn.llm.requests == (0 if parked_at == "before_model_call" else 1)
-    assert len(parks) == 1
+    db = _direct_db_session()
+    try:
+        [end] = (
+            db.query(TraceEvent)
+            .filter(
+                TraceEvent.task_id == turn.task_id,
+                TraceEvent.event_type == "tool_execution_end",
+            )
+            .all()
+        )
+    finally:
+        db.close()
+    assert end.data["outcome_unknown"] is True
 
 
 class _VirtualClockLoop(asyncio.SelectorEventLoop):
@@ -237,15 +246,13 @@ class _VirtualClockLoop(asyncio.SelectorEventLoop):
         super()._run_once()
 
 
-@pytest.mark.parametrize(
-    ("write_seconds", "latest_hard_cancel", "recorded"),
-    [(0.01, 0.11, True), (3600.0, 2.0, False)],
-    ids=["normal_write", "blocked_write"],
-)
-def test_immediate_stop_records_and_stays_fast(
-    write_seconds: float, latest_hard_cancel: float, recorded: bool
-) -> None:
-    """The hard cancel waits for the record, and never past the grace."""
+@pytest.mark.parametrize("write_seconds", [0.01, 5.0], ids=["normal", "slow"])
+def test_stop_cancels_at_once_and_waits_for_the_record(write_seconds: float) -> None:
+    """Nothing comes before the hard cancel; the cancel waits for the record.
+
+    The record is written like the rest of the run's cleanup, so a slow write
+    holds up the end of the cancel, not its start.
+    """
 
     class SlowWrites:
         def __init__(self) -> None:
@@ -259,7 +266,7 @@ def test_immediate_stop_records_and_stays_fast(
         async def checkpoint(self, **_payload: Any) -> None:
             return None
 
-    async def scenario() -> tuple[float, list[dict[str, Any]]]:
+    async def scenario() -> tuple[float, float, list[dict[str, Any]]]:
         loop = asyncio.get_running_loop()
         tool_started = loop.create_future()
 
@@ -301,13 +308,18 @@ def test_immediate_stop_records_and_stays_fast(
         requested_at = loop.time()
         await external_task_cancel._stop_and_cancel_running_turn(registry, 7)
         assert task.cancelled()
-        return hard_cancelled_at[0] - requested_at, tracer.records
+        return (
+            hard_cancelled_at[0] - requested_at,
+            loop.time() - requested_at,
+            tracer.records,
+        )
 
     with asyncio.Runner(loop_factory=_VirtualClockLoop) as runner:
-        waited, records = runner.run(scenario())
+        before_cancel, total, records = runner.run(scenario())
 
-    assert waited <= latest_hard_cancel
-    assert bool(records) is recorded
+    assert before_cancel == 0.0
+    assert total >= write_seconds
+    assert [record["outcome_unknown"] for record in records] == [True]
 
 
 @pytest.mark.usefixtures("_test_db")
@@ -345,24 +357,6 @@ async def test_cancel_core_defaults_skip_stop(
         task_id, timeout_seconds=external_task_cancel.EXTERNAL_CANCEL_WAIT_SECONDS
     )
     assert _load_task(task_id).status == TaskStatus.FAILED
-
-
-async def test_stop_still_hard_cancels_when_its_own_wait_is_cancelled() -> None:
-    """Otherwise the run would stay parked with nobody left to end it."""
-    registry = BackgroundTaskManager()
-    registry.cancel_task = AsyncMock()  # type: ignore[method-assign]
-    signal = TurnStopSignal()
-    signal.register_call("call", asyncio.get_running_loop().create_future())
-    registry.attach_stop_signal(7, signal)
-
-    stop = asyncio.create_task(
-        external_task_cancel._stop_and_cancel_running_turn(registry, 7)
-    )
-    await wait_for(lambda: signal.requested)
-    stop.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await stop
-    registry.cancel_task.assert_awaited_once()
 
 
 def test_an_ended_run_detaches_only_its_own_signal() -> None:

@@ -240,12 +240,6 @@ class _AutoChildRuntime:
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)
 
-    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
-        self.parent.release_tool_call(tool_call)
-
-    async def park_if_stopping(self) -> None:
-        await self.parent.park_if_stopping()
-
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)
 

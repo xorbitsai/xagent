@@ -1,24 +1,15 @@
-"""Stopping a turn in place: cut calls are recorded and nothing new starts."""
+"""Stopping a turn: the run is cancelled at once and each cut call is recorded."""
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import logging
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-import xagent.core.agent.turn_stop as turn_stop_module
-from tests.core.agent.concurrency_harness import (
-    FakeTool,
-    RecordingContext,
-    make_react,
-    make_tool_call,
-)
-from tests.core.agent.test_live_input import RecordingAdmission, make_rig
+from tests.core.agent.concurrency_harness import FakeTool, make_react, make_tool_call
 from tests.core.agent.turn_stop_harness import (
     CHECKPOINT,
     LLM_START,
@@ -29,6 +20,7 @@ from tests.core.agent.turn_stop_harness import (
     ToolCallingLLM,
     build_pattern,
     let_run,
+    run_pattern,
     start_turn,
     tool_call_response,
     wait_for,
@@ -38,187 +30,100 @@ from xagent.core.agent.budget import (
     ExecutionBudget,
     ExecutionBudgetPolicy,
     active_execution_budget,
-    budget_warning_handler,
 )
 from xagent.core.agent.checkpoint import ExecutionEventPersistenceError
-from xagent.core.agent.live_input import LiveInputOffer, LiveInputResult
 from xagent.core.agent.pattern.auto.auto import AutoPattern, _AutoChildRuntime
 from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
 from xagent.core.agent.turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
     TurnStopSignal,
     active_turn_stop_signal,
-    register_parallel_step,
 )
 from xagent.core.guardrails.output import OutputDecision
 from xagent.core.model.chat.token_context import reset_token_usage
+from xagent.core.model.chat.types import ChunkType, StreamChunk
+from xagent.web.services import external_task_cancel
+from xagent.web.services.task_execution import BackgroundTaskManager
 from xagent.web.services.task_execution_context_service import summarize_tool_event
 
 STEP_START = "step_start_dag"
 
 
-async def cancel(task: asyncio.Task[Any]) -> None:
+def stop(signal: TurnStopSignal, task: asyncio.Task[Any]) -> None:
+    """What the external cancel does: mark the stop, then cancel the run."""
+    signal.request()
     task.cancel()
+
+
+async def ended(task: asyncio.Task[Any]) -> None:
     await asyncio.wait([task], timeout=10)
     assert task.cancelled()
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize(
-    "tool_exit",
-    [
-        "success",
-        "business_failure",
-        "needs_user",
-        "persistence",
-        "error",
-        "stop_after_exit",
-    ],
-)
-async def test_stop_drain_every_tool_exit_releases_and_parks(
-    mode: str, tool_exit: str
-) -> None:
-    """Whatever way a running call ends, the stop stops waiting for it.
-
-    The stop is requested without cutting the call, so the call leaves through
-    its own exit. In ``stop_after_exit`` it arrives later, while the next model
-    call is being prepared.
-    """
-    gate = asyncio.Event()
-    results: dict[str, Any] = {
-        "business_failure": {"success": False, "error": "refused"},
-        "needs_user": {"status": "waiting_for_user", "message": "Sign in"},
-    }
-    tool = FakeTool(
-        "book",
-        gate=gate,
-        result=results.get(tool_exit),
-        raises=RuntimeError("boom") if tool_exit == "error" else None,
-    )
-
-    def on_event(event_type: str, data: dict[str, Any]) -> None:
-        if tool_exit == "persistence" and event_type == TOOL_END:
-            raise ExecutionEventPersistenceError("write refused")
-        if (
-            event_type == CHECKPOINT
-            and data["label"].endswith("before_llm")
-            and gate.is_set()
-        ):
-            signal.request()
-
-    tracer = RecordingTracer(on_event)
-    task, signal, runtime = start_turn(
-        build_pattern(mode, ["book"]),
-        tools=[tool],
-        llm=ToolCallingLLM(("book", "call-1")),
-        tracer=tracer,
-    )
-    await wait_for(lambda: signal.running_count == 1 and bool(tool.calls))
-    llm_starts = len(tracer.of(LLM_START))
-    if tool_exit != "stop_after_exit":
-        signal.request()
-        assert not signal.parked.is_set()
-    gate.set()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await let_run()
-
-    assert signal.running_count == 0
-    assert len(tracer.of(LLM_START)) == llm_starts
-    if tool_exit == "persistence":
-        assert task.done()
-        with pytest.raises(ExecutionEventPersistenceError):
-            await task
-        return
-    assert not task.done()
-    assert runtime.outbound_messages == []
-    await cancel(task)
+def assert_cut(end: dict[str, Any]) -> None:
+    assert end["success"] is False
+    assert end["interrupted"] is True
+    assert end["outcome_unknown"] is True
+    assert end["error"] == end["interrupt_reason"] == STOP_CUT_UNKNOWN_MESSAGE
 
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("write_fails", [False, True], ids=["written", "refused"])
-async def test_cut_call_is_recorded_before_it_is_released(
+async def test_stop_records_the_cut_call(
     mode: str, write_fails: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The stop waits for the write, and a refused write does not fail the run."""
+    """A refused write is logged; the run still ends by the cancel."""
     tool = FakeTool("book", gate=asyncio.Event())
-    write_started, finish_write = asyncio.Event(), asyncio.Event()
 
-    async def hold_end(event_type: str, _data: dict[str, Any]) -> None:
-        if event_type == TOOL_END:
-            write_started.set()
-            await finish_write.wait()
-            if write_fails:
-                raise ExecutionEventPersistenceError("write refused")
+    def refuse(event_type: str, _data: dict[str, Any]) -> None:
+        if write_fails and event_type == TOOL_END:
+            raise ExecutionEventPersistenceError("write refused")
 
-    tracer = RecordingTracer(hold_end)
+    tracer = RecordingTracer(refuse)
     task, signal, _ = start_turn(
         build_pattern(mode, ["book"]),
         tools=[tool],
         llm=ToolCallingLLM(("book", "call-1")),
         tracer=tracer,
     )
-    await wait_for(lambda: signal.running_count == 1 and bool(tool.calls))
-    signal.request()
-    signal.expire()
-    await asyncio.wait_for(write_started.wait(), timeout=10)
-    await let_run()
-    assert signal.running_count == 1
-    assert not signal.parked.is_set()
+    await wait_for(lambda: bool(tool.calls))
+    with caplog.at_level(logging.ERROR):
+        stop(signal, task)
+        await ended(task)
 
-    finish_write.set()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await let_run()
-    assert signal.running_count == 0
-    assert not task.done()
     assert ("write refused" in caplog.text) is write_fails
+    assert (signal.cut_calls_recorded, signal.cut_call_record_failures) == (
+        (0, 1) if write_fails else (1, 0)
+    )
     if not write_fails:
         [start], [end] = tracer.of(TOOL_START), tracer.of(TOOL_END)
+        assert end["invocation_id"] == start["invocation_id"]
         assert end["event_step_id"] == start["event_step_id"]
-        assert mode != "dag" or end["event_step_id"] == "step"
-    await cancel(task)
+        assert_cut(end)
 
 
-async def test_batch_parks_one_call_while_another_fails_to_persist(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The batch is cancelled, and the sibling's storage fault is in the log."""
-    write_started, fail_write = asyncio.Event(), asyncio.Event()
-    cut = FakeTool("cut", concurrency_safe=True, gate=asyncio.Event())
-    done = FakeTool("done", concurrency_safe=True)
+async def test_stop_records_every_call_of_a_parallel_batch() -> None:
+    """Two calls may share a provider id; each gets its own end."""
+    write = FakeTool("write", gate=asyncio.Event(), concurrency_safe=True)
+    read = FakeTool("read", gate=asyncio.Event(), concurrency_safe=True)
+    tracer = RecordingTracer()
+    task, signal, _ = start_turn(
+        make_react(parallel=True),
+        tools=[write, read],
+        llm=ToolCallingLLM(("write", "same"), ("read", "same")),
+        tracer=tracer,
+    )
+    await wait_for(lambda: bool(write.calls and read.calls))
+    stop(signal, task)
+    await ended(task)
 
-    async def fail_done(event_type: str, data: dict[str, Any]) -> None:
-        if event_type == TOOL_END and data["tool_name"] == "done":
-            write_started.set()
-            await fail_write.wait()
-            raise ExecutionEventPersistenceError("write refused")
-
-    tracer = RecordingTracer(fail_done)
-    signal = TurnStopSignal()
-    pattern = make_react(parallel=True)
-
-    async def run() -> Any:
-        active_turn_stop_signal.set(signal)
-        return await pattern._run_concurrent_batch(
-            [make_tool_call("cut"), make_tool_call("done")],
-            [cut, done],
-            PatternRuntime(execution_id="batch", tracer=tracer),
-            RecordingContext(),
-        )
-
-    task = asyncio.create_task(run())
-    await asyncio.wait_for(write_started.wait(), timeout=10)
-    await wait_for(lambda: signal.running_count == 2)
-    with caplog.at_level(logging.ERROR):
-        signal.request()
-        signal.expire()
-        await wait_for(lambda: bool(tracer.of(TOOL_END)))
-        assert not signal.parked.is_set()
-        fail_write.set()
-        await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await let_run()
-    assert not task.done()
-    assert "write refused" in caplog.text
-    await cancel(task)
+    starts, ends = tracer.of(TOOL_START), tracer.of(TOOL_END)
+    assert len(starts) == 2
+    assert sorted(e["invocation_id"] for e in ends) == sorted(
+        s["invocation_id"] for s in starts
+    )
+    for end in ends:
+        assert_cut(end)
 
 
 @pytest.mark.parametrize(
@@ -232,15 +137,10 @@ async def test_batch_parks_one_call_while_another_fails_to_persist(
         ("read", "tool_checkpoint"),
     ],
 )
-async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
+async def test_stop_starts_nothing_in_a_sibling_step(
     model_turn: str, stop_at: str
 ) -> None:
-    """A parallel step with no running tool call ends with the stop.
-
-    The stop arrives while its model call runs, before the step that call made
-    ready begins, or while that step or the tool call it asked for is writing
-    its checkpoint.
-    """
+    """Nothing a sibling step would do after the stop is announced or metered."""
     model_started, model_finish = asyncio.Event(), asyncio.Event()
 
     class SiblingLLM(ToolCallingLLM):
@@ -259,9 +159,6 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
     read = FakeTool("read")
 
     async def on_event(event_type: str, data: dict[str, Any]) -> None:
-        # Keeps the turn between the stop and the cancel, as a slow write does.
-        if event_type == TOOL_END:
-            await asyncio.Event().wait()
         if event_type != CHECKPOINT:
             return
         metadata = data["metadata"]
@@ -274,13 +171,8 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
             and data["label"].endswith("before_tool")
             and metadata["tool_call"]["name"] == "read"
         ):
-            # A stop comes from outside the step, while the write is awaited.
-            asyncio.get_running_loop().call_soon(stop)
+            asyncio.get_running_loop().call_soon(stop, signal, task)
             await asyncio.sleep(0)
-
-    def stop() -> None:
-        signal.request()
-        signal.expire()
 
     tracer = RecordingTracer(on_event)
     usage = reset_token_usage()
@@ -300,39 +192,32 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
     )
     await wait_for(lambda: model_started.is_set() and bool(write.calls))
     if stop_at == "model_call":
-        stop()
+        stop(signal, task)
     if stop_at == "next_step_scheduled":
         [step_b] = [t for t in asyncio.all_tasks() if t.get_name() == "dag_step_b"]
-        # One turn of the loop later the coordinator has created the next task.
-        step_b.add_done_callback(lambda _: asyncio.get_running_loop().call_soon(stop))
+        step_b.add_done_callback(
+            lambda _: asyncio.get_running_loop().call_soon(stop, signal, task)
+        )
     before = {
         kind: len(tracer.of(kind)) for kind in (STEP_START, LLM_START, TOOL_START)
     }
-    assert before[STEP_START] == 2
-    assert usage.tool_calls == 1
     model_finish.set()
-    await wait_for(lambda: signal.requested)
-    await let_run()
+    await ended(task)
 
     assert {kind: len(tracer.of(kind)) for kind in before} == before
     assert read.calls == []
     assert usage.tool_calls == 1
     assert runtime.outbound_messages == []
-    assert not task.done()
-    await cancel(task)
+    [end] = [e for e in tracer.of(TOOL_END) if e["tool_name"] == "write"]
+    assert_cut(end)
 
 
 @pytest.mark.parametrize("held_at", ["review", "delivery"])
 @pytest.mark.parametrize("tool_name", ["ask_user_question", "send_message"])
-async def test_stop_ends_a_parallel_step_that_is_sending(
+async def test_stop_sends_nothing_from_a_sibling_step(
     tool_name: str, held_at: str
 ) -> None:
-    """The review or the delivery that a stop finds under way sends nothing.
-
-    The sending step had a tool call before, which no longer counts. The cut
-    call of the other step is still cleaning up meanwhile, and is recorded
-    afterwards.
-    """
+    """The cut call of the other step is still cleaning up, and is recorded."""
     cleaning, finish_cleanup = asyncio.Event(), asyncio.Event()
     held, go_on = asyncio.Event(), asyncio.Event()
     delivered: list[str] = []
@@ -395,27 +280,22 @@ async def test_stop_ends_a_parallel_step_that_is_sending(
         outbound_message_handler=deliver,
     )
     await wait_for(lambda: held.is_set() and bool(write.calls))
-    signal.request()
-    signal.expire()
+    stop(signal, task)
     await asyncio.wait_for(cleaning.wait(), timeout=10)
     go_on.set()
     await let_run()
     assert delivered == []
-    assert not signal.parked.is_set()
-
     finish_cleanup.set()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await let_run()
+    await ended(task)
+
     [end] = [e for e in tracer.of(TOOL_END) if e["tool_name"] == "write"]
-    assert end["outcome_unknown"] is True
+    assert_cut(end)
     assert delivered == []
-    assert not task.done()
-    await cancel(task)
 
 
 @pytest.mark.parametrize("held_at", ["admission", "review"])
 async def test_stop_sends_no_budget_warning_from_a_batch_call(held_at: str) -> None:
-    """A parallel ReAct call is held before it warns about the token budget."""
+    """A parallel ReAct call that reaches the soft limit warns no one."""
     checking, go_on = asyncio.Event(), asyncio.Event()
     delivered: list[dict[str, Any]] = []
     budget = ExecutionBudget(policy=ExecutionBudgetPolicy(max_tokens=100))
@@ -453,107 +333,11 @@ async def test_stop_sends_no_budget_warning_from_a_batch_call(held_at: str) -> N
     finally:
         active_execution_budget.reset(token)
     await asyncio.wait_for(checking.wait(), timeout=10)
-    signal.request()
-    signal.expire()
+    stop(signal, task)
     go_on.set()
-    await let_run()
+    await ended(task)
 
-    assert budget.soft_reached
     assert delivered == []
-    await cancel(task)
-
-
-@pytest.mark.parametrize("tool_running", [False, True])
-async def test_stop_cancels_an_idle_step_only_once(tool_running: bool) -> None:
-    """A second cancel would cut short what the step does to clean up."""
-    model_started = asyncio.Event()
-    cleaned: list[bool] = []
-
-    class SlowToCloseLLM(ToolCallingLLM):
-        async def chat(self, **kwargs: Any) -> Any:
-            if "Write A" in str(kwargs["messages"][-3:]):
-                if tool_running:
-                    return await super().chat(**kwargs)
-            else:
-                model_started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                await asyncio.sleep(0.05)
-                cleaned.append(True)
-
-    write = FakeTool("write", gate=asyncio.Event())
-    task, signal, _ = start_turn(
-        build_pattern(
-            "dag",
-            [],
-            steps=[
-                PlanStep(id="a", task="Write A", tool_names=["write"]),
-                PlanStep(id="b", task="Think B"),
-            ],
-        ),
-        tools=[write],
-        llm=SlowToCloseLLM(("write", "call-a")),
-        tracer=RecordingTracer(),
-    )
-    await wait_for(
-        lambda: model_started.is_set() and bool(write.calls or not tool_running)
-    )
-    await let_run()
-    signal.request()
-    signal.expire()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await cancel(task)
-    assert len(cleaned) == (1 if tool_running else 2)
-
-
-async def test_a_step_is_idle_only_after_its_last_call_is_released() -> None:
-    """Calls of one parallel batch share a step."""
-    signal, registered = TurnStopSignal(), asyncio.Event()
-    cut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-
-    async def step() -> None:
-        active_turn_stop_signal.set(signal)
-        register_parallel_step()
-        signal.register_call("done", asyncio.get_running_loop().create_future())
-        signal.register_call("cut", cut)
-        signal.release_call("done")
-        registered.set()
-        await asyncio.Event().wait()
-
-    task = asyncio.create_task(step())
-    await registered.wait()
-    signal.request()
-    signal.expire()
-    await let_run()
-
-    assert cut.cancelled()
-    assert not task.done()
-    await cancel(task)
-
-
-async def test_a_step_cancelled_without_a_stop_cancels_the_run() -> None:
-    """Only a stop may end one step and leave the turn waiting."""
-
-    class WaitingLLM(ToolCallingLLM):
-        async def chat(self, **kwargs: Any) -> Any:
-            await asyncio.Event().wait()
-
-    task, _, _ = start_turn(
-        build_pattern(
-            "dag",
-            [],
-            steps=[PlanStep(id="a", task="A"), PlanStep(id="b", task="B")],
-        ),
-        tools=[],
-        llm=WaitingLLM(),
-        tracer=RecordingTracer(),
-    )
-    await let_run()
-    [step_a] = [t for t in asyncio.all_tasks() if t.get_name() == "dag_step_a"]
-    step_a.cancel()
-    await asyncio.wait([task], timeout=10)
-    assert task.cancelled()
 
 
 async def test_stop_announces_no_batch_call_that_has_not_started(
@@ -579,24 +363,22 @@ async def test_stop_announces_no_batch_call_that_has_not_started(
         tracer=tracer,
     )
     await wait_for(lambda: preparing.is_set() and bool(write.calls))
-    signal.request()
-    signal.expire()
+    stop(signal, task)
     go_on.set()
-    await let_run()
+    await ended(task)
 
     assert [start["tool_name"] for start in tracer.of(TOOL_START)] == ["write"]
     assert [end["tool_name"] for end in tracer.of(TOOL_END)] == ["write"]
     assert usage.tool_calls == 1
     assert read.calls == []
-    await cancel(task)
 
 
 @pytest.mark.parametrize("failure", ["model_error", "storage_fault"])
-async def test_sibling_failure_during_a_stop(failure: str) -> None:
-    """A step that failed just before the stop costs a cut call no record.
+async def test_sibling_failure_at_the_stop_costs_no_record(failure: str) -> None:
+    """A step failing as the stop comes does not cancel the cut call's record.
 
-    A storage fault is the exception: it fails the run at once, as without a
-    stop.
+    A storage fault at that moment then ends with the cancel, not as a failed
+    run.
     """
     cleaning, finish_cleanup = asyncio.Event(), asyncio.Event()
     model_started, model_fails = asyncio.Event(), asyncio.Event()
@@ -638,81 +420,29 @@ async def test_sibling_failure_during_a_stop(failure: str) -> None:
     )
     await wait_for(lambda: model_started.is_set() and bool(write.calls))
     [sibling] = [t for t in asyncio.all_tasks() if t.get_name() == "dag_step_b"]
-
-    def stop(_done: asyncio.Task[Any]) -> None:
-        signal.request()
-        signal.expire()
-
-    # Runs before the coordinator sees that the sibling is done.
-    sibling.add_done_callback(stop)
+    sibling.add_done_callback(lambda _: stop(signal, task))
     model_fails.set()
     await asyncio.wait_for(cleaning.wait(), timeout=10)
     await let_run()
     finish_cleanup.set()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await let_run()
+    await ended(task)
 
-    if failure == "storage_fault":
-        assert task.done()
-        with pytest.raises(ExecutionEventPersistenceError):
-            await task
-        return
     [end] = tracer.of(TOOL_END)
-    assert end["outcome_unknown"] is True
-    assert not task.done()
-    await cancel(task)
+    assert_cut(end)
 
 
-@pytest.mark.parametrize("running", [0, 1, 2], ids=["none", "one", "two_parallel"])
-async def test_immediate_stop_records_every_cut_call(running: int) -> None:
-    """Every started call gets an end; two calls may share a provider id."""
-    tools = [
-        FakeTool(f"tool_{index}", concurrency_safe=True, gate=asyncio.Event())
-        for index in range(running)
-    ]
-    model_started = asyncio.Event()
-
-    class BlockingLLM:
-        async def chat(self, **_kwargs: Any) -> Any:
-            model_started.set()
-            await asyncio.Event().wait()
-
-    tracer = RecordingTracer()
-    task, signal, _ = start_turn(
-        make_react(parallel=True),
-        tools=tools,
-        llm=ToolCallingLLM(*((tool.name, "same-id") for tool in tools))
-        if running
-        else BlockingLLM(),
-        tracer=tracer,
-    )
-    await wait_for(
-        lambda: model_started.is_set() if not running else all(t.calls for t in tools)
-    )
-    assert signal.running_count == running
-    signal.request()
-    signal.expire()
-    await asyncio.wait_for(signal.parked.wait(), timeout=10)
-    await cancel(task)
-
-    starts, ends = tracer.of(TOOL_START), tracer.of(TOOL_END)
-    assert len(starts) == running
-    assert sorted(e["invocation_id"] for e in ends) == sorted(
-        s["invocation_id"] for s in starts
-    )
-    for end in ends:
-        assert end["success"] is False
-        assert end["interrupted"] is True
-        assert end["outcome_unknown"] is True
-        assert end["error"] == end["interrupt_reason"] == STOP_CUT_UNKNOWN_MESSAGE
-
-
+@pytest.mark.parametrize("queued", ["book", "send_message"])
 @pytest.mark.parametrize("cleanup", ["raises", "returns"])
-async def test_one_cancel_ends_a_run_whose_cut_tool_is_still_cleaning_up(
-    cleanup: str,
+async def test_one_cancel_ends_the_run_and_admits_no_more_work(
+    cleanup: str, queued: str
 ) -> None:
-    """A run that is already being cancelled must not park: no second cancel comes."""
+    """Also when the cut tool swallows the cancellation and returns.
+
+    Its result is then recorded as it is, and the call queued behind it, a tool
+    or a message, is not started.
+    """
     cleaning = asyncio.Event()
+    delivered: list[dict[str, Any]] = []
 
     class SlowCleanupTool(FakeTool):
         async def execute(self, **kwargs: Any) -> Any:
@@ -722,105 +452,219 @@ async def test_one_cancel_ends_a_run_whose_cut_tool_is_still_cleaning_up(
             except asyncio.CancelledError:
                 cleaning.set()
             try:
-                await asyncio.Event().wait()
+                await asyncio.sleep(0.05)
             except asyncio.CancelledError:
-                if cleanup == "raises":
-                    raise
+                pass
+            if cleanup == "raises":
+                raise asyncio.CancelledError()
             return {"success": True}
 
+    class QueuingLLM(ToolCallingLLM):
+        async def chat(self, **kwargs: Any) -> Any:
+            response = await super().chat(**kwargs)
+            for call in response.get("tool_calls") or []:
+                if call["function"]["name"] == "send_message":
+                    call["function"]["arguments"] = '{"message": "hi"}'
+            return response
+
+    llm = QueuingLLM(("book", "call-1"), (queued, "call-2"))
     tracer, tool = RecordingTracer(), SlowCleanupTool("book")
+    task, signal, runtime = start_turn(
+        build_pattern("react", ["book"]),
+        tools=[tool],
+        llm=llm,
+        tracer=tracer,
+        outbound_message_handler=delivered.append,
+    )
+    await wait_for(lambda: bool(tool.calls))
+    stop(signal, task)
+    await asyncio.wait_for(cleaning.wait(), timeout=10)
+    await ended(task)
+
+    assert llm.requests == 1
+    assert len(tracer.of(LLM_START)) == 1
+    assert len(tool.calls) == 1
+    assert len(tracer.of(TOOL_START)) == 1
+    assert delivered == []
+    assert runtime.outbound_messages == []
+    [end] = tracer.of(TOOL_END)
+    if cleanup == "raises":
+        assert_cut(end)
+    else:
+        assert end["success"] is True
+        assert "outcome_unknown" not in end
+
+
+async def test_a_second_cancel_does_not_cut_the_record_short() -> None:
+    """A cancel that arrives while the record is written does not lose it."""
+    writing, finish = asyncio.Event(), asyncio.Event()
+
+    async def slow_end(event_type: str, _data: dict[str, Any]) -> None:
+        if event_type == TOOL_END:
+            writing.set()
+            await finish.wait()
+
+    tool = FakeTool("book", gate=asyncio.Event())
+    tracer = RecordingTracer(slow_end)
     task, signal, _ = start_turn(
         build_pattern("react", ["book"]),
         tools=[tool],
         llm=ToolCallingLLM(("book", "call-1")),
         tracer=tracer,
     )
-    # A call is registered before its tool begins, and one cut that early never
-    # reaches the cleanup this test is about.
-    await wait_for(lambda: signal.running_count == 1 and bool(tool.calls))
-    signal.request()
-    signal.expire()
-    await asyncio.wait_for(cleaning.wait(), timeout=10)
+    await wait_for(lambda: bool(tool.calls))
+    stop(signal, task)
+    await asyncio.wait_for(writing.wait(), timeout=10)
     task.cancel()
-    done, _ = await asyncio.wait([task], timeout=2)
+    await let_run()
+    assert not task.done()
+    finish.set()
+    await ended(task)
 
-    assert done == {task}
-    # A tool that swallows the cancellation hides it from the run as well, which
-    # then ends by itself.
-    assert task.cancelled() is (cleanup == "raises")
-    assert all("outcome_unknown" not in end for end in tracer.of(TOOL_END))
+    [end] = tracer.of(TOOL_END)
+    assert_cut(end)
 
 
-@pytest.mark.parametrize("stop_arrives", ["during_the_check", "before_the_check"])
-async def test_stop_holds_work_at_admission(stop_arrives: str) -> None:
-    """Admission can yield, so it looks for a stop before and after its checks."""
+@pytest.mark.parametrize("mode", ["react", "dag"])
+async def test_a_stop_after_a_pause_cancels_the_run(mode: str) -> None:
+    """The pause already cut the call; the stop decides how the run ends."""
+    cleaning, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowCleanupTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await finish.wait()
+
+    tool = SlowCleanupTool("book")
+    tracer = RecordingTracer()
+    task, signal, runtime = start_turn(
+        build_pattern(mode, ["book"]),
+        tools=[tool],
+        llm=ToolCallingLLM(("book", "call-1")),
+        tracer=tracer,
+    )
+    await wait_for(lambda: bool(tool.calls))
+    runtime.request_interrupt("paused by user")
+    await asyncio.wait_for(cleaning.wait(), timeout=10)
+    stop(signal, task)
+    await let_run()
+    finish.set()
+    await ended(task)
+
+    [end] = tracer.of(TOOL_END)
+    assert_cut(end)
+
+
+def _registry_with(task: asyncio.Task[Any], signal: TurnStopSignal) -> Any:
+    registry = BackgroundTaskManager()
+    registry.attach_stop_signal(7, signal)
+
+    async def hard_cancel(_task_id: int, **_kwargs: Any) -> None:
+        task.cancel()
+        await asyncio.wait([task])
+
+    registry.cancel_task = hard_cancel  # type: ignore[method-assign]
+    return registry
+
+
+@pytest.mark.parametrize("write_turns", [0, 1, 2, 3])
+async def test_stop_announces_no_serial_dag_step(write_turns: int) -> None:
+    """A step whose checkpoint is still being written when the stop comes never starts."""
+    loop = asyncio.get_running_loop()
+    at_checkpoint, written = asyncio.Event(), loop.create_future()
+    announced: list[str] = []
+
+    async def on_event(event_type: str, data: dict[str, Any]) -> None:
+        if event_type == STEP_START:
+            announced.append(data["event_step_id"])
+        if (
+            event_type == CHECKPOINT
+            and data["label"] == "dag_before_step"
+            and data["metadata"]["active_step_id"] == "s2"
+        ):
+            at_checkpoint.set()
+            await written
+
+    def finish_write(turns: int) -> None:
+        if turns:
+            loop.call_soon(finish_write, turns - 1)
+        else:
+            written.set_result(None)
+
+    class AnswerLLM:
+        async def chat(self, **_kwargs: Any) -> Any:
+            return {"content": "done", "done": True}
+
     signal = TurnStopSignal()
-    checks: list[str] = []
-    warnings: list[ExecutionBudget] = []
-    ran: list[str] = []
+    steps = [
+        PlanStep(id="s1", task="A"),
+        PlanStep(id="s2", task="B", dependencies=["s1"]),
+    ]
 
-    async def interrupt_checker() -> bool:
-        checks.append("interrupt")
-        signal.request()
-        await asyncio.sleep(0)
-        return False
-
-    async def warn(budget: ExecutionBudget) -> bool:
-        warnings.append(budget)
-        return True
-
-    async def run() -> None:
+    async def run() -> Any:
         active_turn_stop_signal.set(signal)
-        if stop_arrives == "before_the_check":
-            signal.request()
-            budget_warning_handler.set(warn)
-            active_execution_budget.set(
-                ExecutionBudget(
-                    policy=ExecutionBudgetPolicy(max_tokens=100), used_tokens=90
-                )
-            )
-        await PatternRuntime(interrupt_checker=interrupt_checker).run_tool_call(
-            lambda: ran.append("tool"), tool_call=make_tool_call("book")
+        return await run_pattern(
+            build_pattern("dag", [], steps=steps),
+            tools=[],
+            llm=AnswerLLM(),
+            runtime=PatternRuntime(execution_id="7", tracer=RecordingTracer(on_event)),
         )
 
     task = asyncio.create_task(run())
-    await let_run()
-    assert ran == []
-    assert warnings == []
-    assert len(checks) == (1 if stop_arrives == "during_the_check" else 0)
-    assert not task.done()
-    await cancel(task)
+    await asyncio.wait_for(at_checkpoint.wait(), timeout=10)
+    # The write finishes this many loop turns after the stop arrives.
+    loop.call_soon(finish_write, write_turns)
+    await external_task_cancel._stop_and_cancel_running_turn(
+        _registry_with(task, signal), 7
+    )
+    assert task.cancelled()
+    assert announced == ["s1"]
 
 
-async def test_stopped_turn_hands_a_waiting_live_message_back() -> None:
-    """The message dropped the model call; the stop came before it was taken in."""
-    model_started = asyncio.Event()
+@pytest.mark.parametrize("chunk_turns", [0, 1, 2])
+async def test_stop_opens_no_answer_stream(chunk_turns: int) -> None:
+    """The first chunk of a native answer stream arrives just after the stop."""
+    entered, ready = asyncio.Event(), asyncio.Event()
+    frames: list[str] = []
 
-    async def hold() -> None:
-        model_started.set()
-        await asyncio.Event().wait()
+    class StreamingLLM:
+        async def chat(self, **_kwargs: Any) -> Any:
+            return "x"
 
-    signal, admission = TurnStopSignal(), RecordingAdmission()
-    token = active_turn_stop_signal.set(signal)
-    try:
-        rig = make_rig([hold])
-        task = rig.start()
-    finally:
-        active_turn_stop_signal.reset(token)
-    await asyncio.wait_for(model_started.wait(), timeout=10)
-    assert rig.offer(admission) is LiveInputOffer.QUEUED
-    signal.request()
-    [runtime] = rig.runtimes
-    checkpoints = len(runtime.checkpoints)
-    await let_run()
+        async def stream_chat(self, **_kwargs: Any) -> Any:
+            entered.set()
+            await ready.wait()
+            for _ in range(chunk_turns):
+                await asyncio.sleep(0)
+            yield StreamChunk(type=ChunkType.TOKEN, delta="hello")
+            yield StreamChunk(type=ChunkType.END)
 
-    assert rig.llm.cancelled == 1
-    assert admission.events == []
-    assert len(runtime.checkpoints) == checkpoints
-    assert not task.done()
-    await cancel(task)
-    await wait_for(lambda: bool(admission.events))
-    assert admission.events == [LiveInputResult.RETURNED]
+    async def outbound(payload: dict[str, Any]) -> None:
+        frames.append(payload["type"])
+
+    signal = TurnStopSignal()
+    runtime = PatternRuntime(execution_id="7", outbound_message_handler=outbound)
+
+    async def run() -> Any:
+        active_turn_stop_signal.set(signal)
+        return await runtime.stream_final_answer(
+            StreamingLLM(),
+            preemptible=True,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    task = asyncio.create_task(run())
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    ready.set()
+    await external_task_cancel._stop_and_cancel_running_turn(
+        _registry_with(task, signal), 7
+    )
+    assert task.cancelled()
+    assert frames == []
 
 
 async def test_pause_interrupt_unchanged() -> None:
@@ -833,7 +677,7 @@ async def test_pause_interrupt_unchanged() -> None:
         llm=ToolCallingLLM(("book", "call-1")),
         tracer=tracer,
     )
-    await wait_for(lambda: signal.running_count == 1 and bool(tool.calls))
+    await wait_for(lambda: bool(tool.calls))
     runtime.request_interrupt("paused by owner")
     result = await asyncio.wait_for(task, timeout=10)
 
@@ -847,10 +691,8 @@ async def test_pause_interrupt_unchanged() -> None:
 
 
 @pytest.mark.parametrize("adapter", [_DAGStepRuntime, _AutoChildRuntime])
-async def test_pattern_runtime_adapters_expose_runtime_surface(adapter: type) -> None:
-    """The adapters forward by hand, so each new method needs its own line."""
-    assert {"release_tool_call", "park_if_stopping"} <= set(dir(adapter))
-
+async def test_pattern_runtime_adapters_forward_the_call(adapter: type) -> None:
+    """The DAG and Auto adapters pass the call on, with its step for DAG."""
     calls: list[tuple[str, dict[str, Any]]] = []
 
     class Parent(PatternRuntime):
@@ -881,23 +723,92 @@ async def test_pattern_runtime_adapters_expose_runtime_surface(adapter: type) ->
             assert forwarded["step_id"] == "step-1"
 
 
-def test_run_tool_call_sites_pass_tool_call() -> None:
-    """A call site without ``tool_call`` is one a stop cannot record."""
-    source_root = Path(turn_stop_module.__file__).parents[2]
-    sites: dict[str, bool] = {}
-    for path in source_root.rglob("*.py"):
-        source = path.read_text(encoding="utf-8")
-        if "run_tool_call(" not in source:
-            continue
-        for node in ast.walk(ast.parse(source)):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "run_tool_call"
-            ):
-                forwards = ast.unparse(node.func.value) == "self.parent"
-                sites[f"{path.name}:{node.lineno}"] = forwards or any(
-                    keyword.arg == "tool_call" for keyword in node.keywords
-                )
-    assert len(sites) >= 3
-    assert [site for site, passes in sites.items() if not passes] == []
+ENTRIES = [
+    "_before_work_call",
+    "on_tool_start",
+    "on_llm_start",
+    "on_dag_step_start",
+    "send_message",
+]
+
+
+@pytest.mark.parametrize("state", ["no_signal", "not_requested", "requested"])
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_each_entry_refuses_work_only_once_the_turn_is_stopped(
+    entry: str, state: str
+) -> None:
+    """A stopped turn gets ``CancelledError`` there and nothing is done.
+
+    Without a signal, or before a stop, each entry works as it always has.
+    """
+    tracer, delivered, ran = RecordingTracer(), [], []
+    runtime = PatternRuntime(
+        execution_id="entry", tracer=tracer, outbound_message_handler=delivered.append
+    )
+    usage = reset_token_usage()
+
+    async def enter() -> None:
+        if state != "no_signal":
+            signal = TurnStopSignal()
+            active_turn_stop_signal.set(signal)
+            if state == "requested":
+                signal.request()
+        context = ExecutionContext(execution_id="entry")
+        if entry == "_before_work_call":
+            await runtime.run_tool_call(
+                lambda: ran.append("tool"), tool_call=make_tool_call("book")
+            )
+        elif entry == "on_tool_start":
+            await runtime.on_tool_start(tool_call=make_tool_call("book"))
+        elif entry == "on_llm_start":
+            await runtime.on_llm_start(
+                context=context, messages=[{"role": "user", "content": "hi"}]
+            )
+        elif entry == "on_dag_step_start":
+            await runtime.on_dag_step_start(
+                context=context, step_id="s", data={"step_id": "s"}
+            )
+        else:
+            await runtime.send_message(message="hi")
+
+    task = asyncio.create_task(enter())
+    await asyncio.wait([task], timeout=10)
+    effects = [*ran, *(kind for kind, _ in tracer.events), *delivered]
+
+    if state == "requested":
+        assert task.cancelled()
+        assert effects == []
+        assert usage.tool_calls == 0
+    else:
+        assert task.exception() is None
+        assert effects != []
+
+
+async def test_a_message_reviewed_while_the_turn_is_stopped_is_not_sent() -> None:
+    reviewing, go_on = asyncio.Event(), asyncio.Event()
+    delivered: list[dict[str, Any]] = []
+
+    class Reviewer:
+        async def check(self, content: str, **_kwargs: Any) -> OutputDecision:
+            reviewing.set()
+            await go_on.wait()
+            return OutputDecision("allow", content)
+
+    signal = TurnStopSignal()
+    runtime = PatternRuntime(
+        output_guardrail=Reviewer(), outbound_message_handler=delivered.append
+    )
+
+    async def send() -> None:
+        active_turn_stop_signal.set(signal)
+        await runtime.send_message(message="hi")
+
+    task = asyncio.create_task(send())
+    await asyncio.wait_for(reviewing.wait(), timeout=10)
+    signal.request()
+    go_on.set()
+    await asyncio.wait([task], timeout=10)
+
+    assert task.cancelled()
+    assert delivered == []
+    assert runtime.outbound_messages == []

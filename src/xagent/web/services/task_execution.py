@@ -6026,7 +6026,8 @@ class BackgroundTaskManager:
         # as opposed to shutdown or lease-loss cancellation. Recorded before
         # ``Task.cancel()`` so the cancelled task's own cleanup can read it.
         self._explicitly_cancelled: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
-        # The stop signal of each run that can be stopped in place. The run
+        # The stop signal of each fresh turn this process runs, so that an
+        # external cancel can mark the stop before it cancels the run. The run
         # attaches its own and detaches it when it ends.
         self._stop_signals: dict[int, TurnStopSignal] = {}
         self._shutting_down = False

@@ -269,12 +269,6 @@ class FakeRuntime:
             return await result
         return result
 
-    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
-        return None
-
-    async def park_if_stopping(self) -> None:
-        return None
-
     async def checkpoint(
         self,
         status: str,

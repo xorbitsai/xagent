@@ -174,7 +174,7 @@ vi.mock("./official-mcp-settings-dialog", () => ({
     onOpenChange,
     onConnectStart,
   }: {
-    app?: { name?: string } | null
+    app?: { name?: string; can_unshare?: boolean } | null
     open?: boolean
     isConnecting?: boolean
     onConfigure: (app: object) => void
@@ -192,6 +192,8 @@ vi.mock("./official-mcp-settings-dialog", () => ({
           renders unconditionally, so `open` is the only way a test can tell
           whether a card click routed to the modal or toggled the selection. */}
       <div data-testid="settings-open-app">{open ? app?.name ?? "" : ""}</div>
+      {/* The backend's can_unshare answer as merged onto the open entry. */}
+      <div data-testid="settings-can-unshare">{open ? String(app?.can_unshare) : ""}</div>
       <button
         type="button"
         onClick={() => onConfigure(customApiApp(1, "aggregated-a"))}
@@ -2287,6 +2289,86 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         "tools.mcp.sharing.private",
       )
     })
+  })
+
+  it.each([
+    ["true", { can_unshare: true }, "true"],
+    ["false", { can_unshare: false }, "false"],
+    ["absent", {}, "undefined"],
+    ["not a boolean", { can_unshare: "yes" }, "undefined"],
+  ])("hands the settings dialog the sharing status's can_unshare when it is %s", async (_name, extra, expected) => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [unauthorizedCustomMcp()] })
+      }
+      if (url.endsWith("/api/connectors/status")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            "mcp:9": { shared: true, is_owner: false, needs_config: false, ...extra },
+          }),
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    render(
+      <ConnectMcpDialog
+        open
+        onOpenChange={vi.fn()}
+        selectedMcpServers={[]}
+        onConnectSelected={vi.fn()}
+      />,
+    )
+    await screen.findByText("Records MCP")
+    await waitFor(() => {
+      within(screen.getByTestId("connector-card-records")).getByText(
+        "tools.mcp.sharing.teamTool",
+      )
+    })
+    fireEvent.click(screen.getByRole("button", { name: "tools.mcp.dialog.authorize" }))
+
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe(expected)
+  })
+
+  it("hands the latest sharing status to a settings dialog that was opened before it arrived", async () => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+    const answers: Array<(response: object) => void> = []
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [unauthorizedCustomMcp()] })
+      }
+      if (url.endsWith("/api/connectors/status")) {
+        return new Promise((resolve) => { answers.push(resolve) })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    const answer = (request: number, can_unshare: boolean) =>
+      act(async () =>
+        answers[request]({
+          ok: true,
+          json: async () => ({
+            "mcp:9": { shared: true, is_owner: false, needs_config: false, can_unshare },
+          }),
+        }),
+      )
+    const dialog = (open: boolean) => (
+      <ConnectMcpDialog open={open} onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />
+    )
+    // Reopening the picker reads the list and its status a second time.
+    const { rerender } = render(dialog(true))
+    await screen.findByText("Records MCP")
+    rerender(dialog(false))
+    rerender(dialog(true))
+    await waitFor(() => expect(answers).toHaveLength(2))
+    fireEvent.click(await screen.findByText("Records MCP"))
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("undefined")
+
+    await answer(1, true)
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("true")
+    await answer(0, false)
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("true")
   })
 
   it("withholds the ownership badge when the sharing route does not answer for an entry (#1623)", async () => {

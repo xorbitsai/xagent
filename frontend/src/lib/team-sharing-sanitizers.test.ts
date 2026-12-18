@@ -80,4 +80,22 @@ describe("team sharing response sanitizers", () => {
     expect(sanitizeConnectorStatus(undefined)).toEqual({})
     expect(sanitizeConnectorStatus([1, 2])).toEqual({})
   })
+
+  it("carries can_unshare only when it is a real boolean and treats anything else as absent", () => {
+    const base = { shared: true, is_owner: false, needs_config: false }
+    expect(sanitizeConnectorStatusEntry({ ...base, can_unshare: true })).toEqual({
+      ...base,
+      can_unshare: true,
+    })
+    expect(sanitizeConnectorStatusEntry({ ...base, can_unshare: false })).toEqual({
+      ...base,
+      can_unshare: false,
+    })
+    for (const bad of ["yes", 1, null, {}, []]) {
+      const entry = sanitizeConnectorStatusEntry({ ...base, can_unshare: bad })
+      expect(entry).toEqual(base)
+      expect(entry).not.toHaveProperty("can_unshare")
+    }
+    expect(sanitizeConnectorStatusEntry(base)).not.toHaveProperty("can_unshare")
+  })
 })

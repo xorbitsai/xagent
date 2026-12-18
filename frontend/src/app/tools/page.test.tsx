@@ -385,6 +385,18 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
 })
 
 describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
+  // The dialog copies the card's sharing status when it opens, so the status
+  // read (sent after the list renders) must be answered and applied first.
+  async function renderPageWithStatus() {
+    await renderPage()
+    await waitFor(() => {
+      expect(
+        apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/connectors/status")),
+      ).toBe(true)
+    })
+    await act(async () => {})
+  }
+
   it("shows the matching three-way label when the server carries a real sharing status", async () => {
     // is_owner: true, not false: the card's own (unrelated, untouched)
     // isNonOwnedTeamTool check reads a team-shared entry the viewer does not
@@ -393,7 +405,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // an unscoped query -- scoping to the dialog below is what would have
     // caught that.
     installApiMock({ "mcp:9": { shared: true, is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -412,7 +424,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
 
   it("shows the private label and the share direction for an unshared server", async () => {
     installApiMock({ "mcp:9": { shared: false, is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -432,7 +444,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // this isolates the assertion to the dialog's sanitized lookup, which
     // must reject the whole entry and withhold its badge.
     installApiMock({ "mcp:9": { shared: "yes", is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -460,7 +472,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // whole entry when any one field fails its boolean check, so this pins
     // that field-level rejection is entry-wide, not per-field.
     installApiMock({ "mcp:9": { shared: true, is_owner: true, needs_config: "yes" } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 

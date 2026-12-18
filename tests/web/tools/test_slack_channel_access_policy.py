@@ -242,6 +242,66 @@ def test_listings_filter_out_of_policy_conversations(
     assert request.call_args.kwargs["params"]["types"] == types
 
 
+def test_policy_lists_an_allowed_channel_the_bot_is_not_in(monkeypatch) -> None:
+    # The policy decides which channels may be read; membership decides which
+    # can be read right now. An allowed channel the bot has not joined stays
+    # in the listing, marked, so the agent can ask for the bot to be added.
+    _install_policy(monkeypatch)
+    response = Mock(
+        status_code=200,
+        json=Mock(
+            return_value={
+                "ok": True,
+                "channels": [
+                    {"id": ALLOWED, "name": "allowed", "is_member": False},
+                    {"id": DENIED, "name": "denied", "is_member": True},
+                ],
+            }
+        ),
+        raise_for_status=Mock(),
+    )
+    monkeypatch.setattr(slack.requests, "request", Mock(return_value=response))
+
+    result = json.loads(slack.slack_list_channels())
+
+    assert [(c["id"], c["is_member"]) for c in result["channels"]] == [(ALLOWED, False)]
+
+
+@pytest.mark.parametrize(
+    "read, slack_error",
+    [
+        (lambda: slack.slack_get_channel_history(ALLOWED), "not_in_channel"),
+        (
+            lambda: slack.slack_get_thread_replies(ALLOWED, "1700000000.000100"),
+            "not_in_channel",
+        ),
+        # Slack documents channel_not_found, not not_in_channel, for
+        # conversations.info.
+        (lambda: slack.slack_get_channel_info(ALLOWED), "channel_not_found"),
+        (lambda: slack.slack_search_messages(ALLOWED, "deploy"), "not_in_channel"),
+    ],
+    ids=["history", "thread_replies", "channel_info", "search"],
+)
+def test_not_a_member_error_under_a_policy_asks_for_invite_not_join(
+    monkeypatch, read, slack_error
+) -> None:
+    # A policy server drops slack_join_channel at startup, so the error must
+    # not send the agent to it; adding the bot is left to a channel member.
+    _install_policy(monkeypatch)
+    response = Mock(
+        status_code=200,
+        json=Mock(return_value={"ok": False, "error": slack_error}),
+        raise_for_status=Mock(),
+    )
+    monkeypatch.setattr(slack.requests, "request", Mock(return_value=response))
+
+    result = json.loads(read())
+
+    assert result["status"] == "error"
+    assert "/invite" in result["message"]
+    assert "slack_join_channel" not in result["message"]
+
+
 def test_policy_absence_preserves_legacy_user_id_posting(monkeypatch) -> None:
     response = Mock(
         status_code=200,
@@ -358,3 +418,43 @@ def test_the_server_entry_point_drops_write_tools_before_serving(
     assert len(served) == 1
     assert served[0].isdisjoint(WRITE_TOOLS)
     assert "slack_get_channel_history" in served[0]
+
+
+def test_policy_read_gets_names_and_permalinks_without_touching_other_channels(
+    monkeypatch,
+) -> None:
+    # Toby reads under this policy; the name and permalink lookups must work
+    # there, and a mention of a channel outside the grant must not be looked
+    # up (that request would be denied and is not the user's to read).
+    _install_policy(monkeypatch)
+
+    def respond(*, method, url, headers, params, json, timeout, stream=False):
+        path = url.rsplit("/", 1)[-1]
+        payload = {
+            "auth.test": {"ok": True, "url": "https://acme.slack.com/"},
+            "users.info": {"ok": True, "user": {"profile": {"display_name": "alice"}}},
+            "conversations.info": {"ok": True, "channel": {"name": "deploys"}},
+            "conversations.history": {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": f"moved to <#{DENIED}>"}
+                ],
+            },
+        }[path]
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = payload
+        return response
+
+    request = Mock(side_effect=respond)
+    monkeypatch.setattr(slack.requests, "request", request)
+
+    result = json.loads(slack.slack_get_channel_history(ALLOWED))
+
+    assert result["status"] == "success"
+    assert result["channel_name"] == "deploys"
+    (message,) = result["messages"]
+    assert message["user_name"] == "alice"
+    assert message["permalink"] == f"https://acme.slack.com/archives/{ALLOWED}/p11"
+    assert message["text"] == f"moved to <#{DENIED}>"
+    for call in request.call_args_list:
+        assert (call.kwargs["params"] or {}).get("channel") in (None, ALLOWED)

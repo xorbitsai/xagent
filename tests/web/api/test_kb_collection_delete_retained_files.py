@@ -30,6 +30,8 @@ from xagent.web.services.knowledge_base_team_scope import (
 from xagent.web.services.managed_file_ref import ManagedFileRef
 from xagent.web.services.uploaded_file_store import UploadedFileStore
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 test_env = scale.test_env
 temp_uploads = scale.temp_uploads
 OTHER = scale.OTHER_TENANT
@@ -477,7 +479,7 @@ def test_failed_collection_delete_leaves_directory_rows_and_hook_writes(
         db.delete(db.query(UploadedFile).filter_by(file_id=link).one())
         db.flush()
 
-    def _fail(collection, _user_id, _is_admin):
+    def _fail(collection, _user_id, _is_admin, **_):
         return CollectionOperationResult(
             status="error", collection=collection, message="listing failed"
         )

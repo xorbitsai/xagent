@@ -10,6 +10,7 @@ import zipfile
 import pytest
 from fastapi import HTTPException
 
+from tests.shared.personal_skill_tables import personal_skill_tables
 from xagent.web.api.skill_hub import (
     _MAX_ARCHIVE_ENTRIES,
     _MAX_SKILL_FILE_PATH_CHARS,
@@ -21,6 +22,7 @@ from xagent.web.api.skill_hub import (
     _safe_zip_extract,
     _safe_zip_to_files,
     _slugify_skill_name,
+    _upload_limit_exceeded_detail,
     _validate_skill_name,
 )
 
@@ -532,6 +534,20 @@ class TestUploadNameOverride:
             _derive_upload_skill_name("a.zip", "root", SKILL_MD, override=bad)
         assert exc.value.status_code == 400
 
+    @pytest.mark.parametrize("name", ["abc\n", "abc\r", " abc", "pdf.tools"])
+    def test_a_name_the_pattern_does_not_match_in_full_is_refused_everywhere(
+        self, name
+    ):
+        """``$`` accepts one trailing newline under ``re.match``, so the
+        pattern has to be applied to the whole string. The writer's check and
+        the upload override check answer to the same rule."""
+        with pytest.raises(HTTPException) as writer:
+            _validate_skill_name(name)
+        with pytest.raises(HTTPException) as override:
+            _derive_upload_skill_name("a.zip", "root", SKILL_MD, override=name)
+        assert writer.value.status_code == 400
+        assert override.value.status_code == 400
+
     @pytest.mark.parametrize(
         "filename",
         [
@@ -596,8 +612,15 @@ def _stub_write_and_manager(monkeypatch, skill_hub):
     async def _scoped(*args):
         return _Manager()
 
+    async def _in_place(db, user_id, operation):
+        # The stubbed write needs no worker Session.
+        from types import SimpleNamespace
+
+        return operation(db, SimpleNamespace(id=user_id))
+
     monkeypatch.setattr(skill_hub, "_write_personal_skill", _fake_write)
     monkeypatch.setattr(skill_hub, "_get_scoped_manager", _scoped)
+    monkeypatch.setattr(skill_hub, "_run_personal_write", _in_place)
     return written
 
 
@@ -682,6 +705,46 @@ class TestUploadRoute:
             )
         assert exc.value.status_code == 413
         assert "1 MiB" in exc.value.detail, exc.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("setting", "size", "detail"),
+        [
+            ("1K", 1025, "Upload exceeds 1 KiB limit."),
+            ("1.5M", 1536 * 1024 + 1, "Upload exceeds 1536 KiB limit."),
+            ("1000", 1001, "Upload exceeds 1000 bytes limit."),
+            ("1500", 1501, "Upload exceeds 1500 bytes limit."),
+        ],
+        ids=["whole-kib", "fractional-mib", "bytes", "fractional-kib"],
+    )
+    async def test_the_size_message_states_the_exact_limit(
+        self, monkeypatch, setting, size, detail
+    ):
+        """The limit is written in the largest unit that divides it exactly,
+        so a limit that is not a whole number of MiB is not rounded down."""
+        from xagent.web.api import skill_hub
+
+        monkeypatch.setenv("XAGENT_MAX_UPLOAD_SIZE", setting)
+        request, scope, db, user = _upload_args()
+        with pytest.raises(HTTPException) as exc:
+            await skill_hub.upload_skill(
+                request,
+                file=_make_upload("skill.md", b"x" * size),
+                scope="personal",
+                name=None,
+                context=scope,
+                db=db,
+                _user=user,
+            )
+        assert exc.value.status_code == 413
+        assert exc.value.detail == detail
+
+    def test_the_default_limit_reads_as_whole_mib(self):
+        """The 50 MiB default is written as "50 MiB", in binary megabytes."""
+        assert (
+            _upload_limit_exceeded_detail(50 * 1024 * 1024)
+            == "Upload exceeds 50 MiB limit."
+        )
 
     @pytest.mark.asyncio
     async def test_configured_limit_cannot_exceed_the_decompression_budget(
@@ -809,13 +872,12 @@ class TestNoGhostRows:
         from sqlalchemy.orm import sessionmaker
 
         from xagent.web.models.database import Base
-        from xagent.web.models.skill import UserSkill, UserSkillFile
         from xagent.web.models.user import User
 
         engine = create_engine(f"sqlite:///{tmp_path / 'skills.db'}")
         Base.metadata.create_all(
             engine,
-            tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__],
+            tables=personal_skill_tables(),
         )
         session_factory = sessionmaker(bind=engine)
         db = session_factory()
@@ -1205,13 +1267,12 @@ class TestDuplicateNameRace:
         from sqlalchemy.orm import sessionmaker
 
         from xagent.web.models.database import Base
-        from xagent.web.models.skill import UserSkill, UserSkillFile
         from xagent.web.models.user import User
 
         engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}")
         Base.metadata.create_all(
             engine,
-            tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__],
+            tables=personal_skill_tables(),
         )
         factory = sessionmaker(bind=engine)
         with factory() as db:

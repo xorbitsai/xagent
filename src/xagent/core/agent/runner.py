@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import inspect
+import json
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -16,20 +19,46 @@ from uuid import uuid4
 from ...config import (
     COMPACT_THRESHOLD_DEFAULT,
     get_compact_threshold_default,
+    get_session_secret,
 )
 from ..context_materializer import WorkspaceContextReferenceResolver
 from ..context_ref import CONTEXT_REFS_KEY, ContextReference
+from ..execution_scope import get_execution_scope
 from ..file_ref import build_file_id_ref
+from ..guardrails.input import (
+    INPUT_REVIEW_BLOCKED_CODE,
+    INPUT_REVIEW_UNAVAILABLE_CODE,
+    InputReviewRejected,
+    InputReviewResult,
+    InputReviewSource,
+    filter_input_history,
+    input_review_configured,
+    review_input,
+)
+from ..guardrails.output import (
+    BLOCKED_OUTPUT,
+    UNAVAILABLE_OUTPUT,
+    ProtectedInteractionError,
+    bind_output_guardrail,
+    get_delegated_review_agent_id,
+    resolve_output_guardrail,
+)
 from ..inline_file_delivery import InlineFileDelivery
-from ..model.chat.exceptions import ModelProviderError
+from ..model.chat.candidate_failure import candidate_failure_reporter
+from ..model.chat.exceptions import MODEL_PROVIDER_FAILURE_KINDS, ModelProviderError
+from ..model.chat.routing_context import xinference_routing_key
+from ..model.chat.task_context import model_call_task_id
 from ..model.chat.token_context import token_usage_observer
 from ..model.intent import enter_goal, exit_goal
+from ..runtime_performance import increment_counter
 from ..task_runtime import (
     PREFERRED_INPUT_MODALITIES_METADATA_KEY,
     normalize_input_modalities,
 )
+from ..user_context import current_user_id
 from ..workspace import WorkspaceManager
-from .attachments import build_image_context_references
+from . import inference_diagnostics
+from .attachments import SERVER_METADATA_KEY, build_image_context_references
 from .budget import (
     BudgetPolicyProvider,
     ExecutionBudget,
@@ -38,6 +67,7 @@ from .budget import (
     budget_warning_handler,
     default_execution_budget_policy,
 )
+from .candidate_failure_trace import candidate_failure_trace_reporter
 from .checkpoint import (
     CheckpointCorruptError,
     CheckpointPersistenceError,
@@ -65,7 +95,17 @@ from .interruption import (
     interruption_reason_value,
 )
 from .language import reset_output_language_to_request_context
+from .live_input import (
+    LiveInputAdmission,
+    LiveInputClaim,
+    LiveInputMailbox,
+    LiveInputOffer,
+    LiveInputResult,
+    LiveUserInput,
+    result_without_injection,
+)
 from .result import (
+    FINAL_ANSWER_KEYS,
     extract_assistant_message,
     normalize_tool_failure_code,
     set_assistant_message,
@@ -81,6 +121,15 @@ from .runtime import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Longest an outside cancellation of a run is held back while one taken live
+# user message is being claimed, written and finished. Every outside
+# cancellation is held back alike, whatever caused it, a lost task lease
+# included: the runner cannot tell them apart. Writes that the owner of the
+# execution fences by its own ownership check still refuse to land once
+# ownership has moved; writes it does not fence may land up to this long
+# after.
+LIVE_INPUT_CANCEL_GRACE_SECONDS = 3.0
 
 # ``ACCEPTED_TURN_IDS_METADATA_KEY`` (defined in ``context.execution`` so child
 # contexts can drop it) holds the turn ids of the user messages this execution
@@ -122,6 +171,10 @@ RESERVED_ENGINE_METADATA_KEYS = frozenset(
         ACCEPTED_TURN_IDS_METADATA_KEY,
         _TRACED_TURN_IDS_METADATA_KEY,
         MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
+        # Server-set message metadata (``display``, ``kind``, ``interaction_id``)
+        # reaches a message only through ``post_user_message``'s dedicated
+        # argument, never through caller-supplied context.
+        "message_metadata",
     }
 )
 
@@ -142,6 +195,8 @@ class ExecutionControl:
 
     runtime: PatternRuntime
     task: str | None
+    # The event loop that runs this execution; live input must be offered from it.
+    event_loop: asyncio.AbstractEventLoop | None = None
 
 
 class UserMessageInjectionOutcome(str, Enum):
@@ -232,6 +287,14 @@ class UserMessageInjectionConflictError(ValueError):
     """The turn identity conflicts with an existing message, before any write."""
 
 
+class _TurnReplay(Enum):
+    """How a turn id relates to what a context has already accepted."""
+
+    NEW = "new"  # Neither in the context nor in its record of accepted turns.
+    ACCEPTED = "accepted"  # Already accepted with the same text.
+    CONFLICT = "conflict"  # Already accepted with different text.
+
+
 class InjectionDisposition(str, Enum):
     """What one injection attempt means for the input it carried.
 
@@ -300,6 +363,22 @@ def classify_injection(
     return InjectionDisposition.DEFER
 
 
+def _session_routing_key(context: ExecutionContext, execution_id: str) -> str:
+    scope = get_execution_scope()
+    owner = current_user_id.get()
+    identity = json.dumps(
+        [
+            "xinference-session-affinity",
+            str(owner) if owner is not None else context.user_id,
+            scope.workspace_segments if scope is not None else (),
+            execution_id,
+        ]
+    )
+    return hmac.new(
+        get_session_secret().encode(), identity.encode(), "sha256"
+    ).hexdigest()
+
+
 class AgentRunner:
     """Execute an agent by materializing an execution context and invoking patterns."""
 
@@ -330,6 +409,8 @@ class AgentRunner:
         self.outbound_message_handler = outbound_message_handler
         self.budget_policy_provider = budget_policy_provider
         self._active_controls: dict[str, ExecutionControl] = {}
+        # Background work that hands unadmitted live input back after an exit.
+        self._live_input_tasks: set[asyncio.Task[Any]] = set()
 
     async def run(
         self,
@@ -369,6 +450,54 @@ class AgentRunner:
                 task=task,
                 checkpoint=checkpoint,
                 execution_id=execution_id,
+            )
+        if checkpoint is None and task and input_review_configured():
+            review_source: InputReviewSource = "new_run"
+            agent_metadata = getattr(self.agent, "metadata", None)
+            agent_type = (
+                agent_metadata.get("agent_type")
+                if isinstance(agent_metadata, dict)
+                else None
+            )
+            if agent_type == "builtin":
+                review_source = "builtin"
+            elif agent_type == "workforce_builder":
+                review_source = "workforce_builder"
+            elif get_delegated_review_agent_id() is not None:
+                review_source = "delegated"
+            request_context = (metadata or {}).get("request_context")
+            display_message = (
+                request_context.get("display_message")
+                if isinstance(request_context, dict)
+                else None
+            )
+            decision = await review_input(
+                execution_id,
+                display_message if isinstance(display_message, str) else task,
+                execution_text=task,
+                review_source=review_source,
+            )
+            if decision.refusal:
+                if decision.unavailable or review_source != "new_run":
+                    return {
+                        "success": False,
+                        "input_review_rejected": True,
+                        "error_code": (
+                            INPUT_REVIEW_UNAVAILABLE_CODE
+                            if decision.unavailable
+                            else INPUT_REVIEW_BLOCKED_CODE
+                        ),
+                        "error": decision.refusal,
+                        "output": decision.refusal,
+                    }
+                return {
+                    "success": True,
+                    "completion_outcome": "blocked",
+                    "input_review_rejected": True,
+                    "output": decision.refusal,
+                }
+            initial_messages = filter_input_history(
+                initial_messages or [], decision.excluded_inputs
             )
         # The context is cached from here on. A failure before the run's own
         # ``try`` below would otherwise leave a cached context that looks
@@ -483,6 +612,9 @@ class AgentRunner:
                     else self.outbound_message_handler
                 ),
             )
+            reviewer = await resolve_output_guardrail(execution_id)
+            if reviewer is not None:
+                runtime.output_guardrail = reviewer
             if self.workspace_enabled and runtime.context_ref_resolver is None:
                 if workspace is None:
                     workspace_base = base_dir or self.workspace_base_dir
@@ -505,9 +637,24 @@ class AgentRunner:
             ):
                 runtime.inline_file_delivery = InlineFileDelivery(workspace)
             context_checkpoint_gate(context).run_finishing = False
+            runtime.live_input = None
+            runtime._live_input_injector = None
+            # Live input is taken only while every pattern run so far takes it,
+            # so a run whose first pattern does not never gets a mailbox.
+            first_pattern = next(
+                iter(getattr(self.agent, "patterns", None) or []), None
+            )
+            if first_pattern is not None and self._pattern_accepts_live_input(
+                first_pattern
+            ):
+                runtime.live_input = LiveInputMailbox()
+                runtime._live_input_injector = partial(
+                    self._admit_live_input_until_finished, execution_id
+                )
             self._active_controls[execution_id] = ExecutionControl(
                 runtime=runtime,
                 task=task,
+                event_loop=asyncio.get_running_loop(),
             )
         except BaseException:
             if context is not None:
@@ -526,8 +673,19 @@ class AgentRunner:
         budget_token = None
         usage_token = None
         warning_token = None
+        routing_token = None
+        diagnostics_token = inference_diagnostics.start_run()
+        task_id_token = None
+        failure_reporter_token = None
 
         try:
+            routing_token = xinference_routing_key.set(
+                _session_routing_key(context, execution_id)
+            )
+            task_id_token = model_call_task_id.set(execution_id)
+            failure_reporter_token = candidate_failure_reporter.set(
+                candidate_failure_trace_reporter(runtime.tracer, execution_id)
+            )
             if inherited_budget is None:
                 policy = (
                     self.budget_policy_provider()
@@ -597,6 +755,17 @@ class AgentRunner:
             try:
                 await self._setup_tools(tools, task_id=execution_id)
                 for pattern in patterns:
+                    live_mailbox = runtime.live_input
+                    if (
+                        live_mailbox is not None
+                        and not self._pattern_accepts_live_input(pattern)
+                    ):
+                        # This pattern does not take live input, so the run stops
+                        # taking it for good: later offers answer UNSUPPORTED and
+                        # what was waiting is handed back now, in order, before
+                        # the pattern starts.
+                        runtime.live_input = None
+                        await self._return_live_inputs(live_mailbox.close())
                     load_pattern_checkpoint(pattern, checkpoint)
                     self._reconcile_memory_retrieval_cache(
                         context,
@@ -605,16 +774,21 @@ class AgentRunner:
                     )
                     teardown_status = "failed"
                     try:
-                        result = await pattern.run(
-                            **self._build_pattern_kwargs(
-                                pattern=pattern,
-                                task=task or "",
-                                context=context,
-                                tools=tools,
-                                runtime=runtime,
-                                streaming_handler=streaming_handler,
+                        with bind_output_guardrail(runtime.output_guardrail):
+                            result = await pattern.run(
+                                **self._build_pattern_kwargs(
+                                    pattern=pattern,
+                                    task=task or "",
+                                    context=context,
+                                    tools=tools,
+                                    runtime=runtime,
+                                    streaming_handler=(
+                                        streaming_handler
+                                        if runtime.output_guardrail is None
+                                        else None
+                                    ),
+                                )
                             )
-                        )
                     except ExecutionInterrupted as exc:
                         if runtime.budget_stopped:
                             teardown_status = "completed"
@@ -662,6 +836,16 @@ class AgentRunner:
                                     "a checkpoint durability abort"
                                 )
                         raise
+                    except ProtectedInteractionError as exc:
+                        result = {
+                            "success": False,
+                            "status": "failed",
+                            "error": str(exc),
+                            "execution_id": execution_id,
+                            "context": context,
+                        }
+                        await self._finish_run(context, result, runtime=runtime)
+                        return result
                     except Exception as exc:  # noqa: BLE001
                         teardown_status = "failed"
                         logger.exception(
@@ -697,14 +881,41 @@ class AgentRunner:
                         if isinstance(result, dict)
                         else result
                     )
+                    if (
+                        runtime.output_guardrail is not None
+                        and isinstance(result, dict)
+                        and result.get("status") == "waiting_for_user"
+                    ):
+                        # Questions have their own check, which also covers options.
+                        raw_answer = None
+                    elif runtime.output_guardrail is not None:
+                        if isinstance(result, dict):
+                            result = dict(result)
+                            if raw_answer is None and result.get("output") is not None:
+                                raw_answer = json.dumps(
+                                    result["output"], ensure_ascii=False, default=str
+                                )
+                        elif raw_answer is not None and not isinstance(raw_answer, str):
+                            raw_answer = json.dumps(
+                                raw_answer, ensure_ascii=False, default=str
+                            )
                     if isinstance(raw_answer, str):
                         delivered_answer = await runtime.prepare_final_answer(
                             raw_answer
                         )
+                        if runtime.output_guardrail is not None and isinstance(
+                            result, dict
+                        ):
+                            # A different alias is not a second approved answer.
+                            for key in FINAL_ANSWER_KEYS:
+                                if key in result:
+                                    result[key] = delivered_answer
+                            result["output"] = delivered_answer
                         if delivered_answer != raw_answer:
                             if isinstance(result, dict):
-                                result = dict(result)
-                                set_assistant_message(result, delivered_answer)
+                                if runtime.output_guardrail is None:
+                                    result = dict(result)
+                                    set_assistant_message(result, delivered_answer)
                             else:
                                 result = {"success": True, "output": delivered_answer}
                             for index in range(len(context.messages) - 1, -1, -1):
@@ -830,10 +1041,12 @@ class AgentRunner:
             # An injection already holding the gate may finish; later live inputs
             # must use the deferred owner, which drains that gate before reloading.
             context_checkpoint_gate(context).run_finishing = True
+            if runtime.live_input is not None:
+                self._return_live_inputs_in_background(runtime.live_input.close())
             # With no run left the checkpoint is authoritative again; another
             # process may extend it before this one sees the next input.
             self._release_idle_context(execution_id, context)
-            runtime.discard_inline_file_streams()
+            runtime.discard_final_answer_streams()
             self._active_controls.pop(execution_id, None)
             exit_goal(goal_token)
             if usage_token is not None:
@@ -842,6 +1055,14 @@ class AgentRunner:
                 active_execution_budget.reset(budget_token)
             if warning_token is not None:
                 budget_warning_handler.reset(warning_token)
+            if routing_token is not None:
+                xinference_routing_key.reset(routing_token)
+            if task_id_token is not None:
+                model_call_task_id.reset(task_id_token)
+            if failure_reporter_token is not None:
+                candidate_failure_reporter.reset(failure_reporter_token)
+            inference_diagnostics.finish_run(diagnostics_token)
+            await runtime.finish_cache_session()
 
     async def _finish_budget_stop(
         self,
@@ -889,6 +1110,7 @@ class AgentRunner:
                 if chinese
                 else "\n\nExisting files (not a claim of validation):\n"
             ) + "\n".join(links)
+        answer = await runtime.prepare_final_answer(answer)
         context.add_assistant_message(answer)
         result = {
             "success": True,
@@ -994,6 +1216,7 @@ class AgentRunner:
         execution_message: str | None = None,
         display_message: str | None = None,
         files: list[dict[str, Any]] | None = None,
+        message_metadata: dict[str, Any] | None = None,
         turn_id: str | None = None,
         request_interrupt: bool = True,
         reason: str | None = None,
@@ -1009,6 +1232,7 @@ class AgentRunner:
                 execution_message=execution_message,
                 display_message=display_message,
                 files=files,
+                message_metadata=message_metadata,
                 turn_id=turn_id,
                 request_interrupt=request_interrupt,
                 reason=reason,
@@ -1074,11 +1298,14 @@ class AgentRunner:
         execution_message: str | None,
         display_message: str | None,
         files: list[dict[str, Any]] | None,
+        message_metadata: dict[str, Any] | None,
         turn_id: str | None,
         request_interrupt: bool,
         reason: str | None,
         held: list[ExecutionContext],
     ) -> UserMessageInjectionResult:
+        review_pending = False
+        decision: InputReviewResult | None = None
         while True:
             context = self.context_manager.get_context(execution_id)
             cold_start_checkpoint: dict[str, Any] | None = None
@@ -1132,6 +1359,14 @@ class AgentRunner:
                 display_message if display_message is not None else message
             )
             requested_turn_id = turn_id.strip() if turn_id and turn_id.strip() else None
+            if review_pending:
+                decision = await review_input(
+                    execution_id,
+                    resolved_display_message or resolved_execution_message,
+                    execution_text=resolved_execution_message,
+                    review_source="reply",
+                )
+                review_pending = False
             gate = context_checkpoint_gate(context)
             async with gate.exclusive(execution_id):
                 if self.context_manager.get_context(execution_id) is not context:
@@ -1154,45 +1389,44 @@ class AgentRunner:
                         context=context,
                         outcome=UserMessageInjectionOutcome.REJECTED_RETRYABLE,
                     )
-                if request_interrupt and gate.run_finishing:
+                if (
+                    request_interrupt
+                    and gate.run_finishing
+                    and not (decision and decision.refusal)
+                ):
                     return UserMessageInjectionResult(
                         context=context, outcome=UserMessageInjectionOutcome.NOT_POSTED
                     )
                 if requested_turn_id is not None:
-                    for existing in context.messages:
-                        existing_metadata = getattr(existing, "metadata", None)
-                        if (
-                            getattr(existing, "role", None) != "user"
-                            or not isinstance(existing_metadata, dict)
-                            or existing_metadata.get("turn_id") != requested_turn_id
-                        ):
-                            continue
-                        if existing.content != resolved_execution_message:
-                            raise UserMessageInjectionConflictError(
-                                "turn_id is already associated with a different user message"
-                            )
+                    replay = self._classify_turn_replay(
+                        context, requested_turn_id, resolved_execution_message
+                    )
+                    if replay is _TurnReplay.CONFLICT:
+                        raise UserMessageInjectionConflictError(
+                            "turn_id is already associated with a different user message"
+                        )
+                    if replay is _TurnReplay.ACCEPTED:
                         return self._replay_accepted_turn(
                             execution_id,
                             context,
-                            request_interrupt=request_interrupt,
+                            request_interrupt=request_interrupt
+                            and not gate.run_finishing,
                             reason=reason,
                         )
-                    # Compaction may have dropped the message itself; the
-                    # metadata record of accepted turns survives it.
-                    accepted = self._accepted_turn_digest(context, requested_turn_id)
-                    if accepted is not None:
-                        if accepted and accepted != self._turn_content_digest(
-                            resolved_execution_message
-                        ):
-                            raise UserMessageInjectionConflictError(
-                                "turn_id is already associated with a different user message"
-                            )
-                        return self._replay_accepted_turn(
-                            execution_id,
-                            context,
-                            request_interrupt=request_interrupt,
-                            reason=reason,
-                        )
+
+                if (
+                    decision is None
+                    and resolved_execution_message
+                    and input_review_configured()
+                ):
+                    # Check idempotency before invoking the reviewer, release
+                    # the gate during review, then recheck before any write.
+                    review_pending = True
+                    continue
+                if decision is not None and decision.refusal:
+                    raise InputReviewRejected(
+                        decision.refusal, unavailable=decision.unavailable
+                    )
 
                 # Resolve the checkpoint-merge baseline before any context mutation
                 # below (add_user_message, pending marker) so a failed read leaves
@@ -1222,6 +1456,8 @@ class AgentRunner:
                 if files is not None:
                     metadata["files"] = files
                 metadata["turn_id"] = requested_turn_id or str(uuid4())
+                if message_metadata:
+                    metadata[SERVER_METADATA_KEY] = dict(message_metadata)
 
                 # Only messages and top-level metadata are mutated below; components
                 # and existing messages are read-only during checkpoint serialization.
@@ -1381,6 +1617,314 @@ class AgentRunner:
             outcome=UserMessageInjectionOutcome.POSTED_FRESH,
         )
 
+    @staticmethod
+    def _pattern_accepts_live_input(pattern: Any) -> bool:
+        accepts = getattr(pattern, "accepts_live_input", None)
+        return callable(accepts) and accepts() is True
+
+    def offer_live_user_message(
+        self,
+        execution_id: str,
+        *,
+        execution_message: str,
+        display_message: str,
+        turn_id: str,
+        admission: LiveInputAdmission,
+    ) -> LiveInputOffer:
+        """Queue a user message for the safe point of a running execution.
+
+        Synchronous, and valid only on the event loop that runs the execution.
+        After ``QUEUED`` the admission is finished exactly once by the
+        execution; after any other answer it has not been touched.
+
+        Queueing also cancels the main model request in flight, so the message
+        is taken in at the next safe point without waiting for the request to
+        finish. That applies only while no tool is running and only to a
+        request that may be given up for live input: never a forced answer
+        turn's request, and not once the iteration has been repeated
+        ``LIVE_INPUT_PREEMPT_LIMIT`` times. Where the request is not
+        cancelled, the message is taken in at the next safe point, or handed
+        back unapplied if that request gives the final answer. Tool calls and
+        the execution itself are never cancelled by an offer.
+
+        The request is cancelled as soon as the message is queued, before the
+        host authorizes it and before its input review; both run only when
+        the safe point claims the message. A message that is not applied
+        there has still cost the cancelled request and one of the
+        iteration's ``LIVE_INPUT_PREEMPT_LIMIT`` repeats.
+        """
+        offer = self._offer_live_user_message(
+            execution_id,
+            execution_message=execution_message,
+            display_message=display_message,
+            turn_id=turn_id,
+            admission=admission,
+        )
+        increment_counter(
+            "xagent.live_input.offers", attributes={"outcome": offer.value}
+        )
+        return offer
+
+    def _offer_live_user_message(
+        self,
+        execution_id: str,
+        *,
+        execution_message: str,
+        display_message: str,
+        turn_id: str,
+        admission: LiveInputAdmission,
+    ) -> LiveInputOffer:
+        normalized_turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+        if (
+            not normalized_turn_id
+            or execution_message is None
+            or display_message is None
+        ):
+            raise ValueError(
+                "offer_live_user_message requires a turn_id and both messages"
+            )
+        control = self._active_controls.get(execution_id)
+        if control is None:
+            return LiveInputOffer.NO_LIVE_RUN
+        if control.event_loop is not asyncio.get_running_loop():
+            raise RuntimeError(
+                "offer_live_user_message must be called on the event loop "
+                "that runs the execution"
+            )
+        mailbox = control.runtime.live_input
+        if mailbox is None:
+            return LiveInputOffer.UNSUPPORTED
+        context = self.context_manager.get_context(execution_id)
+        if (
+            context is None
+            or context_checkpoint_gate(context).run_finishing
+            or mailbox.closed
+        ):
+            return LiveInputOffer.NO_LIVE_RUN
+        replay = self._classify_turn_replay(
+            context, normalized_turn_id, execution_message
+        )
+        if replay is _TurnReplay.CONFLICT:
+            return LiveInputOffer.CONFLICT
+        if replay is _TurnReplay.ACCEPTED:
+            return LiveInputOffer.ALREADY_ACCEPTED
+        offered = mailbox.offer(
+            LiveUserInput(
+                turn_id=normalized_turn_id,
+                execution_message=execution_message,
+                display_message=display_message,
+                admission=admission,
+            )
+        )
+        if offered is LiveInputOffer.QUEUED:
+            cancelled = control.runtime.request_llm_preempt()
+            increment_counter(
+                "xagent.live_input.preempts",
+                attributes={
+                    "outcome": "cancelled" if cancelled else "nothing_to_cancel"
+                },
+            )
+        return offered
+
+    async def _admit_live_input_until_finished(
+        self, execution_id: str, item: LiveUserInput
+    ) -> LiveInputResult:
+        """Run ``_inject_live_input`` so an outside cancellation cannot split it.
+
+        A taken message moves from the mailbox to the ledger to the context.
+        The only point where the run may be cancelled is between two messages;
+        from the moment a message is taken until its outcome is recorded, a
+        cancellation of the running task is held back and re-raised, as the
+        same exception object, once the message has finished. The outcome of
+        the message then depends only on the results of its own steps.
+
+        The cancellation is held back for at most
+        ``LIVE_INPUT_CANCEL_GRACE_SECONDS``, counted from the first one. When
+        that expires the work is cancelled and the cancellation is re-raised
+        at once; the work records its outcome in the background. This applies
+        to every outside cancellation, including one that follows a lost task
+        lease.
+        """
+        work = asyncio.ensure_future(self._inject_live_input(execution_id, item))
+        self._live_input_tasks.add(work)
+        work.add_done_callback(self._live_input_tasks.discard)
+        loop = asyncio.get_running_loop()
+        cancellation: asyncio.CancelledError | None = None
+        deadline = 0.0
+        while True:
+            try:
+                if cancellation is None:
+                    return await asyncio.shield(work)
+                await asyncio.wait({work}, timeout=max(0.0, deadline - loop.time()))
+                break
+            except asyncio.CancelledError as error:
+                current = asyncio.current_task()
+                if current is None or current.cancelling() == 0:
+                    raise
+                if cancellation is None:
+                    cancellation = error
+                    deadline = loop.time() + LIVE_INPUT_CANCEL_GRACE_SECONDS
+        if work.done():
+            outcome = "completed"
+            if not work.cancelled():
+                failure = work.exception()
+                if failure is not None:
+                    logger.error(
+                        "live input for %s turn %s failed while the run was being"
+                        " cancelled",
+                        execution_id,
+                        item.turn_id,
+                        exc_info=failure,
+                    )
+        else:
+            outcome = "grace_expired"
+            work.cancel()
+            logger.warning(
+                "live input for %s turn %s did not finish within %.1fs of the run"
+                " being cancelled",
+                execution_id,
+                item.turn_id,
+                LIVE_INPUT_CANCEL_GRACE_SECONDS,
+            )
+        increment_counter(
+            "xagent.live_input.cancel_deferred", attributes={"outcome": outcome}
+        )
+        raise cancellation
+
+    async def _inject_live_input(
+        self, execution_id: str, item: LiveUserInput
+    ) -> LiveInputResult:
+        """Claim one taken mailbox item and write it into the live context.
+
+        The caller has already removed ``item`` from the mailbox, so this
+        method owns finishing its admission exactly once, including when it is
+        cancelled.
+        """
+        try:
+            claim = await item.admission.claim()
+        except Exception:
+            logger.error(
+                "live input claim failed for %s turn %s",
+                execution_id,
+                item.turn_id,
+                exc_info=True,
+            )
+            increment_counter("xagent.live_input.claim_errors")
+            claim = LiveInputClaim.UNKNOWN
+        except BaseException:
+            await self._finish_live_input_shielded(item, LiveInputResult.UNKNOWN)
+            raise
+        if claim is not LiveInputClaim.CLAIMED:
+            return await self._finish_live_input_shielded(
+                item, result_without_injection(claim)
+            )
+
+        escaped: BaseException | None = None
+        posted: UserMessageInjectionOutcome | None = None
+        with track_user_message_injection() as attempt:
+            try:
+                posted = (
+                    await self.inject_user_message(
+                        execution_id,
+                        execution_message=item.execution_message,
+                        display_message=item.display_message,
+                        turn_id=item.turn_id,
+                        request_interrupt=False,
+                        reason="live user message",
+                    )
+                ).outcome
+            except BaseException as error:
+                escaped = error
+            disposition = classify_injection(attempt.outcome, posted, escaped)
+        result = self._live_input_result(disposition, escaped, execution_id, item)
+        outcome = await self._finish_live_input_shielded(item, result)
+        if escaped is not None and not isinstance(escaped, Exception):
+            raise escaped
+        return outcome
+
+    @staticmethod
+    def _live_input_result(
+        disposition: InjectionDisposition,
+        escaped: BaseException | None,
+        execution_id: str,
+        item: LiveUserInput,
+    ) -> LiveInputResult:
+        if disposition is InjectionDisposition.ACCEPTED:
+            return LiveInputResult.APPLIED
+        if disposition is InjectionDisposition.UNKNOWN:
+            return LiveInputResult.UNKNOWN
+        if disposition is InjectionDisposition.FAILED_BEFORE_WRITE:
+            if isinstance(escaped, InputReviewRejected):
+                return LiveInputResult.REFUSED
+            if isinstance(escaped, UserMessageInjectionConflictError):
+                return LiveInputResult.CONFLICT
+            logger.error(
+                "live input for %s turn %s failed before any write",
+                execution_id,
+                item.turn_id,
+                exc_info=escaped,
+            )
+        return LiveInputResult.RETURNED
+
+    async def _finish_live_input(
+        self,
+        item: LiveUserInput,
+        result: LiveInputResult,
+        *,
+        counter: str = "xagent.live_input.finish_errors",
+        level: int = logging.ERROR,
+    ) -> LiveInputResult:
+        increment_counter(
+            "xagent.live_input.finishes", attributes={"outcome": result.value}
+        )
+        try:
+            await item.admission.finish(result)
+        except Exception:
+            logger.log(
+                level,
+                "live input finish(%s) failed for turn %s",
+                result.value,
+                item.turn_id,
+                exc_info=True,
+            )
+            increment_counter(counter)
+        return result
+
+    async def _finish_live_input_shielded(
+        self, item: LiveUserInput, result: LiveInputResult
+    ) -> LiveInputResult:
+        """Finish an admission so that cancelling the caller cannot cut it short."""
+        task = asyncio.ensure_future(self._finish_live_input(item, result))
+        self._live_input_tasks.add(task)
+        task.add_done_callback(self._live_input_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _return_live_inputs(self, items: list[LiveUserInput]) -> None:
+        """Hand back unadmitted input in order; a cancellation passes the rest on."""
+        for index, item in enumerate(items):
+            try:
+                await self._finish_live_input_shielded(item, LiveInputResult.RETURNED)
+            except BaseException:
+                self._return_live_inputs_in_background(items[index + 1 :])
+                raise
+
+    def _return_live_inputs_in_background(self, items: list[LiveUserInput]) -> None:
+        if not items:
+            return
+
+        async def hand_back() -> None:
+            for item in items:
+                await self._finish_live_input(
+                    item,
+                    LiveInputResult.RETURNED,
+                    counter="xagent.live_input.return_errors",
+                    level=logging.WARNING,
+                )
+
+        task = asyncio.ensure_future(hand_back())
+        self._live_input_tasks.add(task)
+        task.add_done_callback(self._live_input_tasks.discard)
+
     def _replay_accepted_turn(
         self,
         execution_id: str,
@@ -1396,6 +1940,34 @@ class AgentRunner:
             context=context,
             outcome=UserMessageInjectionOutcome.POSTED_REPLAY,
         )
+
+    @staticmethod
+    def _classify_turn_replay(
+        context: ExecutionContext, turn_id: str, execution_message: str
+    ) -> _TurnReplay:
+        """Whether ``context`` already holds ``turn_id``, and with which text.
+
+        The first user message carrying ``turn_id`` decides. When compaction
+        has dropped it, the record of accepted turns decides; a turn recorded
+        without a digest matches any text.
+        """
+        for existing in context.messages:
+            existing_metadata = getattr(existing, "metadata", None)
+            if (
+                getattr(existing, "role", None) != "user"
+                or not isinstance(existing_metadata, dict)
+                or existing_metadata.get("turn_id") != turn_id
+            ):
+                continue
+            if existing.content != execution_message:
+                return _TurnReplay.CONFLICT
+            return _TurnReplay.ACCEPTED
+        accepted = AgentRunner._accepted_turn_digest(context, turn_id)
+        if accepted is None:
+            return _TurnReplay.NEW
+        if accepted and accepted != AgentRunner._turn_content_digest(execution_message):
+            return _TurnReplay.CONFLICT
+        return _TurnReplay.ACCEPTED
 
     @staticmethod
     def _turn_content_digest(content: str) -> str:
@@ -1572,6 +2144,7 @@ class AgentRunner:
         execution_message: str | None = None,
         display_message: str | None = None,
         files: list[dict[str, Any]] | None = None,
+        message_metadata: dict[str, Any] | None = None,
         turn_id: str | None = None,
         request_interrupt: bool = True,
         reason: str | None = None,
@@ -1587,6 +2160,7 @@ class AgentRunner:
             execution_message=execution_message,
             display_message=display_message,
             files=files,
+            message_metadata=message_metadata,
             turn_id=turn_id,
             request_interrupt=request_interrupt,
             reason=reason,
@@ -2011,6 +2585,7 @@ class AgentRunner:
             callbacks=self.callbacks,
             streaming_handler=streaming_handler,
             memory_store=getattr(self.agent, "memory_store", None),
+            memory_tools_factory=getattr(self.agent, "memory_tools_factory", None),
             memory_similarity_threshold=getattr(
                 self.agent, "memory_similarity_threshold", None
             ),
@@ -2184,13 +2759,52 @@ class AgentRunner:
         *,
         runtime: PatternRuntime,
     ) -> None:
+        if runtime.output_guardrail is not None:
+            if result.get(
+                "status"
+            ) == "waiting_for_user" and not await runtime.approve_waiting_result(
+                result
+            ):
+                result.clear()
+                result.update(
+                    success=False,
+                    status="failed",
+                    error=BLOCKED_OUTPUT,
+                    execution_id=context.execution_id,
+                    context=context,
+                )
+            result["_output_guardrail_applied"] = True
+            if not result.get("success") and result.get("status") != "waiting_for_user":
+                error = result.get("error")
+                if error not in (BLOCKED_OUTPUT, UNAVAILABLE_OUTPUT):
+                    result["error"] = "The agent could not complete this request."
+                result.pop("diagnostic_error", None)
+                result.pop("pattern_errors", None)
+                model_error = result.pop("model_error", None)
+                if isinstance(model_error, dict):
+                    kind = model_error.get("kind")
+                    status_code = model_error.get("status_code")
+                    result["model_error"] = {
+                        "kind": kind
+                        if isinstance(kind, str)
+                        and kind in MODEL_PROVIDER_FAILURE_KINDS
+                        else "unknown",
+                        "status_code": status_code
+                        if type(status_code) is int and 100 <= status_code <= 599
+                        else None,
+                    }
         # Drain an in-flight injection before publishing a terminal result.
         # Once closed, late live input takes the existing deferred-post path;
         # callbacks and tool teardown must not reopen this acceptance window.
         gate = context_checkpoint_gate(context)
+        leftover_inputs: list[LiveUserInput] = []
         async with gate.shared():
             gate.run_finishing = True
+            if runtime.live_input is not None:
+                leftover_inputs = runtime.live_input.close()
             result["injection_outcome_unknown"] = gate.injection_uncertain
+        # Handed back before the run returns, in the order they were offered.
+        await self._return_live_inputs(leftover_inputs)
         budget = active_execution_budget.get()
         if budget is not None and runtime.budget_owner:
             if result.get("status") not in {
@@ -2217,6 +2831,15 @@ class AgentRunner:
                     context.execution_id,
                     exc_info=True,
                 )
+        # When the answer started streaming, for the caller's turn timing.
+        # An existing value is kept: the pattern's own result wins.
+        first_delta_at = runtime.first_final_answer_delta_at
+        if first_delta_at is not None:
+            metadata = result.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                result["metadata"] = metadata
+            metadata.setdefault("first_answer_delta_at", first_delta_at.isoformat())
         await self._dispatch_callback(
             "on_run_end", runner=self, context=context, result=result
         )

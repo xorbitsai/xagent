@@ -18,7 +18,6 @@ from xagent.config import (
     BACKGROUND_JOB_STALE_SECONDS,
     BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS,
     BACKGROUND_JOB_VISIBILITY_TIMEOUT_SECONDS,
-    BOXLITE_HOME_DIR,
     BROWSER_CUA_DRIVER_COMMAND,
     BROWSER_CUA_DRIVER_MAX_ELEMENTS,
     BROWSER_CUA_DRIVER_SOCKET,
@@ -31,12 +30,14 @@ from xagent.config import (
     DB_MAX_OVERFLOW,
     DB_POOL_SIZE,
     DB_POOL_TIMEOUT_SECONDS,
+    DEEPDOC_LOCAL_PDF_ENABLED,
     DEEPDOC_XINFERENCE_API_KEY,
     DEEPDOC_XINFERENCE_MODEL_UID,
     DEEPDOC_XINFERENCE_PASSWORD,
     DEEPDOC_XINFERENCE_TIMEOUT_SECONDS,
     DEEPDOC_XINFERENCE_URL,
     DEEPDOC_XINFERENCE_USERNAME,
+    DEFAULT_MCP_OAUTH_CLIENT_NAME,
     EXTERNAL_MEDIA_URL_TTL_SECONDS,
     EXTERNAL_SKILLS_LIBRARY_DIRS,
     EXTERNAL_UPLOAD_DIRS,
@@ -60,6 +61,12 @@ from xagent.config import (
     HOT_PATH_CACHE_TTL_SECONDS,
     HOT_PATH_TASK_CACHE_TTL_SECONDS,
     KB_COLLECTIONS_TIMEOUT_SECONDS,
+    KB_DEEPDOC_RETRY_BUDGET_SECONDS,
+    KB_DEEPDOC_RETRY_DELAY_SECONDS,
+    KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
+    KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
+    KB_MIGRATION_DEFER_BUDGET_SECONDS,
+    KB_MIGRATION_DEFER_DELAY_SECONDS,
     KB_MILVUS_CLEANUP_ENABLED,
     KB_MILVUS_CLEANUP_INTERVAL_SECONDS,
     KB_SEARCH_TIMEOUT_SECONDS,
@@ -67,7 +74,10 @@ from xagent.config import (
     MAX_TRACE_PAYLOAD_BYTES,
     MAX_UPLOAD_SIZE,
     MCP_OAUTH_ALLOW_PRIVATE_HOSTS,
+    MCP_OAUTH_CALLBACK_BASE_URL,
+    MCP_OAUTH_CLIENT_NAME,
     MCP_OAUTH_PROXY_URL,
+    MCP_TOOL_DISCOVERY_CACHE_SECONDS,
     MCP_TOOL_INIT_TIMEOUT_SECONDS,
     NATIVE_BROWSER_APP_NAME,
     NATIVE_BROWSER_ENABLED,
@@ -75,6 +85,9 @@ from xagent.config import (
     PASSWORD_RESET_EXPIRE_MINUTES,
     PREVIEW_TMP_DIR,
     PUBLIC_API_BASE_URL,
+    READ_FILE_PDF_REMOTE_WAIT_SECONDS,
+    READ_FILE_PDF_TEXT_MAX_PAGES,
+    READ_FILE_PDF_TEXT_TIMEOUT_SECONDS,
     REDIS_URL,
     S2S_API_BASE_URL,
     SANDBOX_CPUS,
@@ -86,9 +99,13 @@ from xagent.config import (
     SANDBOX_MAX_CONTAINERS,
     SANDBOX_MEMORY,
     SANDBOX_NAMESPACE,
+    SANDBOX_NETWORK,
     SANDBOX_SWEEP_INTERVAL,
     SANDBOX_TOOL_RUNNER,
     SANDBOX_VOLUMES,
+    SANDBOX_WORKSPACE_MOUNT_MODE,
+    SANDBOX_WORKSPACE_VOLUME,
+    SANDBOX_WORKSPACE_VOLUME_ROOT,
     SLACK_APP_TOKEN,
     SLACK_CLIENT_ID,
     SLACK_CLIENT_SECRET,
@@ -120,6 +137,8 @@ from xagent.config import (
     WEB_CRAWL_TLS_IMPERSONATE,
     WEB_DIR,
     WEB_SEARCH_PROVIDER,
+    WEB_SEARCH_PROVIDERS,
+    XROUTER_CALL_HISTORY_ENABLED,
     XROUTER_EXCLUDED_MODELS,
     ExternalUploadsDirConfigurationError,
     format_file_size,
@@ -130,7 +149,8 @@ from xagent.config import (
     get_background_job_stale_seconds,
     get_background_job_sweep_interval_seconds,
     get_background_job_visibility_timeout_seconds,
-    get_boxlite_home_dir,
+    get_brave_search_country,
+    get_brave_search_endpoint,
     get_browser_cua_driver_command,
     get_browser_cua_driver_max_elements,
     get_browser_cua_driver_socket,
@@ -143,6 +163,7 @@ from xagent.config import (
     get_db_max_overflow,
     get_db_pool_size,
     get_db_pool_timeout_seconds,
+    get_deepdoc_local_pdf_enabled,
     get_deepdoc_xinference_api_key,
     get_deepdoc_xinference_model_uid,
     get_deepdoc_xinference_password,
@@ -173,6 +194,12 @@ from xagent.config import (
     get_hot_path_cache_ttl_seconds,
     get_hot_path_task_cache_ttl_seconds,
     get_kb_collections_timeout_seconds,
+    get_kb_deepdoc_retry_budget_seconds,
+    get_kb_deepdoc_retry_delay_seconds,
+    get_kb_deepdoc_retry_max_attempts,
+    get_kb_deepdoc_retry_max_delay_seconds,
+    get_kb_migration_defer_budget_seconds,
+    get_kb_migration_defer_delay_seconds,
     get_kb_milvus_cleanup_enabled,
     get_kb_milvus_cleanup_interval_seconds,
     get_kb_search_timeout_seconds,
@@ -180,7 +207,10 @@ from xagent.config import (
     get_max_trace_payload_bytes,
     get_max_upload_size_bytes,
     get_mcp_oauth_allow_private_hosts,
+    get_mcp_oauth_callback_base_url,
+    get_mcp_oauth_client_name,
     get_mcp_oauth_proxy_url,
+    get_mcp_tool_discovery_cache_seconds,
     get_mcp_tool_init_timeout_seconds,
     get_native_browser_app_name,
     get_native_browser_enabled,
@@ -188,6 +218,9 @@ from xagent.config import (
     get_password_reset_expire_minutes,
     get_preview_tmp_dir,
     get_public_api_base_url,
+    get_read_file_pdf_remote_wait_seconds,
+    get_read_file_pdf_text_max_pages,
+    get_read_file_pdf_text_timeout_seconds,
     get_redis_url,
     get_s2s_api_base_url,
     get_sandbox_cpus,
@@ -199,8 +232,12 @@ from xagent.config import (
     get_sandbox_max_containers,
     get_sandbox_memory,
     get_sandbox_namespace,
+    get_sandbox_network,
     get_sandbox_sweep_interval,
     get_sandbox_volumes,
+    get_sandbox_workspace_mount_mode,
+    get_sandbox_workspace_volume,
+    get_sandbox_workspace_volume_root,
     get_slack_app_token,
     get_slack_client_id,
     get_slack_client_secret,
@@ -231,9 +268,11 @@ from xagent.config import (
     get_web_crawl_tls_impersonate,
     get_web_dir,
     get_web_search_provider,
+    get_xrouter_call_history_enabled,
     get_xrouter_excluded_models,
     in_sandbox_tool_runner,
     validate_sandbox_namespace,
+    validate_sandbox_network,
 )
 
 
@@ -368,6 +407,9 @@ class TestEnvironmentVariableConstants:
     def test_sandbox_namespace_constant(self):
         assert SANDBOX_NAMESPACE == "XAGENT_SANDBOX_NAMESPACE"
 
+    def test_sandbox_network_constant(self):
+        assert SANDBOX_NETWORK == "XAGENT_SANDBOX_NETWORK"
+
     def test_sandbox_host_storage_root_constant(self):
         assert SANDBOX_HOST_STORAGE_ROOT == "XAGENT_SANDBOX_HOST_STORAGE_ROOT"
 
@@ -455,11 +497,23 @@ class TestEnvironmentVariableConstants:
     def test_xrouter_excluded_models_constant(self):
         assert XROUTER_EXCLUDED_MODELS == "XAGENT_XROUTER_EXCLUDED_MODELS"
 
+    def test_xrouter_call_history_enabled_constant(self):
+        assert XROUTER_CALL_HISTORY_ENABLED == "XAGENT_XROUTER_CALL_HISTORY_ENABLED"
+
     def test_mcp_oauth_allow_private_hosts_constant(self):
         assert MCP_OAUTH_ALLOW_PRIVATE_HOSTS == "XAGENT_MCP_OAUTH_ALLOW_PRIVATE_HOSTS"
 
     def test_mcp_oauth_proxy_url_constant(self):
         assert MCP_OAUTH_PROXY_URL == "XAGENT_MCP_OAUTH_PROXY_URL"
+
+    def test_mcp_oauth_callback_base_url_constant(self):
+        assert MCP_OAUTH_CALLBACK_BASE_URL == "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL"
+
+    def test_mcp_oauth_client_name_constant(self):
+        assert MCP_OAUTH_CLIENT_NAME == "XAGENT_MCP_OAUTH_CLIENT_NAME"
+
+    def test_mcp_oauth_client_name_default_constant(self):
+        assert DEFAULT_MCP_OAUTH_CLIENT_NAME == "Xagent"
 
     def test_file_storage_uri_constant(self):
         assert FILE_STORAGE_URI == "XAGENT_FILE_STORAGE_URI"
@@ -512,6 +566,14 @@ class TestEnvironmentVariableConstants:
         assert (
             BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS
             == "XAGENT_BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS"
+        )
+        assert (
+            KB_MIGRATION_DEFER_DELAY_SECONDS
+            == "XAGENT_KB_MIGRATION_DEFER_DELAY_SECONDS"
+        )
+        assert (
+            KB_MIGRATION_DEFER_BUDGET_SECONDS
+            == "XAGENT_KB_MIGRATION_DEFER_BUDGET_SECONDS"
         )
         assert TRIGGER_DISPATCHER_ENABLED == "XAGENT_TRIGGER_DISPATCHER_ENABLED"
         assert (
@@ -707,6 +769,26 @@ class TestOpenRouterConfig:
         )
 
 
+class TestXrouterCallHistoryConfig:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(None, True, id="unset-is-on"),
+            pytest.param("true", True, id="true"),
+            pytest.param(" ON ", True, id="on-padded-uppercase"),
+            pytest.param("false", False, id="false"),
+            pytest.param("0", False, id="zero"),
+            pytest.param("", False, id="empty-is-off"),
+        ],
+    )
+    def test_xrouter_call_history_enabled(self, monkeypatch, value, expected):
+        if value is None:
+            monkeypatch.delenv(XROUTER_CALL_HISTORY_ENABLED, raising=False)
+        else:
+            monkeypatch.setenv(XROUTER_CALL_HISTORY_ENABLED, value)
+        assert get_xrouter_call_history_enabled() is expected
+
+
 class TestFormAnswerContinuationConfig:
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -765,6 +847,61 @@ class TestMCPOAuthConfig:
         monkeypatch.setenv(MCP_OAUTH_PROXY_URL, value)
         with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_PROXY_URL"):
             get_mcp_oauth_proxy_url()
+
+    def test_callback_base_url_returns_none_when_unset_or_blank(self, monkeypatch):
+        monkeypatch.delenv(MCP_OAUTH_CALLBACK_BASE_URL, raising=False)
+        assert get_mcp_oauth_callback_base_url() is None
+
+        for blank in ("", "   "):
+            monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, blank)
+            assert get_mcp_oauth_callback_base_url() is None
+
+    def test_callback_base_url_is_trimmed(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, " https://brand.example.com/ ")
+        assert get_mcp_oauth_callback_base_url() == "https://brand.example.com"
+
+    def test_callback_base_url_accepts_an_http_loopback_origin(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, "http://localhost:8000")
+        assert get_mcp_oauth_callback_base_url() == "http://localhost:8000"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "brand.example.com",
+            "https://brand.example.com/?x=1",
+            "https://brand.example.com/#x",
+            "https://user:pass@brand.example.com",
+            "https://brand.example.com/prefix",
+            "https://brand.example.com?",
+            "https://brand.example.com#",
+            "http://brand.example.com",
+        ],
+    )
+    def test_callback_base_url_rejects_invalid_values(self, monkeypatch, value):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, value)
+        with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_CALLBACK_BASE_URL"):
+            get_mcp_oauth_callback_base_url()
+
+    def test_client_name_defaults_when_unset_or_blank(self, monkeypatch):
+        monkeypatch.delenv(MCP_OAUTH_CLIENT_NAME, raising=False)
+        assert get_mcp_oauth_client_name() == "Xagent"
+
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "   ")
+        assert get_mcp_oauth_client_name() == "Xagent"
+
+    def test_client_name_is_trimmed(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "  Tobybot  ")
+        assert get_mcp_oauth_client_name() == "Tobybot"
+
+    def test_client_name_accepts_255_characters(self, monkeypatch):
+        value = "a" * 255
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, value)
+        assert get_mcp_oauth_client_name() == value
+
+    def test_client_name_rejects_values_over_255_characters(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "a" * 256)
+        with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_CLIENT_NAME"):
+            get_mcp_oauth_client_name()
 
     def test_hubspot_credentials_are_trimmed(self, monkeypatch):
         monkeypatch.setenv(config.HUBSPOT_MCP_CLIENT_ID, " client-id ")
@@ -870,6 +1007,52 @@ class TestCeleryBackgroundJobConfig:
         assert get_background_job_max_retries() == 3
         assert get_background_job_stale_seconds() == 7200
         assert get_background_job_sweep_interval_seconds() == 300
+
+    def test_kb_migration_defer_defaults(self, monkeypatch):
+        monkeypatch.delenv(KB_MIGRATION_DEFER_DELAY_SECONDS, raising=False)
+        monkeypatch.delenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, raising=False)
+        assert get_kb_migration_defer_delay_seconds() == 15
+        assert get_kb_migration_defer_budget_seconds() == 600
+
+    def test_kb_migration_defer_env_overrides(self, monkeypatch):
+        monkeypatch.setenv(KB_MIGRATION_DEFER_DELAY_SECONDS, "20")
+        monkeypatch.setenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, "1200")
+        assert get_kb_migration_defer_delay_seconds() == 20
+        assert get_kb_migration_defer_budget_seconds() == 1200
+
+    def test_kb_deepdoc_retry_defaults(self, monkeypatch):
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, raising=False)
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, raising=False)
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, raising=False)
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, raising=False)
+        assert get_kb_deepdoc_retry_max_attempts() == 5
+        assert get_kb_deepdoc_retry_delay_seconds() == 60
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 600
+        assert get_kb_deepdoc_retry_budget_seconds() == 86400
+
+    def test_kb_deepdoc_retry_env_overrides(self, monkeypatch):
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, "3")
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, "30")
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, "120")
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, "7200")
+        assert get_kb_deepdoc_retry_max_attempts() == 3
+        assert get_kb_deepdoc_retry_delay_seconds() == 30
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 120
+        assert get_kb_deepdoc_retry_budget_seconds() == 7200
+
+    @pytest.mark.parametrize("value", ["0", "-5", "soon"])
+    def test_kb_deepdoc_retry_rejects_a_value_it_cannot_use(
+        self, monkeypatch, value: str
+    ):
+        """A wait of zero (or nonsense) would spin the job, so it falls back."""
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, value)
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, value)
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, value)
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, value)
+        assert get_kb_deepdoc_retry_max_attempts() == 5
+        assert get_kb_deepdoc_retry_delay_seconds() == 60
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 600
+        assert get_kb_deepdoc_retry_budget_seconds() == 86400
 
     def test_kb_milvus_cleanup_interval_default(self, monkeypatch):
         monkeypatch.delenv(KB_MILVUS_CLEANUP_INTERVAL_SECONDS, raising=False)
@@ -990,9 +1173,49 @@ class TestGetWebSearchProvider:
         monkeypatch.setenv(WEB_SEARCH_PROVIDER, " Google ")
         assert get_web_search_provider() == "google"
 
-    def test_invalid_web_search_provider_falls_back_to_auto(self, monkeypatch):
-        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "bing")
+    def test_brave_web_search_provider(self, monkeypatch):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "Brave")
+        assert get_web_search_provider() == "brave"
+
+    def test_empty_web_search_provider_means_auto(self, monkeypatch):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "  ")
         assert get_web_search_provider() == "auto"
+
+    def test_invalid_web_search_provider_fails_closed(self, monkeypatch, caplog):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "bing")
+        with caplog.at_level("ERROR"):
+            provider = get_web_search_provider()
+        assert provider not in WEB_SEARCH_PROVIDERS
+        assert provider != "auto"
+        assert WEB_SEARCH_PROVIDER in caplog.text
+
+
+class TestGetBraveSearchCountry:
+    def test_values(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_BRAVE_SEARCH_COUNTRY", raising=False)
+        assert get_brave_search_country() is None
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", " Au ")
+        assert get_brave_search_country() == "au"
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", "")
+        assert get_brave_search_country() is None
+
+    def test_invalid_value_ignored(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", "AUS")
+        assert get_brave_search_country() is None
+
+
+class TestGetBraveSearchEndpoint:
+    def test_default_and_values(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_BRAVE_SEARCH_ENDPOINT", raising=False)
+        assert get_brave_search_endpoint() == "web"
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_ENDPOINT", " LLM_Context ")
+        assert get_brave_search_endpoint() == "llm_context"
+
+    def test_unknown_value_uses_web_and_warns(self, monkeypatch, caplog):
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_ENDPOINT", "bogus")
+        with caplog.at_level("WARNING"):
+            assert get_brave_search_endpoint() == "web"
+        assert "XAGENT_BRAVE_SEARCH_ENDPOINT" in caplog.text
 
 
 class TestGetWebCrawlTlsImpersonate:
@@ -1113,6 +1336,13 @@ class TestFileStorageConfig:
         monkeypatch.setenv(FILE_MATERIALIZE_DIR, "/custom/materialized")
 
         assert get_file_materialize_dir() == Path("/custom/materialized")
+
+    def test_file_materialize_dir_expands_home(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv(FILE_MATERIALIZE_DIR, "~/materialized")
+
+        assert get_file_materialize_dir() == tmp_path / "materialized"
 
     def test_preview_tmp_dir_default(self, monkeypatch):
         monkeypatch.delenv(PREVIEW_TMP_DIR, raising=False)
@@ -1357,6 +1587,24 @@ def test_get_html_preview_origin(monkeypatch, value, expected):
     assert config.get_html_preview_origin() == expected
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, ""),
+        ("", ""),
+        (
+            " https://widget.example.com https://*.chat.example.com ",
+            " https://widget.example.com https://*.chat.example.com ",
+        ),
+    ],
+)
+def test_get_csp_extra_frame_src(monkeypatch, value, expected):
+    monkeypatch.delenv(config.CSP_EXTRA_FRAME_SRC, raising=False)
+    if value is not None:
+        monkeypatch.setenv(config.CSP_EXTRA_FRAME_SRC, value)
+    assert config.get_csp_extra_frame_src() == expected
+
+
 class TestGetFrontendDistDir:
     """Test get_frontend_dist_dir() function."""
 
@@ -1575,6 +1823,58 @@ class TestGetStorageRoot:
         assert result == tmp_path / "custom-root"
 
 
+class TestReadFileDocumentCacheConfig:
+    """Config for the parsed-document cache used by read_file."""
+
+    def test_complete_ttl_default_is_seven_days(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_complete_ttl_env_override_and_zero_disables(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "60")
+        assert get_read_file_document_cache_ttl_seconds() == 60
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_ttl_seconds() == 0
+
+    def test_complete_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "nope")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_partial_ttl_default_is_ten_minutes(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.delenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+    def test_partial_ttl_env_override_and_zero_allowed(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "30")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 30
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 0
+
+    def test_partial_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "nope"
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+
 class TestGetSandboxImage:
     """Test get_sandbox_image() function."""
 
@@ -1692,6 +1992,7 @@ class TestDeepDocRemoteParsingConfig:
         assert DEEPDOC_XINFERENCE_MODEL_UID == "XAGENT_DEEPDOC_XINFERENCE_MODEL_UID"
         assert DEEPDOC_XINFERENCE_USERNAME == "XAGENT_DEEPDOC_XINFERENCE_USERNAME"
         assert DEEPDOC_XINFERENCE_PASSWORD == "XAGENT_DEEPDOC_XINFERENCE_PASSWORD"
+        assert DEEPDOC_LOCAL_PDF_ENABLED == "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 
     def test_url_unset_defaults_to_local_mode(self, monkeypatch):
         monkeypatch.delenv(DEEPDOC_XINFERENCE_URL, raising=False)
@@ -1794,6 +2095,82 @@ class TestDeepDocRemoteParsingConfig:
         monkeypatch.setenv(DEEPDOC_XINFERENCE_PASSWORD, "  pa ss  ")
         assert get_deepdoc_xinference_password() == "  pa ss  "
 
+    def test_local_pdf_enabled_by_default(self, monkeypatch):
+        monkeypatch.delenv(DEEPDOC_LOCAL_PDF_ENABLED, raising=False)
+        assert get_deepdoc_local_pdf_enabled() is True
+
+    @pytest.mark.parametrize("value", ["1", "true", " TRUE ", "yes", "on"])
+    def test_local_pdf_truthy_spellings_keep_it_on(self, monkeypatch, value):
+        monkeypatch.setenv(DEEPDOC_LOCAL_PDF_ENABLED, value)
+        assert get_deepdoc_local_pdf_enabled() is True
+
+    @pytest.mark.parametrize("value", ["0", "false", " FALSE ", "off", "no"])
+    def test_local_pdf_falsy_spellings_turn_it_off(self, monkeypatch, value):
+        monkeypatch.setenv(DEEPDOC_LOCAL_PDF_ENABLED, value)
+        assert get_deepdoc_local_pdf_enabled() is False
+
+    @pytest.mark.parametrize("value", ["nonsense", ""])
+    def test_local_pdf_unrecognised_values_turn_it_off(self, monkeypatch, value):
+        """``_get_bool_env`` reads anything but a truthy spelling as false."""
+        monkeypatch.setenv(DEEPDOC_LOCAL_PDF_ENABLED, value)
+        assert get_deepdoc_local_pdf_enabled() is False
+
+
+class TestReadFilePdfConfig:
+    """Test the settings that govern how read_file reads a PDF."""
+
+    def test_env_var_constants(self):
+        assert (
+            READ_FILE_PDF_REMOTE_WAIT_SECONDS
+            == "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
+        )
+        assert READ_FILE_PDF_TEXT_MAX_PAGES == "XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES"
+        assert (
+            READ_FILE_PDF_TEXT_TIMEOUT_SECONDS
+            == "XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS"
+        )
+
+    def test_remote_wait_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, raising=False)
+        assert get_read_file_pdf_remote_wait_seconds() == 90
+
+    def test_remote_wait_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, "30")
+        assert get_read_file_pdf_remote_wait_seconds() == 30
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_remote_wait_invalid_or_non_positive_falls_back(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, value)
+        assert get_read_file_pdf_remote_wait_seconds() == 90
+
+    def test_text_max_pages_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_TEXT_MAX_PAGES, raising=False)
+        assert get_read_file_pdf_text_max_pages() == 500
+
+    def test_text_max_pages_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_MAX_PAGES, "20")
+        assert get_read_file_pdf_text_max_pages() == 20
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_text_max_pages_invalid_or_non_positive_falls_back(
+        self, monkeypatch, value
+    ):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_MAX_PAGES, value)
+        assert get_read_file_pdf_text_max_pages() == 500
+
+    def test_text_timeout_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, raising=False)
+        assert get_read_file_pdf_text_timeout_seconds() == 10
+
+    def test_text_timeout_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, "3")
+        assert get_read_file_pdf_text_timeout_seconds() == 3
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_text_timeout_invalid_or_non_positive_falls_back(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, value)
+        assert get_read_file_pdf_text_timeout_seconds() == 10
+
 
 class TestGetDefaultSqliteDbPath:
     """Test get_default_sqlite_db_path() function."""
@@ -1875,6 +2252,30 @@ class TestMcpToolInitTimeout:
     def test_invalid_falls_back(self, monkeypatch):
         monkeypatch.setenv(MCP_TOOL_INIT_TIMEOUT_SECONDS, "not-a-number")
         assert get_mcp_tool_init_timeout_seconds() == 60
+
+
+class TestMcpToolDiscoveryCacheSeconds:
+    """Test get_mcp_tool_discovery_cache_seconds() function."""
+
+    def test_default(self, monkeypatch):
+        monkeypatch.delenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, raising=False)
+        assert get_mcp_tool_discovery_cache_seconds() == 600
+
+    def test_env_override(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "120")
+        assert get_mcp_tool_discovery_cache_seconds() == 120
+
+    def test_zero_disables(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "0")
+        assert get_mcp_tool_discovery_cache_seconds() == 0
+
+    def test_invalid_falls_back(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "not-a-number")
+        assert get_mcp_tool_discovery_cache_seconds() == 600
+
+    def test_negative_falls_back(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "-5")
+        assert get_mcp_tool_discovery_cache_seconds() == 600
 
 
 class TestGetSandboxCpus:
@@ -2149,20 +2550,63 @@ class TestGetSandboxNamespace:
         assert get_sandbox_namespace() == "a" * 100
 
 
-class TestGetBoxliteHomeDir:
-    """Test get_boxlite_home_dir() function."""
+class TestGetSandboxNetwork:
+    def test_missing_or_blank_returns_none(self, monkeypatch):
+        monkeypatch.delenv(SANDBOX_NETWORK, raising=False)
+        assert get_sandbox_network() is None
+        monkeypatch.setenv(SANDBOX_NETWORK, "  ")
+        assert get_sandbox_network() is None
 
-    def test_no_env_var_returns_none(self, monkeypatch):
-        """Test that missing env var returns None."""
-        monkeypatch.delenv(BOXLITE_HOME_DIR, raising=False)
-        result = get_boxlite_home_dir()
-        assert result is None
+    def test_dedicated_network_name_is_accepted(self, monkeypatch):
+        monkeypatch.setenv(SANDBOX_NETWORK, "stage_sandbox-egress.v1")
+        assert get_sandbox_network() == "stage_sandbox-egress.v1"
 
-    def test_boxlite_home_dir_with_env_var(self, monkeypatch):
-        """Test BoxLite home directory with environment variable."""
-        monkeypatch.setenv(BOXLITE_HOME_DIR, "/custom/boxlite")
-        result = get_boxlite_home_dir()
-        assert result == Path("/custom/boxlite")
+    @pytest.mark.parametrize(
+        "value",
+        ["bridge", "host", "none", "default", "has space", "/bad", "a" * 256],
+    )
+    def test_builtin_or_malformed_network_is_rejected(self, monkeypatch, value):
+        monkeypatch.setenv(SANDBOX_NETWORK, value)
+        with pytest.raises(ValueError, match="Invalid sandbox network"):
+            get_sandbox_network()
+
+    def test_direct_validation_is_fail_closed(self):
+        with pytest.raises(ValueError, match="Invalid sandbox network"):
+            validate_sandbox_network("")
+
+
+class TestSandboxWorkspaceMountConfig:
+    def test_mount_mode_defaults_to_bind(self, monkeypatch):
+        monkeypatch.delenv(SANDBOX_WORKSPACE_MOUNT_MODE, raising=False)
+        assert get_sandbox_workspace_mount_mode() == "bind"
+
+    def test_volume_subpath_mode_and_settings(self, monkeypatch):
+        monkeypatch.setenv(SANDBOX_WORKSPACE_MOUNT_MODE, "volume_subpath")
+        monkeypatch.setenv(SANDBOX_WORKSPACE_VOLUME, "xagent-stage-workspaces")
+        monkeypatch.setenv(SANDBOX_WORKSPACE_VOLUME_ROOT, "/root/.xagent/uploads")
+        assert get_sandbox_workspace_mount_mode() == "volume_subpath"
+        assert get_sandbox_workspace_volume() == "xagent-stage-workspaces"
+        assert get_sandbox_workspace_volume_root() == Path("/root/.xagent/uploads")
+
+    @pytest.mark.parametrize("value", ["", "volume", "host", "named-volume"])
+    def test_invalid_mount_mode_is_rejected(self, monkeypatch, value):
+        monkeypatch.setenv(SANDBOX_WORKSPACE_MOUNT_MODE, value)
+        if value == "":
+            assert get_sandbox_workspace_mount_mode() == "bind"
+        else:
+            with pytest.raises(ValueError, match=SANDBOX_WORKSPACE_MOUNT_MODE):
+                get_sandbox_workspace_mount_mode()
+
+    @pytest.mark.parametrize("value", ["/host/path", "bad volume", "a"])
+    def test_invalid_volume_name_is_rejected(self, monkeypatch, value):
+        monkeypatch.setenv(SANDBOX_WORKSPACE_VOLUME, value)
+        with pytest.raises(ValueError, match="Docker volume name"):
+            get_sandbox_workspace_volume()
+
+    def test_relative_volume_root_is_rejected(self, monkeypatch):
+        monkeypatch.setenv(SANDBOX_WORKSPACE_VOLUME_ROOT, "uploads")
+        with pytest.raises(ValueError, match="absolute path"):
+            get_sandbox_workspace_volume_root()
 
 
 class TestGetMaxTracePayloadBytes:
@@ -2334,6 +2778,62 @@ class TestBrowserSandboxConfig:
         assert config.get_browser_allow_unsandboxed() is True
 
 
+class TestBrowserRunAsConfig:
+    def test_unset_returns_none(self, monkeypatch):
+        monkeypatch.delenv(config.BROWSER_RUN_AS_UID, raising=False)
+        monkeypatch.delenv(config.BROWSER_RUN_AS_GID, raising=False)
+
+        assert config.get_browser_run_as() is None
+
+    @pytest.mark.parametrize(("uid", "gid"), [("", ""), ("   ", "\t")])
+    def test_blank_values_return_none(self, monkeypatch, uid, gid):
+        monkeypatch.setenv(config.BROWSER_RUN_AS_UID, uid)
+        monkeypatch.setenv(config.BROWSER_RUN_AS_GID, gid)
+
+        assert config.get_browser_run_as() is None
+
+    @pytest.mark.parametrize(("uid", "gid"), [("", "1000"), ("1000", "   ")])
+    def test_one_blank_value_requires_both(self, monkeypatch, uid, gid):
+        monkeypatch.setenv(config.BROWSER_RUN_AS_UID, uid)
+        monkeypatch.setenv(config.BROWSER_RUN_AS_GID, gid)
+
+        with pytest.raises(ValueError, match="must be set together"):
+            config.get_browser_run_as()
+
+    def test_both_set_returns_tuple(self, monkeypatch):
+        monkeypatch.setenv(config.BROWSER_RUN_AS_UID, "1000")
+        monkeypatch.setenv(config.BROWSER_RUN_AS_GID, "1001")
+
+        assert config.get_browser_run_as() == (1000, 1001)
+
+    @pytest.mark.parametrize(
+        ("uid", "gid"),
+        [
+            ("1000", None),
+            (None, "1000"),
+            ("not-a-number", "1000"),
+            ("1000", "not-a-number"),
+            ("0", "1000"),
+            ("1000", "0"),
+            ("-1", "1000"),
+            ("1000", "-2"),
+            ("4294967295", "1000"),
+        ],
+    )
+    def test_invalid_settings_raise(self, monkeypatch, uid, gid):
+        for name, value in (
+            (config.BROWSER_RUN_AS_UID, uid),
+            (config.BROWSER_RUN_AS_GID, gid),
+        ):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+
+        with pytest.raises(ValueError):
+            config.get_browser_run_as()
+
+
 class TestCheckpointStorageConfig:
     """Config for checkpoint trace-event storage encoding and retention."""
 
@@ -2426,6 +2926,132 @@ class TestTriggerRateLimitConfig:
         assert get_trigger_crud_rate_limit() == "5/minute"
 
 
+class TestWidgetVoiceConfig:
+    """Widget voice settings: models, budgets, session caps and the text limit."""
+
+    _AMOUNTS = [
+        (
+            "get_widget_voice_tts_visitor_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_VISITOR_DAILY_CHARS",
+            None,
+        ),
+        (
+            "get_widget_voice_tts_entity_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_ENTITY_DAILY_CHARS",
+            None,
+        ),
+        (
+            "get_widget_voice_tts_site_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_SITE_DAILY_CHARS",
+            1_000_000,
+        ),
+        (
+            "get_widget_voice_tts_max_text_chars",
+            "XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS",
+            1000,
+        ),
+        (
+            "get_widget_voice_asr_visitor_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_VISITOR_DAILY_SECONDS",
+            None,
+        ),
+        (
+            "get_widget_voice_asr_entity_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_ENTITY_DAILY_SECONDS",
+            None,
+        ),
+        (
+            "get_widget_voice_asr_site_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_SITE_DAILY_SECONDS",
+            86_400,
+        ),
+        (
+            "get_widget_voice_max_sessions",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS",
+            0,
+        ),
+        (
+            "get_widget_voice_max_sessions_per_entity",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY",
+            0,
+        ),
+        (
+            "get_widget_voice_max_sessions_per_visitor",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_VISITOR",
+            0,
+        ),
+    ]
+
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_unset_or_blank_is_the_default(
+        self, monkeypatch, func_name, env_var, default, raw
+    ):
+        if raw is None:
+            monkeypatch.delenv(env_var, raising=False)
+        else:
+            monkeypatch.setenv(env_var, raw)
+        assert getattr(config, func_name)() == default
+
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_zero_is_a_real_limit(self, monkeypatch, func_name, env_var, default):
+        monkeypatch.setenv(env_var, "0")
+        assert getattr(config, func_name)() == 0
+
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_value_is_parsed(self, monkeypatch, func_name, env_var, default):
+        monkeypatch.setenv(env_var, " 250 ")
+        assert getattr(config, func_name)() == 250
+
+    @pytest.mark.parametrize("raw", ["-5", "lots", "1.5"])
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_invalid_value_is_the_default_with_a_warning(
+        self, monkeypatch, caplog, func_name, env_var, default, raw
+    ):
+        monkeypatch.setenv(env_var, raw)
+        assert getattr(config, func_name)() == default
+        assert f"Invalid {env_var}=" in caplog.text
+
+    @pytest.mark.parametrize("raw,expected", [("5000", 5000), ("5001", 1000)])
+    def test_max_text_chars_is_capped(self, monkeypatch, caplog, raw, expected):
+        monkeypatch.setenv("XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS", raw)
+        assert config.get_widget_voice_tts_max_text_chars() == expected
+        assert ("Invalid XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS=" in caplog.text) == (
+            raw == "5001"
+        )
+
+    def test_max_text_chars_over_the_ceiling_is_the_default(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS", "999999")
+        assert config.get_widget_voice_tts_max_text_chars() == 1000
+
+    def test_ceiling_matches_the_synthesis_request_bound(self):
+        from xagent.web.schemas.speech import TTSStreamRequest
+
+        bound = next(
+            m.max_length
+            for m in TTSStreamRequest.model_fields["text"].metadata
+            if hasattr(m, "max_length")
+        )
+        assert config.WIDGET_VOICE_TTS_MAX_TEXT_CHARS_CEILING == bound
+
+    @pytest.mark.parametrize(
+        "func_name,env_var",
+        [
+            ("get_widget_voice_asr_model", "XAGENT_WIDGET_VOICE_ASR_MODEL"),
+            ("get_widget_voice_tts_model", "XAGENT_WIDGET_VOICE_TTS_MODEL"),
+            ("get_widget_voice_tts_voice", "XAGENT_WIDGET_VOICE_TTS_VOICE"),
+        ],
+    )
+    def test_model_and_voice_settings(self, monkeypatch, func_name, env_var):
+        getter = getattr(config, func_name)
+        monkeypatch.delenv(env_var, raising=False)
+        assert getter() is None
+        monkeypatch.setenv(env_var, "  ")
+        assert getter() is None
+        monkeypatch.setenv(env_var, "  x  ")
+        assert getter() == "x"
+
+
 class TestShareRateLimitConfig:
     """Config for public share-channel rate limits and run quotas (#973)."""
 
@@ -2506,6 +3132,26 @@ class TestShareRateLimitConfig:
         ),
         ("get_widget_run_quota", "XAGENT_WIDGET_RUN_QUOTA", "500/day"),
         ("get_widget_run_ip_quota", "XAGENT_WIDGET_RUN_IP_QUOTA", "120/hour"),
+        (
+            "get_widget_voice_tts_rate_limit",
+            "XAGENT_WIDGET_VOICE_TTS_RATE_LIMIT",
+            "600/minute",
+        ),
+        (
+            "get_widget_voice_tts_ip_rate_limit",
+            "XAGENT_WIDGET_VOICE_TTS_IP_RATE_LIMIT",
+            "120/minute",
+        ),
+        (
+            "get_widget_voice_connect_ip_rate_limit",
+            "XAGENT_WIDGET_VOICE_CONNECT_IP_RATE_LIMIT",
+            "120/minute",
+        ),
+        (
+            "get_widget_voice_connect_rate_limit",
+            "XAGENT_WIDGET_VOICE_CONNECT_RATE_LIMIT",
+            "120/minute",
+        ),
     ]
 
     @pytest.mark.parametrize("func_name,env_var,default", _CASES)
@@ -2565,6 +3211,58 @@ class TestOrphanUploadGcConfig:
 
         monkeypatch.setenv("XAGENT_ORPHAN_UPLOAD_SWEEP_INTERVAL_SECONDS", "900")
         assert get_orphan_upload_sweep_interval_seconds() == 900
+
+
+class TestComposioReconcileConfig:
+    """How often unbound Composio accounts are cleaned up (#3548)."""
+
+    def test_off_unless_set(self, monkeypatch):
+        from xagent.config import get_composio_reconcile_interval_seconds
+
+        monkeypatch.delenv("XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS", raising=False)
+        assert get_composio_reconcile_interval_seconds() is None
+        monkeypatch.setenv("XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS", " ")
+        assert get_composio_reconcile_interval_seconds() is None
+
+    def test_a_set_interval_has_a_floor(self, monkeypatch):
+        from xagent.config import get_composio_reconcile_interval_seconds
+
+        monkeypatch.setenv("XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS", "900")
+        assert get_composio_reconcile_interval_seconds() == 900
+        for invalid in ("5", "hourly"):
+            monkeypatch.setenv("XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS", invalid)
+            assert get_composio_reconcile_interval_seconds() is None
+
+
+class TestComposioMissingAccountConfig:
+    """How often grants whose Composio account is gone are cleared."""
+
+    def test_on_by_default(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.delenv(
+            "XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", raising=False
+        )
+        assert get_composio_missing_account_interval_seconds() == 3600
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", " ")
+        assert get_composio_missing_account_interval_seconds() == 3600
+
+    def test_zero_turns_it_off(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", "0")
+        assert get_composio_missing_account_interval_seconds() == 0
+
+    def test_a_set_interval_has_a_floor(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", "900")
+        assert get_composio_missing_account_interval_seconds() == 900
+        for invalid in ("5", "hourly", "-1"):
+            monkeypatch.setenv(
+                "XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", invalid
+            )
+            assert get_composio_missing_account_interval_seconds() == 3600
 
 
 class TestTaskCleanupRetryConfig:
@@ -2689,6 +3387,51 @@ class TestLlmRetryBudgetConfig:
         monkeypatch.setenv("XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS", value)
         assert get_auto_candidate_cooldown_seconds() == 300.0
 
+    def test_auto_call_deadline_default(self, monkeypatch):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.delenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", raising=False)
+        assert get_auto_call_deadline_seconds() == 120.0
+
+    def test_auto_call_deadline_env_override(self, monkeypatch):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "90.5")
+        assert get_auto_call_deadline_seconds() == 90.5
+
+    @pytest.mark.parametrize("value", ["0", "0.0", " 0 "])
+    def test_auto_call_deadline_zero_turns_it_off(self, monkeypatch, value):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", value)
+        assert get_auto_call_deadline_seconds() is None
+
+    @pytest.mark.parametrize("value", ["", "not-a-number", "-3", "nan", "inf"])
+    def test_auto_call_deadline_rejects_unusable_values(self, monkeypatch, value):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", value)
+        assert get_auto_call_deadline_seconds() == 120.0
+
+    def test_auto_primary_deadline_default(self, monkeypatch):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.delenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", raising=False)
+        assert get_auto_primary_deadline_seconds() == 60.0
+
+    def test_auto_primary_deadline_env_override(self, monkeypatch):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "45.5")
+        assert get_auto_primary_deadline_seconds() == 45.5
+
+    @pytest.mark.parametrize("value", ["", "not-a-number", "0", "-3", "nan", "inf"])
+    def test_auto_primary_deadline_rejects_unusable_values(self, monkeypatch, value):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", value)
+        assert get_auto_primary_deadline_seconds() == 60.0
+
 
 class TestConnectorProbeUsersConfig:
     def test_connector_probe_users_unset(self, monkeypatch):
@@ -2712,6 +3455,32 @@ class TestConnectorProbeUsersConfig:
 
         monkeypatch.setenv("XAGENT_CONNECTOR_PROBE_USERS", "  ,  ")
         assert get_connector_probe_users() == frozenset()
+
+
+class TestConnectorSmokeWriteAppsConfig:
+    """#3564: the connectors whose smoke V2 write checks may run."""
+
+    def test_unset_runs_no_write_check(self, monkeypatch):
+        from xagent.config import get_connector_smoke_write_apps
+
+        monkeypatch.delenv("XAGENT_CONNECTOR_SMOKE_WRITE_APPS", raising=False)
+        result = get_connector_smoke_write_apps()
+        assert result == frozenset()
+        assert isinstance(result, frozenset)
+
+    def test_parses_and_strips_app_ids(self, monkeypatch):
+        from xagent.config import get_connector_smoke_write_apps
+
+        monkeypatch.setenv(
+            "XAGENT_CONNECTOR_SMOKE_WRITE_APPS", " jira , google-drive,,  "
+        )
+        assert get_connector_smoke_write_apps() == {"jira", "google-drive"}
+
+    def test_blank_runs_no_write_check(self, monkeypatch):
+        from xagent.config import get_connector_smoke_write_apps
+
+        monkeypatch.setenv("XAGENT_CONNECTOR_SMOKE_WRITE_APPS", "  ,  ")
+        assert get_connector_smoke_write_apps() == frozenset()
 
 
 class TestLlmStreamProgressConfig:
@@ -3314,6 +4083,15 @@ def _clear_otel_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(env_var, raising=False)
 
 
+def test_inference_diagnostics_default_on_and_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("XAGENT_INFERENCE_DIAGNOSTICS", raising=False)
+    assert config.get_inference_diagnostics_enabled()
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "0")
+    assert not config.get_inference_diagnostics_enabled()
+
+
 def test_runtime_telemetry_defaults_to_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3362,6 +4140,58 @@ def test_standard_otel_fallbacks_and_xagent_precedence(
     assert config.get_otel_metrics_endpoint() == "http://xagent:4318/v1/metrics"
     assert config.get_otel_export_interval_milliseconds() == 5_000
     assert config.get_otel_service_name() == "xagent-override"
+
+
+@pytest.mark.parametrize(
+    ("edition", "enabled", "saas_installed", "expected"),
+    [
+        (None, None, False, True),
+        ("community", None, False, True),
+        (None, "false", False, False),
+        ("community", "false", False, False),
+        (" COMMUNITY ", "true", False, True),
+        (None, None, True, False),
+        ("community", "true", True, False),
+        ("enterprise", None, False, False),
+        ("enterprise", "true", False, False),
+        ("", "true", False, False),
+        ("unknown", "true", False, False),
+    ],
+)
+def test_community_telemetry_default_and_overrides(
+    monkeypatch, edition, enabled, saas_installed, expected
+):
+    for env_var, value in (
+        (config.DEPLOYMENT_EDITION, edition),
+        (config.COMMUNITY_TELEMETRY_ENABLED, enabled),
+    ):
+        if value is None:
+            monkeypatch.delenv(env_var, raising=False)
+        else:
+            monkeypatch.setenv(env_var, value)
+    monkeypatch.setattr(
+        config, "find_spec", lambda _: object() if saas_installed else None
+    )
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, "https://collector/events")
+
+    assert config.get_community_telemetry_enabled() is expected
+
+
+def test_community_telemetry_endpoint(monkeypatch):
+    monkeypatch.delenv(config.COMMUNITY_TELEMETRY_ENDPOINT, raising=False)
+    assert (
+        config.get_community_telemetry_endpoint()
+        == "https://cloud.tobybot.ai/v1/telemetry/events"
+    )
+
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, " http://collector/events ")
+    assert config.get_community_telemetry_endpoint() == "http://collector/events"
+
+    monkeypatch.setenv(
+        config.COMMUNITY_TELEMETRY_ENDPOINT, "https://user:secret@collector/events"
+    )
+    with pytest.raises(ValueError, match="credentials embedded"):
+        config.get_community_telemetry_endpoint()
 
 
 def test_toby_personal_stdio_is_disabled_by_default(monkeypatch):
@@ -3436,6 +4266,31 @@ def test_toby_personal_stdio_explicit_opt_in(monkeypatch, value):
     monkeypatch.setenv(config.TOBY_PERSONAL_STDIO_ENABLED, value)
 
     assert config.get_toby_personal_stdio_enabled() is True
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("off", False),
+        ("1", True),
+        ("True", True),
+    ],
+)
+def test_standby_enabled_parses_boolean(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv(config.STANDBY, raising=False)
+    else:
+        monkeypatch.setenv(config.STANDBY, value)
+    assert config.get_standby_enabled() is expected
+
+
+def test_standby_enabled_rejects_a_typo(monkeypatch):
+    monkeypatch.setenv(config.STANDBY, "maybe")
+    with pytest.raises(ValueError, match="XAGENT_STANDBY"):
+        config.get_standby_enabled()
 
 
 @pytest.mark.parametrize("value,expected", [("true", True), ("false", False)])
@@ -3549,12 +4404,17 @@ def test_task_runtime_secrets_use_explicit_key(monkeypatch):
     "value,expected", [(None, 30), ("12", 12), ("0", 30), ("-1", 30), ("bad", 30)]
 )
 def test_task_reply_wait_timeout(value, expected, monkeypatch):
-    from xagent.config import get_task_reply_wait_timeout_seconds
+    from xagent.config import (
+        get_input_review_timeout_seconds,
+        get_task_reply_wait_timeout_seconds,
+    )
 
     monkeypatch.delenv("XAGENT_TASK_REPLY_WAIT_TIMEOUT_SECONDS", raising=False)
     if value is not None:
         monkeypatch.setenv("XAGENT_TASK_REPLY_WAIT_TIMEOUT_SECONDS", value)
     assert get_task_reply_wait_timeout_seconds() == expected
+    assert get_input_review_timeout_seconds() == pytest.approx(min(20, expected * 0.8))
+    assert get_input_review_timeout_seconds() < expected
 
 
 @pytest.mark.parametrize(
@@ -3602,21 +4462,6 @@ def test_unknown_task_execution_role_rejected(monkeypatch):
     monkeypatch.setenv(config.TASK_EXECUTION_ROLE, "other")
     with pytest.raises(ValueError, match="combined, web or worker"):
         config.validate_task_execution_host_config()
-
-
-@pytest.mark.parametrize("configured_home", [None, "/custom/boxlite"])
-def test_shared_boxlite_home_is_scoped_to_worker(
-    monkeypatch, tmp_path, configured_home
-):
-    monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "true")
-    monkeypatch.setenv("XAGENT_SANDBOX_WORKER_ID", "worker-1")
-    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path))
-    if configured_home is None:
-        monkeypatch.delenv(BOXLITE_HOME_DIR, raising=False)
-    else:
-        monkeypatch.setenv(BOXLITE_HOME_DIR, configured_home)
-    expected_root = Path(configured_home) if configured_home else tmp_path / "boxlite"
-    assert get_boxlite_home_dir() == expected_root / "worker-1"
 
 
 @pytest.mark.parametrize(
@@ -4025,6 +4870,7 @@ _AUTO_RESUME_INT_SETTINGS = [
 _AUTO_RESUME_BOOL_SETTINGS = [
     ("TASK_INFRA_FAILURE_PAUSE_ENABLED", "get_task_infra_failure_pause_enabled", True),
     ("TASK_AUTO_RESUME_ENABLED", "get_task_auto_resume_enabled", True),
+    ("REFUSE_SEARCH_RESULT_FETCH", "get_refuse_search_result_fetch_enabled", True),
 ]
 
 
@@ -4196,6 +5042,11 @@ def test_dispatcher_interactive_reserve_env_parsing(
             "DISPATCH_ACCEPT_REQUESTED_CLASS",
             "XAGENT_DISPATCH_ACCEPT_REQUESTED_CLASS",
             "get_dispatch_accept_requested_class_enabled",
+        ),
+        (
+            "LOG_TRANSPORT_REQUEST_LINES",
+            "XAGENT_LOG_TRANSPORT_REQUEST_LINES",
+            "get_log_transport_request_lines",
         ),
     ],
 )
@@ -4703,3 +5554,298 @@ def test_python_executor_timeout_default_and_override(monkeypatch):
 def test_python_executor_timeout_rejects_invalid_values(monkeypatch, value):
     monkeypatch.setenv("XAGENT_PYTHON_EXECUTOR_TIMEOUT_SECONDS", value)
     assert config.get_python_executor_timeout_seconds() == 1200
+
+
+def test_public_site_configuration_is_opt_in(monkeypatch):
+    from xagent.config import (
+        get_dual_entry_oauth_enabled,
+        get_primary_public_site_url,
+        get_public_entries,
+    )
+
+    monkeypatch.delenv("XAGENT_PUBLIC_ENTRIES_JSON", raising=False)
+    monkeypatch.delenv("XAGENT_PRIMARY_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", raising=False)
+    monkeypatch.setenv("XAGENT_APP_BASE_URL", "https://legacy.example")
+    monkeypatch.setenv("XAGENT_REGION_COOKIE_DOMAIN", ".legacy.example")
+    assert get_primary_public_site_url() == "https://legacy.example"
+    # The unconfigured legacy entry never carries a hosting cookie domain.
+    assert get_public_entries()[0].region_cookie_domain is None
+    assert not get_dual_entry_oauth_enabled()
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(None, False), ("true", True), ("false", False)]
+)
+def test_get_sandbox_enabled(monkeypatch, value, expected):
+    from xagent.config import get_sandbox_enabled
+
+    if value is None:
+        monkeypatch.delenv("SANDBOX_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("SANDBOX_ENABLED", value)
+    assert get_sandbox_enabled() is expected
+
+
+def test_legacy_source_uploads_boundary_ignores_operator_overrides(monkeypatch):
+    from xagent.config import get_legacy_source_uploads_dir
+
+    expected = get_legacy_source_uploads_dir()
+    monkeypatch.setenv("XAGENT_WEB_DIR", "/unrelated")
+    monkeypatch.setenv("XAGENT_UPLOADS_DIR", "/")
+    assert get_legacy_source_uploads_dir() == expected
+
+
+def test_platform_git_roots_follow_relative_alternates_without_looping(
+    tmp_path, monkeypatch
+):
+    from xagent.config import get_platform_source_roots
+
+    checkout = tmp_path / "checkout"
+    (checkout / "src" / "xagent").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text('[project]\nname = "xagent-ai"\n')
+    objects = checkout / ".git" / "objects"
+    pool = tmp_path / "pool"
+    for path in (objects, pool):
+        (path / "info").mkdir(parents=True)
+    (objects / "info" / "alternates").write_text(os.path.relpath(pool, objects) + "\n")
+    (pool / "info" / "alternates").write_text(os.path.relpath(objects, pool) + "\n")
+    monkeypatch.chdir(checkout)
+    roots = get_platform_source_roots()
+    assert (checkout / ".git").resolve() in roots
+    assert objects.resolve() in roots
+    assert pool.resolve() in roots
+
+
+class TestComposioCallbackUrlConfig:
+    """XAGENT_COMPOSIO_CALLBACK_URL: the one callback of every Composio connect."""
+
+    def test_constant(self):
+        assert config.COMPOSIO_CALLBACK_URL == "XAGENT_COMPOSIO_CALLBACK_URL"
+
+    def test_unset_or_blank_keeps_the_meta_callback(self, monkeypatch):
+        monkeypatch.delenv(config.COMPOSIO_CALLBACK_URL, raising=False)
+        assert config.get_composio_callback_url() is None
+
+        monkeypatch.setenv(config.COMPOSIO_CALLBACK_URL, "   ")
+        assert config.get_composio_callback_url() is None
+
+    def test_strips_whitespace_and_a_trailing_slash(self, monkeypatch):
+        monkeypatch.setenv(
+            config.COMPOSIO_CALLBACK_URL,
+            " https://app.example.com/api/auth/composio/callback/ ",
+        )
+        assert (
+            config.get_composio_callback_url()
+            == "https://app.example.com/api/auth/composio/callback"
+        )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "app.example.com/api/auth/composio/callback",
+            "ftp://app.example.com/api/auth/composio/callback",
+            "https://app.example.com/api/auth/composio/callback?x=1",
+            "https://app.example.com/api/auth/composio/callback#x",
+            "https://user:pass@app.example.com/api/auth/composio/callback",
+        ],
+        ids=["no-scheme", "ftp", "query", "fragment", "credentials"],
+    )
+    def test_rejects_an_unusable_url(self, monkeypatch, value):
+        monkeypatch.setenv(config.COMPOSIO_CALLBACK_URL, value)
+        with pytest.raises(ValueError, match="XAGENT_COMPOSIO_CALLBACK_URL"):
+            config.get_composio_callback_url()
+
+
+@pytest.mark.parametrize(
+    ("getter", "env", "lower"),
+    [
+        (
+            config.get_execution_event_storage_entries,
+            config.EXECUTION_EVENT_STORAGE_ENTRIES,
+            True,
+        ),
+        (
+            config.get_execution_event_storage_user_ids,
+            config.EXECUTION_EVENT_STORAGE_USER_IDS,
+            False,
+        ),
+    ],
+)
+def test_execution_event_storage_getters_raw_parsing(monkeypatch, getter, env, lower):
+    monkeypatch.delenv(env, raising=False)
+    assert getter() == []
+    monkeypatch.setenv(env, "")
+    assert getter() == []
+    monkeypatch.setenv(env, "   ")
+    assert getter() == []
+    monkeypatch.setenv(env, " Sdk ,, A2A , sdk,")
+    expected = ["sdk", "a2a", "sdk"] if lower else ["Sdk", "A2A", "sdk"]
+    assert getter() == expected
+
+
+def test_execution_event_storage_getters_do_not_validate(monkeypatch):
+    monkeypatch.setenv(config.EXECUTION_EVENT_STORAGE_USER_IDS, "1, abc, -2")
+    assert config.get_execution_event_storage_user_ids() == ["1", "abc", "-2"]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, 0.0),
+        ("", 0.0),
+        ("20", 20.0),
+        ("2.5", 2.5),
+        ("0", 0.0),
+        ("-1", 0.0),
+        ("inf", 0.0),
+        ("nan", 0.0),
+        ("1e400", 0.0),
+        ("bad", 0.0),
+    ],
+)
+def test_ws_restart_close_window(value, expected, monkeypatch):
+    from xagent.config import get_ws_restart_close_window_seconds
+
+    monkeypatch.delenv("XAGENT_WS_RESTART_CLOSE_WINDOW_SECONDS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("XAGENT_WS_RESTART_CLOSE_WINDOW_SECONDS", value)
+    assert get_ws_restart_close_window_seconds() == expected
+
+
+_ACTIVATION_TIMEOUTS = [
+    ("XAGENT_STANDBY_STEP_TIMEOUT_SECONDS", "get_standby_step_timeout_seconds", 60.0),
+    (
+        "XAGENT_SANDBOX_STARTUP_CLEANUP_TIMEOUT_SECONDS",
+        "get_sandbox_startup_cleanup_timeout_seconds",
+        20.0,
+    ),
+    (
+        "XAGENT_TASK_EVENT_BRIDGE_START_TIMEOUT_SECONDS",
+        "get_task_event_bridge_start_timeout_seconds",
+        30.0,
+    ),
+]
+
+
+@pytest.mark.parametrize("env,getter,default", _ACTIVATION_TIMEOUTS)
+def test_activation_timeouts_default_override_and_blank(
+    monkeypatch, env, getter, default
+):
+    fn = getattr(config, getter)
+    monkeypatch.delenv(env, raising=False)
+    assert fn() == default
+    monkeypatch.setenv(env, "  ")
+    assert fn() == default
+    monkeypatch.setenv(env, "2.5")
+    assert fn() == 2.5
+
+
+@pytest.mark.parametrize("env,getter,default", _ACTIVATION_TIMEOUTS)
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "garbage"])
+def test_activation_timeouts_reject_invalid_values(
+    monkeypatch, env, getter, default, value
+):
+    monkeypatch.setenv(env, value)
+    with pytest.raises(ValueError, match=env):
+        getattr(config, getter)()
+    with pytest.raises(ValueError, match=env):
+        config.validate_activation_timeouts()
+
+
+def test_host_trigger_run_timeout_default_override_and_invalid(monkeypatch):
+    env = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
+    monkeypatch.delenv(env, raising=False)
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "  ")
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "90")
+    assert config.get_host_trigger_run_timeout_seconds() == 90.0
+    for bad in ("0", "-1", "nan", "garbage"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError, match=env):
+            config.get_host_trigger_run_timeout_seconds()
+
+
+def test_validate_activation_timeouts_covers_the_host_trigger_run_timeout(
+    monkeypatch,
+):
+    monkeypatch.setenv("XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS", "30m")
+    with pytest.raises(ValueError, match="XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"):
+        config.validate_activation_timeouts()
+
+
+def test_validate_activation_timeouts_accepts_defaults(monkeypatch):
+    for env, _, _ in _ACTIVATION_TIMEOUTS:
+        monkeypatch.delenv(env, raising=False)
+    config.validate_activation_timeouts()
+
+
+class TestFetchWebContentBudgetConfig:
+    @pytest.mark.parametrize("value", ["", "  ", "yess", "maybe"])
+    def test_blank_or_mistyped_value_keeps_the_default_on(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_BUDGET", value)
+        assert config.get_fetch_web_content_budget_enabled() is True
+
+    @pytest.mark.parametrize("value", ["false", "0", "off"])
+    def test_explicit_false_turns_it_off(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_BUDGET", value)
+        assert config.get_fetch_web_content_budget_enabled() is False
+
+    def test_max_chars_default_and_bounds(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", raising=False)
+        assert config.get_fetch_web_content_max_chars() == 12_000
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", "20000")
+        assert config.get_fetch_web_content_max_chars() == 20_000
+        for bad in ("abc", "999", "-5"):
+            monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", bad)
+            assert config.get_fetch_web_content_max_chars() == 12_000
+
+
+class TestWebFetchUserAgentsConfig:
+    @pytest.fixture(autouse=True)
+    def _clear_env(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_WEB_FETCH_USER_AGENT", raising=False)
+        monkeypatch.delenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", raising=False)
+
+    def test_default_tries_browser_like_then_named_client(self):
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+            config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT,
+        )
+        assert "AppleWebKit" in config.DEFAULT_WEB_FETCH_USER_AGENT
+        assert "XagentBot" in config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT
+
+    def test_overrides_are_used_trimmed(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "  FirstBot/1.0  ")
+        monkeypatch.setenv(
+            "XAGENT_WEB_FETCH_FALLBACK_USER_AGENT",
+            " Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai) ",
+        )
+        assert config.get_web_fetch_user_agents() == (
+            "FirstBot/1.0",
+            "Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai)",
+        )
+
+    @pytest.mark.parametrize("value", ["off", "OFF", " Off "])
+    def test_fallback_off_sends_only_the_first(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", value)
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+        )
+
+    def test_fallback_equal_to_first_is_not_tried_twice(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "SameBot/1.0")
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "SameBot/1.0")
+        assert config.get_web_fetch_user_agents() == ("SameBot/1.0",)
+
+    @pytest.mark.parametrize(
+        "env", ["XAGENT_WEB_FETCH_USER_AGENT", "XAGENT_WEB_FETCH_FALLBACK_USER_AGENT"]
+    )
+    @pytest.mark.parametrize("value", ["", "   ", "Bot\r\nX-Injected: 1", "Bøt/1.0"])
+    def test_blank_or_unsendable_value_keeps_the_default(self, monkeypatch, env, value):
+        monkeypatch.setenv(env, value)
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+            config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT,
+        )

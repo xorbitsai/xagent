@@ -16,13 +16,13 @@ from ...providers import (
 )
 from ..error import retry_on
 from .azure_openai import AzureOpenAILLM
-from .base import BaseLLM
+from .base import BaseLLM, ChatRequestIdentity
 from .bedrock import BedrockLLM
 from .claude import ClaudeLLM
 from .dashscope import DashScopeLLM
 from .deepseek import DeepSeekLLM
 from .gemini import GeminiLLM
-from .openai import OpenAILLM
+from .openai import OpenAICompatibleLLM, OpenAILLM
 from .openrouter import OpenRouterLLM
 from .router import RouterLLM, is_auto_failover_failure
 from .xinference import XinferenceLLM
@@ -124,7 +124,20 @@ def create_base_llm(
         # an explicit-credentials config must never end up on those.
         raise ValueError("An explicit, non-placeholder api_key is required")
 
+    if (
+        model.openrouter_provider_only is not None
+        or model.openrouter_zdr
+        or model.openrouter_data_collection is not None
+    ) and provider != "openrouter":
+        raise ValueError("OpenRouter routing policy requires the openrouter provider")
+
     if is_auto_router_model(provider, model.model_name):
+        if (
+            model.openrouter_provider_only is not None
+            or model.openrouter_zdr
+            or model.openrouter_data_collection is not None
+        ):
+            raise ValueError("OpenRouter Auto models do not support routing policy")
         # Pick a concrete model via xrouter-llm. Legacy OpenRouter Auto clones
         # its own provider config; configured Auto injects saved model bindings.
         router = RouterLLM(
@@ -179,6 +192,9 @@ def create_base_llm(
             default_max_tokens=model.default_max_tokens,
             timeout=model.timeout,
             abilities=model.abilities,
+            provider_only=model.openrouter_provider_only,
+            require_zdr=model.openrouter_zdr,
+            data_collection=model.openrouter_data_collection,
         )
     elif provider in {
         "dashscope",
@@ -263,6 +279,16 @@ def create_base_llm(
     # Stamp the unique model id so token-usage details can disambiguate models
     # that share a model_name (e.g. a platform model vs a user's own).
     llm._model_id = model.id
+    # Phase one observes the adapters that preserve full function call batches.
+    if isinstance(llm, (OpenAICompatibleLLM, ZhipuLLM)):
+        llm._request_identity = ChatRequestIdentity(
+            provider=provider,
+            model_name=llm.model_name,
+            configuration_id=llm.model_id,
+            protocol="zhipu"
+            if isinstance(llm, ZhipuLLM)
+            else "openai_chat_completions",
+        )
     return attach_chat_retry_wrapper(
         llm,
         model.max_retries,

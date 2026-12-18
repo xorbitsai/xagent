@@ -231,6 +231,7 @@ def _add_user_oauth(
     provider: str = "google",
     access_token: str = "user-token",
     instance_url: str | None = None,
+    token_type: str | None = None,
 ) -> UserOAuth:
     account = UserOAuth(
         user_id=user.id,
@@ -238,6 +239,7 @@ def _add_user_oauth(
         access_token=access_token,
         provider_user_id=f"{provider}-user",
         instance_url=instance_url,
+        token_type=token_type,
     )
     db.add(account)
     db.commit()
@@ -357,6 +359,50 @@ async def test_builtin_oauth_server_uses_stable_app_id_and_canonical_runtime_con
     ]
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "hook-token"
     assert "WRONG_TOKEN" not in configs[0]["config"]["env"]
+
+
+_GMAIL_LAUNCH_CONFIG = {
+    "command": "python",
+    "args": ["-m", "xagent.web.tools.mcp.gmail"],
+    "env_mapping": {"GOOGLE_ACCESS_TOKEN": "access_token"},
+}
+
+
+@pytest.mark.asyncio
+async def test_composio_gmail_grant_launches_without_a_google_token(
+    db_session, monkeypatch
+):
+    """A Composio-backed Gmail grant holds Composio's ids, not a Google
+    token: the subprocess must get the three COMPOSIO_* variables and no
+    GOOGLE_ACCESS_TOKEN, the only way the proxy transport can be reached
+    (#3647)."""
+    db, user = db_session
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    _add_oauth_server(
+        db,
+        user,
+        name="Gmail",
+        app_id="gmail",
+        provider="gmail",
+        launch_config=dict(_GMAIL_LAUNCH_CONFIG),
+    )
+    _add_user_oauth(
+        db,
+        user,
+        provider="gmail",
+        access_token="ca_gmail_1",
+        instance_url="actor-hmac",
+        token_type="composio",
+    )
+
+    config = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    assert config["transport"] == "stdio"
+    env = config["config"]["env"]
+    assert "GOOGLE_ACCESS_TOKEN" not in env
+    assert env["COMPOSIO_API_KEY"] == "composio-key"
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_gmail_1"
+    assert env["COMPOSIO_USER_ID"] == "actor-hmac"
 
 
 @pytest.mark.asyncio
@@ -643,6 +689,186 @@ async def test_legacy_missing_instance_url_retains_unavailable_server(db_session
     _assert_unavailable_mcp_config(
         config, server, reason="oauth_token_required", oauth_token_required=True
     )
+
+
+_FACEBOOK_LAUNCH_CONFIG = {
+    "command": "python",
+    "args": ["-m", "xagent.web.tools.mcp.facebook"],
+    "env_mapping": {"META_ACCESS_TOKEN": "access_token"},
+}
+
+
+def _add_facebook_grant(db, user: User, **grant: Any) -> MCPServer:
+    server = _add_oauth_server(
+        db,
+        user,
+        name="Facebook Pages",
+        app_id="facebook",
+        provider="meta",
+        launch_config=dict(_FACEBOOK_LAUNCH_CONFIG),
+    )
+    _add_user_oauth(db, user, provider="facebook", **grant)
+    return server
+
+
+@pytest.mark.asyncio
+async def test_native_facebook_grant_ignores_composio_configuration(
+    db_session, monkeypatch
+):
+    """#3531: the backend follows the grant. Configuring Composio on the host
+    must leave a native grant's launch exactly as it was."""
+    db, user = db_session
+    _add_facebook_grant(db, user, access_token="meta-user-token")
+    monkeypatch.delenv("COMPOSIO_API_KEY", raising=False)
+    without_key = (await _tool_config(db, user).get_mcp_server_configs())[0]
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    with_key = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    assert with_key == without_key
+    env = with_key["config"]["env"]
+    assert env["META_ACCESS_TOKEN"] == "meta-user-token"
+    assert not any(key.startswith("COMPOSIO_") for key in env)
+
+
+@pytest.mark.asyncio
+async def test_composio_facebook_grant_launches_with_composio_env(
+    db_session, monkeypatch
+):
+    """The ordinary (non-actor) path also hands a Composio grant the
+    Composio values instead of a Meta token."""
+    db, user = db_session
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    _add_facebook_grant(
+        db,
+        user,
+        access_token="ca_123",
+        instance_url="actor-hmac",
+        token_type="composio",
+    )
+
+    config = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    assert config["transport"] == "stdio"
+    env = config["config"]["env"]
+    assert "META_ACCESS_TOKEN" not in env
+    assert env["COMPOSIO_API_KEY"] == "composio-key"
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_123"
+    assert env["COMPOSIO_USER_ID"] == "actor-hmac"
+
+
+_SALESFORCE_LAUNCH_CONFIG = {
+    "command": "python",
+    "args": ["-m", "xagent.web.tools.mcp.salesforce"],
+    "env_mapping": {
+        "SALESFORCE_ACCESS_TOKEN": "access_token",
+        "SALESFORCE_INSTANCE_URL": "instance_url",
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_composio_salesforce_grant_launches_without_an_instance_url(
+    db_session, monkeypatch
+):
+    """A Composio grant's instance_url holds the Composio user id, not an org
+    host: it must never reach SALESFORCE_INSTANCE_URL (#3646)."""
+    db, user = db_session
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    _add_oauth_server(
+        db,
+        user,
+        name="Salesforce",
+        app_id="salesforce",
+        provider="salesforce",
+        launch_config=dict(_SALESFORCE_LAUNCH_CONFIG),
+    )
+    _add_user_oauth(
+        db,
+        user,
+        provider="salesforce",
+        access_token="ca_sf_1",
+        instance_url="actor-hmac",
+        token_type="composio",
+    )
+
+    config = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    assert config["transport"] == "stdio"
+    env = config["config"]["env"]
+    assert "SALESFORCE_ACCESS_TOKEN" not in env
+    assert "SALESFORCE_INSTANCE_URL" not in env
+    assert env["COMPOSIO_API_KEY"] == "composio-key"
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_sf_1"
+    assert env["COMPOSIO_USER_ID"] == "actor-hmac"
+
+
+@pytest.mark.asyncio
+async def test_composio_grant_for_an_app_that_cannot_proxy_is_unavailable(
+    db_session, monkeypatch
+):
+    """Only the subprocesses in _COMPOSIO_PROXY_APPS can proxy a Composio
+    grant. Any other app's Composio grant (here WhatsApp, which stays native)
+    is reported unavailable instead of being misrouted."""
+    db, user = db_session
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    server = _add_oauth_server(
+        db,
+        user,
+        name="WhatsApp",
+        app_id="whatsapp",
+        provider="meta",
+        launch_config=dict(_FACEBOOK_LAUNCH_CONFIG),
+    )
+    _add_user_oauth(
+        db,
+        user,
+        provider="whatsapp",
+        access_token="ca_456",
+        instance_url="actor-hmac",
+        token_type="composio",
+    )
+
+    config = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    _assert_unavailable_mcp_config(
+        config, server, reason="oauth_token_required", oauth_token_required=True
+    )
+    assert "ca_456" not in str(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["COMPOSIO_API_KEY", "COMPOSIO_USER_ID"])
+async def test_composio_facebook_grant_without_its_values_is_unavailable(
+    db_session, monkeypatch, missing, caplog
+):
+    """A Composio grant that cannot be proxied comes back unavailable and
+    reconnect-required, not as a subprocess that fails on its first call."""
+    db, user = db_session
+    if missing == "COMPOSIO_API_KEY":
+        monkeypatch.delenv("COMPOSIO_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+    server = _add_facebook_grant(
+        db,
+        user,
+        access_token="ca_123",
+        instance_url=None if missing == "COMPOSIO_USER_ID" else "actor-hmac",
+        token_type="composio",
+    )
+
+    with caplog.at_level(logging.INFO):
+        config = (await _tool_config(db, user).get_mcp_server_configs())[0]
+
+    _assert_unavailable_mcp_config(
+        config, server, reason="oauth_token_required", oauth_token_required=True
+    )
+    # A missing host key is a deployment fault: operators must see it.
+    key_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "COMPOSIO_API_KEY" in record.message
+    ]
+    assert bool(key_warnings) == (missing == "COMPOSIO_API_KEY")
 
 
 @pytest.mark.asyncio
@@ -1954,6 +2180,86 @@ async def test_user_oauth_refresh_google_revoked_token_keeps_reconnect_tombstone
         assert tombstone.expires_at is None
 
 
+@pytest.mark.asyncio
+async def test_user_oauth_refresh_zoom_invalid_grant_keeps_reconnect_tombstone(
+    db_session, monkeypatch
+):
+    """Zoom answers invalid_grant once the same user re-authorizes the app
+    (only the latest grant works) or revokes it; the connection must be
+    marked for reconnect instead of retried on every load, with the account
+    identity kept for the reconnect flow.
+    """
+    db, user = db_session
+    db.add(
+        OAuthProvider(
+            provider_name="zoom",
+            name="Zoom",
+            client_id=encrypt_value("zoom-client-id"),
+            client_secret=encrypt_value("zoom-client-secret"),
+            auth_url="https://zoom.us/oauth/authorize",
+            token_url="https://zoom.us/oauth/token",
+        )
+    )
+    oauth_server = _add_oauth_server(
+        db,
+        user,
+        name="Zoom",
+        app_id="resolver-zoom",
+        provider="zoom",
+        launch_config=_launch_config("ZOOM_ACCESS_TOKEN"),
+    )
+    oauth_account = _add_user_oauth(
+        db, user, provider="zoom", access_token="expired-token"
+    )
+    oauth_account.refresh_token = "superseded-refresh-token"
+    oauth_account.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    account_id = oauth_account.id
+    db.commit()
+
+    isolated_session_factory = sessionmaker(
+        bind=db.get_bind(), autoflush=False, autocommit=False
+    )
+
+    class DeadRefreshTokenAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                400,
+                json={
+                    "error": "invalid_grant",
+                    "error_description": "Invalid refresh token",
+                },
+            )
+
+    monkeypatch.setattr(
+        web_tools_config, "create_public_async_client", DeadRefreshTokenAsyncClient
+    )
+
+    configs = await _tool_config(
+        db, user, db_factory=isolated_session_factory
+    ).get_mcp_server_configs()
+
+    assert [config["name"] for config in configs] == ["Zoom"]
+    _assert_unavailable_mcp_config(
+        configs[0],
+        oauth_server,
+        reason="oauth_token_refresh_failed",
+        oauth_token_required=True,
+    )
+    with isolated_session_factory() as verification_db:
+        tombstone = verification_db.get(UserOAuth, account_id)
+        assert tombstone is not None
+        assert tombstone.access_token == ""
+        assert tombstone.refresh_token is None
+        assert tombstone.expires_at is None
+        assert tombstone.provider == "zoom"
+
+
 def test_google_refresh_classifies_explicit_revocation():
     with pytest.raises(web_tools_config._OAuthRefreshPermanentlyInvalid):
         web_tools_config._log_and_classify_failed_refresh(
@@ -2014,7 +2320,7 @@ def test_google_refresh_classifies_explicit_revocation():
             },
         ),
         (
-            "zoom",
+            "linear",
             400,
             {
                 "error": "invalid_grant",

@@ -7,6 +7,7 @@ See ``scripts/connector_smoke/README.md``.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -16,6 +17,8 @@ from typing import Any, TextIO
 
 import httpx
 
+from xagent.config import normalize_public_origin
+
 from . import l1, l2, l3
 from .client import SmokeClient, SmokeError, SmokeTimeout
 
@@ -23,6 +26,8 @@ ENV_BASE_URL = "XAGENT_CONNECTOR_SMOKE_BASE_URL"
 ENV_LOGIN = "XAGENT_CONNECTOR_SMOKE_LOGIN"
 ENV_PASSWORD = "XAGENT_CONNECTOR_SMOKE_PASSWORD"
 ENV_CALLBACK_ORIGIN = "XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN"
+ENV_CALLBACK_ORIGIN_MAP = "XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN_MAP"
+ENV_COMPLETION_ORIGIN = "XAGENT_CONNECTOR_SMOKE_COMPLETION_ORIGIN"
 ENV_EXCLUDE = "XAGENT_CONNECTOR_SMOKE_EXCLUDE"
 ENV_INCLUDE = "XAGENT_CONNECTOR_SMOKE_INCLUDE"
 ENV_COOKIES = "XAGENT_CONNECTOR_SMOKE_COOKIES"
@@ -48,7 +53,10 @@ def run_l1(
     login_start: bool,
     expected: set[str],
     expected_origin: str,
+    expected_origin_explicit: bool,
     oauth_accounts: Mapping[str, str],
+    expected_completion_origin: str | None = None,
+    alias_origins: frozenset[str] = frozenset(),
 ) -> list[l1.CheckResult]:
     try:
         client.login(login, password, login_field=login_field, login_start=login_start)
@@ -62,9 +70,127 @@ def run_l1(
 
     results = l1.check_catalog(apps, expected)
     for target in l1.select_oauth_targets(apps, preferred=expected):
-        results.extend(
-            _check_oauth_target(client, target, expected_origin, oauth_accounts)
+        if target.auth_backend == l1.COMPOSIO_BACKEND:
+            results.extend(
+                _check_composio_target(
+                    client,
+                    target,
+                    oauth_accounts,
+                    expected_completion_origin,
+                    expected_origin,
+                    expected_origin_explicit,
+                    alias_origins,
+                )
+            )
+        else:
+            results.extend(
+                _check_oauth_target(
+                    client,
+                    target,
+                    expected_origin,
+                    oauth_accounts,
+                    expected_completion_origin,
+                    alias_origins,
+                )
+            )
+    return results
+
+
+def _check_composio_target(
+    client: SmokeClient,
+    target: l1.OAuthTarget,
+    oauth_accounts: Mapping[str, str],
+    expected_completion_origin: str | None,
+    expected_origin: str,
+    expected_origin_explicit: bool,
+    alias_origins: frozenset[str],
+) -> list[l1.CheckResult]:
+    provider = target.provider
+    name = f"oauth:{provider}:composio"
+    account = oauth_accounts.get(provider)
+    if target.needs_account and account is None:
+        return [
+            l1.CheckResult(
+                name,
+                False,
+                f"needs an account label: pass --oauth-account {provider}=<label>",
+            )
+        ]
+    try:
+        start = client.start_launch(provider, target.app_id, account)
+    except SmokeError as exc:
+        return [l1.CheckResult(name, False, str(exc))]
+    if start.status_code != 200:
+        return [
+            l1.CheckResult(
+                name,
+                False,
+                "launch start refused: "
+                + l1.start_refused_detail(start.status_code, start.payload),
+            )
+        ]
+    results: list[l1.CheckResult] = []
+    if expected_completion_origin is not None:
+        results.append(
+            l1.check_completion_origin(
+                provider,
+                status_code=start.status_code,
+                payload=start.payload,
+                expected_origin=expected_completion_origin,
+                composio=True,
+            )
         )
+    origin = l1.start_provider_callback_origin(start.payload)
+    if expected_origin_explicit:
+        # The Composio project's own shared callback can be an independent
+        # host, so only an explicit expected origin can pin this check. The
+        # same helper also refuses a missing or unusable completion origin.
+        results.append(
+            l1.check_callback_origin(
+                provider,
+                status_code=start.status_code,
+                payload=start.payload,
+                expected_origin=expected_origin,
+                alias_origins=alias_origins,
+            )
+        )
+        if origin is None:
+            return results
+    elif origin is None:
+        results.append(
+            l1.CheckResult(
+                name, False, "launch start returned no usable callback origin"
+            )
+        )
+        return results
+    elif l1.start_callback_origin(start.payload) is None:
+        # The frontend needs this field even when the provider-facing origin
+        # is separately reported.
+        results.append(
+            l1.CheckResult(name, False, "launch start returned no completion origin")
+        )
+    try:
+        redeem = client.redeem_launch(provider, start.payload.get("authorization_url"))
+    except SmokeError as exc:
+        results.append(l1.CheckResult(name, False, str(exc)))
+        return results
+    results.append(
+        l1.check_composio_callback(
+            provider,
+            status_code=redeem.status_code,
+            location=redeem.location,
+            body=redeem.body,
+            expected_origin=(
+                l1.launch_provider_origin(
+                    start.payload,
+                    expected_origin=expected_origin,
+                    alias_origins=alias_origins,
+                )
+                if expected_origin_explicit
+                else origin
+            ),
+        )
+    )
     return results
 
 
@@ -73,6 +199,8 @@ def _check_oauth_target(
     target: l1.OAuthTarget,
     expected_origin: str,
     oauth_accounts: Mapping[str, str],
+    expected_completion_origin: str | None,
+    alias_origins: frozenset[str],
 ) -> list[l1.CheckResult]:
     provider = target.provider
     account = oauth_accounts.get(provider)
@@ -84,7 +212,6 @@ def _check_oauth_target(
                 f"needs an account label: pass --oauth-account {provider}=<label>",
             )
         ]
-
     try:
         start = client.start_launch(provider, target.app_id, account)
     except SmokeError as exc:
@@ -95,8 +222,18 @@ def _check_oauth_target(
             status_code=start.status_code,
             payload=start.payload,
             expected_origin=expected_origin,
+            alias_origins=alias_origins,
         )
     ]
+    if expected_completion_origin is not None:
+        results.append(
+            l1.check_completion_origin(
+                provider,
+                status_code=start.status_code,
+                payload=start.payload,
+                expected_origin=expected_completion_origin,
+            )
+        )
     authorize = f"oauth:{provider}:authorize"
     if start.status_code != 200 or not isinstance(start.payload, dict):
         results.append(l1.CheckResult(authorize, False, "launch start refused"))
@@ -112,7 +249,11 @@ def _check_oauth_target(
             status_code=redeem.status_code,
             location=redeem.location,
             body=redeem.body,
-            expected_origin=expected_origin,
+            expected_origin=l1.launch_provider_origin(
+                start.payload,
+                expected_origin=expected_origin,
+                alias_origins=alias_origins,
+            ),
         )
     )
     return results
@@ -295,6 +436,14 @@ def main(
     expected_origin = l1.normalize_origin(args.callback_origin or base_origin)
     if expected_origin is None:
         parser.error("--callback-origin must be an http(s) origin")
+    expected_completion_origin = None
+    if args.completion_origin:
+        expected_completion_origin = l1.normalize_origin(args.completion_origin)
+        if expected_completion_origin is None:
+            parser.error("--completion-origin must be an http(s) origin")
+    alias_origins = _mapped_aliases(
+        _parse_origin_map(args.callback_origin_map, parser), expected_origin
+    )
     try:
         cookies = _parse_pairs(
             _arg_or_env(args.cookie, env, ENV_COOKIES), separator=";"
@@ -333,7 +482,10 @@ def main(
             login_start=args.login_start,
             expected=expected,
             expected_origin=expected_origin,
+            expected_origin_explicit=bool(args.callback_origin),
             oauth_accounts=oauth_accounts,
+            expected_completion_origin=expected_completion_origin,
+            alias_origins=alias_origins,
         )
 
     return _report(results, out)
@@ -476,8 +628,23 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p.add_argument(
         "--callback-origin",
         default=env.get(ENV_CALLBACK_ORIGIN),
-        help="origin every OAuth callback must use; defaults to the base URL's "
-        f"(env {ENV_CALLBACK_ORIGIN})",
+        help="origin every provider-facing OAuth callback must use; defaults to "
+        f"the base URL's (env {ENV_CALLBACK_ORIGIN})",
+    )
+    p.add_argument(
+        "--callback-origin-map",
+        metavar="JSON",
+        default=env.get(ENV_CALLBACK_ORIGIN_MAP),
+        help="JSON object of callback alias origin to the origin it completes "
+        "on, as the deployment's XAGENT_OAUTH_CALLBACK_ORIGIN_MAP; aliases "
+        "mapping back to the expected origin are accepted "
+        f"(env {ENV_CALLBACK_ORIGIN_MAP})",
+    )
+    p.add_argument(
+        "--completion-origin",
+        default=env.get(ENV_COMPLETION_ORIGIN),
+        help="optional origin the OAuth popup finishes on, for checking the "
+        f"frontend completion message (env {ENV_COMPLETION_ORIGIN})",
     )
     p.add_argument(
         "--exclude",
@@ -553,6 +720,47 @@ def _parse_list(values: Iterable[str]) -> set[str]:
     return {
         item.strip() for value in values for item in value.split(",") if item.strip()
     }
+
+
+def _mapped_aliases(
+    origin_map: Mapping[str, str], expected_origin: str
+) -> frozenset[str]:
+    """The map's aliases that translate back to the expected origin."""
+    return frozenset(
+        alias
+        for alias, completion in origin_map.items()
+        if completion == expected_origin
+    )
+
+
+def _parse_origin_map(
+    value: str | None, parser: argparse.ArgumentParser
+) -> dict[str, str]:
+    """The deployment's callback alias map as origin to origin, empty when unset."""
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parser.error(
+            f"--callback-origin-map is not valid JSON (env {ENV_CALLBACK_ORIGIN_MAP})"
+        )
+    if not isinstance(parsed, dict):
+        parser.error("--callback-origin-map must be a JSON object of origin to origin")
+    origins: dict[str, str] = {}
+    for alias, completion in parsed.items():
+        # The deployment's own exact-origin check: an entry it rejects as
+        # malformed (a path, query or fragment) is a usage error here too.
+        try:
+            origins[normalize_public_origin(alias)] = normalize_public_origin(
+                completion
+            )
+        except ValueError:
+            parser.error(
+                "--callback-origin-map keys and values must be exact origins "
+                "(scheme://host[:port], no path, query or fragment)"
+            )
+    return origins
 
 
 def _parse_pairs(values: Iterable[str], *, separator: str) -> dict[str, str]:

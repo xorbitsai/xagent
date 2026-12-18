@@ -78,6 +78,16 @@ _sandbox_permission_migrations_lock = Lock()
 _SANDBOX_EXTERNAL_UPLOAD_STAGING_PARTS = (_INTERNAL_TEMP_DIR_NAME, "mcp-upload")
 
 
+class ExternalMediaNotIssuableError(ValueError):
+    """No external media URL can be issued for this file on this deployment.
+
+    The deployment has no public HTTPS base URL, the image's type, size or
+    encoding is outside what the purpose delivers, or external media cannot
+    reach its bytes in its own scope. A connector that can upload the file
+    itself, staged under the workspace's own rules, may still take it.
+    """
+
+
 class ExternalUploadStagingError(ValueError):
     """A validated source could not be copied into upload staging."""
 
@@ -429,9 +439,12 @@ class TaskWorkspace:
             raise FileNotFoundError("Registered image was not found")
 
         from ..web.services.external_media import (
+            ExternalMediaNotConfigured,
             ExternalMediaNotFound,
+            ExternalMediaOutOfScope,
             ExternalMediaPurpose,
             ExternalMediaUnavailable,
+            ExternalMediaUnsupportedImage,
             issue_external_media_url,
         )
         from .storage.manager import create_db_session
@@ -453,6 +466,12 @@ class TaskWorkspace:
                 )
             except ExternalMediaNotFound:
                 raise FileNotFoundError("Registered image was not found") from None
+            except (
+                ExternalMediaNotConfigured,
+                ExternalMediaOutOfScope,
+                ExternalMediaUnsupportedImage,
+            ) as exc:
+                raise ExternalMediaNotIssuableError(str(exc)) from None
             except ExternalMediaUnavailable as exc:
                 raise ValueError(str(exc)) from None
             return issued.url
@@ -2013,7 +2032,7 @@ class TaskWorkspace:
         roots = [
             self.base_dir.resolve(),
             self.workspace_dir.resolve(),
-            get_file_materialize_dir().expanduser().resolve(),
+            get_file_materialize_dir().resolve(),
             *self.allowed_external_dirs,
         ]
         return any(resolved == root or resolved.is_relative_to(root) for root in roots)
@@ -2216,6 +2235,11 @@ class TaskWorkspace:
     def _ensure_directories(self) -> None:
         """Ensure task directories inherit writable sandbox-group access."""
         self.workspace_dir.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            # The sandbox group layout depends on POSIX directory descriptors
+            # and setgid inheritance. Windows uses the regular workspace tree.
+            self._ensure_legacy_directories()
+            return
         parent = self.workspace_dir.parent.resolve()
         uploads_root = get_uploads_dir().expanduser().resolve()
         parent_is_managed = parent == uploads_root or parent.is_relative_to(
@@ -3138,13 +3162,15 @@ class TaskWorkspace:
 
         for file_path in self.workspace_dir.rglob("*"):
             if file_path.is_file():
-                # Skip hidden files and cache directories
-                if any(part.startswith(".") for part in file_path.parts):
+                # Judge hidden and cache directories by the path inside the
+                # workspace only. The absolute path includes wherever the
+                # deployment mounts the workspace root, and a dot-directory
+                # there would otherwise hide every file from registration,
+                # so overwritten outputs kept their first durable generation.
+                relative_parts = file_path.relative_to(self.workspace_dir).parts
+                if any(part.startswith(".") for part in relative_parts):
                     continue
-                if (
-                    "__pycache__" in file_path.parts
-                    or "node_modules" in file_path.parts
-                ):
+                if "__pycache__" in relative_parts or "node_modules" in relative_parts:
                     continue
                 if self._is_internal_workspace_path(file_path):
                     continue

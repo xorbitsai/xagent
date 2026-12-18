@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     clamp_limit,
     resolve_id_from_url,
@@ -29,6 +31,12 @@ logger = logging.getLogger("zendesk-mcp")
 
 
 mcp = FastMCP("zendesk-mcp")
+
+
+class _OutcomeUnknownError(RuntimeError):
+    """A request whose effect on Zendesk is unknown: the connection failed, or
+    Zendesk answered 5xx. A write may still have been applied."""
+
 
 # A shared Session (HTTP keep-alive / connection pooling) rather than a bare
 # requests.request() per call -- most benefit accrues to this module's own
@@ -483,7 +491,7 @@ def _request(
         # credentials, and urllib3's "Max retries exceeded with url:
         # /search.json?query=..." echoing the request's own query string
         # (which for the search tools can carry end-user PII).
-        raise RuntimeError(_sanitize_exception_text(exc)) from exc
+        raise _OutcomeUnknownError(_sanitize_exception_text(exc)) from exc
 
     if 300 <= response.status_code < 400:
         raise RuntimeError(
@@ -521,6 +529,8 @@ def _request(
                 "granted to this connection do not allow this request; "
                 "reconnecting Zendesk requests the scopes again."
             )
+        if response.status_code >= 500:
+            raise _OutcomeUnknownError(message) from exc
         raise RuntimeError(message) from exc
 
     if response.status_code == 204 or not response.content:
@@ -628,8 +638,8 @@ def _list_offset_paginated(
     limit: int,
     extra_fields_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> str:
-    """Shared body for the offset-paginated tools (zendesk_search,
-    zendesk_search_users, zendesk_search_articles, and the two side
+    """Shared body for the offset-paginated tools (zendesk_search, the
+    zendesk_search_* tools, and the two side
     conversation tools) -- symmetric to _list_cursor_paginated below, so
     both pagination families in this file build their own truncation-aware
     flat envelope and cap it themselves, rather than routing through the
@@ -990,6 +1000,251 @@ def _side_conversation_event_summary(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SIDE_CONVERSATION_STATES = frozenset({"open", "closed"})
+# Shape only (one "@", no whitespace): Zendesk does the real address check.
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+$")
+_EMAIL_PARTICIPANT_FIELDS = frozenset({"user_id", "email", "name"})
+
+
+def _participant_user_id(value: Any, label: str) -> int:
+    if not isinstance(value, bool):
+        if isinstance(value, int) and value > 0:
+            return value
+        # isascii(): isdigit() also accepts digits int() can't parse ("²").
+        if (
+            isinstance(value, str)
+            and value.strip().isascii()
+            and value.strip().isdigit()
+        ):
+            user_id = int(value.strip())
+            if user_id > 0:
+                return user_id
+    raise ValueError(f"{label}.user_id must be a positive integer")
+
+
+def _validated_participants(to: Any) -> list[dict[str, Any]]:
+    """Validate `to` against an allowlist of email participants: a Zendesk
+    user by `user_id`, or an address by `email` with an optional `name`.
+
+    Slack, Microsoft Teams and child-ticket participants each need their own
+    identifiers and account setup, so any other field is refused. Zendesk
+    also refuses a message mixing participant types; the allowlist rules
+    that out before the request."""
+    if not isinstance(to, list) or not to:
+        raise ValueError("to must list at least one participant")
+    participants: list[dict[str, Any]] = []
+    for index, entry in enumerate(to):
+        label = f"to[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{label} must be an object with user_id, or email and an optional name"
+            )
+        unsupported = set(entry) - _EMAIL_PARTICIPANT_FIELDS
+        if unsupported:
+            raise ValueError(
+                f"{label} has unsupported fields {sorted(unsupported)}: only "
+                "email participants (user_id, or email with an optional name) "
+                "are supported, not Slack, Microsoft Teams or child-ticket "
+                "participants"
+            )
+        user_id = entry.get("user_id")
+        email = entry.get("email")
+        name = entry.get("name")
+        if user_id is not None and email is not None:
+            raise ValueError(f"{label} must set user_id or email, not both")
+        if user_id is not None:
+            if name is not None:
+                raise ValueError(f"{label}.name applies only to an email participant")
+            participants.append({"user_id": _participant_user_id(user_id, label)})
+            continue
+        if email is None:
+            raise ValueError(f"{label} must set user_id or email")
+        if not isinstance(email, str) or not _EMAIL_PATTERN.match(email.strip()):
+            raise ValueError(f"{label}.email must be an email address")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"{label}.name must be a string")
+        participant: dict[str, Any] = {"email": email.strip()}
+        name = _blank_to_none(name)
+        if name:
+            participant["name"] = name
+        participants.append(participant)
+    return participants
+
+
+def _build_side_conversation_write_response(result: Any) -> str:
+    """The side conversation after a write, plus the message event the write
+    created (null for a state change).
+
+    Shrinks in order of what the caller loses least: the event's message
+    body, then the side conversation (down to its id and state), then the
+    event (down to its id and type); a top-level `truncated` flag reports
+    any cut. Unless the cap is below the smallest success envelope, it
+    never turns a written result into an error: an error invites a retry,
+    and a retry of a create or reply emails the message again."""
+    payload = result if isinstance(result, dict) else {}
+    conversation = payload.get("side_conversation")
+    summary: Any = (
+        _side_conversation_summary(conversation)
+        if isinstance(conversation, dict)
+        else conversation
+    )
+    event = payload.get("event")
+    event_summary = (
+        _side_conversation_event_summary(event) if isinstance(event, dict) else None
+    )
+
+    def _build(truncated: bool) -> str:
+        return _success(
+            side_conversation=summary, event=event_summary, truncated=truncated
+        )
+
+    response = _build(False)
+    max_output_length = get_tool_max_output_length()
+    if event_summary is not None:
+        message = event_summary.get("message")
+        body = message.get("body") if isinstance(message, dict) else None
+        while (
+            len(response) > max_output_length
+            and isinstance(message, dict)
+            and isinstance(body, str)
+            and body
+        ):
+            body = body[: len(body) // 2]
+            message = {**message, "body": body, "body_truncated": True}
+            event_summary = {**event_summary, "message": message}
+            response = _build(True)
+    if len(response) > max_output_length and isinstance(summary, dict):
+        summary = {"id": summary.get("id"), "state": summary.get("state")}
+        response = _build(True)
+    if len(response) > max_output_length and event_summary is not None:
+        event_summary = {
+            "id": event_summary.get("id"),
+            "type": event_summary.get("type"),
+        }
+        response = _build(True)
+    if len(response) > max_output_length:
+        conversation_id = summary.get("id") if isinstance(summary, dict) else None
+        for fallback in (
+            {"side_conversation": {"id": conversation_id}, "truncated": True},
+            {"truncated": True},
+            {},
+        ):
+            response = _success(**fallback)
+            if len(response) <= max_output_length:
+                break
+    return _finalize_capped(response, max_output_length)
+
+
+# Macro actions zendesk_apply_macro can turn into one ticket update under
+# the connector's tickets:write scope. Every other action (side
+# conversations, CCs, followers, custom fields, ...) is refused before
+# anything is saved: the apply preview silently leaves out actions it
+# can't express as ticket fields, so it can't be trusted to show them.
+# custom_status_id is deliberately absent: a macro that sets a custom ticket
+# status is refused, while one that sets a status category ("status")
+# applies, and Zendesk picks that category's default custom status.
+_MACRO_FIELD_ACTIONS = ("status", "priority", "assignee_id", "group_id")
+_MACRO_TAG_ACTIONS = frozenset({"current_tags", "remove_tags", "set_tags"})
+_MACRO_COMMENT_ACTIONS = frozenset({"comment_value", "comment_value_html"})
+_MACRO_COMMENT_MODE_ACTION = "comment_mode_is_public"
+_ALLOWED_MACRO_ACTIONS = (
+    frozenset(_MACRO_FIELD_ACTIONS)
+    | _MACRO_TAG_ACTIONS
+    | _MACRO_COMMENT_ACTIONS
+    | {_MACRO_COMMENT_MODE_ACTION}
+)
+
+
+def _macro_comment_is_public(actions: list[dict[str, Any]]) -> bool:
+    """The macro's comment visibility. Without a comment_mode_is_public
+    action the comment is public, the agent UI's default reply mode. An
+    unrecognized value, or more than one such action, is refused rather
+    than guessed: a wrong guess posts an internal note to the customer."""
+    modes = [
+        action.get("value")
+        for action in actions
+        if action.get("field") == _MACRO_COMMENT_MODE_ACTION
+    ]
+    if len(modes) > 1:
+        raise ValueError(
+            f"the macro sets {_MACRO_COMMENT_MODE_ACTION} more than once, so "
+            "whether the comment is public is ambiguous; nothing was saved"
+        )
+    if not modes:
+        return True
+    normalized = str(modes[0]).strip().lower()
+    if normalized in ("true", "false"):
+        return normalized == "true"
+    raise ValueError(
+        f"the macro sets {_MACRO_COMMENT_MODE_ACTION} to {modes[0]!r}, which "
+        "is not true or false; nothing was saved"
+    )
+
+
+def _build_apply_macro_response(payload: dict[str, Any]) -> str:
+    """Cap an apply-macro response, shrinking in order of what the caller
+    loses least: the reported comment body, then the saved ticket's summary
+    (down to its id), then the change details. Unless the cap is below the
+    smallest success envelope, it never turns a saved result into an
+    error: an error invites a retry, and a retry of a save posts the
+    comment again."""
+    max_output_length = get_tool_max_output_length()
+    response = _success(**payload)
+    comment = payload["changes"].get("comment")
+    body = comment.get("body") if isinstance(comment, dict) else None
+    while (
+        not payload["dry_run"]
+        and len(response) > max_output_length
+        and isinstance(body, str)
+        and body
+    ):
+        body = body[: len(body) // 2]
+        payload = {
+            **payload,
+            "truncated": True,
+            "changes": {
+                **payload["changes"],
+                "comment": {**comment, "body": body, "body_truncated": True},
+            },
+        }
+        response = _success(**payload)
+    if len(response) > max_output_length and isinstance(payload.get("ticket"), dict):
+        payload = {
+            **payload,
+            "truncated": True,
+            "ticket": {"id": payload["ticket"].get("id")},
+        }
+        response = _success(**payload)
+    if len(response) > max_output_length and payload["dry_run"]:
+        # Never hand out a preview_token for changes the caller can't see:
+        # it would let them be saved unreviewed.
+        return _error_capped(
+            "this macro's preview is too large to show within the output "
+            "limit, so it can't be approved here; nothing was saved. Raise "
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH or apply it in the Zendesk agent UI."
+        )
+    if len(response) > max_output_length:
+        payload = {**payload, "truncated": True, "changes": {"truncated": True}}
+        response = _success(**payload)
+    if len(response) > max_output_length:
+        # The save is committed: keep shrinking to the smallest success
+        # envelope rather than let the cap turn it into an error.
+        for fallback in (
+            {
+                "dry_run": False,
+                "ticket_id": payload.get("ticket_id"),
+                "truncated": True,
+            },
+            {"dry_run": False, "truncated": True},
+            {"dry_run": False},
+            {},
+        ):
+            response = _success(**fallback)
+            if len(response) <= max_output_length:
+                break
+    return _finalize_capped(response, max_output_length)
+
+
 def _resolve_path_id(
     value: int | str, pattern: re.Pattern[str], field_name: str
 ) -> str:
@@ -1084,7 +1339,7 @@ def _add_comment(ticket_id: int | str, body: str, public: bool) -> str:
     return _finalize_capped(response, max_output_length)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Unified search across tickets, users, and organizations using Zendesk's
@@ -1141,7 +1396,7 @@ def zendesk_search(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_tickets(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List tickets in Zendesk's default order. Does not include archived
@@ -1162,7 +1417,7 @@ def zendesk_list_tickets(limit: int = 25, after_cursor: str | None = None) -> st
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_ticket(ticket_id: int | str) -> str:
     """
     Get a Zendesk ticket by id.
@@ -1180,7 +1435,7 @@ def zendesk_get_ticket(ticket_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_create_ticket(
     subject: str,
     comment: str,
@@ -1241,7 +1496,7 @@ def zendesk_create_ticket(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def zendesk_update_ticket(
     ticket_id: int | str,
     status: str | None = None,
@@ -1310,7 +1565,7 @@ def zendesk_update_ticket(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def zendesk_delete_ticket(ticket_id: int | str) -> str:
     """
     Delete a Zendesk ticket. This is a soft delete: Zendesk moves the
@@ -1338,7 +1593,7 @@ def zendesk_delete_ticket(ticket_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_ticket_comments(
     ticket_id: int | str, limit: int = 25, after_cursor: str | None = None
 ) -> str:
@@ -1362,7 +1617,7 @@ def zendesk_list_ticket_comments(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_reply_to_ticket(ticket_id: int | str, body: str) -> str:
     """
     Reply to a Zendesk ticket as a public comment -- visible to the
@@ -1381,7 +1636,7 @@ def zendesk_reply_to_ticket(ticket_id: int | str, body: str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_add_internal_note(ticket_id: int | str, body: str) -> str:
     """
     Add an internal note to a Zendesk ticket. Internal notes are only
@@ -1400,7 +1655,7 @@ def zendesk_add_internal_note(ticket_id: int | str, body: str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_users(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List all users (agents and end users) in this Zendesk account.
@@ -1417,7 +1672,7 @@ def zendesk_list_users(limit: int = 25, after_cursor: str | None = None) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_user(user_id: int | str) -> str:
     """
     Get a Zendesk user by id.
@@ -1434,7 +1689,7 @@ def zendesk_get_user(user_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search_users(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Search users by name, email, or external_id, e.g. "jane@example.com".
@@ -1478,7 +1733,7 @@ def zendesk_search_users(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_organizations(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List all organizations in this Zendesk account.
@@ -1499,7 +1754,7 @@ def zendesk_list_organizations(limit: int = 25, after_cursor: str | None = None)
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_organization(organization_id: int | str) -> str:
     """
     Get a Zendesk organization by id.
@@ -1520,7 +1775,7 @@ def zendesk_get_organization(organization_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search_articles(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Search Help Center (Zendesk Knowledge) articles by keyword, e.g.
@@ -1561,7 +1816,7 @@ def zendesk_search_articles(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_article(article_id: int | str) -> str:
     """
     Get a Help Center article by id, including its HTML body. A very long
@@ -1584,11 +1839,12 @@ def zendesk_get_article(article_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_macros(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List the active macros the connected agent can use, with each macro's
-    title and description. Use zendesk_get_macro for what a macro does.
+    title and description. Use zendesk_search_macros to find a macro by
+    name, and zendesk_get_macro for what a macro does.
     limit: max macros to return (default 25, hard cap 100).
     after_cursor: pass the previous call's own after_cursor to fetch the
     next page; omit for the first page.
@@ -1602,13 +1858,50 @@ def zendesk_list_macros(limit: int = 25, after_cursor: str | None = None) -> str
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+def zendesk_search_macros(query: str, limit: int = 25, page: int = 1) -> str:
+    """
+    Search active macros by title, e.g. "refund". Only titles are matched,
+    not descriptions or actions. Returns each macro's title and
+    description; use zendesk_get_macro for what a macro does.
+    limit: max macros to return (default 25, hard cap 100).
+    page: 1-based page number; pass the previous page + 1 to continue. If a
+    call is truncated for size (`truncated: true` in the response,
+    `has_more` forced true), re-run the search with a smaller `limit` from
+    `page=1` -- see zendesk_search's identical note for why.
+    """
+    try:
+        query = _require_non_blank(query, "query")
+        max_results = _clamp_limit(limit)
+        page = max(1, page)
+        # /macros/search only pages by offset: it answers page[size] with
+        # HTTP 400, so this cannot share zendesk_list_macros' cursor paging.
+        # active=true keeps the results to the macros zendesk_list_macros
+        # would list. No _past_search_window guard: unlike the other search
+        # tools, Zendesk documents no result-window ceiling for this one.
+        return _list_offset_paginated(
+            "/macros/search.json",
+            "macros",
+            _macro_summary,
+            {"query": query, "active": "true", "per_page": max_results, "page": page},
+            max_results,
+            extra_fields_fn=lambda result: {"count": result.get("count")},
+        )
+    except Exception as e:
+        # Logged length-bounded like zendesk_search.
+        logger.error(
+            f"Error searching Zendesk macros for query of length {len(query or '')}: {e}"
+        )
+        return _error_capped(str(e))
+
+
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_macro(macro_id: int | str) -> str:
     """
     Get a macro by id, including its actions (the ticket fields it sets and
     the comment it adds) and which groups or users it is restricted to.
-    macro_id: a bare numeric id (from zendesk_list_macros), or the macro's
-    Admin Center URL.
+    macro_id: a bare numeric id (from zendesk_list_macros or
+    zendesk_search_macros), or the macro's Admin Center URL.
     """
     try:
         path_id = _resolve_path_id(macro_id, _MACRO_URL_ID_PATTERN, "macro_id")
@@ -1622,7 +1915,7 @@ def zendesk_get_macro(macro_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_side_conversations(
     ticket_id: int | str, limit: int = 25, page: int = 1
 ) -> str:
@@ -1660,7 +1953,7 @@ def zendesk_list_side_conversations(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_side_conversation(
     ticket_id: int | str,
     side_conversation_id: str,
@@ -1715,6 +2008,397 @@ def zendesk_get_side_conversation(
         logger.error(
             f"Error fetching side conversation {side_conversation_id} on Zendesk "
             f"ticket {ticket_id}: {e}"
+        )
+        return _error_capped(str(e))
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
+def zendesk_create_side_conversation(
+    ticket_id: int | str,
+    subject: str,
+    body: str,
+    to: list[dict[str, Any]],
+) -> str:
+    """
+    Start a side conversation on a ticket: Zendesk emails the message to the
+    recipients at once, and it can't be recalled. Confirm the recipients,
+    subject and body with the user before calling. Returns the new side
+    conversation and the message as sent.
+    Needs a Zendesk connection made with side conversation access (reconnect
+    one made earlier), an agent role allowed to contribute to side
+    conversations, and email side conversations turned on for the account.
+    ticket_id: a bare numeric id, or a full ticket URL copied from the
+    Zendesk agent UI.
+    subject: the side conversation's subject line.
+    body: the plain-text message.
+    to: one or more email participants, each either {"user_id": <Zendesk
+    user id>} or {"email": "...", "name": "..."} (name optional). Slack,
+    Microsoft Teams and child-ticket participants are not supported.
+    """
+    try:
+        ticket_path_id = _resolve_path_id(
+            ticket_id, _TICKET_URL_ID_PATTERN, "ticket_id"
+        )
+        message = {
+            "subject": _require_non_blank(subject, "subject"),
+            "body": _require_non_blank(body, "body"),
+            "to": _validated_participants(to),
+        }
+        try:
+            result = _request(
+                "POST",
+                f"/tickets/{ticket_path_id}/side_conversations.json",
+                json_data={"message": message},
+            )
+        except _OutcomeUnknownError as exc:
+            raise RuntimeError(
+                f"{exc}. The side conversation may have been created and its "
+                "message sent: check with zendesk_list_side_conversations "
+                "before creating it again."
+            ) from exc
+        return _build_side_conversation_write_response(result)
+    except Exception as e:
+        logger.error(
+            f"Error creating a side conversation on Zendesk ticket {ticket_id}: {e}"
+        )
+        return _error_capped(str(e))
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
+def zendesk_reply_to_side_conversation(
+    ticket_id: int | str,
+    side_conversation_id: str,
+    body: str,
+    to: list[dict[str, Any]],
+) -> str:
+    """
+    Reply to a side conversation: Zendesk emails the reply at once, and it
+    can't be recalled. Confirm the body and the recipients with the user
+    before calling. Returns the side conversation and the reply as sent.
+    Needs the same access as zendesk_create_side_conversation.
+    ticket_id: a bare numeric id, or a full ticket URL copied from the
+    Zendesk agent UI.
+    side_conversation_id: the `id` from zendesk_list_side_conversations (a
+    UUID string, not a number).
+    body: the plain-text reply.
+    to: required. The recipients, in zendesk_create_side_conversation's `to`
+    format. Usually the other participants listed by
+    zendesk_get_side_conversation; confirm them with the user.
+    """
+    try:
+        ticket_path_id = _resolve_path_id(
+            ticket_id, _TICKET_URL_ID_PATTERN, "ticket_id"
+        )
+        conversation_path_id = url_path_id(side_conversation_id, "side_conversation_id")
+        message = {
+            "body": _require_non_blank(body, "body"),
+            "to": _validated_participants(to),
+        }
+        try:
+            result = _request(
+                "POST",
+                f"/tickets/{ticket_path_id}/side_conversations/"
+                f"{conversation_path_id}/reply.json",
+                json_data={"message": message},
+            )
+        except _OutcomeUnknownError as exc:
+            raise RuntimeError(
+                f"{exc}. The reply may have been sent: check with "
+                "zendesk_get_side_conversation before replying again."
+            ) from exc
+        return _build_side_conversation_write_response(result)
+    except Exception as e:
+        logger.error(
+            f"Error replying to side conversation {side_conversation_id} on "
+            f"Zendesk ticket {ticket_id}: {e}"
+        )
+        return _error_capped(str(e))
+
+
+@mcp.tool(annotations=OVERWRITING_WRITE)
+def zendesk_update_side_conversation(
+    ticket_id: int | str, side_conversation_id: str, state: str
+) -> str:
+    """
+    Close or reopen a side conversation. Returns the updated side
+    conversation.
+    ticket_id: a bare numeric id, or a full ticket URL copied from the
+    Zendesk agent UI.
+    side_conversation_id: the `id` from zendesk_list_side_conversations (a
+    UUID string, not a number).
+    state: "open" or "closed" (case-insensitive).
+    """
+    try:
+        ticket_path_id = _resolve_path_id(
+            ticket_id, _TICKET_URL_ID_PATTERN, "ticket_id"
+        )
+        conversation_path_id = url_path_id(side_conversation_id, "side_conversation_id")
+        new_state = _require_one_of(
+            _require_non_blank(state, "state"), _SIDE_CONVERSATION_STATES, "state"
+        )
+        # Setting a state is idempotent, so a retry after an unknown outcome
+        # is safe and needs no warning.
+        result = _request(
+            "PUT",
+            f"/tickets/{ticket_path_id}/side_conversations/{conversation_path_id}.json",
+            json_data={"side_conversation": {"state": new_state}},
+        )
+        return _build_side_conversation_write_response(result)
+    except Exception as e:
+        logger.error(
+            f"Error updating side conversation {side_conversation_id} on Zendesk "
+            f"ticket {ticket_id}: {e}"
+        )
+        return _error_capped(str(e))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zendesk_preview_macro(ticket_id: int | str, macro_id: int | str) -> str:
+    """
+    Preview applying a macro to a ticket the way the Zendesk agent UI does,
+    with placeholders such as {{ticket.requester.first_name}} filled in. It
+    saves nothing and returns the changes and a `preview_token`; show them to
+    the user, then save with zendesk_apply_macro and that same preview_token.
+    Only macros whose actions set status, priority, assignee, group, tags, or
+    add a comment can be applied. A macro with any other action (for example
+    a side conversation, CCs, a custom field, or a custom ticket status) is
+    refused, listing the actions it can't apply, and so is an inactive macro,
+    one with attached files, or one that sets the comment visibility more
+    than once. The comment is public unless the macro marks it internal. In
+    the reported changes, `body_is_html` marks a comment body that is HTML.
+    ticket_id: a bare numeric id, or a full ticket URL copied from the
+    Zendesk agent UI.
+    macro_id: a bare numeric id (from zendesk_list_macros or
+    zendesk_search_macros), or the macro's Admin Center URL.
+    """
+    return _apply_macro(ticket_id, macro_id, True, None)
+
+
+@mcp.tool(annotations=MOVING_WRITE)
+def zendesk_apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    preview_token: str | None = None,
+) -> str:
+    """
+    Apply a macro to a ticket: set the fields the macro sets and add its
+    comment. Preview it first with zendesk_preview_macro and pass that
+    `preview_token`. The save is refused, with nothing saved, if the ticket
+    or the macro changed since that preview -- preview again and re-confirm.
+    A save is also refused if the macro renders differently than in the
+    preview (e.g. the requester's details changed).
+    ticket_id and macro_id: the same ones the preview used.
+    preview_token: required; the `preview_token` from a preview of this macro
+    on this ticket. It binds the exact write that preview showed (ticket
+    state, macro version, and the rendered changes); it is not a record of a
+    human approval, so show the preview to the user before saving.
+    """
+    return _apply_macro(ticket_id, macro_id, False, preview_token)
+
+
+def _apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    dry_run: bool,
+    preview_token: str | None,
+) -> str:
+    try:
+        if isinstance(preview_token, str):
+            preview_token = preview_token.strip()
+        if not dry_run and not preview_token:
+            raise ValueError(
+                "to save, pass the preview_token from zendesk_preview_macro "
+                "of this macro on this ticket; nothing was saved"
+            )
+        ticket_path_id = _resolve_path_id(
+            ticket_id, _TICKET_URL_ID_PATTERN, "ticket_id"
+        )
+        macro_path_id = _resolve_path_id(macro_id, _MACRO_URL_ID_PATTERN, "macro_id")
+        macro = _unwrap(_request("GET", f"/macros/{macro_path_id}.json"), "macro")
+        if macro.get("active") is False:
+            raise ValueError("this macro is inactive; nothing was saved")
+        actions = [a for a in macro.get("actions") or [] if isinstance(a, dict)]
+        fields = {str(action.get("field")) for action in actions}
+        unsupported = sorted(fields - _ALLOWED_MACRO_ACTIONS)
+        if unsupported:
+            raise ValueError(
+                "this macro has actions this connector can't apply: "
+                f"{', '.join(unsupported)}; nothing was saved. Apply it in "
+                "the Zendesk agent UI instead."
+            )
+        public = _macro_comment_is_public(actions)
+        if not fields - {_MACRO_COMMENT_MODE_ACTION}:
+            raise ValueError("this macro has no actions to apply")
+
+        # Attached files are a separate resource, not in `actions`; applying
+        # the macro without them would silently drop them.
+        attachments = _request("GET", f"/macros/{macro_path_id}/attachments.json")
+        macro_attachments = (
+            attachments.get("macro_attachments")
+            if isinstance(attachments, dict)
+            else None
+        )
+        if not isinstance(macro_attachments, list):
+            raise RuntimeError(
+                "Zendesk didn't say whether this macro has attached files; "
+                "nothing was saved"
+            )
+        if macro_attachments:
+            raise ValueError(
+                "this macro has attached files, which this connector can't add "
+                "to the ticket; nothing was saved. Apply it in the Zendesk "
+                "agent UI instead."
+            )
+
+        # The ticket-scoped preview, not GET /macros/{id}/apply: only this
+        # one renders placeholders, and it carries the final tag set and the
+        # updated_at the save is pinned to.
+        preview = _request(
+            "GET", f"/tickets/{ticket_path_id}/macros/{macro_path_id}/apply.json"
+        )
+        # The render can't be trusted to reflect the definition the allowlist
+        # checked: an action added since that read (e.g. cc) wouldn't show in
+        # the rendered output, so compare the definition itself.
+        reread = _unwrap(_request("GET", f"/macros/{macro_path_id}.json"), "macro")
+        if any(
+            reread.get(key) != macro.get(key)
+            for key in ("updated_at", "active", "actions")
+        ):
+            raise ValueError(
+                "the macro changed while it was being applied; nothing was "
+                "saved. Preview again."
+            )
+        preview_ticket = (
+            (preview.get("result") or {}).get("ticket")
+            if isinstance(preview, dict)
+            else None
+        )
+        if not isinstance(preview_ticket, dict):
+            raise RuntimeError("Zendesk returned no preview of this macro's result")
+
+        changes: dict[str, Any] = {}
+        update: dict[str, Any] = {}
+        for field in _MACRO_FIELD_ACTIONS:
+            if field in fields:
+                if field not in preview_ticket:
+                    raise RuntimeError(
+                        f"Zendesk's preview of this macro has no {field}; "
+                        "nothing was saved"
+                    )
+                changes[field] = update[field] = preview_ticket.get(field)
+        if fields & _MACRO_TAG_ACTIONS:
+            # The whole final set: a single-ticket update ignores
+            # additional_tags/remove_tags. safe_update below keeps this from
+            # overwriting tags someone changed after the preview.
+            tags = preview_ticket.get("tags")
+            if not isinstance(tags, list):
+                raise RuntimeError(
+                    "Zendesk's preview of this macro has no tag list; nothing was saved"
+                )
+            changes["tags"] = update["tags"] = tags
+        if fields & _MACRO_COMMENT_ACTIONS:
+            comment = preview_ticket.get("comment") or {}
+            html_body = comment.get("html_body")
+            body = comment.get("body")
+            key, text = ("html_body", html_body) if html_body else ("body", body)
+            if not text:
+                raise RuntimeError(
+                    "Zendesk's preview of this macro has an empty comment; "
+                    "nothing was saved"
+                )
+            update["comment"] = {key: text, "public": public}
+            changes["comment"] = {
+                "body": html_body or body,
+                "body_is_html": bool(html_body),
+                "public": public,
+            }
+
+        preview_stamp = preview_ticket.get("updated_at")
+        if not preview_stamp:
+            raise RuntimeError(
+                "Zendesk's preview has no updated_at to pin a save to; nothing "
+                "was saved"
+            )
+        # Binds a save to exactly what was previewed: the ticket and its
+        # state, and the macro and its version. The digest also binds the
+        # exact write (rendered comment, its visibility, fields and tags), so
+        # a macro edited mid-call or a placeholder rendering differently
+        # can't change what is saved.
+        write_digest = hashlib.sha256(
+            json.dumps(update, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()[:32]
+        stamps = "|".join(
+            str(part)
+            for part in (
+                preview_ticket.get("id"),
+                preview_stamp,
+                macro.get("id"),
+                macro.get("updated_at"),
+            )
+        )
+        token = f"{stamps}|{write_digest}"
+        payload: dict[str, Any] = {
+            "dry_run": dry_run,
+            "ticket_id": preview_ticket.get("id"),
+            "macro": {"id": macro.get("id"), "title": macro.get("title")},
+            "changes": changes,
+        }
+        if dry_run:
+            payload["preview_token"] = token
+            return _build_apply_macro_response(payload)
+
+        if token != preview_token:
+            if preview_token and preview_token.rsplit("|", 1)[0] == stamps:
+                raise ValueError(
+                    "the macro renders differently than in the preview this "
+                    "preview_token came from (for example the requester's "
+                    "details changed, or a placeholder depends on the time); "
+                    "nothing was saved. Preview again and confirm the new "
+                    "changes; if it keeps rendering differently, apply it in "
+                    "the Zendesk agent UI."
+                )
+            raise ValueError(
+                "the ticket or the macro changed since the preview this "
+                "preview_token came from, or it is from another ticket or "
+                "macro; nothing was saved. Preview again and confirm the new "
+                "changes."
+            )
+        # The token check above already refuses a retry after a successful
+        # save, since the save moved updated_at. safe_update pinned to the
+        # approved preview covers the rest: Zendesk answers 409 and saves
+        # nothing if the ticket changes between that check and this save.
+        try:
+            result = _request(
+                "PUT",
+                f"/tickets/{ticket_path_id}.json",
+                json_data={
+                    "ticket": {
+                        **update,
+                        "safe_update": True,
+                        "updated_stamp": preview_stamp,
+                    }
+                },
+            )
+        except _OutcomeUnknownError as exc:
+            raise RuntimeError(
+                f"{exc}. The save may have been applied: check the ticket with "
+                "zendesk_get_ticket and zendesk_list_ticket_comments before "
+                "applying this macro again."
+            ) from exc
+        ticket = _unwrap(result, "ticket")
+        payload["ticket"] = (
+            _ticket_summary(ticket) if isinstance(ticket, dict) else ticket
+        )
+        if "comment" in update:
+            event = _find_comment_event(result, public)
+            # The body is already in changes.comment; don't report it twice.
+            payload["comment"] = (
+                {k: v for k, v in event.items() if k != "body"} if event else None
+            )
+        return _build_apply_macro_response(payload)
+    except Exception as e:
+        logger.error(
+            f"Error applying Zendesk macro {macro_id} to ticket {ticket_id}: {e}"
         )
         return _error_capped(str(e))
 

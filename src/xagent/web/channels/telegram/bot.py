@@ -40,6 +40,7 @@ from ...models.database import get_session_local
 from ...models.task import TaskStatus
 from ...models.user import User
 from ...services.agent_service_manager import get_agent_manager
+from ...services.assistant_history_safety import INPUT_REVIEW_REJECTED_MESSAGE_TYPE
 from ...services.channel_delivery import (
     ChannelDelivery,
     ChannelDeliveryDiscarded,
@@ -87,7 +88,14 @@ from ...services.file_turn import (
     build_uploaded_files_context,
     normalize_attachments_for_persistence,
 )
+from ...services.generation import (
+    current_generation,
+    other_generation_serves,
+    tick_allowed,
+    wait_tick,
+)
 from ...services.managed_task_lease import ManagedTaskLease
+from ...services.release_hold import release_hold
 from ...services.shared_channel_execution import (
     SharedChannelTurn,
 )
@@ -104,7 +112,8 @@ from ...services.uploaded_file_store import (
     compensate_staged_uploaded_files,
     stage_uploaded_file_from_local_path,
 )
-from ...tracking.standalone_usage import usage_scope
+from ...services.writer_workers import run_tracked
+from ...tracking.standalone_usage import StandaloneUsageRefused, usage_scope
 from ..batch_control import (
     BatchChannelControl,
     selected_task_id,
@@ -144,6 +153,10 @@ _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS = frozenset(
 
 class TelegramVoiceTranscriptionError(RuntimeError):
     """Raised when a Telegram voice prompt cannot be transcribed."""
+
+
+class TelegramVoiceUsageRefused(TelegramVoiceTranscriptionError):
+    """The standalone gate refused the transcription; ``str()`` says why."""
 
 
 class TelegramBotInstance(BatchChannelControl[int]):
@@ -1374,10 +1387,17 @@ class TelegramBotInstance(BatchChannelControl[int]):
         # Transcription runs before any agent run exists to track it, so the
         # provider's usage is delivered here, for the channel owner whose ASR
         # model is used.
-        async with usage_scope(owner_user_id, usage_source="telegram_voice"):
-            return await self._transcribe_voice_files_in_scope(
-                voice_file_ids, uploaded_info, asr_model
-            )
+        try:
+            async with usage_scope(
+                owner_user_id,
+                usage_source="telegram_voice",
+                model_ids=(getattr(asr_model, "model_id", ""),),
+            ):
+                return await self._transcribe_voice_files_in_scope(
+                    voice_file_ids, uploaded_info, asr_model
+                )
+        except StandaloneUsageRefused as exc:
+            raise TelegramVoiceUsageRefused(str(exc)) from exc
 
     async def _transcribe_voice_files_in_scope(
         self,
@@ -1608,7 +1628,7 @@ class TelegramBotInstance(BatchChannelControl[int]):
                     while not stopped():
                         lookup, cancellation = await await_task_settlement(
                             asyncio.create_task(
-                                asyncio.to_thread(lookup_channel_inputs, incoming)
+                                run_tracked(lookup_channel_inputs, incoming)
                             )
                         )
                         owner_id, pending, replays, rejected = lookup
@@ -1723,7 +1743,7 @@ class TelegramBotInstance(BatchChannelControl[int]):
                                             cancellation,
                                         ) = await await_task_settlement(
                                             asyncio.create_task(
-                                                asyncio.to_thread(
+                                                run_tracked(
                                                     stage_uploaded_file_from_local_path,
                                                     local_path=file.path,
                                                     user_id=owner_id,
@@ -1798,7 +1818,7 @@ class TelegramBotInstance(BatchChannelControl[int]):
                                     return
                                 accepted, cancellation = await await_task_settlement(
                                     asyncio.create_task(
-                                        asyncio.to_thread(
+                                        run_tracked(
                                             accept_channel_input,
                                             pending[0],
                                             additional_inputs=pending[1:],
@@ -1886,7 +1906,9 @@ class TelegramBotInstance(BatchChannelControl[int]):
                     if stopped():
                         return
                     await reply_to.answer(
-                        "I couldn't prepare the attachment or transcribe the voice message. "
+                        f"{error} New messages in this group were not accepted."
+                        if isinstance(error, TelegramVoiceUsageRefused)
+                        else "I couldn't prepare the attachment or transcribe the voice message. "
                         "New messages in this group were not accepted. "
                         "Please resend them together, or send the request as text."
                     )
@@ -2508,6 +2530,9 @@ class TelegramBotInstance(BatchChannelControl[int]):
             if managed_lease is not None and not await managed_lease.finalize_result(
                 status=projection.task_status,
                 assistant_content=projection.transcript_content,
+                turn_id=message_turn_id
+                if projection.message_type == INPUT_REVIEW_REJECTED_MESSAGE_TYPE
+                else None,
                 interactions=projection.interactions,
                 message_type=projection.message_type,
                 error_message=projection.diagnostic_error,
@@ -2597,7 +2622,9 @@ class TelegramBotInstance(BatchChannelControl[int]):
             if isinstance(e, TelegramVoiceTranscriptionError):
                 await last_message.answer(
                     with_task_reference(
-                        "I couldn't transcribe that voice message. Please try "
+                        str(e)
+                        if isinstance(e, TelegramVoiceUsageRefused)
+                        else "I couldn't transcribe that voice message. Please try "
                         "again or send the request as text.",
                         claimed_task_id,
                     )
@@ -3093,6 +3120,9 @@ class TelegramBotInstance(BatchChannelControl[int]):
             self._menu_generation = uuid4().hex[:12]
             # Shared ordinary inputs resolve receipts after restart. Old controls
             # are filtered independently; callbacks carry a startup generation.
+            # Connect point: nothing opens once finish-only mode began.
+            if release_hold.finishing:
+                return
             await self.bot.delete_webhook(
                 drop_pending_updates=not get_shared_task_execution_enabled()
             )
@@ -3110,6 +3140,9 @@ class TelegramBotInstance(BatchChannelControl[int]):
                 return
             # Get bot info manually just for logging (optional, since dp.start_polling also logs)
             # We remove the duplicate log to avoid confusion
+            # Connect point again: the awaits above can span the fence.
+            if release_hold.finishing:
+                return
             await self.dp.start_polling(self.bot, handle_signals=False)
         except Exception as e:
             logger.error(
@@ -3197,27 +3230,52 @@ class TelegramChannelManager:
             logger.info("Telegram channel ingress disabled on this host")
             return
         while get_channel_ingress_enabled():
-            await self._sync_bots_async()
+            serving = await self._sync_bots_async()
+            # With generations on, a sync that found this process not serving
+            # must be retried until serving is confirmed, even when shared
+            # execution is off (which otherwise ends the loop after one sync).
             if not get_shared_task_execution_enabled():
-                return
-            for bot in tuple(self.bots.values()):
-                if bot.channel_id is not None:
-                    await recover_channel_results(
-                        bot.channel_id, bot._deliver_shared_result
-                    )
+                if current_generation() is None:
+                    return
+                if serving:
+                    await asyncio.sleep(30)
+                else:
+                    await wait_tick("telegram-channels", 30)
+                continue
+            if serving:
+                for bot in tuple(self.bots.values()):
+                    if bot.channel_id is not None:
+                        await recover_channel_results(
+                            bot.channel_id, bot._deliver_shared_result
+                        )
             # CRUD may reach another web replica. The designated ingress
             # observes its committed configuration without opening extra bots.
-            await asyncio.sleep(30)
+            if serving:
+                await asyncio.sleep(30)
+            else:
+                await wait_tick("telegram-channels", 30)
 
     async def stop(self) -> None:
         tokens = list(self.bots.keys())
         for token in tokens:
             await self._stop_bot_for_token(token)
 
-    async def _sync_bots_async(self) -> None:
+    async def _sync_bots_async(self) -> bool:
         if not get_channel_ingress_enabled():
-            return
+            return False
+        # Finish-only mode ends chat intake for good (begin_finishing stopped
+        # the channels); a later channel create/update sync must not reopen it.
+        if release_hold.finishing:
+            return False
         async with self._sync_lock:
+            # Chat intake belongs to the serving generation. An unreadable
+            # record counts as not serving, so nothing new opens until serving
+            # is confirmed; only a record that names another generation closes
+            # what this one already runs (a read blip must not drop intake).
+            if not await tick_allowed("telegram-channels"):
+                if await other_generation_serves("telegram-channels"):
+                    await self.stop()
+                return False
             active_tokens = set()
             channel_info_by_token: Dict[str, Dict] = {}
 
@@ -3236,7 +3294,7 @@ class TelegramChannelManager:
                         }
             except Exception as e:
                 logger.error(f"Failed to load user channels for sync: {e}")
-                return  # Don't try to sync if we failed to load from db
+                return True  # The generation serves; retry config next cycle.
 
             current_tokens = set(self.bots.keys())
 
@@ -3258,6 +3316,7 @@ class TelegramChannelManager:
                     int(ch_id) if ch_id is not None else None,
                     str(ch_name) if ch_name is not None else None,
                 )
+            return True
 
     async def _start_bot_for_token(
         self,
@@ -3265,6 +3324,12 @@ class TelegramChannelManager:
         channel_id: Optional[int] = None,
         channel_name: Optional[str] = None,
     ) -> None:
+        # Re-checked here, with no await before the registration below: a sync
+        # that passed the guard before begin_finishing() and then waited on
+        # configuration I/O must not open intake afterwards. A bot registered
+        # before the fence is in ``self.bots`` and is stopped by it.
+        if release_hold.finishing:
+            return
         if token not in self.bots:
             instance_id = token[:8] + "..." if len(token) > 8 else "unknown"
             logger.info(f"Initializing Telegram channel {instance_id}...")

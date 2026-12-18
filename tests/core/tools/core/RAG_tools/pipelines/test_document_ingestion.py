@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, List, Union
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from xagent.core.model.embedding.base import BaseEmbedding
 from xagent.core.model.model import EmbeddingModelConfig
@@ -22,6 +23,7 @@ from xagent.core.tools.core.RAG_tools.core.schemas import (
     EmbeddingWriteResponse,
     IngestionConfig,
     IngestionResult,
+    IngestionStepResult,
     ParseDocumentResponse,
     ParsedParagraph,
     ParseMethod,
@@ -877,21 +879,23 @@ def test_process_document_fails_without_success_when_the_commit_fails(
     ]
 
 
-def test_process_document_partial_on_write_failure(
+def test_a_write_refused_by_the_migration_check_fails_the_ingestion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pipeline reports partial status when write step fails."""
+    from xagent.core.tools.core.RAG_tools.core.exceptions import (
+        CollectionMigratingError,
+    )
 
     _patch_pipeline_dependencies(monkeypatch)
-
-    def _failing_write_vectors_to_db(**_: object) -> None:
-        raise RuntimeError("write failed")
-
-    monkeypatch.setattr(
-        document_ingestion,
-        "write_vectors_to_db",
-        _failing_write_vectors_to_db,
+    refusal = (
+        "Collection 'demo' is frozen for an embedding migration; "
+        "this write is refused, retry it."
     )
+
+    def _refused(**_kwargs: object) -> None:
+        raise CollectionMigratingError(refusal)
+
+    monkeypatch.setattr(document_ingestion, "write_vectors_to_db", _refused)
 
     result = document_ingestion.process_document(
         collection="demo",
@@ -900,12 +904,135 @@ def test_process_document_partial_on_write_failure(
     )
 
     assert result.status == "partial"
-    # Writing is now integrated into the compute_embeddings step loop
-    assert result.failed_step in ("write_vectors_to_db", "compute_embeddings")
-    assert result.embedding_count == 2
+    assert result.failed_step == "write_vectors_to_db"
+    assert result.message == refusal
     assert result.vector_count == 0
-    assert result.message.startswith("Failed to write embedding batch")
     assert STATUS_EVENTS[-1]["status"] == DocumentProcessingStatus.FAILED.value
+
+
+def test_process_document_commit_failure_keeps_completed_steps_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_pipeline_dependencies(monkeypatch)
+
+    def _commit(**_: object) -> None:
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(document_ingestion, "commit_vectors_to_db", _commit)
+
+    result = document_ingestion.process_document(
+        collection="demo",
+        source_path="/tmp/doc.pdf",
+        config=IngestionConfig(),
+    )
+
+    assert result.status == "partial"
+    assert result.failed_step == "write_vectors_to_db"
+    assert [step.name for step in result.completed_steps] == [
+        "resolve_embedding_adapter",
+        "initialize_collection",
+        "register_document",
+        "parse_document",
+        "chunk_document",
+        "read_chunks_for_embedding",
+        "compute_embeddings",
+    ]
+
+
+_FAILURE_BASE_STEPS = [
+    "resolve_embedding_adapter",
+    "initialize_collection",
+    "register_document",
+    "parse_document",
+    "chunk_document",
+    "read_chunks_for_embedding",
+]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_failed_step", "expected_embedding_count"),
+    [
+        ("write_failure", "write_vectors_to_db", 2),
+        ("all_embeddings_failed", "compute_embeddings", 0),
+        ("pending_zero_commit_failure", "write_vectors_to_db", 0),
+    ],
+)
+def test_process_document_embedding_stage_failure_reports_exact_state(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_failed_step: str,
+    expected_embedding_count: int,
+) -> None:
+    """Rebuild failed_step and completed_steps identically on every stage failure."""
+
+    _patch_pipeline_dependencies(monkeypatch)
+    config = IngestionConfig()
+
+    if scenario == "write_failure":
+
+        def _failing_write(**_kwargs: object) -> None:
+            raise RuntimeError("write failed")
+
+        monkeypatch.setattr(document_ingestion, "write_vectors_to_db", _failing_write)
+    elif scenario == "all_embeddings_failed":
+
+        def _failing_encode(_self, _text, dimension=None, instruct=None):
+            raise RuntimeError("provider down")
+
+        # The async path drops failed chunks, reaching the all-failed check.
+        config = IngestionConfig(embedding_use_async=True)
+        monkeypatch.setattr(_StubEmbeddingAdapter, "encode", _failing_encode)
+    else:
+        _nothing_pending(monkeypatch)
+
+        def _failing_commit(**_kwargs: object) -> None:
+            raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(document_ingestion, "commit_vectors_to_db", _failing_commit)
+
+    result = document_ingestion.process_document(
+        collection="demo",
+        user_id=1,
+        source_path="/tmp/doc.pdf",
+        config=config,
+    )
+
+    assert result.status == "partial"
+    assert result.failed_step == expected_failed_step
+    assert [step.name for step in result.completed_steps] == _FAILURE_BASE_STEPS
+    assert result.chunk_count == 2
+    assert result.embedding_count == expected_embedding_count
+    assert result.vector_count == 0
+    assert STATUS_EVENTS[-1]["status"] == DocumentProcessingStatus.FAILED.value
+
+
+@pytest.mark.parametrize(
+    ("is_admin", "expected_status", "expected_failed_step"),
+    [
+        (True, "partial", "read_chunks_for_embedding"),
+        (False, "success", None),
+    ],
+)
+def test_process_document_requires_owner_only_for_admin_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    is_admin: bool,
+    expected_status: str,
+    expected_failed_step: str | None,
+) -> None:
+    """An ownerless non-admin run reads nothing, so only admin scope is rejected."""
+
+    _patch_pipeline_dependencies(monkeypatch)
+
+    result = document_ingestion.process_document(
+        collection="demo",
+        source_path="/tmp/doc.pdf",
+        config=IngestionConfig(),
+        user_id=None,
+        is_admin=is_admin,
+    )
+
+    assert result.status == expected_status
+    assert result.failed_step == expected_failed_step
 
 
 def test_process_document_failed_before_register(
@@ -1731,3 +1858,143 @@ def test_batch_embedding_failed_batch_still_merges_billed_usage(
 
     assert error is not None or (result is not None and result.status != "success")
     assert sorted(row["quantity"] for row in rows) == [2.0, 2.0, 2.0]
+
+
+def _total_failure(exc: Exception) -> IngestionResult:
+    """Report ``exc`` the way the pipeline does when no step had completed."""
+    return document_ingestion._handle_ingestion_error(
+        exc=exc,
+        collection="demo",
+        doc_id="doc-1",
+        parse_hash=None,
+        current_step="parse_document",
+        completed_steps=[],
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        warnings=[],
+    )
+
+
+def _recognition_outage_chain(
+    cause: BaseException,
+) -> DocumentValidationError:
+    """Return the chain a knowledge-base parse really produces for a PDF.
+
+    The parser wraps the outage in a ``RuntimeError`` and the parse step wraps
+    that in a ``DocumentValidationError``, so the error the pipeline catches knows
+    nothing about recognition unless its chain is followed.
+    """
+    try:
+        try:
+            raise cause
+        except Exception as parser_exc:
+            raise RuntimeError(
+                f"Document parsing failed with deepdoc: {parser_exc}"
+            ) from parser_exc
+    except RuntimeError as wrapped:
+        try:
+            raise DocumentValidationError(f"Parsing failed: {wrapped}") from wrapped
+        except DocumentValidationError as exc:
+            return exc
+
+
+def test_a_recognition_outage_is_reported_from_the_wrapped_cause() -> None:
+    from xagent.providers.pdf_parser.deepdoc_remote import (
+        REASON_BUSY,
+        DeepDocRemoteUnavailableError,
+    )
+
+    result = _total_failure(
+        _recognition_outage_chain(
+            DeepDocRemoteUnavailableError(REASON_BUSY, retry_after_seconds=7.0)
+        )
+    )
+
+    assert result.status == "error"
+    assert result.error_code == "deepdoc_remote_unavailable"
+    assert result.retryable is True
+    assert result.retry_after_seconds == 7.0
+    # One clean sentence: neither the wrapping steps' text nor the file path the
+    # parser reports inside them reach whoever reads this.
+    assert result.message == f"Document recognition is unavailable: {REASON_BUSY}"
+    assert result.failed_step == "parse_document"
+
+
+def test_a_recognition_outage_reached_through_context_only_is_reported() -> None:
+    """A wrapper that re-raises without ``from`` still chains it as context."""
+    from xagent.providers.pdf_parser.deepdoc_remote import (
+        REASON_UNREACHABLE,
+        DeepDocRemoteUnavailableError,
+    )
+
+    try:
+        try:
+            raise DeepDocRemoteUnavailableError(REASON_UNREACHABLE)
+        except Exception:
+            raise RuntimeError("Document parsing failed with deepdoc")
+    except RuntimeError as exc:
+        result = _total_failure(exc)
+
+    assert result.error_code == "deepdoc_remote_unavailable"
+    assert (
+        result.message == f"Document recognition is unavailable: {REASON_UNREACHABLE}"
+    )
+
+
+def test_an_unrelated_failure_keeps_its_own_message() -> None:
+    result = _total_failure(RuntimeError("adapter missing"))
+
+    assert result.error_code is None
+    assert result.retryable is None
+    assert result.retry_after_seconds is None
+    assert result.message == "adapter missing"
+
+
+@pytest.mark.parametrize(
+    "gate_error",
+    [
+        RuntimeError("superseded"),
+        OperationalError("SELECT 1", {}, Exception("database is locked")),
+        None,
+    ],
+    ids=["superseded", "database-error", "gate-allows"],
+)
+def test_a_refusing_gate_keeps_the_failure_status_unwritten(
+    monkeypatch: pytest.MonkeyPatch, gate_error: Exception | None
+) -> None:
+    """A gate that refuses, or breaks, must not cost the caller its result."""
+    written = []
+    monkeypatch.setattr(
+        document_ingestion,
+        "_record_ingestion_status",
+        lambda *args, **kwargs: written.append(kwargs["status"]),
+    )
+    failure = RuntimeError("the parser gave up")
+
+    def commit_gate() -> None:
+        if gate_error is not None:
+            raise gate_error
+
+    result = document_ingestion._handle_ingestion_error(
+        exc=failure,
+        collection="demo",
+        doc_id="doc-1",
+        parse_hash=None,
+        current_step="parse_document",
+        completed_steps=[IngestionStepResult(name="save_parsed_content")],
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        warnings=[],
+        commit_gate=commit_gate,
+    )
+
+    assert isinstance(result, IngestionResult)
+    assert result.status == "partial"
+    assert result.message == str(failure)
+    if gate_error is None:
+        # The control row: a gate that allows the write still records the failure.
+        assert written == [DocumentProcessingStatus.FAILED]
+    else:
+        assert written == []

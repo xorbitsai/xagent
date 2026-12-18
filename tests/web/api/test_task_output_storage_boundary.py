@@ -1300,7 +1300,6 @@ async def test_legacy_preview_staging_releases_request_pool_slot(
         )
 
         assert response.status_code == 307
-        assert response.headers["location"].startswith("/api/files/public/preview/")
         assert put_pool_counts == [0]
     finally:
         request_db.close()

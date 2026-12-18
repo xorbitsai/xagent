@@ -40,9 +40,13 @@ def test_passive_upload_image_extension_is_not_blocked() -> None:
     assert not _blocked_upload_extension("logo.PNG")
 
 
-def test_public_upload_mount_only_allows_agent_logos() -> None:
+def test_public_upload_mount_only_allows_agent_logos_and_widget_images() -> None:
     assert _is_public_upload_path("agent_logos/agent_1.png")
+    assert _is_public_upload_path("widget_appearance/agent_1_" + "a" * 32 + ".png")
     assert not _is_public_upload_path("agent_logos/")
+    assert not _is_public_upload_path("widget_appearance/")
+    assert not _is_public_upload_path("agent_logos_x/agent_1.png")
+    assert not _is_public_upload_path("widget_appearance/../user_1/report.pdf")
     assert not _is_public_upload_path("user_1/private/report.pdf")
     assert not _is_public_upload_path("../user_1/private/report.pdf")
     assert not _is_public_upload_path("agent_logos/../user_1/report.pdf")
@@ -196,6 +200,7 @@ def test_production_middleware_and_frontend_mount_share_one_page_policy(
 def test_configured_runner_csp_is_a_narrow_origin_allowlist(
     monkeypatch, configured, expected
 ):
+    monkeypatch.delenv("XAGENT_CSP_EXTRA_FRAME_SRC", raising=False)
     monkeypatch.setenv("NEXT_PUBLIC_XAGENT_HTML_PREVIEW_ORIGIN", configured)
     for embeddable in [False, True]:
         policy = page_security_headers(embeddable=embeddable)["Content-Security-Policy"]

@@ -3,7 +3,9 @@
 import json
 import os
 import tempfile
-from datetime import datetime
+import time
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -17,7 +19,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from xagent.core.memory.base import MemoryStore
-from xagent.core.memory.core import MemoryNote
+from xagent.core.memory.core import MemoryNote, MemoryResponse
+from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.memory.lancedb import LanceDBMemoryStore
 from xagent.core.memory.storage_admission import (
     DormantLanceDBMemoryHandle,
@@ -32,6 +35,11 @@ from xagent.web.api.memory import MemoryManagementRouter
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from xagent.web.models.database import Base, get_db
 from xagent.web.models.user import User
+from xagent.web.services.memory_binding import (
+    MemoryManagementBindingRequest,
+    MemoryStoreBinding,
+    set_trusted_memory_binding_resolver,
+)
 from xagent.web.user_isolated_memory import UserContext, UserIsolatedMemoryStore
 
 # Fixture IDs in the minted str(uuid.uuid4()) form; the routes accept any opaque ID.
@@ -49,6 +57,13 @@ engine = create_engine(
     SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(autouse=True)
+def clear_memory_binding_resolver() -> Iterator[None]:
+    set_trusted_memory_binding_resolver(None)
+    yield
+    set_trusted_memory_binding_resolver(None)
 
 
 def override_get_db():
@@ -111,6 +126,21 @@ def auth_headers(test_db):
 
 
 @pytest.fixture
+def new_york_tz() -> Iterator[None]:
+    """Pin the server timezone so naive legacy timestamps have a known
+    instant (EST is UTC-5 in January) regardless of the CI host's zone."""
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    yield
+    if previous is None:
+        del os.environ["TZ"]
+    else:
+        os.environ["TZ"] = previous
+    time.tzset()
+
+
+@pytest.fixture
 def mock_memory_store():
     """Create a mock memory store for testing."""
     store = Mock(spec=MemoryStore)
@@ -160,6 +190,163 @@ def sample_memory_notes():
     ]
 
 
+def test_management_binding_resolves_once_per_request_after_authentication(
+    auth_headers: dict[str, str],
+    test_db: User,
+) -> None:
+    selected_store = InMemoryMemoryStore()
+    legacy_provider = Mock(side_effect=AssertionError("legacy store must not be used"))
+    requests: list[MemoryManagementBindingRequest] = []
+
+    def resolver(request: object) -> MemoryStoreBinding:
+        assert isinstance(request, MemoryManagementBindingRequest)
+        requests.append(request)
+        return MemoryStoreBinding(
+            store=selected_store,
+            backend_identity="backend-a",
+            route_generation="route-1",
+            public_diagnostics={"backend": "host-managed", "ready": True},
+        )
+
+    set_trusted_memory_binding_resolver(resolver)
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(MemoryManagementRouter(legacy_provider).get_router())
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/memory",
+        json={"content": "bound note"},
+        headers=auth_headers,
+    )
+    info = client.get("/api/memory/store-info", headers=auth_headers)
+
+    assert created.status_code == 200
+    assert info.status_code == 200
+    assert info.json() == {"backend": "host-managed", "ready": True}
+    assert requests == [
+        MemoryManagementBindingRequest(authenticated_user_id=int(test_db.id)),
+        MemoryManagementBindingRequest(authenticated_user_id=int(test_db.id)),
+    ]
+    legacy_provider.assert_not_called()
+    assert selected_store.get(created.json()["memory_id"]).success
+
+
+def test_management_binding_failure_returns_503_without_legacy_fallback(
+    auth_headers: dict[str, str],
+) -> None:
+    legacy_provider = Mock(side_effect=AssertionError("legacy store must not be used"))
+    set_trusted_memory_binding_resolver(
+        Mock(side_effect=RuntimeError("backend unavailable"))
+    )
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(MemoryManagementRouter(legacy_provider).get_router())
+    app.dependency_overrides[get_db] = override_get_db
+
+    response = TestClient(app).get("/api/memory/list", headers=auth_headers)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Memory storage is temporarily unavailable."}
+    legacy_provider.assert_not_called()
+
+
+def test_management_binding_is_not_resolved_before_authentication() -> None:
+    resolver = Mock(side_effect=AssertionError("resolver must run after auth"))
+    set_trusted_memory_binding_resolver(resolver)
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(MemoryManagementRouter().get_router())
+    app.dependency_overrides[get_db] = override_get_db
+
+    response = TestClient(app).get("/api/memory/list")
+
+    assert response.status_code == 401
+    resolver.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs"),
+    [
+        ("post", "/api/memory", {"json": {}}),
+        ("post", "/api/memory", {"json": {"content": " \t\n"}}),
+        (
+            "post",
+            "/api/memory",
+            {"content": b"", "headers": {"content-type": "application/json"}},
+        ),
+        ("put", f"/api/memory/{MEMORY_ID_1}", {"json": {"content": ""}}),
+        (
+            "put",
+            f"/api/memory/{MEMORY_ID_1}",
+            {"content": b"", "headers": {"content-type": "application/json"}},
+        ),
+    ],
+)
+def test_invalid_body_is_rejected_before_remote_binding_resolution(
+    client: TestClient,
+    mock_memory_store: Mock,
+    auth_headers: dict[str, str],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, Any],
+) -> None:
+    resolver = Mock(side_effect=AssertionError("invalid body must not bind"))
+    set_trusted_memory_binding_resolver(resolver)
+    kwargs = dict(request_kwargs)
+    headers = {**auth_headers, **kwargs.pop("headers", {})}
+
+    response = client.request(method, path, headers=headers, **kwargs)
+
+    assert response.status_code == 422
+    resolver.assert_not_called()
+    mock_memory_store.add.assert_not_called()
+    mock_memory_store.get.assert_not_called()
+    mock_memory_store.update.assert_not_called()
+
+
+def test_update_empty_object_keeps_existing_noop_contract(
+    client: TestClient,
+    mock_memory_store: Mock,
+    sample_memory_notes: list[MemoryNote],
+    auth_headers: dict[str, str],
+) -> None:
+    mock_memory_store.get.return_value = Mock(
+        success=True, content=sample_memory_notes[0]
+    )
+    mock_memory_store.update.return_value = Mock(success=True)
+
+    response = client.put(f"/api/memory/{MEMORY_ID_1}", json={}, headers=auth_headers)
+
+    assert response.status_code == 200
+    updated = mock_memory_store.update.call_args.args[0]
+    assert updated.content == sample_memory_notes[0].content
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("post", "/api/memory"), ("put", f"/api/memory/{MEMORY_ID_1}")],
+)
+def test_authentication_precedes_body_validation_without_resolving_binding(
+    client: TestClient,
+    method: str,
+    path: str,
+) -> None:
+    resolver = Mock(side_effect=AssertionError("unauthenticated request must not bind"))
+    set_trusted_memory_binding_resolver(resolver)
+
+    response = client.request(
+        method,
+        path,
+        content=b"",
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 401
+    resolver.assert_not_called()
+
+
 class TestMemoryListEndpoint:
     """Test cases for memory list endpoint."""
 
@@ -191,6 +378,53 @@ class TestMemoryListEndpoint:
         assert "metadata" in memory
         # Ensure context field is not present
         assert "context" not in memory
+
+    def test_list_and_get_surface_provenance_and_utc_timestamp(
+        self, client, mock_memory_store, auth_headers, new_york_tz
+    ):
+        """Provenance lives in metadata and is returned verbatim; every
+        timestamp, including a naive legacy one, is serialized as aware UTC."""
+        provenance = {"channel_kind": "dm", "channel_id": "D123", "task_id": "9"}
+        aware = MemoryNote(
+            id=MEMORY_ID_1,
+            content="User prefers concise replies.",
+            category="react_memory",
+            metadata={
+                "kind": "user_preference",
+                "source": "store_memory",
+                "provenance": provenance,
+            },
+            timestamp=datetime(2026, 11, 13, 8, 30, tzinfo=timezone.utc),
+        )
+        legacy = MemoryNote(
+            id=MEMORY_ID_2,
+            content="Legacy note.",
+            timestamp=datetime(2026, 1, 1, 8, 30),
+        )
+        mock_memory_store.list_all.return_value = [aware, legacy]
+        mock_memory_store.get.return_value = Mock(
+            success=True, memory_id=MEMORY_ID_1, content=aware
+        )
+
+        listed = client.get("/api/memory/list", headers=auth_headers).json()
+        fetched = client.get(f"/api/memory/{MEMORY_ID_1}", headers=auth_headers)
+
+        first, second = listed["memories"]
+        assert first["metadata"]["provenance"] == provenance
+        # Both the aware row and the naive legacy row are emitted as aware
+        # UTC, so browsers never reinterpret a legacy row in viewer-local time:
+        # naive 08:30 written by a New York (EST, UTC-5) server is 13:30 UTC.
+        first_ts = datetime.fromisoformat(first["timestamp"])
+        assert first_ts == datetime(2026, 11, 13, 8, 30, tzinfo=timezone.utc)
+        assert first_ts.utcoffset() == timedelta(0)
+        legacy_ts = datetime.fromisoformat(second["timestamp"])
+        assert legacy_ts == datetime(2026, 1, 1, 13, 30, tzinfo=timezone.utc)
+        assert legacy_ts.utcoffset() == timedelta(0)
+        assert fetched.status_code == 200
+        assert fetched.json()["metadata"]["provenance"] == provenance
+        assert datetime.fromisoformat(fetched.json()["timestamp"]) == datetime(
+            2026, 11, 13, 8, 30, tzinfo=timezone.utc
+        )
 
     def test_list_memories_with_category_filter(
         self, client, mock_memory_store, auth_headers
@@ -406,6 +640,29 @@ class TestMemoryCreateEndpoint:
         assert call_args.content == "New test memory"
         assert call_args.category == "general"
 
+    def test_create_memory_drops_client_supplied_provenance(
+        self, client, mock_memory_store, auth_headers
+    ):
+        """Provenance is server-owned: a client cannot claim where a
+        hand-written memory was learned."""
+        mock_memory_store.add.return_value = Mock(success=True, memory_id="new-1")
+
+        response = client.post(
+            "/api/memory/",
+            json={
+                "content": "Forged origin",
+                "metadata": {
+                    "source": "test",
+                    "provenance": {"channel_kind": "dm", "channel_id": "D-forged"},
+                },
+            },
+            headers=auth_headers,
+        )
+
+        assert response.status_code == 200
+        note = mock_memory_store.add.call_args[0][0]
+        assert note.metadata == {"source": "test"}
+
     def test_create_memory_with_defaults(self, client, mock_memory_store, auth_headers):
         """Test memory creation with default values."""
         mock_memory_store.add.return_value = Mock(
@@ -429,6 +686,17 @@ class TestMemoryCreateEndpoint:
         assert call_args.keywords == []  # Default empty list
         assert call_args.tags == []  # Default empty list
         assert call_args.metadata == {}  # Default empty dict
+
+    @pytest.mark.parametrize("content", [None, "", " \t\n", 7])
+    def test_create_rejects_non_string_or_blank_content_without_store_call(
+        self, client, mock_memory_store, auth_headers, content
+    ):
+        response = client.post(
+            "/api/memory/", json={"content": content}, headers=auth_headers
+        )
+
+        assert response.status_code == 422
+        mock_memory_store.add.assert_not_called()
 
     def test_create_memory_error_handling(
         self, client, mock_memory_store, auth_headers
@@ -539,6 +807,38 @@ class TestMemoryUpdateEndpoint:
         assert call_args.content == "Only content updated"
         assert call_args.keywords == ["test", "sample"]  # Original values preserved
         assert call_args.tags == ["important"]  # Original values preserved
+
+    @pytest.mark.parametrize("content", ["", " \t\n"])
+    def test_update_rejects_blank_content_without_store_call(
+        self, client, mock_memory_store, auth_headers, content
+    ):
+        response = client.put(
+            f"/api/memory/{MEMORY_ID_1}",
+            json={"content": content},
+            headers=auth_headers,
+        )
+
+        assert response.status_code == 422
+        mock_memory_store.get.assert_not_called()
+        mock_memory_store.update.assert_not_called()
+
+    def test_update_preserves_nonblank_content_exactly(
+        self, client, mock_memory_store, sample_memory_notes, auth_headers
+    ):
+        mock_memory_store.get.return_value = Mock(
+            success=True, content=sample_memory_notes[0]
+        )
+        mock_memory_store.update.return_value = Mock(success=True)
+
+        response = client.put(
+            f"/api/memory/{MEMORY_ID_1}",
+            json={"content": "  Mixed Case  "},
+            headers=auth_headers,
+        )
+
+        assert response.status_code == 200
+        updated = mock_memory_store.update.call_args.args[0]
+        assert updated.content == "  Mixed Case  "
 
     def test_update_memory_error_handling(
         self, client, mock_memory_store, auth_headers
@@ -1098,3 +1398,277 @@ class TestMemoryApiUsage:
 
         assert response.status_code == 200
         self._assert_billed(hook, test_db)
+
+    @pytest.mark.parametrize(
+        "method,path,body",
+        [
+            ("get", "/api/memory/list?search=q", None),
+            ("post", "/api/memory", {"content": "x"}),
+            ("put", f"/api/memory/{MEMORY_ID_1}", {"content": "new"}),
+        ],
+        ids=["search", "create", "update"],
+    )
+    def test_a_gate_refusal_is_a_402_and_never_embeds(
+        self,
+        client,
+        mock_memory_store,
+        auth_headers,
+        hook,
+        test_db,
+        sample_memory_notes,
+        method,
+        path,
+        body,
+    ):
+        from xagent.core.memory.core import MemoryResponse
+        from xagent.web.services import quota_hooks
+
+        mock_memory_store.get.return_value = MemoryResponse(
+            success=True, content=sample_memory_notes[0]
+        )
+        # The deployment's memory authority, under its billing id.
+        mock_memory_store.embedding_usage_model_id = "platform/text-embedding-v4"
+        gate_calls: list = []
+
+        def gate(user_id, source, model_ids):
+            gate_calls.append((user_id, source, model_ids))
+            return "Out of AI credits"
+
+        quota_hooks.set_standalone_gate_hook(gate)
+        try:
+            kwargs = {"headers": auth_headers}
+            if body is not None:
+                kwargs["json"] = body
+            response = getattr(client, method)(path, **kwargs)
+        finally:
+            quota_hooks.set_standalone_gate_hook(None)
+
+        assert response.status_code == 402
+        assert response.json()["detail"]["code"] == "standalone_usage_refused"
+        assert gate_calls == [
+            (test_db.id, "memory_api", ("platform/text-embedding-v4",))
+        ]
+        mock_memory_store.search.assert_not_called()
+        mock_memory_store.add.assert_not_called()
+        mock_memory_store.update.assert_not_called()
+        assert hook == []
+
+
+@pytest.mark.parametrize(
+    "billing_model_id,expected",
+    [("platform/text-embedding-v4", "platform/text-embedding-v4"), ("", "")],
+)
+def test_a_lancedb_store_reports_the_id_its_embeddings_are_billed_under(
+    billing_model_id, expected
+):
+    from xagent.core.memory.lancedb import LanceDBMemoryStore
+    from xagent.core.model.embedding.adapter import create_embedding_adapter
+    from xagent.core.model.model import EmbeddingModelConfig
+
+    store = LanceDBMemoryStore.__new__(LanceDBMemoryStore)
+    store._embedding_model = create_embedding_adapter(
+        EmbeddingModelConfig(
+            id="memory-authority",
+            billing_model_id=billing_model_id,
+            model_name="text-embedding-v4",
+            model_provider="openai",
+            api_key="test-key",
+        )
+    )
+    assert store.embedding_usage_model_id == expected
+
+    store._embedding_model = None
+    assert store.embedding_usage_model_id == ""
+
+
+_STORE_STATS = {
+    "total_count": 0,
+    "category_counts": {},
+    "tag_counts": {},
+    "memory_store_type": "in_memory",
+}
+
+# (route id, method, path, body, store method that blocks, embeds)
+_OFF_LOOP_CASES = [
+    ("list", "get", "/api/memory/list", None, "list_all", False),
+    ("search", "get", "/api/memory/list?search=q", None, "search", True),
+    ("get", "get", f"/api/memory/{MEMORY_ID_1}", None, "get", False),
+    (
+        "update-read",
+        "put",
+        f"/api/memory/{MEMORY_ID_1}",
+        {"content": "n"},
+        "get",
+        False,
+    ),
+    (
+        "update-write",
+        "put",
+        f"/api/memory/{MEMORY_ID_1}",
+        {"content": "n"},
+        "update",
+        True,
+    ),
+    ("delete", "delete", f"/api/memory/{MEMORY_ID_1}", None, "delete", False),
+    ("stats", "get", "/api/memory/stats", None, "get_stats", False),
+    ("add", "post", "/api/memory", {"content": "x"}, "add", True),
+]
+
+
+class TestMemoryApiRunsStoreCallsOffTheEventLoop:
+    """The store interface is synchronous; a blocking store must not stall the loop."""
+
+    @pytest.fixture
+    def blocking_app(self, mock_memory_store, test_db, auth_headers):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        seen: dict[str, Any] = {}
+        note = MemoryNote(id=MEMORY_ID_1, content="old")
+        defaults: dict[str, Any] = {
+            "list_all": [],
+            "search": [],
+            "get": Mock(success=True, content=note),
+            "update": Mock(success=True),
+            "delete": Mock(success=True),
+            "get_stats": _STORE_STATS,
+            "add": MemoryResponse(success=True, memory_id="m1"),
+        }
+        for attr, value in defaults.items():
+            getattr(mock_memory_store, attr).return_value = value
+
+        def block_on(attr: str) -> None:
+            def block(*_args, **_kwargs):
+                from xagent.core.model.chat.token_context import token_context
+                from xagent.core.user_context import current_user_id
+
+                seen["user_id"] = current_user_id.get()
+                seen["usage_bound"] = token_context.get(None) is not None
+                entered.set()
+                # Bounded so a regression fails the assertions, not the suite.
+                release.wait(timeout=10)
+                return defaults[attr]
+
+            getattr(mock_memory_store, attr).side_effect = block
+
+        app = FastAPI()
+        app.include_router(auth_router)
+        app.include_router(
+            MemoryManagementRouter(lambda: mock_memory_store).get_router()
+        )
+
+        @app.get("/api/unrelated/health")
+        async def health() -> dict:
+            return {"ok": True}
+
+        app.dependency_overrides[get_db] = override_get_db
+        return app, entered, release, seen, auth_headers, block_on
+
+    async def _wait_entered(self, entered) -> None:
+        import asyncio
+
+        for _ in range(500):
+            if entered.is_set():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the store call never started")
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body", "attr", "embeds"),
+        [case[1:] for case in _OFF_LOOP_CASES],
+        ids=[case[0] for case in _OFF_LOOP_CASES],
+    )
+    async def test_unrelated_requests_progress_while_a_store_call_blocks(
+        self, blocking_app, test_db, method, path, body, attr, embeds
+    ):
+        import asyncio
+        import threading
+
+        import httpx
+
+        app, entered, release, seen, headers, block_on = blocking_app
+        block_on(attr)
+        # Frees the worker if the loop itself is wedged, so a regression fails
+        # the assertions below rather than hanging. Generous: it also has to
+        # cover auth, the database lookup and binding on a loaded CI runner.
+        watchdog = threading.Timer(8, release.set)
+        watchdog.start()
+        slow = None
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                slow = asyncio.create_task(
+                    client.request(method, path, json=body, headers=headers)
+                )
+                await self._wait_entered(entered)
+                health = await asyncio.wait_for(
+                    client.get("/api/unrelated/health"), timeout=5
+                )
+                still_blocked = not release.is_set()
+                release.set()
+                response = await slow
+        finally:
+            watchdog.cancel()
+            release.set()
+            if slow is not None and not slow.done():
+                slow.cancel()
+                await asyncio.gather(slow, return_exceptions=True)
+
+        assert health.status_code == 200
+        assert still_blocked, "the event loop was stalled by the store call"
+        assert response.status_code == 200
+        # Context variables reach the worker thread.
+        assert seen["user_id"] == test_db.id
+        assert seen["usage_bound"] is embeds
+
+    async def test_cancelled_request_waits_for_the_store_call_to_finish(
+        self, blocking_app, mock_memory_store
+    ):
+        import asyncio
+        import threading
+
+        import httpx
+
+        app, entered, release, _seen, headers, block_on = blocking_app
+        block_on("add")
+        finished = threading.Event()
+        inner = mock_memory_store.add.side_effect
+
+        def tracked(*args, **kwargs):
+            try:
+                return inner(*args, **kwargs)
+            finally:
+                finished.set()
+
+        mock_memory_store.add.side_effect = tracked
+        slow = None
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                slow = asyncio.create_task(
+                    client.post("/api/memory", json={"content": "x"}, headers=headers)
+                )
+                await self._wait_entered(entered)
+                slow.cancel()
+                await asyncio.sleep(0.1)
+                # Cancellation is deferred, not abandoned: the write is still
+                # running and the request is not yet reported as anything.
+                still_pending = not slow.done()
+                still_running = not finished.is_set()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await slow
+        finally:
+            release.set()
+            if slow is not None and not slow.done():
+                slow.cancel()
+                await asyncio.gather(slow, return_exceptions=True)
+
+        assert still_pending
+        assert still_running
+        assert finished.is_set()

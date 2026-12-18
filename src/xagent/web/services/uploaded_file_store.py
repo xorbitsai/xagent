@@ -401,6 +401,27 @@ def _uploaded_file_version_match_predicates(
     )
 
 
+def current_uploaded_file_version(
+    db: Session,
+    snapshot: UploadedFileVersionSnapshot,
+    *,
+    for_update: bool = False,
+) -> UploadedFile | None:
+    """Return the row whose metadata still equals ``snapshot``, else ``None``.
+
+    Reads with the same version predicates that fence replacement and deletion.
+    With ``for_update`` the row is locked on databases that support it. Never
+    commits.
+    """
+
+    query = db.query(UploadedFile).filter(
+        *_uploaded_file_version_match_predicates(snapshot)
+    )
+    if for_update:
+        query = query.with_for_update()
+    return query.first()
+
+
 def _is_owned_output_generation_key(*, user_id: int, storage_key: str) -> bool:
     """Return whether a key is an immutable task-output generation.
 

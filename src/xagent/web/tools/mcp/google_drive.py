@@ -7,6 +7,7 @@ import logging
 import mimetypes
 import os
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -18,10 +19,11 @@ from googleapiclient.http import (  # type: ignore[import-not-found]
     MediaIoBaseDownload,
     MediaIoBaseUpload,
 )
-from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
+from . import composio_proxy, google_api_proxy
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
+from .composio_metering import ComposioMeteringFastMCP
 from .utils import (
     allowed_dirs_from_env,
     clamp_limit,
@@ -39,7 +41,13 @@ logger = logging.getLogger("google-drive-mcp")
 # Ensure standard proxy environment variables are set to prevent hanging requests
 setup_proxy_env()
 
-mcp = FastMCP("google-drive-mcp")
+mcp = ComposioMeteringFastMCP("google-drive-mcp")
+
+# google_drive_composio -- the Composio write path for the three byte-writing
+# tools below -- is imported inside each Composio branch, not here: that
+# module reads this module's content-update primitives (messages, metadata
+# summaries, checksum comparison), so a module-level import in either
+# direction would be a cycle.
 
 # A Drive/Docs/Sheets/Slides/Forms/Drawings id is always [a-zA-Z0-9_-]+.
 _DRIVE_ID_CHARS = re.compile(r"[a-zA-Z0-9_-]+")
@@ -113,6 +121,13 @@ _DRIVE_URL_HOSTS = frozenset(
     {"drive.google.com", "docs.google.com", "drive.usercontent.google.com"}
 )
 
+# The only host a proxied Drive call goes to. Media downloads and exports,
+# metadata reads and permission calls all live under it; uploads on a
+# Composio grant do not use the transport at all.
+_DRIVE_API_HOSTS = frozenset({"www.googleapis.com"})
+# A Drive resource key travels as a request header, so the proxy transport
+# must forward it for a pre-2021 link-shared file to resolve.
+_DRIVE_RESOURCE_KEY_HEADER = "X-Goog-Drive-Resource-Keys"
 # "owner" is deliberately excluded: ownership transfer needs
 # transferOwnership=True, is not reversible the way a role change is, and is
 # a distinct product decision from "share this with someone" -- one this
@@ -562,6 +577,7 @@ def _capped_list_response(
     *,
     truncated: bool = False,
     next_page_token: str | None = None,
+    extra_fields: Callable[[bool], dict[str, Any]] | None = None,
 ) -> str:
     def _build(items: list[Any], truncated: bool) -> str:
         response: dict[str, Any] = {
@@ -576,6 +592,13 @@ def _capped_list_response(
             # invalidates, so it's attached once here rather than threaded
             # through render/halve.
             response["next_page_token"] = next_page_token
+        if extra_fields:
+            # Called with this render's own `truncated`, so a hint that no
+            # longer applies once the halving loop cut files out (such as
+            # "raise max_results") is not repeated on the cut response.
+            # Merged inside _build, not appended to the returned JSON, so it
+            # is measured against the output cap and survives halving.
+            response.update(extra_fields(truncated))
         return json.dumps(response, ensure_ascii=False)
 
     return _capped_response(_build, items, truncated)
@@ -844,12 +867,79 @@ def _safe_output_filename(name: str) -> str:
 
 
 def _download_media(request: Any) -> bytes:
+    """The media request's whole content.
+
+    On a Composio grant the proxy transport turns a binary answer
+    (``binary_data``) back into bytes and reports their full length, so the
+    downloader's first chunk is the whole file. Nothing here knows which
+    backend the request goes through.
+    """
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
     done = False
     while done is False:
         status, done = downloader.next_chunk()
     return fh.getvalue()
+
+
+def _download_metadata_fields(base: str) -> str:
+    """``base`` plus the fields a Composio download is checked against.
+
+    The native request is left exactly as it was; on a Composio grant the
+    checksum and size let the tool detect a relayed body that is not the
+    file's own bytes (a JSON body Composio parsed and re-serialized, for
+    example) before it is returned or written.
+    """
+    if composio_proxy.serves_composio_grant():
+        return f"{base}, size, md5Checksum"
+    return base
+
+
+def _downloaded_content_mismatch(
+    file: dict[str, Any], data: bytes, *, exported: bool
+) -> str | None:
+    """Why ``data`` is not the file's own bytes, or ``None`` when it is.
+
+    Only what Google reports is checked: a file with no size and no checksum
+    has nothing to compare against. An export is not checked at all: Drive
+    reports ``size`` for a Google Workspace file too (the size of the
+    document's own blob, ``size`` for Google Docs/Sheets/Slides in Drive v3),
+    and the bytes of an exported PDF or CSV are produced from that document,
+    so they never match it. The transport has already refused a body whose
+    length differs from the one Composio declared (``binary_data.size``), so
+    the relayed export still reaches the caller only as the whole body.
+    """
+    if exported:
+        return None
+    expected_size = _as_int(file.get("size"))
+    if expected_size is not None and len(data) != expected_size:
+        return (
+            f"the downloaded body is {len(data)} bytes, not the "
+            f"{expected_size} bytes Google Drive reports"
+        )
+    expected_md5 = file.get("md5Checksum")
+    if isinstance(expected_md5, str) and expected_md5:
+        actual = hashlib.md5(data, usedforsecurity=False).hexdigest()
+        if actual != expected_md5.lower():
+            return "the downloaded body's checksum does not match Google Drive's"
+    return None
+
+
+def _download_fidelity_message(name: str, reason: str) -> str:
+    return (
+        f"The content of '{name}' could not be verified against Google Drive "
+        f"({reason}), so it was not returned as the file's content: the body "
+        "Composio relayed is not byte-identical to the stored file. Do not "
+        "treat what you have as the file; read it through a native Google "
+        "Drive connection or another tool."
+    )
+
+
+def _without_download_checks(file: dict[str, Any]) -> dict[str, Any]:
+    """Drop the fields added only for the check, keeping the native shape."""
+    return {
+        key: value for key, value in file.items() if key not in ("size", "md5Checksum")
+    }
 
 
 def _unique_output_path(output_dir: Path, filename: str) -> Path:
@@ -1015,6 +1105,21 @@ def _name_looks_binary(name: str) -> bool:
 
 
 def get_drive_service() -> Any:
+    if composio_proxy.serves_composio_grant():
+        # A Composio-backed grant holds no Google token: Composio injects it
+        # into each proxied call. The discovery document comes from
+        # googleapiclient's bundled copy and is never fetched through the
+        # proxy.
+        return build(
+            "drive",
+            "v3",
+            http=google_api_proxy.GoogleApiProxyHttp(
+                allowed_hosts=_DRIVE_API_HOSTS,
+                extra_headers=(_DRIVE_RESOURCE_KEY_HEADER,),
+            ),
+            static_discovery=True,
+        )
+
     token = os.environ.get("GOOGLE_ACCESS_TOKEN")
     refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN")
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
@@ -1039,15 +1144,32 @@ def get_drive_service() -> Any:
 
 
 # What a Drive connection can see depends on its OAuth scope, which this
-# process does not know. With the per-file drive.file scope, files.list and
-# files.get only see files created through this app or explicitly granted to
-# it, so the user's other files look missing. Both texts below are worded to
-# stay true under either scope.
+# process does not know. A native connection may use the per-file drive.file
+# scope, where files.list and files.get only see files created through this
+# app or explicitly granted to it, so the user's other files look missing. A
+# Composio-backed grant holds the full drive scope instead, so that caveat is
+# left out of every message below for it.
 _PER_FILE_ACCESS_NOTE = (
     "If this connection uses per-file Drive access, it can only see files "
     "created through this app or explicitly granted to it, so a file the "
     "user can open in Google Drive may still not be visible here."
 )
+
+
+def _unless_composio(text: str) -> str:
+    """``text`` on a native grant, empty on a Composio grant.
+
+    A Composio-backed Drive grant has full Drive access, so text about the
+    ``drive.file`` scope's per-file limit does not apply to it.
+    """
+    return "" if composio_proxy.serves_composio_grant() else text
+
+
+def _per_file_access_note() -> str:
+    """The drive.file caveat, unless the grant has full Drive access."""
+    return _unless_composio(_PER_FILE_ACCESS_NOTE)
+
+
 # The Google Docs, Sheets and Slides connectors open their own files by link
 # without this connection, but cannot open an Office file stored in Drive.
 # This process does not know which of them are connected, so the hint for
@@ -1069,11 +1191,17 @@ _OFFICE_FILE_HINT = (
     "as a Google file (for example File > Save as Google Sheets) and paste "
     "the new file's link."
 )
-_EMPTY_SEARCH_NOTE = (
-    "No files matched. This connection only sees files it can access. "
-    f"{_PER_FILE_ACCESS_NOTE} An empty result does not mean the file does "
-    f"not exist. {_OPEN_BY_LINK_HINT} {_OFFICE_FILE_HINT}"
-)
+
+
+def _empty_search_note() -> str:
+    note = _per_file_access_note()
+    return (
+        "No files matched. This connection only sees files it can access. "
+        f"{note + ' ' if note else ''}An empty result does not mean the file "
+        f"does not exist. {_OPEN_BY_LINK_HINT} {_OFFICE_FILE_HINT}"
+    )
+
+
 # files.list can return an empty page together with a nextPageToken, so an
 # empty page only means "nothing matched" when no token comes with it.
 _EMPTY_PAGE_NOTE = (
@@ -1082,11 +1210,71 @@ _EMPTY_PAGE_NOTE = (
     "exist. Retry with a larger max_results or a more specific query."
 )
 
+# The same empty page at the largest page size: there is no larger
+# max_results to retry with, so only a narrower query is left.
+_EMPTY_PAGE_AT_MAX_NOTE = (
+    "Google Drive returned no files in this page of results but reported "
+    "that more results may exist, so files matching this query may still "
+    "exist. Retry with a more specific query."
+)
+
+# One call fetches one page, so a non-empty page with a nextPageToken means
+# the caller got at most max_results files, not the whole result. This is the
+# wording for a page a larger max_results could still extend; _search_page_flags
+# picks it only when nothing was cut and the page is below the largest size.
+_MORE_RESULTS_NOTE = (
+    "Google Drive reported more results beyond this response, so these files "
+    "may not be all the matches. Narrow the query or raise max_results (up to "
+    "1000) before treating them as complete."
+)
+
+# The same page when a larger max_results cannot help -- the output was
+# already capped, or the page is at the largest page size -- so only the
+# narrower query is left to suggest.
+_MORE_RESULTS_NARROW_NOTE = (
+    "Google Drive reported more results beyond this response, so these files "
+    "may not be all the matches. Narrow the query before treating them as "
+    "complete."
+)
+
+_MAX_SEARCH_PAGE_SIZE = 1000
+
+# The only two orderings this tool offers. Drive itself accepts more (for
+# example "createdTime desc" and "name"), but a request for the most recently
+# changed file only needs these, so anything else is rejected here, before
+# get_drive_service() builds a client.
+_SEARCH_ORDER_BY = ("modifiedTime desc", "modifiedTime")
+
+# What an empty order_by sends for a query with no fullText term: an
+# unsorted page has no order to read "newest" from, so the default is newest
+# first.
+_DEFAULT_SEARCH_ORDER_BY = "modifiedTime desc"
+
+# lastModifyingUser and owners are nested: Drive's partial-response syntax
+# allows it (as permissions(...) in this module already does), so "who changed
+# this" needs no second call per file. incompleteSearch travels with them
+# because corpora="allDrives" below may leave some shared drive unsearched.
+_SEARCH_FIELDS = (
+    "nextPageToken, incompleteSearch, "
+    "files(id, name, mimeType, modifiedTime, "
+    "lastModifyingUser(displayName, emailAddress, me), "
+    "owners(displayName, emailAddress, me))"
+)
+
+# What incompleteSearch means for the caller: some shared drive was not
+# searched, so the results only cover the drives that were searched.
+_INCOMPLETE_SEARCH_NOTE = (
+    "Google Drive did not search every shared drive for this request, so "
+    "these results cover only the drives it searched and some matching files "
+    "may be missing."
+)
+
 
 def _unavailable_file_message(exc: Exception) -> str:
+    note = _per_file_access_note()
     return (
         "Google Drive could not open this file: it does not exist, or this "
-        f"Drive connection cannot access it. {_PER_FILE_ACCESS_NOTE} "
+        f"Drive connection cannot access it. {note + ' ' if note else ''}"
         f"{_OPEN_BY_LINK_HINT} {_OFFICE_FILE_HINT} Google API response: "
         f"{google_api_error_summary(exc)}"
     )
@@ -1105,24 +1293,138 @@ def _file_read_error(exc: Exception) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-@mcp.tool()
-def google_drive_search(query: str = "", max_results: int = 10) -> str:
-    """
-    Search for files in Google Drive.
-    Use query parameter for Google Drive search syntax (e.g. "name contains 'meeting'").
-    The result's "truncated" field is true if the output was too large and
-    some matching files were cut to fit -- treat the "files" list as
-    possibly incomplete in that case rather than the full result set.
+# A single-quoted query value: the escaping the tool description gives the
+# model, where \' is a literal quote and \\ a literal backslash inside one.
+_QUOTED_SEARCH_VALUE = re.compile(r"'(?:[^'\\]|\\.)*'")
 
-    Results only include files this connection can access. With per-file
-    Drive access (drive.file), that is only files created through this app
-    or explicitly granted to it, so a file missing from the results may
-    still exist. An empty result carries a "note" field explaining this; when
-    Google reports that more results may exist beyond an empty page, the note
-    says so instead.
+# The fullText term, as a whole identifier: fullTextBackup is another field.
+_FULL_TEXT_TERM = re.compile(r"\bfulltext\b", re.IGNORECASE)
+
+
+def _full_text_in_query(query: str) -> bool | None:
+    """Whether ``query`` has a fullText condition outside its quoted values.
+
+    Drive ranks a fullText query by relevance and refuses to sort one, so the
+    caller's empty order_by only means "newest first" for the other queries.
+    The values go first, because a name or a property value that merely spells
+    "fullText" is not the term. ``None`` means the quotes could not be paired
+    up the way the tool description says (an unclosed single quote, or a
+    value in double quotes): Drive is the only authority on such a query, so
+    the caller leaves the order to it rather than guess.
+    """
+    without_values = _QUOTED_SEARCH_VALUE.sub("", query)
+    if "'" in without_values or '"' in without_values:
+        return None
+    return bool(_FULL_TEXT_TERM.search(without_values))
+
+
+def _resolve_search_order_by(query: str, order_by: str) -> str | None:
+    """The orderBy to send for this call, checked before get_drive_service().
+
+    An explicit order_by has to be one this tool offers, and Drive answers an
+    orderBy on a fullText query with a 400, so that combination is refused
+    here instead of sent. Empty means automatic: newest first, unless the
+    query has (or may have) a fullText term, which Drive already ranks by
+    relevance -- None then sends no orderBy at all.
+    """
+    if order_by and order_by not in _SEARCH_ORDER_BY:
+        raise ValueError(
+            'order_by must be "modifiedTime desc" (newest first), '
+            f'"modifiedTime" (oldest first), or empty; got {order_by!r}.'
+        )
+    full_text = _full_text_in_query(query)
+    if order_by:
+        if full_text:
+            raise ValueError(
+                "order_by cannot be used with a fullText query: Google Drive "
+                "returns fullText matches by relevance and cannot sort them. "
+                "Leave order_by empty and compare modifiedTime among the "
+                "returned files."
+            )
+        return order_by
+    return _DEFAULT_SEARCH_ORDER_BY if full_text is False else None
+
+
+def _search_page_flags(
+    results: dict[str, Any],
+    *,
+    page_size: int,
+    truncated: bool,
+    empty_note: str = "",
+) -> dict[str, Any]:
+    """The flags saying this page is not the whole answer, with their note.
+
+    incompleteSearch means Drive left some shared drive unsearched; false and
+    missing are treated the same: no flag. nextPageToken means Drive has
+    another page, so this response may not be the whole result -- an empty
+    page gets its own wording, since it has no files to point at. The "raise
+    max_results" suggestion only appears when a larger page could actually
+    have helped: not on a page the output cap already cut (``truncated``),
+    and not at the largest page size. ``empty_note`` explains an empty page
+    that came without a token, and follows whatever the flags say.
+    """
+    can_raise = not truncated and page_size < _MAX_SEARCH_PAGE_SIZE
+    flags: dict[str, Any] = {}
+    notes: list[str] = []
+    if results.get("incompleteSearch"):
+        flags["incomplete_search"] = True
+        notes.append(_INCOMPLETE_SEARCH_NOTE)
+    if results.get("nextPageToken"):
+        flags["more_results"] = True
+        if results.get("files"):
+            notes.append(_MORE_RESULTS_NOTE if can_raise else _MORE_RESULTS_NARROW_NOTE)
+        else:
+            notes.append(_EMPTY_PAGE_NOTE if can_raise else _EMPTY_PAGE_AT_MAX_NOTE)
+    elif empty_note:
+        notes.append(empty_note)
+    if notes:
+        flags["note"] = " ".join(notes)
+    return flags
+
+
+@mcp.tool(annotations=READ_ONLY)
+def google_drive_search(
+    query: str = "", max_results: int = 10, order_by: str = ""
+) -> str:
+    """
+    Search files visible to this connection: My Drive, files shared with the
+    user, member shared drives. Use Drive query syntax, e.g.
+    "name contains 'meeting'" or
+    "modifiedTime > '2025-01-31T00:00:00Z' and trashed = false"
+    (RFC 3339 UTC; trashed = false skips trash). Inside single-quoted values
+    write ' and \\ as \\' and \\\\, e.g. "name contains 'O\\'Brien'".
+
+    Results come newest modified first by default (order_by="modifiedTime desc");
+    order_by="modifiedTime" is oldest first. Leave order_by empty: a fullText
+    query is ranked by relevance and cannot be sorted. For the newest Doc about
+    X, search
+    "fullText contains 'X' and mimeType = 'application/vnd.google-apps.document' and trashed = false"
+    with order_by empty, take the largest modifiedTime in the result, then
+    search "(<original query>) and modifiedTime > '<that timestamp>'" for newer
+    matches. "name contains" matches names only.
+
+    Each file has lastModifyingUser and owners (displayName, emailAddress,
+    me). lastModifyingUser is only the last editor and cannot go in query: for
+    "what did others change in the last N days", use
+    "modifiedTime > '<RFC 3339 timestamp>' and trashed = false"
+    with a larger max_results (say 100; own edits come back too) and keep files
+    whose lastModifyingUser.me is false. A missing lastModifyingUser means the
+    editor is unknown: count it as neither. emailAddress may be hidden;
+    shared-drive files have no owners.
+
+    One page per call: max_results defaults to 10 (max 1000). "more_results":
+    true means more matches may exist: raise max_results if it is below 1000
+    and the output was not truncated, otherwise narrow the query. "truncated":
+    true means the output was too large and files were cut: narrow the query
+    (e.g. a shorter modifiedTime range). "incomplete_search": true means Drive
+    skipped some shared drives. "note" explains more_results, incomplete_search
+    or an empty result. With partial results, a "newest" answer is only the
+    newest returned match, and a list may be incomplete: say so. A missing file
+    may still exist.
     """
     try:
-        page_size = clamp_limit(max_results, max_limit=1000)
+        page_size = clamp_limit(max_results, max_limit=_MAX_SEARCH_PAGE_SIZE)
+        sent_order_by = _resolve_search_order_by(query, order_by)
         service = get_drive_service()
         results = (
             service.files()
@@ -1131,7 +1433,16 @@ def google_drive_search(query: str = "", max_results: int = 10) -> str:
                 pageSize=page_size,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
-                fields="nextPageToken, files(id, name, mimeType, modifiedTime)",
+                # Corpora defaults to "user": My Drive plus the files the user
+                # has accessed, which leaves out files in member shared drives
+                # they never opened. "allDrives" adds every shared drive they
+                # are a member of, at the risk of Drive reporting
+                # incompleteSearch.
+                corpora="allDrives",
+                # None (a fullText query) is dropped by googleapiclient rather
+                # than sent: an orderBy would make Drive reject it.
+                orderBy=sent_order_by,
+                fields=_SEARCH_FIELDS,
             )
             .execute()
         )
@@ -1142,22 +1453,37 @@ def google_drive_search(query: str = "", max_results: int = 10) -> str:
                     "status": "success",
                     "files": [],
                     "truncated": False,
-                    "note": (
-                        _EMPTY_PAGE_NOTE
-                        if results.get("nextPageToken")
-                        else _EMPTY_SEARCH_NOTE
+                    **_search_page_flags(
+                        results,
+                        page_size=page_size,
+                        truncated=False,
+                        empty_note=_empty_search_note(),
                     ),
                 },
                 ensure_ascii=False,
             )
 
-        return _capped_list_response("files", items)
+        return _capped_list_response(
+            "files",
+            items,
+            extra_fields=lambda truncated: _search_page_flags(
+                results, page_size=page_size, truncated=truncated
+            ),
+        )
     except Exception as e:
         logger.error(f"Error searching drive: {e}")
-        return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
+        return json.dumps(
+            {
+                # The summary leaves out HttpError.uri, which carries the
+                # whole request URL, query included.
+                "status": "error",
+                "message": google_api_error_summary(e, with_reasons=True),
+            },
+            ensure_ascii=False,
+        )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -> str:
     """
     Download or export a text file's content from Google Drive by file_id,
@@ -1212,7 +1538,7 @@ def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -
         get_request = service.files().get(
             fileId=resolved_file_id,
             supportsAllDrives=True,
-            fields="id, name, mimeType",
+            fields=_download_metadata_fields("id, name, mimeType"),
         )
         _attach_resource_key(get_request, resolved_file_id, resource_key)
         file_metadata = get_request.execute()
@@ -1233,7 +1559,8 @@ def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -
                 "which has no content to read."
             )
 
-        if _is_google_workspace_mime_type(file_mime_type):
+        exported = _is_google_workspace_mime_type(file_mime_type)
+        if exported:
             # Export Google Workspace document. The tool's "text/plain"
             # default is reasonable for the common Docs/Slides case, but
             # several other Workspace types either have no text/plain
@@ -1291,6 +1618,20 @@ def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -
         _attach_resource_key(request, resolved_file_id, resource_key)
 
         raw_bytes = _download_media(request)
+        mismatch = _downloaded_content_mismatch(
+            file_metadata, raw_bytes, exported=exported
+        )
+        if mismatch is not None:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": _download_fidelity_message(
+                        str(file_metadata.get("name") or resolved_file_id), mismatch
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        file_metadata = _without_download_checks(file_metadata)
         try:
             # A strict decode, not errors="replace": both branches above
             # now only ever reach here for content already validated as a
@@ -1314,7 +1655,7 @@ def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -
         return _file_read_error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_download_file(
     file_id: str, mime_type: str = "", filename: str = ""
 ) -> str:
@@ -1362,7 +1703,7 @@ def google_drive_download_file(
         get_request = service.files().get(
             fileId=resolved_file_id,
             supportsAllDrives=True,
-            fields=(
+            fields=_download_metadata_fields(
                 "id, name, mimeType, modifiedTime, version, headRevisionId, "
                 "shared, driveId"
             ),
@@ -1372,7 +1713,8 @@ def google_drive_download_file(
         file_mime_type = file_metadata.get("mimeType", "")
         drive_name = file_metadata.get("name") or resolved_file_id
 
-        if _is_google_workspace_mime_type(file_mime_type):
+        exported = _is_google_workspace_mime_type(file_mime_type)
+        if exported:
             if not mime_type:
                 return json.dumps(
                     {
@@ -1398,6 +1740,16 @@ def google_drive_download_file(
         _attach_resource_key(request, resolved_file_id, resource_key)
 
         data = _download_media(request)
+        mismatch = _downloaded_content_mismatch(file_metadata, data, exported=exported)
+        if mismatch is not None:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": _download_fidelity_message(drive_name, mismatch),
+                },
+                ensure_ascii=False,
+            )
+        file_metadata = _without_download_checks(file_metadata)
 
         # Ensure the export's extension is present regardless of whether
         # the name came from Drive's own file name or an explicit
@@ -1426,7 +1778,7 @@ def google_drive_download_file(
         return _file_read_error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_upload_file(
     file_path: str, name: str = "", mime_type: str = "", parent_id: str | None = None
 ) -> str:
@@ -1455,7 +1807,11 @@ def google_drive_upload_file(
     comment above for why that's host-dependent), but the uploaded bytes
     are always exactly file_path's real content either way. Pass mime_type
     explicitly for a reliable label, especially for an extension outside
-    the common formats mimetypes ships with by default.
+    the common formats mimetypes ships with by default. On a Composio-backed
+    Drive connection a type that is not one Composio's create tool lists is
+    sent to that tool as "application/octet-stream", while the staged object
+    keeps the real type and the uploaded bytes are unchanged either way;
+    which of those two labels Drive then stores is not established here.
     """
     try:
         local_path = _resolve_upload_file_path(file_path)
@@ -1478,6 +1834,19 @@ def google_drive_upload_file(
         resolved_parent_id, parent_resource_key = _apply_parent_id(
             file_metadata, parent_id
         )
+
+        if composio_proxy.serves_composio_grant():
+            from . import google_drive_composio
+
+            return google_drive_composio.upload_file(
+                service=get_drive_service(),
+                file_path=file_path,
+                local_path=local_path,
+                name=resolved_name,
+                mime_type=resolved_mime_type,
+                parent_id=resolved_parent_id,
+                parent_resource_key=parent_resource_key,
+            )
 
         service = get_drive_service()
 
@@ -1560,6 +1929,7 @@ _CONTENT_RANGE_PATTERN = re.compile(r"bytes \d+-(?P<last>\d+)/(?P<size>\d+)")
 _OCTET_STREAM = "application/octet-stream"
 _FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 _SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
+
 
 # The shape of a workspace file id (a UUID). A Drive id never has this shape,
 # so a value like this in file_id is the replacement file put in the wrong
@@ -1882,6 +2252,20 @@ def _read_exactly(fh: BinaryIO, length: int) -> bytes:
     return data
 
 
+def _file_mtime_ns(fh: BinaryIO) -> int:
+    """The open file's modification time in nanoseconds."""
+    return os.fstat(fh.fileno()).st_mtime_ns
+
+
+def _file_changed_since(fh: BinaryIO, *, size: int, mtime_ns: int) -> bool:
+    """Whether the open file's size or mtime moved since it was hashed.
+
+    Used only on a deduplicated stage, which never reads the body.
+    """
+    stat = os.fstat(fh.fileno())
+    return stat.st_size != size or stat.st_mtime_ns != mtime_ns
+
+
 def _hash_replacement_file(
     fh: BinaryIO, size: int, *, keep_bytes: bool
 ) -> tuple[str, bytes | None, list[bytes]]:
@@ -1926,11 +2310,14 @@ def _unavailable_content_update_message(exc: Exception, lead: str | None = None)
         )
     # Not _OPEN_BY_LINK_HINT: opening the file with the Docs, Sheets or Slides
     # tools does not help for a stored .pptx, .xlsx or PDF.
+    per_file = _unless_composio(
+        " If this connection uses per-file Drive access, it can only change "
+        "files created through this app or explicitly granted to it, so a "
+        "file the user uploaded to Google Drive themselves may not be "
+        "reachable here."
+    )
     return (
-        f"{lead} If this connection uses per-file Drive access, it can only "
-        "change files created through this app or explicitly granted to it, "
-        "so a file the user uploaded to Google Drive themselves may not be "
-        "reachable here. "
+        f"{lead}{per_file} "
         "Options to offer the user: (1) if Google Drive's file picker is "
         "available for this connection, select the file there and ask again; "
         "(2) replace the file themselves in Google Drive (Manage versions > "
@@ -2033,6 +2420,21 @@ def _is_content_rejection(exc: Exception) -> bool:
     return status is not None and 400 <= status < 500 and status != 408
 
 
+def _same_content(current: dict[str, Any], previous: dict[str, Any]) -> bool:
+    """Whether ``current`` still has the content and head revision of
+    ``previous``."""
+    old_md5 = previous.get("md5Checksum")
+    new_md5 = current.get("md5Checksum")
+    if not (
+        isinstance(old_md5, str)
+        and old_md5
+        and isinstance(new_md5, str)
+        and new_md5.lower() == old_md5.lower()
+    ):
+        return False
+    return current.get("headRevisionId") == previous.get("headRevisionId")
+
+
 def _reread_unchanged_file(
     service: Any, file_id: str, resource_key: str | None, previous: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, Exception | None]:
@@ -2042,6 +2444,23 @@ def _reread_unchanged_file(
     the content read before the update (the same checksum and head
     revision), and ``None`` otherwise. The second is the error when the
     file cannot be read, and ``None`` otherwise."""
+    now, error = _read_content_update_file(service, file_id, resource_key)
+    if error is not None or now is None:
+        return None, error
+    if not _same_content(now, previous):
+        return None, None
+    return now, None
+
+
+def _read_content_update_file(
+    service: Any, file_id: str, resource_key: str | None
+) -> tuple[dict[str, Any] | None, Exception | None]:
+    """The file's content metadata now, or the error that stopped the read.
+
+    Used to settle an update whose answer is missing: Drive's checksum is
+    the evidence, so a read that fails leaves the outcome unknown rather
+    than assumed either way.
+    """
     request = service.files().get(
         fileId=file_id,
         supportsAllDrives=True,
@@ -2051,24 +2470,53 @@ def _reread_unchanged_file(
     try:
         now = request.execute(num_retries=_CONTENT_UPDATE_NUM_RETRIES)
     except Exception as exc:
-        logger.warning(
-            "Could not read file %s again after the update: %s", file_id, exc
-        )
+        logger.warning("Could not read file %s after the update: %s", file_id, exc)
         return None, exc
     if not isinstance(now, dict):
-        return None, None
-    old_md5 = previous.get("md5Checksum")
-    new_md5 = now.get("md5Checksum")
-    if not (
-        isinstance(old_md5, str)
-        and old_md5
-        and isinstance(new_md5, str)
-        and new_md5.lower() == old_md5.lower()
-    ):
-        return None, None
-    if now.get("headRevisionId") != previous.get("headRevisionId"):
-        return None, None
+        return None, RuntimeError("Drive returned an invalid file response")
     return now, None
+
+
+def _content_update_success(
+    *,
+    updated: dict[str, Any],
+    current: dict[str, Any],
+    current_summary: dict[str, Any],
+    name: str,
+    stored_mime_type: str,
+    note: str = "",
+) -> str:
+    """The result for an update whose new content Drive has confirmed."""
+    message = (
+        f"Replaced the content of '{name}' in Google Drive. Its id, link "
+        "and sharing are unchanged. Google Drive keeps the previous version "
+        "in the file's version history only for a limited time (about 30 "
+        "days unless it is kept forever)."
+    )
+    # Drive does not set "shared" for a file in a shared drive, whose
+    # members all see it.
+    if current.get("driveId"):
+        message += (
+            " It is in a shared drive, so everyone with access to it, "
+            "including the drive's members, now sees the new content."
+        )
+    elif current.get("shared"):
+        message += " It is shared, so everyone with access now sees the new content."
+    updated_mime_type = _normalize_mime_type(str(updated.get("mimeType") or ""))
+    if stored_mime_type and updated_mime_type and updated_mime_type != stored_mime_type:
+        message += (
+            f" Its type changed from '{stored_mime_type}' to '{updated_mime_type}'."
+        )
+    return json.dumps(
+        {
+            "status": "success",
+            "changed": True,
+            "message": message + note,
+            "file": _content_summary(updated),
+            "previous": current_summary,
+        },
+        ensure_ascii=False,
+    )
 
 
 def _content_update_request_error(
@@ -2389,7 +2837,7 @@ def _content_update_mismatch(
     return None
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_update_file_content(
     file_id: str,
     file_path: str,
@@ -2473,6 +2921,9 @@ def google_drive_update_file_content(
                     f"Google Drive limit). {_NOTHING_CHANGED}"
                 )
             simple_upload = local_size <= _SIMPLE_UPLOAD_MAX_BYTES
+            # Read before hashing so a deduplicated stage can still tell that
+            # the file changed while the request was in flight.
+            local_mtime_ns = _file_mtime_ns(fh)
             try:
                 # A simple upload sends the bytes in one request, so keep the
                 # exact bytes that were hashed; a resumable upload reads the
@@ -2562,6 +3013,33 @@ def google_drive_update_file_content(
             # multipart upload. Leaving it out keeps the name, parents and
             # description exactly as they are.
             upload_mime_type = requested_mime_type or stored_mime_type or _OCTET_STREAM
+
+            if composio_proxy.serves_composio_grant():
+                # The proxy cannot carry a multipart or resumable update. The
+                # same guarantees are kept by staging the bytes and reading
+                # the file back through the proxy before and after. From here
+                # on the tool may have run, so an unexpected exception must
+                # not be reported as "nothing changed".
+                update_sent = True
+                from . import google_drive_composio
+
+                return google_drive_composio.replace_content(
+                    service=service,
+                    file_id=resolved_file_id,
+                    resource_key=resource_key,
+                    name=name,
+                    current=current,
+                    current_summary=current_summary,
+                    fh=fh,
+                    local_size=local_size,
+                    local_md5=local_md5,
+                    local_bytes=local_bytes,
+                    block_digests=block_digests,
+                    mtime_ns=local_mtime_ns,
+                    upload_mime_type=upload_mime_type,
+                    stored_mime_type=stored_mime_type,
+                )
+
             media: _ChunkBytesUpload
             if local_bytes is not None:
                 media = _ChunkBytesUpload(
@@ -2634,41 +3112,12 @@ def google_drive_update_file_content(
                 previous=current_summary,
             )
 
-        message = (
-            f"Replaced the content of '{name}' in Google Drive. Its id, link "
-            "and sharing are unchanged. Google Drive keeps the previous version "
-            "in the file's version history only for a limited time (about 30 "
-            "days unless it is kept forever)."
-        )
-        # Drive does not set "shared" for a file in a shared drive, whose
-        # members all see it.
-        if current.get("driveId"):
-            message += (
-                " It is in a shared drive, so everyone with access to it, "
-                "including the drive's members, now sees the new content."
-            )
-        elif current.get("shared"):
-            message += (
-                " It is shared, so everyone with access now sees the new content."
-            )
-        updated_mime_type = _normalize_mime_type(str(updated.get("mimeType") or ""))
-        if (
-            stored_mime_type
-            and updated_mime_type
-            and updated_mime_type != stored_mime_type
-        ):
-            message += (
-                f" Its type changed from '{stored_mime_type}' to '{updated_mime_type}'."
-            )
-        return json.dumps(
-            {
-                "status": "success",
-                "changed": True,
-                "message": message,
-                "file": _content_summary(updated),
-                "previous": current_summary,
-            },
-            ensure_ascii=False,
+        return _content_update_success(
+            updated=updated,
+            current=current,
+            current_summary=current_summary,
+            name=name,
+            stored_mime_type=stored_mime_type,
         )
     except Exception as e:
         logger.error(f"Error updating file content: {e}")
@@ -2682,7 +3131,7 @@ def google_drive_update_file_content(
         return _content_update_error(_then_nothing_changed(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_create_file(
     name: str, content: str, mime_type: str | None = None, parent_id: str | None = None
 ) -> str:
@@ -2706,7 +3155,11 @@ def google_drive_create_file(
     last "." isn't really an extension at all) gets rejected. If that
     happens for a name you know is fine, pass mime_type explicitly (even
     "text/plain") — an explicit mime_type is trusted over the name-based
-    guess, and is only rejected if it itself isn't a text-safe type.
+    guess, and is only rejected if it itself isn't a text-safe type. On a
+    Composio-backed Drive connection a mime_type outside Composio's create
+    tool list is sent to that tool as "application/octet-stream", while the
+    staged content keeps the real type; the Google Docs, Sheets and Slides
+    conversions are unaffected (their target type is one the tool lists).
     """
     try:
         # Stripped once here so every downstream use agrees: the
@@ -2808,11 +3261,25 @@ def google_drive_create_file(
             file_metadata, parent_id
         )
 
+        # When creating a Google Doc, the upload mime type needs to be the original content's mime type (like text/plain)
+        upload_mime_type = "text/plain" if is_google_doc_conversion else mime_type
+
+        if composio_proxy.serves_composio_grant():
+            from . import google_drive_composio
+
+            return google_drive_composio.create_file(
+                service=get_drive_service(),
+                name=name,
+                content=content,
+                mime_type=mime_type,
+                upload_mime_type=upload_mime_type,
+                parent_id=resolved_parent_id,
+                parent_resource_key=parent_resource_key,
+            )
+
         service = get_drive_service()
         fh = io.BytesIO(content.encode("utf-8"))
 
-        # When creating a Google Doc, the upload mime type needs to be the original content's mime type (like text/plain)
-        upload_mime_type = "text/plain" if is_google_doc_conversion else mime_type
         media = MediaIoBaseUpload(fh, mimetype=upload_mime_type, resumable=True)
 
         create_request = service.files().create(
@@ -2833,7 +3300,7 @@ def google_drive_create_file(
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_create_folder(name: str, parent_id: str | None = None) -> str:
     """
     Create a new folder in Google Drive.
@@ -2865,7 +3332,7 @@ def google_drive_create_folder(name: str, parent_id: str | None = None) -> str:
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_rename_file(file_id: str, new_name: str) -> str:
     """
     Rename an existing file or folder in Google Drive.
@@ -2906,36 +3373,48 @@ def _move_error(message: str) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-_NO_VISIBLE_PARENT_MESSAGE = (
-    "Drive did not return the parent folder that holds file_id, so nothing "
-    "was moved. This connection may not be able to see that folder: for "
-    "example, the file is shared with the user but is not in their My Drive, "
-    "or, if this connection uses per-file Drive access, the file sits in a "
-    "folder that was not created through this app. Ask the user to move the "
-    "file in Google Drive."
-)
+def _no_visible_parent_message() -> str:
+    message = (
+        "Drive did not return the parent folder that holds file_id, so nothing "
+        "was moved. This connection may not be able to see that folder: for "
+        "example, the file is shared with the user but is not in their My Drive"
+    )
+    message += _unless_composio(
+        ", or, if this connection uses per-file Drive access, the file sits "
+        "in a folder that was not created through this app"
+    )
+    return f"{message}. Ask the user to move the file in Google Drive."
 
 
 def _unavailable_move_source_message(exc: Exception) -> str:
+    per_file = _unless_composio(
+        " If this connection uses per-file Drive access, it can only use "
+        "files created through this app or explicitly granted to it;"
+    )
+    # The native sentence continues the clause the per-file sentence opened
+    # ("... granted to it; ask the user ..."), while the Composio grant has
+    # no such clause and needs the sentence to start with a capital.
+    ask = "ask" if per_file else "Ask"
     return (
         "Google Drive could not open file_id: the file does not exist, or this "
-        "Drive connection cannot access it, so nothing was moved. If this "
-        "connection uses per-file Drive access, it can only use files created "
-        "through this app or explicitly granted to it; ask the user to move "
-        "the file in Google Drive instead. Google API response: "
-        f"{google_api_error_summary(exc)}"
+        f"Drive connection cannot access it, so nothing was moved.{per_file} "
+        f"{ask} the user to move the file in Google Drive instead. Google API "
+        f"response: {google_api_error_summary(exc)}"
     )
 
 
 def _unavailable_move_destination_message(exc: Exception) -> str:
+    per_file = _unless_composio(
+        " If this connection uses per-file Drive access, it can only use "
+        "folders created through this app, so a folder the user created "
+        "directly in Google Drive cannot be a destination."
+    )
     return (
         "Google Drive could not open destination_folder_id: the folder does "
         "not exist, or this Drive connection cannot access it, so nothing was "
-        "moved. If this connection uses per-file Drive access, it can only use "
-        "folders created through this app, so a folder the user created "
-        "directly in Google Drive cannot be a destination. Ask the user to "
-        f"move the file in Google Drive, or {_CREATE_FOLDER_OFFER}. Google "
-        f"API response: {google_api_error_summary(exc)}"
+        f"moved.{per_file} Ask the user to move the file in Google Drive, or "
+        f"{_CREATE_FOLDER_OFFER}. Google API response: "
+        f"{google_api_error_summary(exc)}"
     )
 
 
@@ -2950,21 +3429,27 @@ def _move_update_error_message(exc: Exception, *, moving: bool) -> str | None:
     summary = google_api_error_summary(exc, with_reasons=True)
     if is_google_file_unavailable_error(exc):
         if not moving:
+            per_file = _unless_composio(
+                " If this connection uses per-file Drive access, it can only "
+                "use files created through this app or explicitly granted "
+                "to it."
+            )
             return (
                 "Google Drive could not open the file while renaming it, or "
                 "this Drive connection cannot access it, so nothing was "
-                "renamed. If this connection uses per-file Drive access, it "
-                "can only use files created through this app or explicitly "
-                "granted to it. Ask the user to rename the file in Google "
-                f"Drive. Google API response: {summary}"
+                f"renamed.{per_file} Ask the user to rename the file in "
+                f"Google Drive. Google API response: {summary}"
             )
+        per_file = _unless_composio(
+            " If this connection uses per-file Drive access, it can only use "
+            "files and folders created through this app."
+        )
         return (
             "Google Drive could not open the file or the destination folder "
             "while updating it, or this Drive connection cannot access one of "
-            "them, so nothing was moved or renamed. If this connection uses "
-            "per-file Drive access, it can only use files and folders created "
-            "through this app. Ask the user to move the file in Google Drive, "
-            f"or {_CREATE_FOLDER_OFFER}. Google API response: {summary}"
+            f"them, so nothing was moved or renamed.{per_file} Ask the user to "
+            f"move the file in Google Drive, or {_CREATE_FOLDER_OFFER}. Google "
+            f"API response: {summary}"
         )
     if not is_google_file_access_error(exc):
         return None
@@ -2985,7 +3470,7 @@ def _move_update_error_message(exc: Exception, *, moving: bool) -> str | None:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_move_file(
     file_id: str, destination_folder_id: str, new_name: str = ""
 ) -> str:
@@ -3015,14 +3500,8 @@ def google_drive_move_file(
     access change with the user before calling this tool. This also requires the
     connected account to have permission to move the item.
 
-    If this connection uses per-file Drive access (drive.file), the item and
-    the destination folder must both be visible to this app: files and
-    folders created through this app (for example with
-    google_drive_create_folder), or files explicitly granted to it. A folder
-    the user created directly in Google Drive is not visible, so it cannot be
-    a destination; ask the user to move the item in Google Drive, or offer to
-    create a new folder with google_drive_create_folder (it would be a
-    separate folder from the user's, so ask first).
+    If this connection cannot see the item or the destination folder, the move
+    is refused with a message that says what to do.
     """
     try:
         if not isinstance(new_name, str):
@@ -3103,7 +3582,7 @@ def google_drive_move_file(
         ):
             raise ValueError("Drive returned an invalid parents list for file_id")
         if not current_parents:
-            raise ValueError(_NO_VISIBLE_PARENT_MESSAGE)
+            raise ValueError(_no_visible_parent_message())
         update_body: dict[str, Any] = {}
         if requested_name and requested_name != source.get("name"):
             update_body["name"] = requested_name
@@ -3243,7 +3722,7 @@ def _execute_ignoring_204_ssl_eof(
         raise Exception(f"Operation did not complete, SSL error occurred: {e}") from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_delete_file(file_id: str) -> str:
     """
     Delete a file or folder in Google Drive. This is an external action --
@@ -3287,7 +3766,7 @@ def google_drive_delete_file(file_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_list_permissions(file_id: str, page_token: str | None = None) -> str:
     """
     List who currently has access to a Drive file or folder (owner,
@@ -3390,7 +3869,7 @@ def google_drive_list_permissions(file_id: str, page_token: str | None = None) -
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_share_file(
     file_id: str,
     email: str,
@@ -3455,7 +3934,7 @@ def google_drive_share_file(
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_update_permission(file_id: str, permission_id: str, role: str) -> str:
     """
     Change an existing collaborator's role on a Drive file or folder (e.g.
@@ -3489,7 +3968,7 @@ def google_drive_update_permission(file_id: str, permission_id: str, role: str) 
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_remove_permission(file_id: str, permission_id: str) -> str:
     """
     Revoke a collaborator's access to a Drive file or folder. Get
@@ -3537,4 +4016,13 @@ def google_drive_remove_permission(file_id: str, permission_id: str) -> str:
 
 
 if __name__ == "__main__":
+    # ``python -m xagent.web.tools.mcp.google_drive`` runs this file as
+    # ``__main__``, so its package name is not bound in sys.modules. The
+    # Composio branches import google_drive_composio lazily, and that module
+    # reads this module's content-update primitives: without this binding it
+    # would execute this file a second time, leaving a second module object
+    # with its own FastMCP instance and its own error classes. A plain import
+    # already has the binding, so setdefault leaves it alone.
+    if __spec__ is not None:
+        sys.modules.setdefault(__spec__.name, sys.modules[__name__])
     mcp.run()

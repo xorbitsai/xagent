@@ -672,8 +672,7 @@ Restoring vector search is offline work, and it does not happen by itself:
    authority back at the identity the stored vectors were written under, or
    keep the current authority and re-embed the data to match it.
 2. If re-embedding: quiesce all writers, back up the memory LanceDB directory,
-   and re-embed every row offline under the current authority. Do not re-embed
-   in place, and do not start a worker to do it.
+   and run `reembed_memory_table` (below) against the current authority.
 3. Restart every worker together. Confirm `mode` is `vector` and
    `supports_vector_search` is `true`.
 
@@ -681,6 +680,67 @@ Leaving a deployment in `text_only` indefinitely is a supported choice, as long
 as it is a deliberate one: semantic recall stays off until the step above is
 done, and every note written in the meantime will need the same offline
 re-embed before it becomes semantically searchable.
+
+### Re-embedding the memory table into a new vector space
+
+`reembed_memory_table` (`xagent.core.memory.embedding_migration`) is the
+offline step above. Run it with every writer stopped:
+
+```python
+from xagent.core.memory.embedding_migration import reembed_memory_table
+from xagent.core.model.embedding import create_embedding_adapter
+from xagent.providers.vector_store.lancedb import get_connection
+from xagent.web.memory_lifecycle import authority_embedding_config, memory_store_dir
+
+config = authority_embedding_config(snapshot)  # read the global memory authority
+outcome = reembed_memory_table(
+    get_connection(memory_store_dir()),
+    "memories",
+    config,
+    encode=create_embedding_adapter(config).encode,
+)
+```
+
+It recomputes every note into `<table>__migrate_<identity>`, then verifies that
+table against the live one (same ids, same row count, a vector on every note
+that has text, and the target vector space declared in its schema). Notes with
+blank text are never encoded, matching how they were written. Only a verified
+table replaces the live one; otherwise the live table keeps serving and the
+outcome says what fell short. A run interrupted by its own failure resumes from
+the staging table and only embeds notes it is still missing. On a table that
+already declares the target space, a run only embeds, in place, notes that
+have text but no vector (`already_target`, with their count in
+`reembedded_rows`).
+
+Two tables are left behind on purpose:
+
+* `memories__pre_migrate_<identity>` holds the previous vectors and the previous
+  declared space.
+* `memories__migrate_<identity>` remains only when the run did not complete, so
+  the next run resumes it; delete it once you have decided not to retry. It is
+  also dropped automatically once the live table already declares the target
+  space or a run swaps it in.
+
+Writers must be stopped. The routine still re-reads the live table at its
+current version, carries notes written before its last version check, and
+refuses to swap while writers keep committing (`not_converged`). A write that
+commits during the swap itself — one table commit — is not carried over, and a
+note deleted in that instant can reappear. The run detects that case from the
+version the swap committed at and returns `swapped_over_a_write` instead of
+`complete`, keeping the backup; the detail names the live table versions that
+still hold the write (`table.checkout(version)`). Nothing in the memory write path
+takes a lock, so quiescence is what closes that window; do not treat the
+routine as safe next to live writers. Also do not run it next to admission: it
+waits for the same maintenance lock and fails with a lock timeout instead of
+running beside it.
+
+Rolling back: run the same routine with the previous identity and an adapter
+for the previous model. That re-embeds every note, including notes written
+after the migration, so nothing is lost. Restoring
+`memories__pre_migrate_<identity>` with `create_table("memories", data=...,
+mode="overwrite")` also works and is faster, but it discards every note written
+after the migration; use it only when you know there are none. Keep the backup
+until the new space has proven itself in production.
 
 ### Repairing BLOCKED_REPAIR
 
@@ -931,3 +991,73 @@ With automatic resume on, and `XAGENT_TASK_INFRA_FAILURE_PAUSE_ENABLED` not set 
 ### Rollback
 
 - Nothing stored needs to be undone. Reads show `paused` again. SDK tasks paused by a settlement interruption keep being resumed automatically and rest `paused` when automatic resume stops; deploying again makes them read `failed`.
+
+## 2026-11-13 — SDK tasks: `POST /v1/chat/tasks/{task_id}/cancel`, and `error_code` on task reads
+
+A running task created through `/v1` can now be cancelled. The cancelled task reads `failed` with a new `error_code` of `task_cancelled`, and accepts a new message like any failed task.
+
+### Client-visible changes
+
+- `POST /v1/chat/tasks/{task_id}/cancel` answers 200 once the task is cancelled, including when an earlier call already cancelled it, and 202 when the cancel is recorded but not applied yet. If a new turn has started by the time 200 is returned, `status` and `run_id` describe the new turn and `cancelled_run_id` names the cancelled one.
+- 409 `task_not_cancellable` means the run ended without being cancelled, including one that ended on its own, or was replaced by another turn, while the cancel was being applied. 409 `task_busy` means retry: the task is waiting for an answer, paused, has a turn queued to start, or changed state while the cancel was applied. 503 means the cancel could not be applied; retry.
+- `GET /v1/chat/tasks/{task_id}` and the `task.completed` frame of `GET /v1/chat/tasks/{task_id}/events` carry `error_code`, `task_cancelled` for a cancelled task and `null` otherwise.
+
+### Deployment impact
+
+- No migration and no configuration.
+- Mixed versions: a run owned by a process that predates this change rejects the cancel command as an unsupported scope, so the endpoint answers 503 until every process that executes tasks has been upgraded; calling again then succeeds.
+- The Python SDK `tasks.cancel()` ships once waiting and paused tasks can be cancelled as well; until then only direct HTTP callers reach this endpoint.
+
+### Rollback
+
+- A task cancelled before the rollback stays `failed`; an older process does not report `error_code`, so that field is absent from its reads. The cancel endpoint answers 404 again.
+
+## 2026-11-13 — SDK tasks: cancelling a turn that is still queued to start
+
+`POST /v1/chat/tasks/{task_id}/cancel` now also cancels a turn whose start is still queued, instead of answering 409 `task_busy`.
+
+### Client-visible changes
+
+- A new task cancelled before it starts answers 200 and reads `failed` with `error_code` `task_cancelled` and no `run_id`.
+- A turn appended to a finished or paused task and cancelled before it starts is withdrawn: the call answers 200 with `cancelled_run_id` naming the withdrawn run, and the task keeps reading as the turn before it. Calling again answers the same 200. A task paused by an interruption whose appended turn was withdrawn reads `failed` on `GET`, as it does when that turn cannot be started, and the answer reads `failed` too; a task paused on request keeps reading `paused`.
+- When the task has moved since the turn was queued (another run, or a newer version of the same one), so the queued turn can no longer start, the cancel acts on the task as it is now: a running task has that running run cancelled, and the response names it as `cancelled_run_id`.
+- A task that is waiting for an answer or paused, with no turn queued to start, still answers 409 `task_busy`.
+- A cancel that reaches a queued turn after it started cancels it as a running task.
+- A turn queued before it has a run of its own still answers 409 `task_busy`.
+- While a later turn is queued after a completed or failed run, a 200 answer reads `status` `pending` with a null `error_code`, as `GET /v1/chat/tasks/{task_id}` does; `cancelled_run_id` still names the cancelled run. The earlier entry's 200 answered `failed` with `task_cancelled` in that case.
+
+### Deployment impact
+
+- No migration and no configuration.
+- Mixed versions: a cancel aimed at a queued turn names that turn's run, so an older process rejects it as a changed run without writing anything and the endpoint answers 409 `task_busy`, as before. Once the turn has started, a process that predates the cancel endpoint answers 503, as in the earlier entry.
+
+### Rollback
+
+- A queued turn answers 409 `task_busy` again. Turns already withdrawn stay withdrawn.
+
+## 2026-11-13 — SDK tasks: cancelling a task that is waiting for an answer or paused
+
+`POST /v1/chat/tasks/{task_id}/cancel` now also cancels a task that is waiting for an answer or paused, instead of answering 409 `task_busy`.
+
+### Client-visible changes
+
+- A task waiting for an answer answers 200 and reads `failed` with `error_code` `task_cancelled`. Its question is closed: `pending_interaction` reads `null`, and a reply answers 409 `no_pending_interaction`.
+- A paused task answers 200 and reads `failed` with `error_code` `task_cancelled`; automatic resume no longer picks it up.
+- While an answer is queued or being applied, the call still answers 409 `task_busy`; calling again once the answered run is running cancels it as a running task.
+- A paused task that reads `failed`, because automatic resume gave up or because the turn appended to it was withdrawn or could not be started, still answers 409 `task_not_cancellable`.
+- Calling again after this endpoint withdrew a turn appended to a paused task answers the withdrawal's 200 while the task has not moved since, including while that cancel is still being completed, whether the task reads `paused` or `failed`; it does not cancel the paused task.
+- A paused task whose automatic resume gives up while the call waits answers 202 when the cancel has not been applied by the deadline and the task has not moved since, because the cancel still applies to it. Calling again reaches the same cancel, answering 202 until it is applied and 200 once it has.
+- A queued turn that started and then paused, and whose automatic resume gives up while the call waits, may answer 409 `task_not_cancellable` at the deadline although the cancel can still be applied to it afterwards.
+- When the task has moved since a turn was queued, so that turn can no longer start, a task that is now waiting for an answer or paused is cancelled as such, as a running one is in the previous entry.
+- A cancel that reaches a queued turn after it started cancels it the way it is by then: running, waiting for an answer, or paused.
+- The two earlier entries listed waiting for an answer and paused among the `task_busy` cases; they are no longer.
+
+### Deployment impact
+
+- No migration and no configuration.
+- Mixed versions: a process that predates this change refuses a waiting or paused task with 409 `task_busy` before recording a command. When such a process applies a cancel command recorded by an upgraded one, it rejects it as a changed run without writing anything, and the endpoint answers 409 `task_busy`. A process that predates the cancel endpoint answers 503, as in the first entry. Calling again succeeds once every process that executes tasks has been upgraded.
+- This is the change the first entry named before the Python SDK `tasks.cancel()` ships.
+
+### Rollback
+
+- Waiting and paused tasks answer 409 `task_busy` again. Tasks already cancelled stay `failed`, with their question closed and their automatic resume stopped. A cancel command still recorded but not yet applied is rejected by the older process without a write.

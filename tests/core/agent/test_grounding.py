@@ -58,6 +58,17 @@ def test_grounding_rule_does_not_turn_an_observation_into_a_diagnosis(
         assert phrase in rule
 
 
+@pytest.mark.parametrize("can_call_tools", [True, False])
+def test_grounding_rule_forbids_unverified_connector_account_claims(
+    can_call_tools: bool,
+) -> None:
+    rule = grounding_rule(can_call_tools=can_call_tools)
+
+    assert "which external account, workspace, or portal a connector is" in rule
+    assert "account details the system provides for that connector" in rule
+    assert "could not verify it and draw no conclusion" in rule
+
+
 def test_grounding_rule_without_tools_omits_tool_verification() -> None:
     rule = grounding_rule(can_call_tools=False)
 

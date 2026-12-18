@@ -370,6 +370,7 @@ def test_each_admin_consent_code_produces_the_handoff_link(db_session, descripti
     assert response.status_code == 400
     body = response.body.decode()
     assert "Admin approval required" in body
+    assert "xagent" not in body.lower()
     assert "/organizations/v2.0/adminconsent" in _extract_admin_consent_url(body)
 
 
@@ -514,6 +515,7 @@ def test_admin_consent_return_trip_does_not_assert_a_verified_grant(db_session):
     assert "<h1>admin consent granted</h1>" not in body_lower
     assert "your organization has approved" not in body_lower
     assert "no way to independently confirm" in body_lower
+    assert "xagent" not in body_lower
 
 
 def test_admin_consent_return_trip_denied(db_session):

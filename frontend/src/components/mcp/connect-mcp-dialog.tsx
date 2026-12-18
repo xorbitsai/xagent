@@ -1,3 +1,4 @@
+import { mcpAuthorizationURL } from "@/lib/oauth-bootstrap"
 import React, { useState } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
@@ -26,6 +27,7 @@ import {
   Settings,
   Trash2,
   Plus,
+  Info,
 } from "lucide-react"
 import { useI18n } from "@/contexts/i18n-context"
 import { useAuth } from "@/contexts/auth-context"
@@ -194,6 +196,7 @@ export function ConnectMcpDialog({
   const [customApiEditBaseline, setCustomApiEditBaseline] = useState<CustomApiDetail | null>(null)
   const [mcpEditBaseline, setMcpEditBaseline] = useState<McpServerDetail | null>(null)
   const connectorEditRequestRef = React.useRef(0)
+  const sharingStatusRequestRef = React.useRef(0)
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -265,10 +268,13 @@ export function ConnectMcpDialog({
   const isAttachable = (app: AppIntegration) => Boolean(app.can_attach)
 
   // Whether the card may advertise interactive authorization. Separate from
-  // isAttachable because the two genuinely diverge: a hook-resolved connector
-  // (#1332) and a team-owned one (#1338) are both attachable while neither has
-  // a consent flow this editor could complete — the first has none at all, the
-  // second would 404 on /{server_id}/oauth/connect.
+  // isAttachable because the two genuinely diverge: a connector can be
+  // attachable with no card-level consent. A deployment whose tokens come from
+  // a resolver hook (#1332) offers none for any connector; the backend reports
+  // false there, and a team-owned connector is then authorized only through the
+  // per-server route from the connector settings dialog. Without that hook, a
+  // team-owned connector the team has opened to member authorization (#1338)
+  // reports true and gets the card button; one it has not opened reports false.
   const canAuthorize = (app: AppIntegration) => Boolean(app.can_authorize)
 
   // Whether this viewer may open this entry's configuration surface, decided
@@ -356,6 +362,7 @@ export function ConnectMcpDialog({
     if (!inTeam) return
     const refs = list.map(connectorRef).filter((r): r is { type: string; id: number } => r !== null)
     if (refs.length === 0) return
+    const request = ++sharingStatusRequestRef.current
     try {
       const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
         method: "POST",
@@ -364,13 +371,24 @@ export function ConnectMcpDialog({
       })
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
-      setApps((prev) =>
-        prev.map((app) => {
-          const ref = connectorRef(app)
-          const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
-          return s ? { ...app, shared: s.shared, is_owner: s.is_owner, needs_config: s.needs_config } : app
-        }),
-      )
+      // Only the latest read may set the status.
+      if (request !== sharingStatusRequestRef.current) return
+      const withStatus = (app: AppIntegration): AppIntegration => {
+        const ref = connectorRef(app)
+        const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
+        return s
+          ? {
+              ...app,
+              shared: s.shared,
+              is_owner: s.is_owner,
+              needs_config: s.needs_config,
+              can_unshare: s.can_unshare,
+            }
+          : app
+      }
+      setApps((prev) => prev.map(withStatus))
+      // The settings dialog may have been opened before this answer arrived.
+      setSelectedApp((prev) => prev && withStatus(prev))
     } catch (error) {
       console.error("Failed to load connector sharing status:", error)
     }
@@ -937,7 +955,7 @@ export function ConnectMcpDialog({
         method: "POST",
         credentials: "include",
         headers: {
-          "Accept": "application/json",
+          "Accept": "application/json", "X-XAgent-OAuth-Launch-Version": "2",
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ redirect_after: "/tools?tab=mcp" }),
@@ -956,7 +974,7 @@ export function ConnectMcpDialog({
         clearAppLoading(app.id)
         return
       }
-      popup.location.href = data.authorization_url
+      popup.location.href = await mcpAuthorizationURL(data)
     } catch (error) {
       console.error("Failed to start MCP OAuth connect:", error)
       popup.close()
@@ -1194,6 +1212,9 @@ export function ConnectMcpDialog({
           </Label>
         </div>
       </RadioGroup>
+      <p className="text-xs text-muted-foreground">
+        {t('teamReferences.shareHint')}
+      </p>
     </div>
   )
 
@@ -1528,8 +1549,8 @@ export function ConnectMcpDialog({
                                     at all (a numeric server_id); without it an unconnected catalog
                                     entry would render "Private" from a shared field nobody set.
                                     typeof app.shared === "boolean" holds for a well-formed answer
-                                    from the sharing route (the merge above only ever writes a
-                                    sanitized triple), or for a shared field the /api/mcp/apps
+                                    from the sharing route (the merge above only ever writes the
+                                    sanitized sharing fields), or for a shared field the /api/mcp/apps
                                     listing itself chose to supply -- sanitizeAppIntegrations does
                                     not strip unknown fields. connectorRef(app) is what keeps that
                                     second case from rendering a badge on an entry with no sharing
@@ -1625,6 +1646,17 @@ export function ConnectMcpDialog({
                     })}
                   </div>
                 )}
+              </div>
+              {/* Microsoft tenants often block user consent for third-party
+                  apps, so connecting Outlook/Teams/OneDrive can stop at
+                  Microsoft's "Need admin approval" screen. Kept outside the
+                  scrolling grid so it stays visible however many apps load. */}
+              <div
+                data-testid="microsoft-admin-approval-note"
+                className="shrink-0 border-t bg-slate-50/60 px-6 py-2.5 flex items-start gap-2 text-xs text-slate-500"
+              >
+                <Info className="h-3.5 w-3.5 mt-0.5 shrink-0 text-slate-400" />
+                <span>{t('tools.mcp.dialog.microsoftAdminApprovalNote')}</span>
               </div>
             </div>
           </TabsContent>

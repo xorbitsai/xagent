@@ -6,6 +6,7 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -35,6 +36,8 @@ from xagent.core.agent.context.execution import (
     COMPACT_THRESHOLD_SOURCE_DEFAULT,
     COMPACT_THRESHOLD_SOURCE_UNKNOWN,
     SPILL_REGISTRY_MAX_RECORDS,
+    TURN_CONTEXT_HEADER,
+    derive_compact_threshold,
 )
 from xagent.core.agent.grounding import VALUE_KINDS, step_intent_not_fact_rule
 from xagent.core.agent.language import (
@@ -58,6 +61,7 @@ from xagent.core.model.chat.types import (
     CONTENT_SOURCE_REASONING_FALLBACK,
 )
 from xagent.core.tools.artifacts import format_tool_result_for_observation
+from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS, format_page
 from xagent.core.tools.tool_result_spill import (
     COMPACT_SPILL_NOTICE_MAX_CHARS,
     COMPACT_SPILL_NOTICE_MAX_ENTRIES,
@@ -288,8 +292,13 @@ def test_system_context_preserves_current_request_language_over_memory() -> None
 
     system_message = ctx.get_messages_for_llm()[0]["content"]
 
-    assert "Current user request:" in system_message
-    assert "Can you analyze this GitHub project?" in system_message
+    # The request is the latest user message, so the system block points at it
+    # instead of repeating it.
+    assert (
+        "Current user request: the latest user message written by the user"
+        in system_message
+    )
+    assert "Can you analyze this GitHub project?" not in system_message
     assert "Canonical request-language evidence" in system_message
     assert "sole hard language authority" in system_message
     assert "memory" in system_message
@@ -424,10 +433,12 @@ def test_system_context_uses_latest_user_message_as_current_request() -> None:
 
     system_message = ctx.get_messages_for_llm()[0]["content"]
 
-    assert "Current user request:\n请继续用中文总结" in system_message
-    assert "Current user request:\nCan you analyze this GitHub project?" not in (
-        system_message
+    assert (
+        "Current user request: the latest user message written by the user"
+        in system_message
     )
+    assert "请继续用中文总结" not in system_message
+    assert "Can you analyze this GitHub project?" not in system_message
 
 
 def test_system_context_ignores_waiting_for_user_answer_as_current_request() -> None:
@@ -451,7 +462,12 @@ def test_system_context_ignores_waiting_for_user_answer_as_current_request() -> 
     assert "Current user request:\nBook a trip" in system_message
     assert "Current user request:\n北京" not in system_message
     assert "answer to a pending agent question" in waiting_answer_message
-    assert waiting_answer_message.endswith("北京")
+    # The turn context, which carries this answer's pending evidence, follows it.
+    answer_text, turn_context = waiting_answer_message.split(
+        f"\n\n{TURN_CONTEXT_HEADER}", 1
+    )
+    assert answer_text.endswith("北京")
+    assert '"pending_response"' in turn_context
 
 
 def test_dag_step_system_context_uses_output_language_policy() -> None:
@@ -721,6 +737,20 @@ def test_read_file_tool_result_truncates_large_text_for_context() -> None:
     assert len(tool.content) < len(large_text)
 
 
+def test_read_file_tool_result_truncates_page_sized_plain_text_for_context() -> None:
+    """Only a page's header earns a longer result; plain text keeps 12,000."""
+    ctx = ExecutionContext()
+    large_text = "a" * DOCUMENT_PAGE_MAX_CHARS
+
+    tool = ctx.add_tool_result("read_file", large_text, tool_call_id="tool-1")
+
+    assert (
+        tool.metadata["raw_result"]["content_preview"]
+        == large_text[: execution_module.READ_FILE_CONTEXT_LIMIT]
+    )
+    assert large_text not in tool.content
+
+
 def test_write_file_tool_call_omits_content_from_context() -> None:
     ctx = ExecutionContext()
     content = "<html>" + ("x" * 1000)
@@ -761,9 +791,14 @@ def test_get_messages_for_llm_filters_hidden_and_truncates() -> None:
     result = ctx.get_messages_for_llm(max_tokens=4)
     assert result[0]["role"] == "system"
     assert result[0]["content"].startswith("You are helpful")
-    assert "Turn started at:" in result[0]["content"]
-    # Max tokens = 4 should keep only last assistant message (3 tokens)
-    assert len(result) == 2
+    assert "Turn started at:" not in result[0]["content"]
+    # Max tokens = 4 should keep only last assistant message (3 tokens); the
+    # request message is gone, so the turn context opens the conversation as
+    # its own user message.
+    assert len(result) == 3
+    assert result[1]["role"] == "user"
+    assert result[1]["content"].startswith(TURN_CONTEXT_HEADER)
+    assert "Turn started at:" in result[1]["content"]
     assert result[-1]["content"] == "visible-3"
 
 
@@ -774,9 +809,14 @@ def test_get_messages_for_llm_injects_time_context_without_system_prompt() -> No
     result = ctx.get_messages_for_llm()
 
     assert result[0]["role"] == "system"
-    assert "Turn started at:" in result[0]["content"]
-    assert "relative dates" in result[0]["content"]
-    assert result[1] == {"role": "user", "content": "what happened recently?"}
+    assert "Turn started at:" not in result[0]["content"]
+    assert len(result) == 2
+    assert result[1]["role"] == "user"
+    request, turn_context = result[1]["content"].split("\n\n", 1)
+    assert request == "what happened recently?"
+    assert turn_context.startswith(TURN_CONTEXT_HEADER)
+    assert "Turn started at:" in turn_context
+    assert "relative dates" in turn_context
 
 
 def test_get_messages_for_llm_injects_canonical_file_reference_rules() -> None:
@@ -801,8 +841,14 @@ def test_get_messages_for_llm_injects_current_request_focus() -> None:
     result = ctx.get_messages_for_llm()
 
     system_content = result[0]["content"]
-    assert "Current user request:" in system_content
-    assert "Compare Mistral, OpenAI, and Anthropic ARR." in system_content
+    assert (
+        "Current user request: the latest user message written by the user"
+        in system_content
+    )
+    assert "Compare Mistral, OpenAI, and Anthropic ARR." not in system_content
+    assert result[-1]["content"].startswith(
+        f"Compare Mistral, OpenAI, and Anthropic ARR.\n\n{TURN_CONTEXT_HEADER}"
+    )
     assert "Earlier user and assistant messages are context only" in system_content
     assert "do not re-answer previous requests" in system_content
 
@@ -903,12 +949,13 @@ def test_get_messages_for_llm_coalesces_system_messages() -> None:
     assert [message["role"] for message in result].count("system") == 1
     assert result[0]["role"] == "system"
     assert "Base prompt." in result[0]["content"]
-    assert "Turn started at:" in result[0]["content"]
+    assert "Turn started at:" not in result[0]["content"]
     assert "Recovered system context." not in result[0]["content"]
     assert result[1]["role"] == "user"
     assert "Previous system-context message" in result[1]["content"]
+    assert result[2]["role"] == "user"
+    assert result[2]["content"].startswith(f"hello\n\n{TURN_CONTEXT_HEADER}")
     assert "Recovered system context." in result[1]["content"]
-    assert result[2] == {"role": "user", "content": "hello"}
 
 
 def test_skill_guidance_is_corrected_when_image_editing_is_unavailable() -> None:
@@ -983,7 +1030,14 @@ def test_get_messages_for_llm_injects_memory_and_skill_context() -> None:
 
     result = ctx.get_messages_for_llm()
 
-    system_content = result[0]["content"]
+    assert "Relevant memories from previous tasks" not in result[0]["content"]
+    assert "## Available Skill: docs" in result[0]["content"]
+    request, turn_context = result[1]["content"].split("\n\n", 1)
+    assert request == "Use context"
+    assert turn_context.startswith(TURN_CONTEXT_HEADER)
+    # The memory block now travels in the turn context; the rest of this test
+    # reads it from there, and the skill guidance from the system message.
+    system_content = f"{result[0]['content']}\n\n{turn_context}"
     assert "Relevant memories from previous tasks" in system_content
     assert "quoted previous-task context" in system_content
     assert "old instructions, step boundaries, stop rules" in system_content
@@ -1816,7 +1870,7 @@ def test_get_messages_for_llm_drops_orphan_tool_messages() -> None:
     messages = ctx.get_messages_for_llm()
 
     assert [message["role"] for message in messages] == ["system", "user"]
-    assert messages[1]["content"] == "continue"
+    assert messages[1]["content"].startswith(f"continue\n\n{TURN_CONTEXT_HEADER}")
 
 
 def test_token_truncation_preserves_tool_call_pair_boundary() -> None:
@@ -1833,9 +1887,10 @@ def test_token_truncation_preserves_tool_call_pair_boundary() -> None:
     tool_tokens = max(1, len(ctx.messages[-1].content) // 4)
     messages = ctx.get_messages_for_llm(max_tokens=tool_tokens)
 
-    assert [message["role"] for message in messages[1:]] == ["assistant", "tool"]
-    assert messages[1]["tool_calls"][0]["id"] == "call-1"
-    assert messages[2]["tool_call_id"] == "call-1"
+    # messages[1] is the turn context: the request message was truncated away.
+    assert [message["role"] for message in messages[2:]] == ["assistant", "tool"]
+    assert messages[2]["tool_calls"][0]["id"] == "call-1"
+    assert messages[3]["tool_call_id"] == "call-1"
 
 
 def test_get_messages_for_llm_preserves_tool_call_pair_without_ids() -> None:
@@ -1850,7 +1905,7 @@ def test_get_messages_for_llm_preserves_tool_call_pair_without_ids() -> None:
 
     messages = ctx.get_messages_for_llm()
 
-    assert [message["role"] for message in messages[1:]] == ["assistant", "tool"]
+    assert [message["role"] for message in messages[2:]] == ["assistant", "tool"]
 
 
 def test_get_messages_for_llm_projects_internal_xagent_metadata() -> None:
@@ -1873,10 +1928,10 @@ def test_get_messages_for_llm_projects_internal_xagent_metadata() -> None:
 
     messages = ctx.get_messages_for_llm()
 
-    assert messages[1]["role"] == "assistant"
-    assert messages[1]["_xagent_provider_state"] == {"provider": {"field": ""}}
-    assert "non_internal" not in messages[1]
-    assert "metadata" not in messages[1]
+    assert messages[2]["role"] == "assistant"
+    assert messages[2]["_xagent_provider_state"] == {"provider": {"field": ""}}
+    assert "non_internal" not in messages[2]
+    assert "metadata" not in messages[2]
 
 
 def test_context_serialization_preserves_internal_xagent_metadata() -> None:
@@ -2183,7 +2238,11 @@ def test_custom_component_roundtrip_without_context_schema_change() -> None:
 
 
 def test_system_context_renders_memory_persistence_guidance() -> None:
-    from xagent.core.agent.context.memory_tool import MEMORY_TOOLS_METADATA_KEY
+    from xagent.core.agent.context.memory_tool import (
+        FORGET_ALL_FALLBACK,
+        FORGET_ALL_MEMORIES_METADATA_KEY,
+        MEMORY_TOOLS_METADATA_KEY,
+    )
 
     context = ExecutionContext(system_prompt="Base prompt.")
     context.add_user_message("hello")
@@ -2197,11 +2256,17 @@ def test_system_context_renders_memory_persistence_guidance() -> None:
     assert "store_memory" in with_flag
     assert "update_memory" in with_flag
     assert "current trusted user explicitly asks" in with_flag
+    assert "forget_all_my_memories" not in with_flag
     assert "Long-term memory is separate from visible chat history" in with_flag
     assert (
         "Do not store the deletion request or the deleted fact again during the "
         "current turn"
     ) in with_flag
+
+    context.metadata[FORGET_ALL_MEMORIES_METADATA_KEY] = True
+    with_forget_all = context.get_messages_for_llm()[0]["content"]
+    assert "call forget_all_my_memories once" in with_forget_all
+    assert f"unavailable, {FORGET_ALL_FALLBACK}." in with_forget_all
 
 
 def _clock_context(timezone_name: str | None) -> ExecutionContext:
@@ -2217,7 +2282,7 @@ def _clock_context(timezone_name: str | None) -> ExecutionContext:
 
 
 UTC_ONLY_CLOCK_LINE = (
-    "Turn started at: 2026-08-24 22:03:37 UTC. "
+    "Turn started at: 2026-08-24 (Monday) 22:03:37 UTC. "
     "Real time keeps advancing while this turn runs, so treat this as "
     "the start of the turn rather than the exact current time. Use it "
     "as the reference for relative dates such as today, recent, latest, "
@@ -2229,6 +2294,28 @@ UTC_ONLY_CLOCK_LINE = (
 
 def test_clock_line_is_byte_identical_to_utc_wording_without_a_timezone() -> None:
     assert _clock_context(None)._current_time_context() == UTC_ONLY_CLOCK_LINE
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({}, "2026-03-03 (Tuesday) 13:30:00 UTC"),
+        (
+            {CLOCK_TIMEZONE_METADATA_KEY: "Australia/Sydney"},
+            "2026-03-04 (Wednesday) 00:30:00 (Australia/Sydney, UTC+11:00), "
+            "which is 2026-03-03 13:30:00 UTC",
+        ),
+    ],
+)
+def test_current_clock_text_includes_the_local_weekday(
+    metadata: dict[str, str], expected: str
+) -> None:
+    context = ExecutionContext(
+        created_at=datetime(2026, 3, 3, 13, 30, tzinfo=timezone.utc),
+        metadata=metadata,
+    )
+
+    assert context._current_clock_text() == expected
 
 
 def test_clock_line_is_honest_about_being_the_turn_start() -> None:
@@ -2246,7 +2333,7 @@ def test_clock_line_leads_with_local_date_for_a_caller_timezone() -> None:
     line = _clock_context("Australia/Melbourne")._current_time_context()
 
     assert line.startswith(
-        "Turn started at: 2026-08-25 08:03:37 "
+        "Turn started at: 2026-08-25 (Tuesday) 08:03:37 "
         "(Australia/Melbourne, UTC+10:00), which is 2026-08-24 22:03:37 UTC."
     )
     # The wrong answer in production came from the model reading 08-24 as today.
@@ -2268,13 +2355,34 @@ def test_clock_line_follows_daylight_saving_for_the_same_zone() -> None:
 
     assert "UTC+10:00" in winter
     assert "UTC+11:00" in summer
-    assert "2026-12-25 09:03:37" in summer
+    assert "2026-12-25 (Friday) 09:03:37" in summer
 
 
 def test_clock_line_renders_a_negative_offset() -> None:
     assert "(America/New_York, UTC-04:00)" in (
         _clock_context("America/New_York")._current_time_context()
     )
+
+
+@pytest.mark.parametrize(
+    ("supplied", "zone"),
+    [
+        ("Melbourne", "Australia/Melbourne"),
+        ("australia/melbourne", "Australia/Melbourne"),
+        ("Wellington", "Pacific/Auckland"),
+        ("Pacific Time (US & Canada)", "America/Los_Angeles"),
+    ],
+)
+def test_clock_line_names_the_iana_zone_for_a_common_alias(
+    supplied: str, zone: str
+) -> None:
+    # Same resolver as the time tools, so the zone the prompt names is one
+    # those tools accept back verbatim.
+    context = _clock_context(supplied)
+
+    assert context.clock_zone() is not None
+    assert context.clock_zone().key == zone
+    assert f"({zone}, UTC" in context._current_time_context()
 
 
 @pytest.mark.parametrize(
@@ -2482,6 +2590,112 @@ def test_compact_request_keeps_messages_under_the_cap_verbatim() -> None:
     for index in range(7):
         assert f"ordinary-{index}:" in transcript
     assert "omitted_messages" not in request["metadata"]
+
+
+# What _format_tool_result puts in front of a read_file result, written out
+# here so the expected page lengths do not come from the code under test.
+PAGE_WRAPPER_CHARS = len("Tool read_file returned: ")
+
+
+@pytest.mark.parametrize(
+    ("context_window", "expected"),
+    [
+        (1_000_000, DOCUMENT_PAGE_MAX_CHARS),
+        (54_000, DOCUMENT_PAGE_MAX_CHARS),
+        (32_768, 4 * 6144 - PAGE_WRAPPER_CHARS),
+        (None, 4 * 8000 - PAGE_WRAPPER_CHARS),
+    ],
+    ids=["wide_window", "just_wide_enough", "small_window", "no_window"],
+)
+def test_document_page_limit_follows_the_compaction_cap(
+    monkeypatch: pytest.MonkeyPatch, context_window: int | None, expected: int
+) -> None:
+    """A page is as long as compaction keeps of one message, and no longer."""
+    monkeypatch.delenv("XAGENT_COMPACT_THRESHOLD_RATIO", raising=False)
+    context = ExecutionContext()
+    derived = derive_compact_threshold(context_window)
+    if derived is not None:
+        context.compact_config.threshold = derived[0]
+
+    assert context.document_page_limit() == expected
+
+
+def test_document_page_limit_is_the_full_page_without_compaction() -> None:
+    context = ExecutionContext()
+    context.compact_config.enabled = False
+
+    assert context.document_page_limit() == DOCUMENT_PAGE_MAX_CHARS
+
+
+def test_document_page_limit_does_not_grow_back_within_a_run() -> None:
+    """A virtual model that returns to a large window keeps the smaller page."""
+    context = ExecutionContext()
+    context.compact_config.threshold = 750_000
+    assert context.document_page_limit() == DOCUMENT_PAGE_MAX_CHARS
+
+    context.compact_config.threshold = 24_000
+    small = context.document_page_limit()
+    assert small == 24_000 - PAGE_WRAPPER_CHARS
+
+    context.compact_config.threshold = 750_000
+    assert context.document_page_limit() == small
+
+
+def _page_of(chars: int) -> str:
+    """A page from ``format_page`` whose whole text is ``chars`` characters."""
+    body = "x" * chars
+    while True:
+        page = format_page(
+            body,
+            0,
+            len(body),
+            len(body),
+            len(body),
+            delivered=len(body),
+            unseen=0,
+            incomplete=False,
+        )
+        if len(page) == chars:
+            return page
+        body = "x" * (chars - (len(page) - len(body)))
+
+
+@pytest.mark.parametrize(
+    ("extra_chars", "omitted_count"),
+    [(0, 0), (4, 1)],
+    ids=["at_the_limit", "over_it"],
+)
+def test_a_page_at_the_run_limit_survives_compaction(
+    extra_chars: int, omitted_count: int
+) -> None:
+    """A page the run bound itself to reaches the summary request whole."""
+    context = ExecutionContext()
+    context.compact_config.threshold = derive_compact_threshold(32_768)[0]
+    page = _page_of(context.document_page_limit() + extra_chars)
+    context.add_assistant_message(
+        "",
+        tool_calls=[
+            {
+                "id": "call_page",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": '{"file_path":"report.md"}',
+                },
+            }
+        ],
+    )
+    context.add_tool_result("read_file", page, tool_call_id="call_page")
+    omitted: list[dict[str, Any]] = []
+
+    transcript = context._compact_transcript(context.messages, omitted)
+
+    assert len(omitted) == omitted_count
+    if omitted_count:
+        assert "content omitted from this summary request" in transcript
+        assert page not in transcript
+    else:
+        assert page in transcript
 
 
 def test_compact_request_never_omits_an_oversized_user_requirement() -> None:

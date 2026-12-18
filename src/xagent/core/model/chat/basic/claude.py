@@ -27,6 +27,7 @@ from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 from .tool_choice import is_auto_only_claude_model, supports_forced_tool_choice
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,9 @@ def _handle_union_type(schema: Dict[str, Any], union_key: str) -> Dict[str, Any]
         if isinstance(opt, dict)
     )
     if has_null and len(options) == 2:
-        # Optional[T] — use the non-null type
+        # Optional[T] — use the non-null type, keeping the field's own
+        # description, which sits beside the union rather than inside it.
+        description = schema.get("description")
         for opt in options:
             if isinstance(opt, dict) and opt.get("type") != "null":
                 result = _fix_claude_schema(opt)
@@ -129,6 +132,8 @@ def _handle_union_type(schema: Dict[str, Any], union_key: str) -> Dict[str, Any]
                     result.copy() if isinstance(result, dict) else {"type": "string"}
                 )
                 break
+        if description is not None:
+            schema.setdefault("description", description)
     elif len(options) == 2:
         types = [opt.get("type") for opt in options if isinstance(opt, dict)]
         if set(types) == {"string", "array"}:
@@ -595,6 +600,9 @@ class ClaudeLLM(BaseLLM):
                 self._convert_messages_to_anthropic_format(messages)
             )
 
+            # This model has no use for the agent's reasoning effort; never send it on.
+            pop_agent_reasoning_effort(kwargs)
+
             # Prepare the completion parameters
             completion_params: Dict[str, Any] = {
                 "model": self._model_name,
@@ -881,6 +889,9 @@ class ClaudeLLM(BaseLLM):
             system_message, anthropic_messages = (
                 self._convert_messages_to_anthropic_format(messages)
             )
+
+            # This model has no use for the agent's reasoning effort; never send it on.
+            pop_agent_reasoning_effort(kwargs)
 
             # Prepare the completion parameters
             completion_params: Dict[str, Any] = {

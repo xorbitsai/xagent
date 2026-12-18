@@ -81,7 +81,11 @@ vi.mock("@/components/ui/tabs", () => ({
   TabsTrigger: ({ children, onClick }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
     <button type="button" onClick={onClick}>{children}</button>
   ),
-  TabsContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  // data-tab keeps which tab a node was rendered into checkable, since every
+  // tab renders at once under this stub.
+  TabsContent: ({ children, value }: { children: React.ReactNode; value: string }) => (
+    <div data-tab={value}>{children}</div>
+  ),
 }))
 
 vi.mock("./custom-api-form", () => ({
@@ -170,7 +174,7 @@ vi.mock("./official-mcp-settings-dialog", () => ({
     onOpenChange,
     onConnectStart,
   }: {
-    app?: { name?: string } | null
+    app?: { name?: string; can_unshare?: boolean } | null
     open?: boolean
     isConnecting?: boolean
     onConfigure: (app: object) => void
@@ -188,6 +192,8 @@ vi.mock("./official-mcp-settings-dialog", () => ({
           renders unconditionally, so `open` is the only way a test can tell
           whether a card click routed to the modal or toggled the selection. */}
       <div data-testid="settings-open-app">{open ? app?.name ?? "" : ""}</div>
+      {/* The backend's can_unshare answer as merged onto the open entry. */}
+      <div data-testid="settings-can-unshare">{open ? String(app?.can_unshare) : ""}</div>
       <button
         type="button"
         onClick={() => onConfigure(customApiApp(1, "aggregated-a"))}
@@ -506,6 +512,24 @@ describe("ConnectMcpDialog closed state", () => {
     } finally {
       consoleError.mockRestore()
     }
+  })
+})
+
+describe("ConnectMcpDialog Microsoft admin approval note", () => {
+  afterEach(cleanup)
+
+  it("tells users on the library tab that Microsoft apps may need IT admin approval", async () => {
+    apiRequestMock.mockReset()
+    apiRequestMock.mockResolvedValue({ ok: true, json: async () => ({ apps: [] }) })
+
+    render(<ConnectMcpDialog open onOpenChange={() => undefined} />)
+    await act(async () => {})
+
+    const note = screen.getByTestId("microsoft-admin-approval-note")
+    expect(note).toHaveTextContent("tools.mcp.dialog.microsoftAdminApprovalNote")
+    expect(note.closest("[data-tab]")).toHaveAttribute("data-tab", "library")
+    // Outside the scrolling app grid, so a long catalog cannot push it out of view.
+    expect(note.closest(".overflow-y-auto")).toBeNull()
   })
 })
 
@@ -1494,6 +1518,28 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
     expect(capturedInit?.signal).toBeInstanceOf(AbortSignal)
   })
 
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])("with inTeam=%s shows the share-consequence note %s times per ownership radio", async (inTeam, perRadio) => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [] })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    const { container } = render(
+      <ConnectMcpDialog open onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />,
+    )
+
+    // The Tabs mock renders every tab, so the radio and its note repeat.
+    const radios = container.querySelectorAll("#ownership-team").length
+    expect(screen.queryAllByText("teamReferences.shareHint")).toHaveLength(radios * perRadio)
+    if (inTeam) expect(radios).toBeGreaterThan(0)
+  })
+
   it("times out shareConnector independently, so a hang there cannot wedge the close guard open forever", async () => {
     // Round-7 MAJOR: shareConnector previously had no signal at all. Awaited
     // from inside connectCatalogApp's success branch, ahead of the finally
@@ -2044,8 +2090,8 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
   // is_active filter drops it — can_attach is the only field that can say so.
   // The grant survives; the auth_type hint does not.
   const deactivatedCustomMcp = () => {
-    // No auth_type: the backend emits it only alongside an *active* personal
-    // association (_local_mcp_consent_association_ok), so a deactivated entry
+    // No auth_type: the backend withholds it from a caller whose association
+    // is deactivated (_local_mcp_consent_route_ok), so a deactivated entry
     // never carries one however its consent went. Deleted rather than omitted
     // because the base factory is the connected shape, which does carry it.
     const entry: Record<string, unknown> = {
@@ -2243,6 +2289,86 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         "tools.mcp.sharing.private",
       )
     })
+  })
+
+  it.each([
+    ["true", { can_unshare: true }, "true"],
+    ["false", { can_unshare: false }, "false"],
+    ["absent", {}, "undefined"],
+    ["not a boolean", { can_unshare: "yes" }, "undefined"],
+  ])("hands the settings dialog the sharing status's can_unshare when it is %s", async (_name, extra, expected) => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [unauthorizedCustomMcp()] })
+      }
+      if (url.endsWith("/api/connectors/status")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            "mcp:9": { shared: true, is_owner: false, needs_config: false, ...extra },
+          }),
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    render(
+      <ConnectMcpDialog
+        open
+        onOpenChange={vi.fn()}
+        selectedMcpServers={[]}
+        onConnectSelected={vi.fn()}
+      />,
+    )
+    await screen.findByText("Records MCP")
+    await waitFor(() => {
+      within(screen.getByTestId("connector-card-records")).getByText(
+        "tools.mcp.sharing.teamTool",
+      )
+    })
+    fireEvent.click(screen.getByRole("button", { name: "tools.mcp.dialog.authorize" }))
+
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe(expected)
+  })
+
+  it("hands the latest sharing status to a settings dialog that was opened before it arrived", async () => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+    const answers: Array<(response: object) => void> = []
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [unauthorizedCustomMcp()] })
+      }
+      if (url.endsWith("/api/connectors/status")) {
+        return new Promise((resolve) => { answers.push(resolve) })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    const answer = (request: number, can_unshare: boolean) =>
+      act(async () =>
+        answers[request]({
+          ok: true,
+          json: async () => ({
+            "mcp:9": { shared: true, is_owner: false, needs_config: false, can_unshare },
+          }),
+        }),
+      )
+    const dialog = (open: boolean) => (
+      <ConnectMcpDialog open={open} onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />
+    )
+    // Reopening the picker reads the list and its status a second time.
+    const { rerender } = render(dialog(true))
+    await screen.findByText("Records MCP")
+    rerender(dialog(false))
+    rerender(dialog(true))
+    await waitFor(() => expect(answers).toHaveLength(2))
+    fireEvent.click(await screen.findByText("Records MCP"))
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("undefined")
+
+    await answer(1, true)
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("true")
+    await answer(0, false)
+    expect(screen.getByTestId("settings-can-unshare").textContent).toBe("true")
   })
 
   it("withholds the ownership badge when the sharing route does not answer for an entry (#1623)", async () => {
@@ -2570,13 +2696,15 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
     expect(onConnectSelected).toHaveBeenLastCalledWith([])
   })
 
-  it("attaches a team-owned mcp_oauth connector without advertising a flow that would 404", async () => {
+  it("attaches a team-owned mcp_oauth connector the team has not opened to member sign-in without advertising a flow", async () => {
     // The #1338 population, and the case that motivated splitting the two
-    // fields: the member holds no personal association, so
-    // /{server_id}/oauth/connect would 404 -- but the team overlay listed the
-    // connector precisely so members could attach it. Withholding auth_type
-    // was the only way to say "not authorizable", and it said "not
-    // attachable" too, which is why this entry carries no auth_type at all.
+    // fields: the member holds no personal association and the team has not
+    // opened the connector to member authorization, so
+    // /{server_id}/oauth/connect refuses them -- but the team overlay listed
+    // the connector precisely so members could attach it. Withholding
+    // auth_type is how the listing says "not authorizable", and that must not
+    // read as "not attachable" too, which is why this entry carries no
+    // auth_type at all.
     const onConnectSelected = vi.fn()
     const teamOwned: Record<string, unknown> = {
       ...hookResolvedCustomMcp(),

@@ -7,11 +7,11 @@ from typing import Annotated, Any
 from urllib.parse import quote, unquote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -746,7 +746,7 @@ def _parse_values_json(values_json: str) -> list:
     return parsed
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_list_worksheets(
     file_path: str,
     site_id: str | None = None,
@@ -794,7 +794,7 @@ def excel_list_worksheets(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def excel_add_worksheet(
     file_path: str,
     name: str | None = None,
@@ -825,7 +825,7 @@ def excel_add_worksheet(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def excel_delete_worksheet(
     file_path: str,
     worksheet: str,
@@ -852,7 +852,7 @@ def excel_delete_worksheet(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_get_range(
     file_path: str,
     worksheet: str,
@@ -889,7 +889,7 @@ def excel_get_range(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def excel_update_range(
     file_path: str,
     worksheet: str,
@@ -940,7 +940,23 @@ def excel_update_range(
         return _error_from_exception(e)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+def _delete_worksheet_range(
+    file_path: str,
+    worksheet: str,
+    address: str,
+    shift: str,
+    message: str,
+    site_id: str | None,
+    drive_id: str | None,
+) -> str:
+    base = _workbook_base(file_path, site_id, drive_id)
+    segment = _odata_key_segment("worksheets", worksheet)
+    path = f"{base}/{segment}/range(address='{_odata_string_literal(address)}')/delete"
+    _graph_mutation_request("POST", path, body={"shift": shift})
+    return _success(message=message, worksheet=worksheet, deleted_range=address)
+
+
+@mcp.tool(annotations=MOVING_WRITE)
 def excel_delete_columns(
     file_path: str,
     worksheet: str,
@@ -959,16 +975,14 @@ def excel_delete_columns(
     """
     try:
         address = _normalize_column_range(start_column, end_column)
-        base = _workbook_base(file_path, site_id, drive_id)
-        segment = _odata_key_segment("worksheets", worksheet)
-        path = (
-            f"{base}/{segment}/range(address='{_odata_string_literal(address)}')/delete"
-        )
-        _graph_mutation_request("POST", path, body={"shift": "Left"})
-        return _success(
+        return _delete_worksheet_range(
+            file_path,
+            worksheet,
+            address,
+            shift="Left",
             message="Columns deleted successfully",
-            worksheet=worksheet,
-            deleted_range=address,
+            site_id=site_id,
+            drive_id=drive_id,
         )
     except _GraphMutationIndeterminateError as e:
         logger.error(
@@ -991,7 +1005,7 @@ def excel_delete_columns(
         return _error_from_exception(e)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+@mcp.tool(annotations=MOVING_WRITE)
 def excel_delete_rows(
     file_path: str,
     worksheet: str,
@@ -1016,16 +1030,14 @@ def excel_delete_rows(
     """
     try:
         address = _normalize_row_range(start_row, end_row)
-        base = _workbook_base(file_path, site_id, drive_id)
-        segment = _odata_key_segment("worksheets", worksheet)
-        path = (
-            f"{base}/{segment}/range(address='{_odata_string_literal(address)}')/delete"
-        )
-        _graph_mutation_request("POST", path, body={"shift": "Up"})
-        return _success(
+        return _delete_worksheet_range(
+            file_path,
+            worksheet,
+            address,
+            shift="Up",
             message="Rows deleted successfully",
-            worksheet=worksheet,
-            deleted_range=address,
+            site_id=site_id,
+            drive_id=drive_id,
         )
     except _GraphMutationIndeterminateError as e:
         logger.error(
@@ -1049,7 +1061,7 @@ def excel_delete_rows(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def excel_clear_range(
     file_path: str,
     worksheet: str,
@@ -1086,7 +1098,7 @@ def excel_clear_range(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_get_used_range(
     file_path: str,
     worksheet: str,
@@ -1160,7 +1172,7 @@ def _bounded_query_rows(
         output_truncated = True
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_count_values(
     file_path: str,
     worksheet: str,
@@ -1234,7 +1246,7 @@ def excel_count_values(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_find_rows(
     file_path: str,
     worksheet: str,
@@ -1302,7 +1314,7 @@ def excel_find_rows(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_list_tables(
     file_path: str,
     site_id: str | None = None,
@@ -1344,7 +1356,7 @@ def excel_list_tables(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def excel_add_table(
     file_path: str,
     address: str,
@@ -1370,7 +1382,7 @@ def excel_add_table(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def excel_list_table_rows(
     file_path: str,
     table: str,
@@ -1435,7 +1447,7 @@ def excel_list_table_rows(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def excel_add_table_rows(
     file_path: str,
     table: str,
@@ -1481,7 +1493,7 @@ def excel_add_table_rows(
         return _error_from_exception(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def excel_delete_table_row(
     file_path: str,
     table: str,

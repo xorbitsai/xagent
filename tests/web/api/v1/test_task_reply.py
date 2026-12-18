@@ -31,6 +31,7 @@ from xagent.core.agent.checkpoint import (
     UnknownToolEffectError,
 )
 from xagent.core.agent.runner import UserMessageInjectionOutcome
+from xagent.core.guardrails.input import InputReviewRejected
 from xagent.web.api.v1 import task_reply as task_reply_module
 from xagent.web.models.agent import Agent
 from xagent.web.models.chat_message import TaskChatMessage
@@ -978,13 +979,13 @@ async def test_inline_reply_passes_its_injection_outcome_to_the_close_guard(
 def test_reply_checkpoint_missing_restore_clears_an_unpaired_marker(mock_start_task):
     """The restore (abandonment) branch's compensation cleanup: when
     post_user_message returns False, the prelease is released back to
-    waiting_for_user via ``_restore_reply_prelease_sync``, which must also
+    waiting_for_user via ``restore_reply_prelease_sync``, which must also
     reconcile a marker that no longer names any active row -- there is no
     active interaction row staged for this run, so the NOT EXISTS guard in
     ``clear_interaction_marker_if_unpaired`` matches and the marker clears.
 
     Reverting the ``clear_interaction_marker_if_unpaired`` call in
-    ``_restore_reply_prelease_sync`` turns this red: the marker stays 1
+    ``restore_reply_prelease_sync`` turns this red: the marker stays 1
     even though the task is back in waiting_for_user with no active row.
     """
     agent_id, full_key = _create_agent_with_key()
@@ -1060,6 +1061,12 @@ def test_reply_checkpoint_missing_restore_clears_an_unpaired_marker(mock_start_t
             503,
             "temporarily_unavailable",
         ),
+        (InputReviewRejected("Refused by policy."), 422, "invalid_input"),
+        (
+            InputReviewRejected("Reviewer is offline.", unavailable=True),
+            503,
+            "temporarily_unavailable",
+        ),
     ],
 )
 def test_reply_checkpoint_read_error_maps_to_distinct_code(
@@ -1086,6 +1093,13 @@ def test_reply_checkpoint_read_error_maps_to_distinct_code(
     assert resp.json()["error"]["code"] == expected_code
     if isinstance(error, AutoModelUnavailableError):
         assert resp.json()["error"]["message"] == CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
+    if isinstance(error, InputReviewRejected):
+        assert resp.json()["error"]["message"] == str(error)
+        if error.unavailable:
+            assert resp.json()["error"]["details"] == {
+                "accepted": False,
+                "retry_with_new_id": True,
+            }
 
     db = _direct_db_session()
     try:

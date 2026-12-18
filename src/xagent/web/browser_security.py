@@ -5,7 +5,8 @@ import posixpath
 import re
 from urllib.parse import urlsplit
 
-from ..config import get_html_preview_origin
+from ..config import get_csp_extra_frame_src, get_html_preview_origin
+from .extra_frame_src import extra_frame_src_origins
 
 
 def _preview_origins() -> list[str]:
@@ -69,14 +70,18 @@ def page_security_headers(*, embeddable: bool = False) -> dict[str, str]:
         "base-uri 'none'",
         "object-src 'none'",
         "form-action 'self'",
-        "script-src 'self' 'unsafe-inline' https:",
+        "script-src 'self' 'unsafe-inline' https: 'wasm-unsafe-eval'",
         "style-src 'self' 'unsafe-inline' https:",
         "img-src 'self' data: blob: https:",
         "media-src 'self' data: blob: https:",
         "font-src 'self' data: https:",
         "connect-src 'self' https: wss:",
         " ".join(
-            ["frame-src 'self' blob: https://docs.google.com", *_preview_origins()]
+            [
+                "frame-src 'self' blob: https://docs.google.com",
+                *_preview_origins(),
+                *extra_frame_src_origins(get_csp_extra_frame_src()),
+            ]
         ),
         "worker-src 'self' blob:",
     ]

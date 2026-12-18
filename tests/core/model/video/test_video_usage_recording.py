@@ -107,9 +107,19 @@ async def test_ark_success_records_reported_seconds_tokens_and_identity():
 
 
 @pytest.mark.parametrize("status", ["failed", "cancelled", "expired"])
-async def test_ark_terminal_failure_records_once_and_is_not_retried(status):
+async def test_ark_terminal_failure_records_once_without_tokens_and_is_not_retried(
+    status, caplog
+):
+    # Ark bills only a video it generated successfully, so a task that ended
+    # without one records no tokens, even if the task query reported some.
     fake = _ArkFake(
-        [_succeeded(status=status, duration=5, usage={"completion_tokens": 0})]
+        [
+            _succeeded(
+                status=status,
+                duration=5,
+                usage={"completion_tokens": 108900, "total_tokens": 108900},
+            )
+        ]
     )
     model = _ark(fake)
 
@@ -121,10 +131,21 @@ async def test_ark_terminal_failure_records_once_and_is_not_retried(status):
     [row] = _rows(manager)
     assert row["quantity"] == 0.0
     assert row["provider_output_tokens"] == 0
+    assert any(
+        record.name == "xagent.core.model.video.ark"
+        and record.levelname == "WARNING"
+        and f"status {status} but reported 108900 completion tokens"
+        in record.getMessage()
+        for record in caplog.records
+    )
 
 
-async def test_ark_deadline_records_once_and_is_not_retried():
-    fake = _ArkFake([{"id": "task-1", "status": "running"}])
+async def test_ark_deadline_records_once_with_reported_tokens_and_is_not_retried():
+    # A task still running at the deadline keeps running, and Ark bills it if
+    # it succeeds, so whatever tokens Ark already reported are kept.
+    fake = _ArkFake(
+        [{"id": "task-1", "status": "running", "usage": {"completion_tokens": 7}}]
+    )
     model = _ark(fake)
 
     with TokenContextManager() as manager:
@@ -135,6 +156,7 @@ async def test_ark_deadline_records_once_and_is_not_retried():
     assert fake.creates == 1
     [row] = _rows(manager)
     assert row["quantity"] == 0.0
+    assert row["provider_output_tokens"] == 7
 
 
 async def test_ark_persistent_poll_network_errors_do_not_resubmit_the_task():
@@ -193,6 +215,150 @@ async def test_ark_rejects_not_waiting_before_submitting():
 
     assert fake.creates == 0
     assert _rows(manager) == []
+
+
+# --- whether the request carried a video input ---------------------------------
+# Ark's token count already includes any input video, but a request whose input
+# contains a video is charged at a different per-token rate than one without,
+# so the row has to say which kind of request it was.
+
+_REFERENCE_VIDEO = "https://cdn.test/reference.mp4"
+
+# The third case is a caller-supplied content list that replaces a reference
+# video passed beside it, so only a flag computed from the submitted content
+# gets it right.
+_REQUEST_CASES = [
+    pytest.param(
+        {"prompt": "a fox", "reference_video_urls": [_REFERENCE_VIDEO]},
+        True,
+        id="reference-video",
+    ),
+    pytest.param(
+        {"prompt": "a fox", "reference_image_urls": ["https://cdn.test/fox.png"]},
+        False,
+        id="reference-image",
+    ),
+    pytest.param(
+        {
+            "content": [{"type": "text", "text": "a fox"}],
+            "reference_video_urls": [_REFERENCE_VIDEO],
+        },
+        False,
+        id="content-replaces-reference-video",
+    ),
+]
+
+
+@pytest.mark.parametrize("request_kwargs,expected", _REQUEST_CASES)
+async def test_ark_row_says_whether_the_request_carried_a_video(
+    request_kwargs, expected
+):
+    fake = _ArkFake([_succeeded()])
+    model = _ark(fake)
+
+    with TokenContextManager() as manager:
+        await model.generate_video(**request_kwargs, poll_interval=0)
+
+    [row] = _rows(manager)
+    assert row["input_has_video"] is expected
+
+
+@pytest.mark.parametrize(
+    "content,reference_video_urls,expected",
+    [
+        # A caller-supplied content list is what Ark receives.
+        (
+            [
+                {"type": "text", "text": "a fox"},
+                {"type": "video_url", "video_url": {"url": _REFERENCE_VIDEO}},
+            ],
+            None,
+            True,
+        ),
+        # It also replaces the reference lists, so a reference video passed
+        # beside it is never sent and must not mark the row.
+        (
+            [{"type": "text", "text": "a fox"}],
+            [_REFERENCE_VIDEO],
+            False,
+        ),
+    ],
+)
+async def test_ark_row_follows_the_content_actually_submitted(
+    content, reference_video_urls, expected
+):
+    fake = _ArkFake([_succeeded()])
+    submitted: list[Any] = []
+
+    def create(content, **kwargs):
+        submitted.append(content)
+        return fake.create(content, **kwargs)
+
+    model = _ark(fake)
+    model._inner._client_create = create
+
+    with TokenContextManager() as manager:
+        await model.generate_video(
+            content=content,
+            reference_video_urls=reference_video_urls,
+            poll_interval=0,
+        )
+
+    assert submitted == [content]
+    [row] = _rows(manager)
+    assert row["input_has_video"] is expected
+
+
+@pytest.mark.parametrize(
+    "polls,created,error,timeout",
+    [
+        ([_succeeded(status="failed")], None, BilledVideoTaskError, None),
+        ([{"id": "task-1", "status": "running"}], None, BilledVideoTaskTimeout, 0.001),
+        ([httpx.ConnectError("reset")], None, BilledVideoTaskTimeout, 0.001),
+        ([_succeeded()], {}, BilledVideoTaskError, None),
+    ],
+    ids=["terminal-failure", "deadline", "poll-errors", "missing-task-id"],
+)
+@pytest.mark.parametrize("request_kwargs,expected", _REQUEST_CASES)
+async def test_ark_every_unfinished_exit_records_whether_a_video_was_sent(
+    polls, created, error, timeout, request_kwargs, expected
+):
+    fake = _ArkFake(polls, created=created)
+    model = _ark(fake)
+
+    with TokenContextManager() as manager:
+        with pytest.raises(error):
+            await model.generate_video(
+                **request_kwargs, poll_interval=0, timeout=timeout
+            )
+
+    [row] = _rows(manager)
+    assert row["input_has_video"] is expected
+
+
+@pytest.mark.parametrize("request_kwargs,expected", _REQUEST_CASES)
+async def test_ark_cancelled_wait_records_whether_a_video_was_sent(
+    request_kwargs, expected
+):
+    entered = asyncio.Event()
+    fake = _ArkFake([_succeeded()])
+    model = _ark(fake)
+
+    async def hanging_get(task_id):
+        entered.set()
+        await asyncio.Event().wait()
+
+    model._inner.get_video_task = hanging_get
+
+    with TokenContextManager() as manager:
+        task = asyncio.create_task(model.generate_video(**request_kwargs))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    [row] = _rows(manager)
+    assert row["input_has_video"] is expected
 
 
 def test_db_built_provider_carries_the_configured_id_on_the_inner_model():

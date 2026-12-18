@@ -20,6 +20,14 @@ from xagent.core.tools.core.web_content import (
 from xagent.core.utils.security import PrivateNetworkHostError
 
 
+class _FailingBody(httpx.AsyncByteStream):
+    """A response body whose read times out after the headers arrived."""
+
+    async def __aiter__(self):
+        raise httpx.ReadTimeout("timed out")
+        yield b""  # pragma: no cover - makes this an async generator
+
+
 @pytest.fixture
 def fetch_tool():
     return FetchWebContentTool()
@@ -126,6 +134,183 @@ class TestFetchWebContentTool:
         assert result["status_code"] == 200
         assert result["content_type"] == "text/html; charset=utf-8"
         assert result["error"] is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_sends_the_first_user_agent_only_when_it_succeeds(
+        self, fetch_tool, monkeypatch
+    ):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "FirstBot/1.0")
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "FallbackBot/1.0")
+        response = _MockStreamResponse(
+            body=b"<html><body><p>ok</p></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream", return_value=_MockStreamContext(response)
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert result["success"] is True
+        assert [c.kwargs["headers"]["User-Agent"] for c in stream.call_args_list] == [
+            "FirstBot/1.0"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403])
+    async def test_fetch_retries_a_refusal_with_the_fallback_user_agent(
+        self, fetch_tool, monkeypatch, status_code
+    ):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "FirstBot/1.0")
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "FallbackBot/1.0")
+        refused = _MockStreamResponse(
+            status_code=status_code, reason_phrase="Refused", raise_status=True
+        )
+        served = _MockStreamResponse(
+            body=b"<html><head><title>Served</title></head><body>ok</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream",
+            side_effect=[_MockStreamContext(refused), _MockStreamContext(served)],
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert result["success"] is True
+        assert result["status_code"] == 200
+        assert result["title"] == "Served"
+        assert result["error"] is None
+        assert [c.kwargs["headers"]["User-Agent"] for c in stream.call_args_list] == [
+            "FirstBot/1.0",
+            "FallbackBot/1.0",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_fetch_reports_the_fallback_refusal_when_both_are_refused(
+        self, fetch_tool
+    ):
+        refused = _MockStreamResponse(
+            status_code=403, reason_phrase="Forbidden", raise_status=True
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream",
+            side_effect=[_MockStreamContext(refused), _MockStreamContext(refused)],
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 2
+        assert result["success"] is False
+        assert result["status_code"] == 403
+        assert result["blocked_by_site"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "no_answer", [httpx.ReadTimeout("timed out"), httpx.ConnectError("dropped")]
+    )
+    async def test_fetch_keeps_the_refusal_when_the_fallback_gets_no_answer(
+        self, fetch_tool, no_answer
+    ):
+        refused = _MockStreamResponse(
+            status_code=403, reason_phrase="Forbidden", raise_status=True
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream",
+            side_effect=[_MockStreamContext(refused), no_answer],
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 2
+        assert result["success"] is False
+        assert result["status_code"] == 403
+        assert result["blocked_by_site"] is True
+        assert result["error"].startswith("HTTP 403 error")
+
+    @pytest.mark.asyncio
+    async def test_fetch_reports_a_body_failure_after_the_fallback_is_served(
+        self, fetch_tool
+    ):
+        # Through the real client, so httpx reports the fallback's 200 before
+        # its body fails: the site accepted this client, it did not refuse it.
+        served = httpx.Response(
+            200, headers={"content-type": "text/html"}, stream=_FailingBody()
+        )
+
+        with patch.object(
+            httpx.AsyncHTTPTransport,
+            "handle_async_request",
+            new=AsyncMock(side_effect=[httpx.Response(403), served]),
+        ) as send:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert send.await_count == 2
+        assert result["success"] is False
+        assert result["status_code"] is None
+        assert result["blocked_by_site"] is False
+        assert result["error"].startswith("Network error")
+
+    @pytest.mark.asyncio
+    async def test_fetch_reports_a_network_error_on_the_first_attempt(self, fetch_tool):
+        with patch(
+            "httpx.AsyncClient.stream", side_effect=httpx.ConnectError("dropped")
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 1
+        assert result["success"] is False
+        assert result["status_code"] is None
+        assert result["blocked_by_site"] is False
+        assert result["error"].startswith("Network error")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [404, 429, 451, 500])
+    async def test_fetch_does_not_retry_other_failures(self, fetch_tool, status_code):
+        failed = _MockStreamResponse(
+            status_code=status_code, reason_phrase="Failed", raise_status=True
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream", return_value=_MockStreamContext(failed)
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 1
+        assert result["status_code"] == status_code
+
+    @pytest.mark.asyncio
+    async def test_fetch_does_not_retry_when_the_fallback_is_off(
+        self, fetch_tool, monkeypatch
+    ):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "off")
+        refused = _MockStreamResponse(
+            status_code=403, reason_phrase="Forbidden", raise_status=True
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream", return_value=_MockStreamContext(refused)
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 1
+        assert result["status_code"] == 403
 
     @pytest.mark.asyncio
     async def test_fetch_discovers_exact_html_assets_when_requested(self, fetch_tool):

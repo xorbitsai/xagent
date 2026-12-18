@@ -23,7 +23,7 @@ from xagent.web.services.task_runtime import (
 
 from .conftest import _admin_headers, _direct_db_session, _register_second_user
 
-pytestmark = pytest.mark.usefixtures("_test_db")
+pytestmark = pytest.mark.usefixtures("_test_db", "isolated_storage_root")
 
 
 def _seed_user_with_tasks(db, username: str, task_count: int) -> tuple[int, list[int]]:

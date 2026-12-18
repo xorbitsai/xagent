@@ -5,8 +5,11 @@ job to branch protection as a success, so the summary can only stay fail-closed
 while two properties hold:
 
 1. every job it gathers is also named in its ``check_job`` list, and
-2. none of those jobs is ever skipped, which is why their conditions live on
-   their steps rather than on the job.
+2. none of those jobs is ever skipped in a run that reports `CI Summary`,
+   which is why their path conditions live on their steps rather than on the
+   job. The one job-level condition allowed is the quick run of an
+   unapproved pull request, which reports `CI Quick Summary` instead (see
+   ``tests/test_ci_quick_run_contract.py``).
 
 Both are prose in ``docs/branch-protection.md``. This module turns them into
 something that fails. See that document's "Required contexts must be summary
@@ -32,6 +35,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+MAIN_PUSH_CHECK = REPO_ROOT / ".github" / "workflows" / "main-push-check.yml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 
 # This suite validates the `changes` outputs, so a job gated on them cannot be
@@ -44,6 +48,27 @@ SKIP_SENTINEL_PREFIX = "Skip"
 
 DRAFT_GUARD = (
     "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+)
+# A review that is not an approval runs nothing.
+APPROVAL_GUARD = (
+    "github.event_name != 'pull_request_review'"
+    " || github.event.review.state == 'approved' || github.event.action == 'dismissed'"
+)
+FULL_GUARD = "needs.changes.outputs.full == 'true'"
+
+# The jobs a quick run skips. Everything else CI Summary gathers runs in every
+# run: `changes` decides, and pre-commit is the quick run's one check.
+FULL_ONLY_JOBS = frozenset(
+    {
+        "prepare-deepdoc-cache",
+        "pytest-fast",
+        "pytest-fast-deepdoc",
+        "pytest-slow",
+        "pytest-milvus",
+        "e2e",
+        "frontend-build",
+        "lancedb-memory-compatibility",
+    }
 )
 
 # Jobs whose steps are gated on the `changes` job, and the output each one
@@ -113,6 +138,7 @@ _CACHE_MISS = "(needs.prepare-deepdoc-cache.outputs.cache-hit != 'true')"
 # predicates is false on some reachable run, so one that is right on a setup step
 # silently skips a workload step (PR #1848 review).
 STEP_GUARD_EXTRAS = {
+    ("pytest-fast", "Free GitHub-hosted runner disk space"): ("(matrix.name == 'web')"),
     ("pytest-fast", "Pre-pull the sandbox image"): "(matrix.name == 'web')",
     ("pytest-fast", "Run privileged writable sandbox tests"): (
         "(matrix.name == 'web')"
@@ -211,17 +237,26 @@ def test_summary_gathers_every_job_it_checks(jobs: dict, summary: dict) -> None:
 
 
 def test_gathered_jobs_are_never_skipped(summary: dict, jobs: dict) -> None:
-    """No gathered job may carry a condition beyond the draft guard.
+    """No gathered job may carry a condition beyond the allowed ones.
 
-    Any other job-level `if:` makes the job skippable, and a skipped required
-    job reports success to branch protection. Conditions belong on the steps.
+    Any other job-level `if:` makes the job skippable in a run that reports
+    `CI Summary`, and a skipped required job reports success to branch
+    protection. Path conditions belong on the steps. The full-only jobs may
+    skip, but only on `full`, which also renames the summary to
+    `CI Quick Summary` (tests/test_ci_quick_run_contract.py).
     """
     for name in summary["needs"]:
-        condition = _normalise(jobs[name].get("if", DRAFT_GUARD))
-        assert condition == _normalise(DRAFT_GUARD), (
-            f"job '{name}' carries a job-level condition: {condition!r}. "
-            "A gathered job that can be skipped reports success to branch "
-            "protection -- gate its steps instead. See "
+        condition = _normalise(jobs[name].get("if", ""))
+        if name in FULL_ONLY_JOBS:
+            expected = f"({DRAFT_GUARD}) && {FULL_GUARD}"
+            needs = jobs[name]["needs"]
+            assert "changes" in ([needs] if isinstance(needs, str) else needs), name
+        else:
+            expected = f"({DRAFT_GUARD}) && ({APPROVAL_GUARD})"
+        assert condition == _normalise(expected), (
+            f"job '{name}' carries an unexpected job-level condition: "
+            f"{condition!r}. A gathered job that can be skipped reports success "
+            "to branch protection -- gate its steps instead. See "
             "docs/branch-protection.md 'Gate at the step, not at the job'."
         )
 
@@ -233,9 +268,10 @@ def test_summary_rejects_a_non_literal_changes_output(summary: dict) -> None:
     """
     script = summary["steps"][0]["run"]
     checked = set(re.findall(r'check_flag "([^"]+)"', script))
-    assert checked == set(GATED_JOBS.values()), (
-        "every output the gated jobs read must be asserted to be a literal "
-        f"true/false; missing: {sorted(set(GATED_JOBS.values()) - checked)}"
+    expected = set(GATED_JOBS.values()) | {"full"}
+    assert checked == expected, (
+        "every output the gathered jobs read must be asserted to be a literal "
+        f"true/false; missing: {sorted(expected - checked)}"
     )
 
 
@@ -496,7 +532,7 @@ def test_non_pull_request_events_never_filter(jobs: dict) -> None:
         expression = jobs["changes"]["outputs"][output]
         assert "github.event_name != 'pull_request' ||" in expression, (
             f"output '{output}' must short-circuit to true on non-pull_request "
-            "events so merge_group, push and workflow_dispatch run everything"
+            "events so merge_group and workflow_dispatch run everything"
         )
         assert f"steps.filter.outputs.{output} != 'false'" in expression, (
             f"output '{output}' must use != 'false' so a missing filter output "
@@ -783,3 +819,55 @@ def test_a_pre_pull_leg_swapped_for_another_declared_leg_is_rejected(
 
     with pytest.raises(AssertionError):
         test_every_step_of_a_gated_job_is_guarded(mutated, "pytest-fast")
+
+
+def _triggers(workflow: dict) -> dict:
+    # YAML 1.1 reads a bare `on` key as the boolean True.
+    return workflow.get("on", workflow.get(True))
+
+
+def test_ci_does_not_rerun_on_push(workflow: dict) -> None:
+    """The merge queue already ran ci.yml on the commit a merge puts on main.
+
+    A push trigger repeats that run on every merge and holds runners queued
+    pull requests are waiting for.
+    """
+    assert "push" not in _triggers(workflow), (
+        "ci.yml must not run on push; main-push-check.yml calls it for a push "
+        "the merge queue did not test"
+    )
+    assert "workflow_call" in _triggers(workflow), (
+        "main-push-check.yml calls ci.yml, which needs a workflow_call trigger"
+    )
+
+
+def test_a_push_the_queue_did_not_test_still_runs_ci() -> None:
+    """Administrators can push to main directly, bypassing the queue.
+
+    main-push-check.yml is the only thing that runs ci.yml on such a commit, so
+    it has to fire on every push, look for a successful merge_group run of this
+    exact commit, treat a failed lookup as "not tested", and otherwise call
+    ci.yml.
+    """
+    check = yaml.load(
+        MAIN_PUSH_CHECK.read_text(encoding="utf-8"), Loader=_NoDuplicateKeyLoader
+    )
+    assert _triggers(check) == {"push": {"branches": ["main"]}}
+
+    lookup = check["jobs"]["check"]
+    assert "if" not in lookup
+    # Key presence, not truthiness: `if: false` loads as a falsy False.
+    assert not [step for step in lookup["steps"] if "if" in step]
+    script = "\n".join(step.get("run", "") for step in lookup["steps"])
+    assert (
+        "actions/workflows/ci.yml/runs?head_sha=$SHA&event=merge_group&status=success"
+        in script
+    )
+    assert "|| count=0" in script, "a failed lookup must run the suite"
+
+    ci = check["jobs"]["ci"]
+    assert ci["uses"] == "./.github/workflows/ci.yml"
+    assert ci["needs"] == "check"
+    assert _normalise(ci["if"]) == (
+        "${{ !cancelled() && needs.check.outputs.tested != 'true' }}"
+    ), "only a confirmed merge_group success may skip the suite"

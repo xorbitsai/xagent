@@ -16,9 +16,13 @@ from xagent.web.services.agent_management import (
 )
 from xagent.web.services.llm_utils import UserAwareModelStorage
 
+from ...core.guardrails.input import InputReviewRejected
 from ..models.workforce import Workforce, WorkforceBuilderMessage
+from ..user_isolated_memory import UserContext
 from .agent_access import list_accessible_published_agents
 from .agent_store import AgentStore
+from .agent_versions import ConfigActor
+from .client_error_messages import input_review_error_code
 from .execution_budget import budget_policy_provider
 from .hot_path_cache import invalidate_agent_cache
 from .workforce_access import (
@@ -64,9 +68,8 @@ async def generate_workforce_creation_plan(
     from .agent_prompt import voice_from_runtime_user
 
     voice = voice_from_runtime_user(user)
-    budget_provider = budget_policy_provider(
-        user_id=int(user.id), task_id=None, scope=None
-    )
+    owner_id = int(user.id)
+    budget_provider = budget_policy_provider(user_id=owner_id, task_id=None, scope=None)
 
     normalized_prompt = normalize_text(prompt, "prompt", required=True)
     agents = list_accessible_published_agents(
@@ -84,7 +87,7 @@ async def generate_workforce_creation_plan(
         for agent in agents
     ]
     storage = UserAwareModelStorage(db)
-    llm, _, _, compact_llm = storage.get_configured_defaults(int(user.id))
+    llm, _, _, compact_llm = storage.get_configured_defaults(owner_id)
     if not llm:
         llm, _, _, fallback_compact_llm = storage.get_configured_defaults(None)
         if compact_llm is None:
@@ -108,14 +111,23 @@ async def generate_workforce_creation_plan(
         )
 
     try:
-        return await build_workforce_prompt_plan(
-            prompt=normalized_prompt,
-            llm=llm,
-            compact_llm=compact_llm,
-            available_agents=available_agents,
-            voice=voice,
-            budget_policy_provider=budget_provider,
-        )
+        with UserContext(owner_id):
+            return await build_workforce_prompt_plan(
+                prompt=normalized_prompt,
+                llm=llm,
+                compact_llm=compact_llm,
+                available_agents=available_agents,
+                voice=voice,
+                budget_policy_provider=budget_provider,
+            )
+    except InputReviewRejected as exc:
+        raise HTTPException(
+            status_code=503 if exc.unavailable else 422,
+            detail={
+                "code": input_review_error_code(exc.unavailable).value,
+                "message": str(exc),
+            },
+        ) from exc
     except WorkforcePromptBuilderUnavailableError as exc:
         logger.exception("ReAct Workforce builder runtime is unavailable")
         raise HTTPException(
@@ -174,6 +186,7 @@ def _create_staged_agent(
             status=AgentStatus.PUBLISHED,
             widget_enabled=False,
             allowed_domains=[],
+            actor=ConfigActor.user(user_id, entry_point="workforce_prompt"),
         )
 
     if is_manager:
@@ -361,6 +374,7 @@ async def _get_or_create_quick_access_worker_agent(
                     widget_enabled=False,
                     allowed_domains=[],
                     template_id=template_id,
+                    actor=ConfigActor.user(user_id, entry_point="workforce_template"),
                 )
             return agent
         except IntegrityError as exc:
@@ -487,6 +501,7 @@ async def create_workforce_from_template(
             status=AgentStatus.PUBLISHED,
             widget_enabled=False,
             allowed_domains=[],
+            actor=ConfigActor.user(owner_user_id, entry_point="workforce_template"),
         )
 
         workforce_description = normalize_text(

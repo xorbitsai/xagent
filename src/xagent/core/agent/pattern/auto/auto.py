@@ -41,6 +41,7 @@ from ...runtime import (
     LLMCallInterrupted,
     PatternRuntime,
     prepare_llm_for_context,
+    resolve_compact_llm,
     resolved_llm_metadata,
 )
 from ..base import (
@@ -205,8 +206,25 @@ class _AutoChildRuntime:
         """
         return self.parent._dag_turn_id(context)
 
+    @property
+    def delivers_messages(self) -> bool:
+        return self.parent.delivers_messages
+
     async def should_interrupt(self) -> bool:
         return await self.parent.should_interrupt()
+
+    async def finish_cache_session(self) -> None:
+        await self.parent.finish_cache_session()
+
+    async def admit_live_user_messages(
+        self, context: Any, *, tools_settled: bool
+    ) -> int:
+        # Not reached: an auto run gets no mailbox, so nothing under it admits
+        # live input. Kept so this runtime offers every public coroutine of
+        # PatternRuntime, as patterns written against PatternRuntime expect.
+        return await self.parent.admit_live_user_messages(
+            context, tools_settled=tools_settled
+        )
 
     def clear_interrupt(self) -> None:
         self.parent.clear_interrupt()
@@ -219,8 +237,8 @@ class _AutoChildRuntime:
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
 
-    async def run_tool_call(self, invoke: Any) -> Any:
-        return await self.parent.run_tool_call(invoke)
+    async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
+        return await self.parent.run_tool_call(invoke, **kwargs)
 
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)
@@ -237,8 +255,17 @@ class _AutoChildRuntime:
     async def prepare_final_answer(self, content: str) -> str:
         return await self.parent.prepare_final_answer(content)
 
+    async def approve_waiting_result(self, result: dict[str, Any]) -> bool:
+        return await self.parent.approve_waiting_result(result)
+
     async def fail_final_answer_stream(self, message_id: str, error: str) -> None:
         await self.parent.fail_final_answer_stream(message_id, error)
+
+    async def interrupt_final_answer_stream(self, message_id: str) -> None:
+        # Not reached: an auto run gets no mailbox, so no model request under
+        # it is given up for live input. Kept so this runtime offers every
+        # public coroutine of PatternRuntime.
+        await self.parent.interrupt_final_answer_stream(message_id)
 
     async def run_streaming_llm_call(
         self,
@@ -490,6 +517,7 @@ class AutoPattern(AgentPattern):
                 skill_manager=kwargs.get("skill_manager"),
                 allowed_skills=kwargs.get("allowed_skills"),
                 memory_store=kwargs.get("memory_store"),
+                memory_tools_factory=kwargs.get("memory_tools_factory"),
                 memory_similarity_threshold=kwargs.get("memory_similarity_threshold"),
                 compact_llm=kwargs.get("compact_llm"),
             )
@@ -519,6 +547,7 @@ class AutoPattern(AgentPattern):
         llm: Any,
         runtime: PatternRuntime,
         memory_store: Any | None = None,
+        memory_tools_factory: Any | None = None,
         memory_similarity_threshold: float | None = None,
         skill_manager: Any | None = None,
         allowed_skills: list[str] | None = None,
@@ -638,6 +667,7 @@ class AutoPattern(AgentPattern):
             llm=llm,
             runtime=child_runtime,
             memory_store=memory_store,
+            memory_tools_factory=memory_tools_factory,
             memory_similarity_threshold=memory_similarity_threshold,
             skill_manager=skill_manager,
             allowed_skills=allowed_skills,
@@ -816,7 +846,11 @@ class AutoPattern(AgentPattern):
         compact_result = await runtime.compact_context_if_needed(
             context=context,
             # See ReActPattern for why the fallback lives at the call site.
-            llm=compact_llm if compact_llm is not None else route_llm,
+            llm=(
+                await resolve_compact_llm(llm=compact_llm, context=context)
+                if compact_llm is not None
+                else route_llm
+            ),
             metadata={"phase": "auto_decision"},
         )
         note_compaction_evidence_loss(context, compact_result)

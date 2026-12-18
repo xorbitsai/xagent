@@ -12,6 +12,19 @@ const authUserMock = vi.hoisted(() => ({
   current: { id: "1", is_admin: true } as { id: string; is_admin: boolean },
 }))
 
+// Passes straight through to the real hook; only records the enabled flag.
+const voiceModelsEnabled = vi.hoisted(() => [] as boolean[])
+vi.mock("@/hooks/use-voice-models", async () => {
+  const actual = await vi.importActual<typeof import("@/hooks/use-voice-models")>("@/hooks/use-voice-models")
+  return {
+    ...actual,
+    useVoiceModels: (enabled: boolean, refreshKey?: boolean) => {
+      voiceModelsEnabled.push(enabled)
+      return actual.useVoiceModels(enabled, refreshKey)
+    },
+  }
+})
+
 vi.mock("@/lib/api-wrapper", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-wrapper")>(
     "@/lib/api-wrapper"
@@ -43,7 +56,7 @@ vi.mock("@/contexts/app-context-chat", () => ({
 }))
 
 vi.mock("@/contexts/auth-context", () => ({
-  useAuth: () => ({ user: authUserMock.current }),
+  useAuth: () => ({ user: authUserMock.current, token: "test-token" }),
 }))
 
 vi.mock("@/components/config-dialog", () => ({
@@ -55,6 +68,9 @@ vi.mock("next/navigation", () => ({
     push: routerPushMock,
   }),
 }))
+
+const leaveState = vi.hoisted(() => ({ allow: true }))
+vi.mock("@/lib/leave-guard", () => ({ confirmLeave: () => leaveState.allow }))
 
 const useFileMentionCalls = vi.hoisted(() => [] as unknown[][])
 
@@ -85,6 +101,15 @@ vi.mock("sonner", () => ({
 
 import { generateClientMessageId } from "@/lib/utils"
 import { ChatInput } from "./ChatInput"
+import { VoiceCallStoreProvider, usePublishVoiceCall } from "@/contexts/voice-call-store"
+import type { VoiceCall } from "@/hooks/use-voice-call"
+
+function PublishedCall({ call }: { call: VoiceCall }) { usePublishVoiceCall(call); return null }
+const fakeCall = (over: Partial<VoiceCall> = {}): VoiceCall => ({
+  open: true, phase: "listening", active: true, caption: "", muted: false,
+  status: "voiceConversation.states.listening", settingsLink: false, retryable: true, retryDisabled: false,
+  level: () => 0, retry: vi.fn(), end: vi.fn(), toggleMute: vi.fn(), ...over,
+})
 
 const emptyJsonResponse = () =>
   new Response(JSON.stringify([]), {
@@ -138,6 +163,210 @@ describe("ChatInput", () => {
     vi.unstubAllGlobals()
   })
 
+  it("offers voice mode in place of the send button while nothing is typed", async () => {
+    apiRequestMock.mockImplementation(async () => new Response(JSON.stringify([
+      { id: 1, model_id: "live", model_name: "scribe_v2_realtime", abilities: ["asr"] },
+      { id: 2, model_id: "tts", model_name: "eleven_v3", abilities: ["tts"] },
+    ].map(model => ({ category: "speech", model_provider: "elevenlabs", base_url: null, temperature: null,
+      context_window: null, dimension: null, description: null, created_at: null, updated_at: null,
+      is_active: true, is_owner: true, can_edit: true, can_delete: true, is_shared: false, ...model }))), { status: 200 }))
+    const openVoice = vi.fn()
+    const onSend = vi.fn()
+    const onInputChange = vi.fn()
+    const { container, rerender } = render(<ChatInput onSend={onSend}
+      onVoiceConversation={openVoice} inputValue="" onInputChange={onInputChange}
+      readOnlyConfig taskConfig={{ model: "selected-model", executionMode: "flash" }} />)
+    await waitFor(() => expect(screen.getByRole("button", { name: "voiceConversation.open" })).toBeEnabled())
+    // Nothing to send, so the main action is the voice button, not send.
+    expect(container.querySelector("button[type='submit']")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "voiceConversation.open" }))
+    expect(openVoice).toHaveBeenCalledWith(expect.objectContaining({ model: "selected-model", executionMode: { mode: "flash" } }))
+    expect(onSend).not.toHaveBeenCalled()
+    expect(onInputChange).not.toHaveBeenCalled()
+    // Once there is something to send it becomes the send button.
+    rerender(<ChatInput onSend={onSend} onVoiceConversation={openVoice} inputValue="Keep my draft"
+      onInputChange={onInputChange} readOnlyConfig taskConfig={{ model: "selected-model" }} />)
+    expect(screen.queryByRole("button", { name: "voiceConversation.open" })).not.toBeInTheDocument()
+    expect(container.querySelector("button[type='submit']")).not.toBeNull()
+    expect(container.querySelector("[contenteditable]")).toHaveTextContent("Keep my draft")
+    rerender(<ChatInput onSend={onSend} onVoiceConversation={openVoice} voiceConversationDisabled
+      readOnlyConfig taskConfig={{ model: "selected-model" }} />)
+    expect(screen.getByRole("button", { name: "voiceConversation.open" })).toBeDisabled()
+    fireEvent.click(screen.getByRole("button", { name: "voiceConversation.open" }))
+    expect(openVoice).toHaveBeenCalledOnce()
+    rerender(<ChatInput onSend={onSend} onVoiceConversation={openVoice} voiceInputEnabled={false} />)
+    expect(screen.queryByRole("button", { name: "voiceConversation.open" })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { label: "a running task", props: { taskStatus: "running" } },
+    { label: "a run in progress", props: { isLoading: true, taskStatus: "waiting_for_user" } },
+  ])("will not offer to start a call during $label", async ({ props }) => {
+    apiRequestMock.mockImplementation(async () => new Response(JSON.stringify([
+      { id: 1, model_id: "live", model_name: "scribe_v2_realtime", abilities: ["asr"] },
+      { id: 2, model_id: "tts", model_name: "eleven_v3", abilities: ["tts"] },
+    ].map(model => ({ category: "speech", model_provider: "elevenlabs", base_url: null, temperature: null,
+      context_window: null, dimension: null, description: null, created_at: null, updated_at: null,
+      is_active: true, is_owner: true, can_edit: true, can_delete: true, is_shared: false, ...model }))), { status: 200 }))
+    const openVoice = vi.fn()
+    render(<ChatInput onSend={vi.fn()} onVoiceConversation={openVoice} inputValue="" onInputChange={vi.fn()}
+      readOnlyConfig taskConfig={{ model: "selected-model" }} {...props} />)
+    const button = await screen.findByRole("button", { name: "voiceConversation.open" })
+    expect(button).toBeDisabled()
+    // The disabled button says why, rather than just "Voice mode".
+    expect(button.parentElement).toHaveAttribute("title", "voiceConversation.busy")
+    expect(button).toHaveAccessibleDescription("voiceConversation.busy")
+    fireEvent.click(button)
+    expect(openVoice).not.toHaveBeenCalled()
+  })
+
+  it("replaces the editor and toolbar with the call bar while a call is open", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    const call = fakeCall({ caption: "nothing much thank you" })
+    const { container } = render(<VoiceCallStoreProvider><PublishedCall call={call} />
+      <ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="" onInputChange={vi.fn()} /></VoiceCallStoreProvider>)
+    expect(await screen.findByTestId("voice-call-bar")).toBeInTheDocument()
+    // What is being said goes where typed text would, above the controls.
+    expect(screen.getByTestId("voice-caption")).toHaveTextContent("nothing much thank you")
+    expect(screen.getByRole("status")).toHaveTextContent("voiceConversation.states.listening")
+    expect(container.querySelector("[contenteditable]")?.closest(".hidden")).not.toBeNull()
+    // The toolbar (with the voice button) stays mounted but hidden.
+    expect(screen.getByRole("button", { name: "voiceConversation.open" }).closest(".hidden")).not.toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "voiceConversation.end" }))
+    expect(call.end).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole("button", { name: "voiceConversation.mute" }))
+    expect(call.toggleMute).toHaveBeenCalledOnce()
+  })
+
+  it("puts focus back in the editor when the user ends the call from the bar", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    function Harness() {
+      const [open, setOpen] = React.useState(true)
+      const call = React.useMemo(() => fakeCall({ open, end: () => setOpen(false) }), [open])
+      return (
+        <VoiceCallStoreProvider>
+          <PublishedCall call={call} />
+          <ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="" onInputChange={vi.fn()} />
+        </VoiceCallStoreProvider>
+      )
+    }
+    const { container } = render(<Harness />)
+    fireEvent.click(await screen.findByRole("button", { name: "voiceConversation.end" }))
+    await waitFor(() => expect(screen.queryByTestId("voice-call-bar")).not.toBeInTheDocument())
+    expect(container.querySelector("[contenteditable]")).toHaveFocus()
+  })
+
+  it("leaves focus alone when the call ends some other way", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    function Harness({ open }: { open: boolean }) {
+      return (
+        <VoiceCallStoreProvider>
+          <PublishedCall call={fakeCall({ open })} />
+          <ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="" onInputChange={vi.fn()} />
+        </VoiceCallStoreProvider>
+      )
+    }
+    const view = render(<Harness open />)
+    await screen.findByTestId("voice-call-bar")
+    view.rerender(<Harness open={false} />)
+    await waitFor(() => expect(screen.queryByTestId("voice-call-bar")).not.toBeInTheDocument())
+    expect(view.container.querySelector("[contenteditable]")).not.toHaveFocus()
+  })
+
+  it("pops the send button in only where it swaps with the voice button, and not when sending becomes possible", async () => {
+    const { container, rerender } = render(<ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="hello" onInputChange={vi.fn()} />)
+    const send = () => container.querySelector("button[type='submit']")!
+    // Only for people who have not asked for reduced motion.
+    expect(send()).toHaveClass("motion-safe:animate-voice-pop")
+    expect(send()).not.toHaveClass("animate-voice-pop")
+    // Sending becoming impossible and possible again must not touch the class.
+    rerender(<ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="hello" onInputChange={vi.fn()} isLoading />)
+    expect(send()).toHaveClass("motion-safe:animate-voice-pop")
+    rerender(<ChatInput onSend={vi.fn()} inputValue="hello" onInputChange={vi.fn()} />)
+    expect(send()).not.toHaveClass("motion-safe:animate-voice-pop")
+  })
+
+  it("shows a failed call in the input with a way to try again", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    const call = fakeCall({ phase: "error", active: false, status: "voiceConversation.states.stopped", alert: "The voice session timed out." })
+    render(<VoiceCallStoreProvider><PublishedCall call={call} />
+      <ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} inputValue="" onInputChange={vi.fn()} /></VoiceCallStoreProvider>)
+    expect(await screen.findByRole("alert")).toHaveTextContent("The voice session timed out.")
+    fireEvent.click(screen.getByRole("button", { name: "voiceConversation.retry" }))
+    expect(call.retry).toHaveBeenCalledOnce()
+  })
+
+  it("leaves a composer that cannot run calls alone while a call is open elsewhere", async () => {
+    const { container } = render(<VoiceCallStoreProvider><PublishedCall call={fakeCall()} />
+      <ChatInput onSend={vi.fn()} inputValue="" onInputChange={vi.fn()} /></VoiceCallStoreProvider>)
+    expect(screen.queryByTestId("voice-call-bar")).not.toBeInTheDocument()
+    expect(container.querySelector("[contenteditable]")?.closest(".hidden")).toBeNull()
+  })
+
+  it.each([
+    { label: "the start screen composer", compact: true },
+    { label: "the conversation panel composer", compact: false },
+  ])("offers a provided call in $label without dictation or a model lookup", async ({ compact }) => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+    const openVoice = vi.fn()
+    function Harness({ call }: { call: VoiceCall | null }) {
+      return (
+        <VoiceCallStoreProvider>
+          {call && <PublishedCall call={call} />}
+          <ChatInput onSend={vi.fn()} onVoiceConversation={openVoice} voiceConversationSource="provided"
+            voiceInputEnabled={false} inputValue="" onInputChange={vi.fn()} compact={compact} hideConfig />
+        </VoiceCallStoreProvider>
+      )
+    }
+    const view = render(<Harness call={null} />)
+    const button = screen.getByRole("button", { name: "voiceConversation.open" })
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+    expect(openVoice).toHaveBeenCalledOnce()
+    expect(screen.queryByLabelText("voiceInput.start")).not.toBeInTheDocument()
+    view.rerender(<Harness call={fakeCall()} />)
+    expect(await screen.findByTestId("voice-call-bar")).toBeInTheDocument()
+    await Promise.resolve()
+    expect(apiRequestMock).not.toHaveBeenCalled()
+  })
+
+  it("never looks the account models up for a provided call, even with dictation on", () => {
+    voiceModelsEnabled.length = 0
+    render(<ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} voiceConversationSource="provided"
+      voiceInputEnabled inputValue="" onInputChange={vi.fn()} hideConfig />)
+    expect(screen.getByRole("button", { name: "voiceConversation.open" })).toBeInTheDocument()
+    expect(voiceModelsEnabled.length).toBeGreaterThan(0)
+    expect(voiceModelsEnabled.every(enabled => enabled === false)).toBe(true)
+  })
+
+  it("keeps the account call behind dictation when no source is given", () => {
+    render(<ChatInput onSend={vi.fn()} onVoiceConversation={vi.fn()} voiceInputEnabled={false}
+      inputValue="" onInputChange={vi.fn()} hideConfig />)
+    expect(screen.queryByRole("button", { name: "voiceConversation.open" })).not.toBeInTheDocument()
+  })
+
+  it("labels the non-compact send icon and submits through it", async () => {
+    const onSend = vi.fn()
+    render(<ChatInput onSend={onSend} inputValue="Send my draft" onInputChange={vi.fn()}
+      compact={false} hideConfig hideFileUpload voiceInputEnabled={false} taskConfig={{ model: "selected-model" }} />)
+    const send = screen.getByRole("button", { name: "common.send" })
+    expect(send).toHaveAttribute("aria-label", "common.send")
+    fireEvent.click(send)
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith("Send my draft", expect.objectContaining({ model: "selected-model" })))
+  })
+
+  it("lets the non-compact send icon take the agent accent only while it can send", () => {
+    const { rerender } = render(<ChatInput onSend={vi.fn()} inputValue="Send my draft" onInputChange={vi.fn()}
+      compact={false} hideConfig hideFileUpload voiceInputEnabled={false} />)
+    expect(screen.getByRole("button", { name: "common.send" })).toHaveClass("agent-accent-surface")
+
+    rerender(<ChatInput onSend={vi.fn()} inputValue="" onInputChange={vi.fn()}
+      compact={false} hideConfig hideFileUpload voiceInputEnabled={false} />)
+    const dimmed = screen.getByRole("button", { name: "common.send" })
+    expect(dimmed).toBeDisabled()
+    expect(dimmed).not.toHaveClass("agent-accent-surface")
+  })
+
   it("requires a model when submitting generic chat", async () => {
     const onSend = vi.fn()
     const { container } = render(
@@ -155,6 +384,16 @@ describe("ChatInput", () => {
       expect(screen.getByText("chatPage.input.noModelAlert")).toBeInTheDocument()
     })
     expect(onSend).not.toHaveBeenCalled()
+
+    // Going to the models page is a navigation away: it asks first.
+    leaveState.allow = false
+    fireEvent.click(screen.getByText("common.confirm"))
+    expect(routerPushMock).not.toHaveBeenCalled()
+    // The dialog closes on either answer; submit again to bring it back.
+    leaveState.allow = true
+    fireEvent.submit(container.querySelector("form") as HTMLFormElement)
+    fireEvent.click(await screen.findByText("common.confirm"))
+    expect(routerPushMock).toHaveBeenCalledWith("/models")
   })
 
   it("binds a new task to a selected local browser window", async () => {
@@ -2214,6 +2453,8 @@ describe("ChatInput", () => {
     const submitButton = container.querySelector('button[type="submit"]') as HTMLButtonElement
     expect(submitButton).toBeDisabled()
     expect(submitButton.className).toContain("bg-muted text-muted-foreground/50")
+    // A control that cannot act stays muted under an agent's accent too.
+    expect(submitButton).not.toHaveClass("agent-accent-surface")
     expect(submitButton).toHaveAccessibleName("widgetSession.stoppingResponse")
     expect(submitButton).toHaveAttribute("title", "widgetSession.stoppingResponse")
     expect(screen.getAllByRole("button", { name: "widgetSession.stoppingResponse" })).toEqual([submitButton])
@@ -2246,6 +2487,7 @@ describe("ChatInput", () => {
     const submitButton = screen.getByRole("button", { name: "common.send" })
     expect(submitButton).not.toBeDisabled()
     expect(submitButton.className).not.toContain("bg-muted")
+    expect(submitButton).toHaveClass("agent-accent-surface")
 
     fireEvent.submit(container.querySelector("form") as HTMLFormElement)
 
@@ -2618,5 +2860,241 @@ describe("ChatInput upload-only attachments", () => {
     })
 
     await waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe("ChatInput autoSendRequest", () => {
+  const editorOf = (container: HTMLElement) =>
+    container.querySelector("[contenteditable]") as HTMLElement
+  // Lets the timers that type the message run, then the send they trigger.
+  const advance = async (ms: number) => {
+    await act(async () => {
+      vi.advanceTimersByTime(ms)
+    })
+  }
+  const composer = (props: Partial<React.ComponentProps<typeof ChatInput>>) => (
+    <ChatInput
+      hideConfig
+      hideFileUpload
+      onSend={vi.fn()}
+      readOnlyConfig
+      {...props}
+    />
+  )
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    let generatedClientMessageId = 0
+    vi.mocked(generateClientMessageId)
+      .mockReset()
+      .mockImplementation(() => `client-message-${++generatedClientMessageId}`)
+    toastErrorMock.mockReset()
+    apiRequestMock.mockReset()
+    apiRequestMock.mockImplementation(() => Promise.resolve(emptyJsonResponse()))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it("types the requested message in step by step, then sends it once and clears the composer", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { container } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+
+    expect(editorOf(container)).toHaveTextContent(/^S$/)
+    await advance(100)
+    expect(editorOf(container)).toHaveTextContent(/^Show m$/)
+    expect(onSend).not.toHaveBeenCalled()
+
+    // The whole text is in after 15 more steps, and it is sent after a pause.
+    await advance(200)
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+    expect(onSend).not.toHaveBeenCalled()
+    await advance(200)
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith(
+      "Show my schedule",
+      expect.objectContaining({ clientMessageId: "client-message-1" }),
+    )
+    expect(editorOf(container)).toBeEmptyDOMElement()
+  })
+
+  it("types into the editor while it has focus", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { container, rerender } = render(composer({ onSend, isLoading: true }))
+    editorOf(container).focus()
+    expect(document.activeElement).toBe(editorOf(container))
+
+    rerender(composer({
+      onSend,
+      isLoading: true,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+    await advance(1000)
+
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+    // The caret stays after the typed text.
+    const selection = window.getSelection()
+    expect(selection?.isCollapsed).toBe(true)
+    expect(selection?.anchorNode).toBe(editorOf(container))
+    expect(selection?.anchorOffset).toBe(editorOf(container).childNodes.length)
+  })
+
+  it("sends nothing on Enter while the message is being typed, then sends the whole message", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { container } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+    await advance(100)
+
+    fireEvent.keyDown(editorOf(container), { key: "Enter" })
+    fireEvent.submit(container.querySelector("form") as HTMLFormElement)
+    expect(onSend).not.toHaveBeenCalled()
+
+    await advance(1000)
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith("Show my schedule", expect.anything())
+  })
+
+  it("never shows part of an emoji or an accented letter while typing", async () => {
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}"
+    const accented = "e\u0301"
+    const { container } = render(composer({
+      isLoading: true,
+      autoSendRequest: { id: 1, text: `${family}${accented}` },
+    }))
+
+    expect(editorOf(container).textContent).toBe(family)
+    await advance(20)
+    expect(editorOf(container).textContent).toBe(`${family}${accented}`)
+  })
+
+  it("leaves the typed message in a composer whose files are still uploading", async () => {
+    const onSend = vi.fn()
+    const file = new File(["x"], "a.pdf", { type: "application/pdf" })
+    const { container } = render(composer({
+      onSend,
+      files: [file],
+      onFilesChange: vi.fn(),
+      attachmentStatuses: new Map([[file, "uploading" as const]]),
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+
+    await advance(1000)
+
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it("leaves the typed message in a composer that cannot send", async () => {
+    const onSend = vi.fn()
+    const { container } = render(composer({
+      onSend,
+      isLoading: true,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+
+    await advance(1000)
+
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it("stops typing without sending when the visitor edits the composer", async () => {
+    const onSend = vi.fn()
+    const { container } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+    await advance(100)
+
+    fireEvent.input(editorOf(container))
+    await advance(1000)
+
+    expect(editorOf(container)).toHaveTextContent(/^Show m$/)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it("drops a request that arrives while another one is being typed", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { rerender } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+    await advance(100)
+
+    rerender(composer({ onSend, autoSendRequest: { id: 2, text: "Cancel my shift" } }))
+    await advance(1000)
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith("Show my schedule", expect.anything())
+  })
+
+  it("keeps a failed message, shows the failure toast and reuses its message id on the next request", async () => {
+    const onSend = vi.fn()
+      .mockRejectedValueOnce(new Error("Message was rejected"))
+      .mockResolvedValueOnce(undefined)
+    const { container, rerender } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+    await advance(1000)
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(toastErrorMock).toHaveBeenCalledTimes(1)
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+
+    // As with the send button, a new send waits until 500ms after the last one settled.
+    await advance(600)
+    rerender(composer({ onSend, autoSendRequest: { id: 2, text: "Show my schedule" } }))
+    await advance(1000)
+
+    expect(onSend).toHaveBeenCalledTimes(2)
+    expect(onSend.mock.calls[1][1].clientMessageId).toBe(
+      onSend.mock.calls[0][1].clientMessageId,
+    )
+    expect(editorOf(container)).toBeEmptyDOMElement()
+  })
+
+  it("reuses the message id when a prompt starting with whitespace is retried after an unknown outcome", async () => {
+    // One character per step, so typing the text as given would first leave
+    // only the leading space in the composer.
+    const text = " Show my schedule"
+    const onSend = vi.fn()
+      .mockRejectedValueOnce(new Error("Message delivery was not acknowledged"))
+      .mockResolvedValueOnce(undefined)
+    const { rerender } = render(composer({ onSend, autoSendRequest: { id: 1, text } }))
+    await advance(1000)
+    expect(onSend).toHaveBeenCalledTimes(1)
+
+    await advance(600)
+    rerender(composer({ onSend, autoSendRequest: { id: 2, text } }))
+    await advance(1000)
+
+    expect(onSend.mock.calls.map(([message, config]) => [message, config.clientMessageId])).toEqual([
+      ["Show my schedule", "client-message-1"],
+      ["Show my schedule", "client-message-1"],
+    ])
+  })
+
+  it("puts the whole message in at once when reduced motion is preferred", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+    }))
+    const onSend = vi.fn().mockResolvedValue(undefined)
+    const { container } = render(composer({
+      onSend,
+      autoSendRequest: { id: 1, text: "Show my schedule" },
+    }))
+
+    expect(editorOf(container)).toHaveTextContent(/^Show my schedule$/)
+    await advance(200)
+    expect(onSend).toHaveBeenCalledWith("Show my schedule", expect.anything())
   })
 })

@@ -1,11 +1,11 @@
-"""E2E tests for KB collection-level access control (403/404 contracts).
+"""E2E tests for KB collection-level access control (403 contracts).
 
 These tests complement ``test_multitenancy_isolation_e2e.py`` by asserting
 single, explicit HTTP outcomes on routes that use
 :func:`xagent.web.api.kb._ensure_collection_access` (and related rename rules).
 
 Ingest uses a **stub embedding pipeline** so CI does not depend on external
-embedding keys; assertions are HTTP semantics (403/404), not provider quality.
+embedding keys; assertions are HTTP semantics (403), not provider quality.
 Real embedding coverage lives in ``real_rag`` suites (e.g. multitenancy E2E).
 """
 
@@ -92,12 +92,12 @@ class TestKbAccessControlContract:
         assert resp.status_code == 403
         assert "Access denied" in resp.json()["detail"]
 
-    def test_parse_result_unknown_collection_returns_404(
+    def test_parse_result_unknown_collection_returns_403(
         self, client: TestClient
     ) -> None:
-        """A collection name that does not exist anywhere yields 404 (not 403)."""
+        """A name absent from the caller's listing is a plain denial (403)."""
         token = _register_and_login(
-            client, "ac_parse_404", "pw-404-123", "ac_parse_404@example.com"
+            client, "ac_parse_403", "pw-403-123", "ac_parse_403@example.com"
         )
         missing = "ac_no_such_collection_xyz"
         doc_id = "legit-doc-id-02"
@@ -106,8 +106,8 @@ class TestKbAccessControlContract:
             url,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp.status_code == 404
-        assert "not found" in resp.json()["detail"].lower()
+        assert resp.status_code == 403
+        assert "Access denied" in resp.json()["detail"]
 
     def test_rename_target_name_taken_by_other_tenant_returns_409(
         self, client: TestClient, tmp_path: Path
@@ -192,11 +192,10 @@ class TestKbAccessControlContract:
     ) -> None:
         """Config saves stay a denial: the body is settings, with no name field.
 
-        The other ``allow_create=True`` callers answer 409 because the user just
-        typed the name and can type another. This one is reached from the settings
-        panel of a knowledge base the caller already sees, so a foreign name is an
-        access attempt -- and "pick a different name" would point at an input the
-        form does not have. Hence ``taken_name_is_conflict=False``.
+        The settings panel only opens for a collection the caller already sees,
+        so a foreign name is an access attempt rather than someone naming a new
+        collection. A name no collection holds must answer the same way, or the
+        status would tell the caller which names exist.
         """
         t1 = _register_and_login(
             client, "ac_cfg_t1", "pw-g1-123", "ac_cfg_t1@example.com"
@@ -220,6 +219,17 @@ class TestKbAccessControlContract:
         # Still no name-picking advice, and still no owner id.
         assert "different name" not in detail
         assert "user_" not in detail
+
+        missing_name = "ac_config_missing_coll"
+        missing = client.post(
+            f"/api/kb/collections/{missing_name}/config",
+            json={"embedding_model_id": "text-embedding-v4"},
+            headers={"Authorization": f"Bearer {t2}"},
+        )
+        assert missing.status_code == 403, missing.text
+        assert missing.json()["detail"].replace(
+            missing_name, "<name>"
+        ) == detail.replace(coll, "<name>")
 
     @pytest.mark.parametrize(
         "slug, path, style",

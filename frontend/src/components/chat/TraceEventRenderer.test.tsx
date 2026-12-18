@@ -27,6 +27,11 @@ vi.mock("@/contexts/i18n-context", () => ({
   }),
 }))
 
+const toastErrorMock = vi.hoisted(() => vi.fn())
+vi.mock("@/components/ui/sonner", () => ({
+  toast: { error: toastErrorMock },
+}))
+
 vi.mock("@/contexts/app-context-chat", () => ({
   useApp: () => appContextMock,
 }))
@@ -68,6 +73,190 @@ vi.mock("@/components/file/pptx-preview-renderer", () => ({
 import { TraceEventRenderer } from "./TraceEventRenderer"
 
 describe("TraceEventRenderer", () => {
+  it("shows each Widget tool's terminal status even when the task recovers and completes", () => {
+    const events = [
+      {
+        event_type: "tool_execution_start",
+        data: { tool_name: "remote_lookup", tool_call_id: "remote" },
+      },
+      {
+        event_type: "tool_execution_failed",
+        data: { tool_name: "remote_lookup", tool_call_id: "remote" },
+      },
+      {
+        event_type: "tool_execution_start",
+        data: { tool_name: "local_lookup", tool_call_id: "local" },
+      },
+      {
+        event_type: "tool_execution_end",
+        data: { tool_name: "local_lookup", tool_call_id: "local", success: true },
+      },
+    ]
+    const { rerender } = render(
+      <TraceEventRenderer events={events.slice(0, 1)} taskStatus="running" toolCallsOnly />,
+    )
+    expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.running/ })).toBeInTheDocument()
+
+    rerender(<TraceEventRenderer events={events} taskStatus="completed" toolCallsOnly />)
+
+    expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.failed/ })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /Local Lookup.*agent.layout.status.completed/ })).toBeInTheDocument()
+    expect(screen.queryByText("agent.layout.status.running")).not.toBeInTheDocument()
+  })
+
+  describe("a tool call that was cut off", () => {
+    const process = { event_type: "react_task_start", step_id: "s1", data: {} }
+    const start = {
+      event_type: "tool_execution_start",
+      step_id: "s1",
+      data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv" },
+    }
+    const cutOff = {
+      event_type: "tool_execution_end",
+      step_id: "s1",
+      data: {
+        tool_name: "remote_lookup",
+        tool_call_id: "cut",
+        invocation_id: "inv",
+        success: false,
+        interrupted: true,
+        interrupt_reason: "internal reason",
+      },
+    }
+
+    // The run is still going when the event arrives, and a later answer
+    // completes it.
+    it.each(["running", "interrupted", "paused", "failed", "completed"])(
+      "says so on its row while the process is %s",
+      (taskStatus) => {
+        render(<TraceEventRenderer events={[process, start, cutOff]} taskStatus={taskStatus} defaultExpandSteps />)
+
+        expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+        expect(screen.queryByText(/unknownError|internal reason/)).not.toBeInTheDocument()
+      },
+    )
+
+    it("says so in the tools-only view", () => {
+      render(<TraceEventRenderer events={[start, cutOff]} taskStatus="paused" toolCallsOnly />)
+
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryByText("agent.layout.status.completed")).not.toBeInTheDocument()
+    })
+
+    // A stop writes outcome_unknown; a pause leaves it out.
+    describe.each([
+      ["in the full view", { defaultExpandSteps: true }, false],
+      ["in the tools-only view", { toolCallsOnly: true }, false],
+      ["with files disabled", { defaultExpandSteps: true }, true],
+    ])("%s", (_view, props, filesDisabled) => {
+      afterEach(() => {
+        appContextMock.filesDisabled = false
+      })
+
+      it.each([
+        [true, 1],
+        [false, 0],
+        [undefined, 0],
+      ])("with outcome_unknown %s, says %i times that the call may have taken effect", (outcome_unknown, times) => {
+        appContextMock.filesDisabled = filesDisabled
+        const stopped = {
+          ...cutOff,
+          data: { ...cutOff.data, outcome_unknown, error: "internal error" },
+        }
+        render(<TraceEventRenderer events={[process, start, stopped]} taskStatus="interrupted" {...props} />)
+
+        fireEvent.click(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ }))
+        expect(screen.queryAllByText("traceEventRenderer.outcomeUnknown")).toHaveLength(times)
+        expect(screen.queryByText(/internal (error|reason)/)).not.toBeInTheDocument()
+      })
+    })
+
+    it("says that it may have taken effect when its start event is missing", () => {
+      const stopped = { ...cutOff, data: { ...cutOff.data, outcome_unknown: true } }
+      render(<TraceEventRenderer events={[process, stopped]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByText("traceEventRenderer.outcomeUnknown")).toBeInTheDocument()
+    })
+
+    it("says so when its start event is missing", () => {
+      render(<TraceEventRenderer events={[process, cutOff]} taskStatus="paused" defaultExpandSteps />)
+
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryByText("traceEventRenderer.toolExecutionFinished")).not.toBeInTheDocument()
+    })
+
+    it.each([
+      [undefined, 0],
+      [true, 1],
+    ])("shows it in the full view when the start of its step is missing, with outcome_unknown %s", (outcome_unknown, times) => {
+      const stopped = { ...cutOff, data: { ...cutOff.data, outcome_unknown } }
+      render(<TraceEventRenderer events={[start, stopped]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByRole("heading", { name: "traceEventRenderer.taskExecution" })).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryAllByText("traceEventRenderer.outcomeUnknown")).toHaveLength(times)
+    })
+
+    it("keeps the name of its step", () => {
+      const named = { event_type: "dag_step_start", step_id: "s1", data: { step_name: "Send the report" } }
+      render(<TraceEventRenderer events={[named, start, cutOff]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByRole("heading")).toHaveTextContent("Send the report")
+    })
+
+    it("gives no title to a step without a start when its call ran to its end", () => {
+      const finished = { ...cutOff, data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv", success: true } }
+      render(<TraceEventRenderer events={[start, finished]} taskStatus="completed" defaultExpandSteps />)
+
+      expect(screen.queryByRole("heading")).not.toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: /Remote Lookup/ })).not.toBeInTheDocument()
+    })
+
+    it("keeps its label when the resumed run executes the call again", () => {
+      // The resumed run has a new step, and repeats the ids of the call.
+      const again = (event_type: string, extra: object) => ({
+        event_type,
+        step_id: "s2",
+        data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv", ...extra },
+      })
+      render(
+        <TraceEventRenderer
+          events={[
+            process,
+            start,
+            cutOff,
+            { ...process, step_id: "s2" },
+            again("tool_execution_start", {}),
+            again("tool_execution_end", { success: true, result: "ok" }),
+          ]}
+          taskStatus="completed"
+          defaultExpandSteps
+        />,
+      )
+
+      const [first, second, ...rest] = screen.getAllByRole("button", { name: /Remote Lookup/ })
+      expect(first).toHaveTextContent("agent.layout.status.interrupted")
+      expect(second).not.toHaveTextContent("agent.layout.status")
+      expect(rest).toHaveLength(0)
+    })
+  })
+
+  it.each([true, false])("shows no status on the row of a call that ran to its end with success %s", (success) => {
+    render(
+      <TraceEventRenderer
+        events={[
+          { event_type: "react_task_start", step_id: "s1", data: {} },
+          { event_type: "tool_execution_start", step_id: "s1", data: { tool_name: "remote_lookup", tool_call_id: "done" } },
+          { event_type: "tool_execution_end", step_id: "s1", data: { tool_name: "remote_lookup", tool_call_id: "done", success } },
+        ]}
+        taskStatus="completed"
+        defaultExpandSteps
+      />,
+    )
+
+    expect(screen.getByRole("button", { name: /Remote Lookup/ })).not.toHaveTextContent("agent.layout.status")
+  })
+
   it("renders a failed DAG end correctly both live and after replay", () => {
     const events = [
       {
@@ -143,7 +332,9 @@ describe("TraceEventRenderer", () => {
       expect(container.querySelector(".text-red-500")).toBeNull()
       expect(screen.queryByText("traceEventRenderer.unknownError")).toBeNull()
 
-      const step = screen.getByRole("button", { name: /agent\.layout\.status\.interrupted/ })
+      // The step's own button comes first, then the row of its unfinished tool.
+      const [step, tool] = screen.getAllByRole("button", { name: /agent\.layout\.status\.interrupted/ })
+      expect(tool).toHaveTextContent(/agent\.layout\.status\.interrupted/)
       const icon = step.querySelector("svg[data-icon='interrupted']")
       expect(icon).not.toBeNull()
       // CircleSlash draws a diagonal bar; the Info glyph used for failed and
@@ -183,6 +374,7 @@ describe("TraceEventRenderer", () => {
     appContextMock.dispatch.mockReset()
     appContextMock.openFilePreview.mockReset()
     clipboardWriteTextMock.mockReset()
+    toastErrorMock.mockReset()
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText: clipboardWriteTextMock },
@@ -195,7 +387,34 @@ describe("TraceEventRenderer", () => {
     vi.restoreAllMocks()
   })
 
-  it.each(["expire", "unmount"])("cleans up the copy feedback timer on %s", (finish) => {
+  it("reports a copy that never reached the clipboard instead of claiming it", async () => {
+    clipboardWriteTextMock.mockRejectedValue(new DOMException("blocked", "NotAllowedError"))
+    // jsdom has no execCommand; install a failing one so the legacy fallback
+    // copyToClipboard takes after a refused Clipboard API also fails.
+    const previous = Object.getOwnPropertyDescriptor(document, "execCommand")
+    Object.defineProperty(document, "execCommand", { configurable: true, value: () => false })
+    try {
+      render(
+        <TraceEventRenderer events={[
+          { event_id: "start", event_type: "react_task_start", step_id: "copy-step", timestamp: 1000, data: {} },
+          { event_id: "tool", event_type: "tool_execution_start", step_id: "copy-step", timestamp: 2000,
+            data: { tool_name: "inspect_output", tool_args: { query: "copy feedback" } } },
+        ]} />,
+      )
+      const button = screen.getAllByTitle("traceEventRenderer.copy")[0]
+
+      await act(async () => { fireEvent.click(button) })
+
+      expect(clipboardWriteTextMock).toHaveBeenCalledTimes(1)
+      expect(button.querySelector("svg.text-green-500")).toBeNull()
+      expect(toastErrorMock).toHaveBeenCalledWith("common.copyFailed")
+    } finally {
+      if (previous) Object.defineProperty(document, "execCommand", previous)
+      else delete (document as { execCommand?: unknown }).execCommand
+    }
+  })
+
+  it.each(["expire", "unmount"])("cleans up the copy feedback timer on %s", async (finish) => {
     const timeoutSpy = vi.spyOn(globalThis, "setTimeout")
     const clearSpy = vi.spyOn(globalThis, "clearTimeout")
     try {
@@ -213,10 +432,11 @@ describe("TraceEventRenderer", () => {
         return { handle: timeoutSpy.mock.results[index].value, callback: timeoutSpy.mock.calls[index][0] as () => void }
       }
 
-      fireEvent.click(button)
+      // The copied state follows the awaited clipboard write, so flush it.
+      await act(async () => { fireEvent.click(button) })
       const firstTimer = lastCopyTimer()
       expect(button.querySelector("svg.text-green-500")).not.toBeNull()
-      fireEvent.click(button)
+      await act(async () => { fireEvent.click(button) })
       const secondTimer = lastCopyTimer()
       expect(secondTimer.handle).not.toBe(firstTimer.handle)
       expect(clearSpy).toHaveBeenCalledWith(firstTimer.handle)
@@ -1406,6 +1626,188 @@ describe("TraceEventRenderer", () => {
     expect(container.querySelector(".animate-spin")).toBeNull()
   })
 
+  describe("generic ReAct step held by the chat", () => {
+    const start = [
+      { event_id: "start", event_type: "react_task_start", step_id: "react", timestamp: 1000, data: {} },
+      { event_id: "llm-1", event_type: "llm_call_start", step_id: "react", timestamp: 2000, data: { model_name: "gpt-test" } },
+    ]
+    const pickedTools = [
+      ...start,
+      {
+        event_id: "llm-1-end",
+        event_type: "llm_call_end",
+        step_id: "react",
+        timestamp: 3000,
+        data: { tools: [{ function: { name: "web_search" } }] },
+      },
+    ]
+    const afterTool = [
+      ...pickedTools,
+      {
+        event_id: "tool",
+        event_type: "tool_execution_start",
+        step_id: "react",
+        timestamp: 4000,
+        data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "probe" } },
+      },
+      {
+        event_id: "tool-end",
+        event_type: "tool_execution_end",
+        step_id: "react",
+        timestamp: 5000,
+        data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "ok" },
+      },
+      { event_id: "llm-2", event_type: "llm_call_start", step_id: "react", timestamp: 6000, data: { model_name: "gpt-test" } },
+    ]
+    const ended = { event_id: "end", event_type: "react_task_end", step_id: "react", timestamp: 9000, data: {} }
+
+    const renderHeld = (events: unknown[], taskStatus: string) => render(
+      <TraceEventRenderer
+        events={events as React.ComponentProps<typeof TraceEventRenderer>["events"]}
+        taskStatus={taskStatus}
+        holdGenericStep
+      />,
+    )
+
+    it("renders nothing while the step is only thinking", () => {
+      const { container } = renderHeld(start, "running")
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("stays hidden after a call that only picked tools", () => {
+      const { container } = renderHeld(pickedTools, "running")
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("shows the model's reasoning as soon as a call returns some", () => {
+      renderHeld([
+        ...start,
+        {
+          event_id: "llm-1-end",
+          event_type: "llm_call_end",
+          step_id: "react",
+          timestamp: 3000,
+          data: { response: { reasoning: "Looking at the pricing page first." } },
+        },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("Looking at the pricing page first.")).toBeInTheDocument()
+    })
+
+    it("shows a failed call's error", () => {
+      renderHeld([
+        ...start,
+        { event_id: "llm-1-failed", event_type: "llm_call_failed", step_id: "react", timestamp: 3000, data: { error: "Model refused the request" } },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText(/Model refused the request/)).toBeInTheDocument()
+    })
+
+    it("shows a step that has only narration", () => {
+      renderHeld([
+        start[0],
+        {
+          event_id: "narration",
+          event_type: "agent_progress",
+          step_id: "react",
+          timestamp: 2000,
+          data: { message: "Checking the pricing page.", message_type: "progress" },
+        },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("Checking the pricing page.")).toBeInTheDocument()
+    })
+
+    it("shows its process once it has one, titled without Thinking", () => {
+      const { container } = renderHeld(afterTool, "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("traceEventRenderer.executeTool:Web Search")).toBeInTheDocument()
+      expect(container).not.toHaveTextContent("traceEventRenderer.taskExecution")
+    })
+
+    it("does not appear when a blank step completes, so the answer is not pushed down", () => {
+      const { container, rerender } = renderHeld(start, "running")
+      expect(container).toBeEmptyDOMElement()
+
+      rerender(<TraceEventRenderer events={[...start, ended]} taskStatus="completed" holdGenericStep />)
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("keeps the Thought process title when the step completes", () => {
+      const { rerender } = renderHeld(afterTool, "running")
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+
+      rerender(<TraceEventRenderer events={[...afterTool, ended]} taskStatus="completed" holdGenericStep />)
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(document.body).not.toHaveTextContent("traceEventRenderer.taskExecution")
+    })
+
+    it.each(["paused", "waiting_for_user", "interrupted", "failed"])(
+      "keeps the Thought process title once the process is %s",
+      (status) => {
+        const { rerender } = renderHeld(afterTool, "running")
+
+        rerender(<TraceEventRenderer events={afterTool} taskStatus={status} holdGenericStep />)
+
+        expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+        expect(document.body).not.toHaveTextContent("traceEventRenderer.taskExecution")
+      },
+    )
+
+    it.each(["paused", "waiting_for_user", "interrupted"])(
+      "does not appear for a blank step once the process is %s",
+      (status) => {
+        const { container } = renderHeld(start, status)
+
+        expect(container).toBeEmptyDOMElement()
+      },
+    )
+
+    it("shows a blank step once the process fails, since its pending call then carries an error", () => {
+      renderHeld(start, "failed")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText(/traceEventRenderer\.unknownError/)).toBeInTheDocument()
+    })
+
+    it("still shows a step that has a name of its own while it runs", () => {
+      const { container } = renderHeld([
+        { ...start[0], data: { step_name: "Research", description: "Search the web" } },
+        start[1],
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /Search the web/ })).toBeInTheDocument()
+      expect(container.querySelector(".animate-spin")).not.toBeNull()
+    })
+
+    it("tells a step named like the generic label from one with no name", () => {
+      // The i18n mock returns keys, so this step's own name equals the generic
+      // label; it is still a named step and is not held.
+      renderHeld([
+        { ...start[0], data: { step_name: "traceEventRenderer.taskExecution" } },
+        start[1],
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.taskExecution/ })).toBeInTheDocument()
+    })
+
+    it("is left as it is for a caller that does not hold it", () => {
+      const { rerender } = render(<TraceEventRenderer events={start} taskStatus="running" />)
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.taskExecution/ })).toBeInTheDocument()
+
+      rerender(<TraceEventRenderer events={[...start, ended]} taskStatus="completed" />)
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+    })
+  })
+
   it("stops spinning when a step-local trace error has no explicit status", () => {
     const { container } = render(
       <TraceEventRenderer
@@ -1767,5 +2169,115 @@ describe("TraceEventRenderer", () => {
     fireEvent.click(errorToggle)
 
     expect(screen.getByText("Worker timed out")).toBeInTheDocument()
+  })
+  describe("collapsed steps", () => {
+    const events = [
+      { event_id: "start", event_type: "react_task_start", step_id: "s1", timestamp: 1000, data: {} },
+      {
+        event_id: "tool",
+        event_type: "tool_execution_start",
+        step_id: "s1",
+        timestamp: 2000,
+        data: { tool_name: "web_search", tool_args: { query: "collapse-probe" } },
+      },
+    ]
+
+    it.each([
+      ["running", "running", false],
+      ["completed", "completed", false],
+      ["failed", "failed", false],
+      ["paused", "paused", false],
+      ["waiting_for_user", "waiting_for_user", false],
+      ["interrupted", "interrupted", false],
+      ["completed with defaultExpandSteps", "completed", true],
+    ])("starts a %s step", (_label, taskStatus, defaultExpandSteps) => {
+      const expandedWithoutCollapse = defaultExpandSteps || taskStatus !== "completed"
+      const open = (collapseSteps: boolean) => {
+        const view = render(
+          <TraceEventRenderer
+            events={events}
+            taskStatus={taskStatus}
+            collapseSteps={collapseSteps}
+            defaultExpandSteps={defaultExpandSteps}
+          />,
+        )
+        const expanded = screen.queryByText("traceEventRenderer.hideProcess") !== null
+        const folded = screen.queryByText("traceEventRenderer.showProcess") !== null
+        // Exactly one of the two labels is drawn, and aria-expanded follows it.
+        expect(expanded).not.toBe(folded)
+        const toggle = screen.getByText(expanded
+          ? "traceEventRenderer.hideProcess"
+          : "traceEventRenderer.showProcess").closest("button")
+        expect(toggle).toHaveAttribute("aria-expanded", String(expanded))
+        view.unmount()
+        return expanded
+      }
+
+      expect(open(false)).toBe(expandedWithoutCollapse)
+      // collapseSteps folds every step; defaultExpandSteps still wins.
+      expect(open(true)).toBe(defaultExpandSteps)
+    })
+
+    it("opens a folded step on request", () => {
+      render(<TraceEventRenderer events={events} taskStatus="running" collapseSteps />)
+      fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
+      expect(screen.getByText("traceEventRenderer.searchQuery")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      )
+    })
+
+    it("keeps the skill selection and delegated summaries visible when steps start collapsed", () => {
+      render(
+        <TraceEventRenderer
+          collapseSteps
+          taskStatus="running"
+          events={[
+            {
+              event_id: "skill",
+              event_type: "skill_select_end",
+              timestamp: 500,
+              data: { selected: true, skill_name: "roster-skill" },
+            },
+            { event_id: "manager-start", event_type: "react_task_start", step_id: "manager", timestamp: 1000, data: {} },
+            {
+              event_id: "research-start",
+              event_type: "workforce_delegation_start",
+              timestamp: 2000,
+              data: { worker_task_id: "agent_research_run", worker_alias: "Researcher" },
+            },
+            {
+              event_id: "research-end",
+              event_type: "workforce_delegation_end",
+              timestamp: 3000,
+              data: { worker_task_id: "agent_research_run", output: '{"status":"complete"}' },
+            },
+            {
+              event_id: "research-summary",
+              event_type: "agent_progress",
+              step_id: "manager",
+              timestamp: 4000,
+              data: { message: "The evidence is ready." },
+            },
+            {
+              event_id: "tool",
+              event_type: "tool_execution_start",
+              step_id: "manager",
+              timestamp: 5000,
+              data: { tool_name: "web_search", tool_args: { query: "collapse-probe" } },
+            },
+          ]}
+        />,
+      )
+
+      expect(screen.getByText("roster-skill")).toBeInTheDocument()
+      expect(screen.getByText("The evidence is ready.")).toBeInTheDocument()
+      expect(screen.queryByText("traceEventRenderer.searchQuery")).toBeNull()
+      expect(screen.queryByText("traceEventRenderer.hideProcess")).toBeNull()
+
+      fireEvent.click(screen.getAllByRole("button", { name: "traceEventRenderer.showProcess" })[0])
+      expect(screen.getAllByText("traceEventRenderer.searchQuery").length).toBeGreaterThan(0)
+    })
   })
 })

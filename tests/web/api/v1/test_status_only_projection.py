@@ -48,8 +48,9 @@ from xagent.web.models.auth_database import get_auth_db
 from xagent.web.models.database import get_db
 from xagent.web.models.task import Task, TaskStatus
 from xagent.web.models.task_auto_recovery import TaskAutoRecovery
+from xagent.web.models.task_command import TaskExecutionCommand
 from xagent.web.models.user import User
-from xagent.web.services import task_auto_resume, task_event_bridge
+from xagent.web.services import sdk_task_cancel, task_auto_resume, task_event_bridge
 from xagent.web.services.hot_path_cache import (
     InMemoryTTLCache,
     cache_get,
@@ -59,6 +60,7 @@ from xagent.web.services.hot_path_cache import (
 from xagent.web.services.task_auto_recovery import current_auto_recovery_view
 from xagent.web.services.task_auto_resume import TerminalView, run_auto_resume_tick
 from xagent.web.services.task_lease_service import utc_now
+from xagent.web.services.task_start import SdkTaskScope
 
 from ..conftest import (
     _admin_headers,
@@ -67,6 +69,7 @@ from ..conftest import (
     client,
 )
 from .test_events_stream import (
+    NULL_STRUCTURED_OUTPUT_FIELDS,
     _bearer,
     _create_agent_with_key,
     _create_task,
@@ -293,7 +296,16 @@ def test_view_call_sites():
     defining = pathlib.Path(task_auto_resume.__file__).resolve()
 
     computed = [c for c in _calls("status_only_terminal_view") if c[0] != defining]
-    assert computed == [(tasks_py, "_load_task_info_snapshot")]
+    # The read surface derives the failed status; the cancel request consults
+    # the same view, in one place, so it refuses exactly the tasks that read
+    # as failed and answers with the status the read reports.
+    cancel_py = pathlib.Path(sdk_task_cancel.__file__).resolve()
+    assert sorted(computed) == sorted(
+        [
+            (tasks_py, "_load_task_info_snapshot"),
+            (cancel_py, "_paused_reads_failed"),
+        ]
+    )
 
     overlaid = _calls("effective_task_snapshot")
     assert overlaid, "the events endpoint must overlay its snapshots"
@@ -310,6 +322,7 @@ ALLOWLIST = {
     ("POST", "/v1/chat/tasks/{task_id}/messages"),
     ("POST", "/v1/chat/tasks/{task_id}/reply"),
     ("POST", "/v1/chat/tasks/{task_id}/cancel-question"),
+    ("POST", "/v1/chat/tasks/{task_id}/cancel"),
     ("POST", "/v1/workforces/{workforce_id}/runs"),
 }
 EXCLUDE = {
@@ -318,12 +331,46 @@ EXCLUDE = {
     ("GET", "/v1/chat/tasks/{task_id}/files"),
     ("GET", "/v1/chat/tasks/{task_id}/steps"),
     ("GET", "/v1/me"),
+    ("GET", "/v1/features"),
     ("GET", "/v1/templates"),
     ("GET", "/v1/templates/{template_id}"),
     ("GET", "/v1/agents"),
     ("POST", "/v1/agents"),
     ("POST", "/v1/agents/from-template"),
+    ("GET", "/v1/agents/{agent_id}"),
+    ("PATCH", "/v1/agents/{agent_id}"),
+    ("GET", "/v1/agents/{agent_id}/assignable-models"),
+    ("POST", "/v1/agents/{agent_id}/publish"),
+    ("POST", "/v1/agents/{agent_id}/unpublish"),
+    ("GET", "/v1/models"),
     ("POST", "/v1/agents/{agent_id}/api-key"),
+    ("POST", "/v1/agents/{agent_id}/api-keys"),
+    ("GET", "/v1/agents/{agent_id}/api-keys"),
+    ("DELETE", "/v1/agents/{agent_id}/api-keys/{key_id}"),
+    ("GET", "/v1/agents/{agent_id}/skills"),
+    ("PUT", "/v1/agents/{agent_id}/skills"),
+    ("GET", "/v1/agents/{agent_id}/connectors"),
+    ("PUT", "/v1/agents/{agent_id}/connectors"),
+    ("GET", "/v1/agents/{agent_id}/versions"),
+    ("GET", "/v1/agents/{agent_id}/versions/{version_no}"),
+    ("GET", "/v1/agents/{agent_id}/rollback-preview"),
+    ("POST", "/v1/agents/{agent_id}/rollback"),
+    ("GET", "/v1/skills"),
+    ("GET", "/v1/skills/{name}"),
+    ("POST", "/v1/skills"),
+    ("POST", "/v1/skills/upload"),
+    ("PUT", "/v1/skills/{name}"),
+    ("DELETE", "/v1/skills/{name}"),
+    ("GET", "/v1/skills/{name}/versions"),
+    ("GET", "/v1/skills/{name}/versions/{version_no}"),
+    ("POST", "/v1/skills/{name}/restore"),
+    ("GET", "/v1/mcp-servers"),
+    ("GET", "/v1/mcp-servers/{server_id}"),
+    ("POST", "/v1/mcp-servers"),
+    ("GET", "/v1/mcp-servers/{server_id}/tools"),
+    ("DELETE", "/v1/mcp-servers/{server_id}"),
+    ("PUT", "/v1/mcp-servers/{server_id}/enabled"),
+    ("PATCH", "/v1/mcp-servers/{server_id}"),
 }
 
 
@@ -480,7 +527,12 @@ async def test_stream_terminal_on_view(api_db, monkeypatch, path, row):
         assert ("task.status", {"status": "paused"}) not in seen
     completed = [data for event, data in seen if event == "task.completed"]
     assert completed == [
-        {"status": "failed", "output": None, "error": _STOP_TEXTS[row]}
+        {
+            "status": "failed",
+            "output": None,
+            "error": _STOP_TEXTS[row],
+            **NULL_STRUCTURED_OUTPUT_FIELDS,
+        }
     ]
     assert es.count_task_sinks(task_id) == 0
 
@@ -516,7 +568,12 @@ async def test_routes_read_through_the_view(api_db, monkeypatch):
     finally:
         await response.body_iterator.aclose()
     assert [data for event, data in seen if event == "task.completed"] == [
-        {"status": "failed", "output": None, "error": "sentinel text"}
+        {
+            "status": "failed",
+            "output": None,
+            "error": "sentinel text",
+            **NULL_STRUCTURED_OUTPUT_FIELDS,
+        }
     ]
 
 
@@ -693,4 +750,55 @@ def test_web_reads_unchanged_for_sdk(api_db):
     assert info["data"]["status"] == "paused"
     assert info["data"]["auto_recovery"]["auto_resume"]["stop_reason"] == (
         "limit_reached"
+    )
+
+
+@pytest.mark.parametrize("row", ["scheduled", "exhausted"])
+def test_a_withdrawn_append_reads_the_same_in_the_cancel_answer_and_the_task_read(
+    factory, shared_mode, row
+):
+    """Withdrawing an appended turn fails its START, and the task read then
+    reports the paused row as ``failed`` ("the new message could not be
+    started"). The cancel answer, first and repeated, reports that status
+    too, not the stored ``paused``."""
+    tid, principal = _sdk_task(factory, total=20)
+    if row == "exhausted":
+        run_auto_resume_tick()
+    prepared = _accept(factory, tid)
+    scope = SdkTaskScope(agent_id=principal.agent.id, workforce_id=None)
+    with factory() as db:
+        run_id = str(db.get(TaskExecutionCommand, prepared.command_db_id).target_run_id)
+        task = db.get(Task, tid)
+        cancel = sdk_task_cancel._enqueue_cancel(
+            db, task, int(task.state_version), queued_run_id=run_id
+        )
+    assert (
+        sdk_task_cancel._resolve_queued_cancel_target_sync(
+            task_id=tid, agent_id=principal.agent.id, queued_run_id=run_id
+        )
+        is None
+    )
+    with factory() as db:
+        db.get(TaskExecutionCommand, cancel.command_id).status = "completed"
+        db.commit()
+
+    read = v1_tasks._get_chat_task_sync(tid, principal)
+    first = sdk_task_cancel._load_result_sync(
+        task_id=tid,
+        scope=scope,
+        aimed_run_id=run_id,
+        aimed_at_queued_turn=True,
+        command_completed=True,
+    )
+    repeated = sdk_task_cancel._prepare_cancel_sync(task_id=tid, scope=scope)
+
+    assert read.status == "failed"
+    assert read.error == NEW_TURN
+    assert repeated == first
+    assert first.cancelled and first.cancelled_run_id == run_id
+    assert (first.status, first.run_id, first.state_version, first.error_code) == (
+        read.status,
+        read.run_id,
+        read.state_version,
+        read.error_code,
     )

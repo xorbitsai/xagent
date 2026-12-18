@@ -7,6 +7,7 @@ registration results, and the typed trigger config union.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, time, timezone
 from typing import Annotated, Any, Literal, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -14,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ...models.trigger import TriggerProvisioningStatus, TriggerType
+from ..user_oauth import normalize_user_oauth_resource_owner_key
 
 
 def _utcnow() -> datetime:
@@ -368,8 +370,96 @@ class GmailTriggerConfig(BaseTriggerConfig):
         return value
 
 
+GITHUB_REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+# Hook-level GitHub events the provider subscribes to and normalizes.
+GITHUB_HOOK_EVENTS: tuple[str, ...] = (
+    "pull_request",
+    "issues",
+    "issue_comment",
+    "pull_request_review",
+    "push",
+    "create",
+    "delete",
+)
+# Events whose GitHub payload carries an ``action``; their normalized type is
+# ``<event>.<action>`` (``pull_request.opened``). The rest are bare names.
+GITHUB_ACTION_EVENTS = frozenset(
+    {"pull_request", "issues", "issue_comment", "pull_request_review"}
+)
+
+
+class GithubTriggerConfig(BaseTriggerConfig):
+    type: Literal["github"] = "github"
+    repository: str
+    """``owner/name`` of the repository whose events fire this trigger. Fixed
+    for the trigger's lifetime."""
+    oauth_account_id: int
+    """Connected GitHub account that manages the hook. Required and fixed for
+    the trigger's lifetime: the account that creates the hook is the one that
+    must remove it."""
+    resource_owner_key: str | None = None
+    """Owner namespace of ``oauth_account_id``. ``None`` (the default) means an
+    ordinary account; a string selects only the account row carrying exactly
+    that key. Fixed for the trigger's lifetime together with the account."""
+
+    @field_validator("resource_owner_key", mode="before")
+    @classmethod
+    def _owner_key(cls, value: Any) -> str | None:
+        try:
+            return normalize_user_oauth_resource_owner_key(value)
+        except ValueError as exc:
+            raise ValueError(f"resource_owner_key: {exc}") from exc
+
+    @field_validator("repository")
+    @classmethod
+    def _valid_repository(cls, value: str) -> str:
+        candidate = value.strip()
+        owner, _, name = candidate.partition("/")
+        if (
+            not GITHUB_REPOSITORY_PATTERN.match(candidate)
+            or owner in (".", "..")
+            or name in (".", "..")
+        ):
+            raise ValueError("github trigger repository must be 'owner/name'")
+        return candidate
+
+    @field_validator("oauth_account_id", mode="before")
+    @classmethod
+    def _account_id(cls, value: Any) -> int:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("github trigger requires oauth_account_id")
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            if int(value) > 0:
+                return int(value)
+        raise ValueError("oauth_account_id must be a positive integer")
+
+    @field_validator("event_types")
+    @classmethod
+    def _valid_event_types(cls, value: list[str] | None) -> list[str] | None:
+        for event_type in value or []:
+            event, dot, action = event_type.partition(".")
+            if event not in GITHUB_HOOK_EVENTS:
+                raise ValueError(f"unsupported github event type: {event_type!r}")
+            if event in GITHUB_ACTION_EVENTS and not (dot and action):
+                raise ValueError(
+                    f"github event type {event_type!r} needs an action, "
+                    f"e.g. '{event}.opened'"
+                )
+            if event not in GITHUB_ACTION_EVENTS and dot:
+                raise ValueError(f"github event {event!r} has no actions")
+        return value
+
+
 TriggerConfig = Annotated[
-    Union[WebhookTriggerConfig, ScheduledTriggerConfig, GmailTriggerConfig],
+    Union[
+        WebhookTriggerConfig,
+        ScheduledTriggerConfig,
+        GmailTriggerConfig,
+        GithubTriggerConfig,
+    ],
     Field(discriminator="type"),
 ]
 

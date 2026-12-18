@@ -3,35 +3,76 @@
   var scriptTag = document.currentScript;
   var host = new URL(scriptTag.src).origin;
 
-  // Host-page API: window.XagentWidget.open(options). Every warning carries a
-  // fixed text plus, at most, the host page's own option names.
+  // Host-page API: window.XagentWidget.open(options), close() and isOpen(),
+  // plus OPEN_CHANGE_EVENT on window. Every warning carries a fixed text plus,
+  // at most, the host page's own option names.
   var W_NO_INSTANCE = 'Xagent Widget: XagentWidget.open() was called, but no chat widget is active on this page.';
+  var W_NO_INSTANCE_CLOSE = 'Xagent Widget: XagentWidget.close() was called, but no chat widget is active on this page.';
+  var W_OLD_INSTANCE_CLOSE = 'Xagent Widget: XagentWidget.close() was called, but the newest chat widget on this page comes from an older widget.js that does not support it.';
   var W_BAD_OPTIONS = 'Xagent Widget: XagentWidget.open() expects an options object; opening the chat without sending a message.';
   var W_UNKNOWN_OPTIONS_PREFIX = 'Xagent Widget: XagentWidget.open() ignored unknown option(s): ';
+  var W_BAD_EXPANDED = 'Xagent Widget: XagentWidget.open() expanded must be true or false; ignoring it.';
+  var W_BAD_CONTINUE = 'Xagent Widget: XagentWidget.open() continueConversation must be true or false; ignoring it.';
+  // Dispatched on window each time a panel opens or closes, with detail.open
+  // set to its new state, so a page that opens the chat from its own control
+  // can keep that control in step. Every widget on the page sends it, while
+  // close() and isOpen() act on the newest one only, so the two agree on a
+  // page with a single widget. The event is sent once the open or close has
+  // finished, including the message delivery of open(), and detail.open is
+  // the state when that event was sent. A listener that itself calls open() or
+  // close() sends a nested event, which listeners registered after it receive
+  // before the outer one, so a page should read XagentWidget.isOpen() for the
+  // current state rather than rely on the order of events.
+  var OPEN_CHANGE_EVENT = 'xagentwidget:openchange';
 
-  // Shared by every widget.js instance on the page: open() targets the newest
+  // Shared by every widget.js instance on the page: the API targets the newest
   // instance that is still live, and falls back to an older one once the newer
   // one is torn down. Defined before this instance can fail to initialize, so a
   // host page always gets a callable object and a console warning instead of a
-  // TypeError. Each instance assigns an equivalent function that reads only this
-  // shared list, so whichever instance assigned it last makes no difference.
+  // TypeError. Each instance assigns equivalent functions that read only this
+  // shared list, so whichever instance assigned them last makes no difference,
+  // except that a copy of an older widget.js assigns open() alone.
   function xagentOpenTargets() {
     if (!Array.isArray(window.__xagentWidgetOpenTargets)) {
       window.__xagentWidgetOpenTargets = [];
     }
     return window.__xagentWidgetOpenTargets;
   }
+  // The list also holds entries from other copies of this script on the page,
+  // which may be older and lack close or isOpen: callers check before calling.
+  function newestLiveTarget() {
+    var targets = xagentOpenTargets();
+    for (var i = targets.length - 1; i >= 0; i--) {
+      if (targets[i].isLive()) return targets[i];
+    }
+    return null;
+  }
   window.XagentWidget = {
     open: function (options) {
-      var targets = xagentOpenTargets();
-      for (var i = targets.length - 1; i >= 0; i--) {
-        if (targets[i].isLive()) {
-          targets[i].open(options);
-          return undefined;
-        }
+      var target = newestLiveTarget();
+      if (target) {
+        target.open(options);
+      } else {
+        console.warn(W_NO_INSTANCE);
       }
-      console.warn(W_NO_INSTANCE);
       return undefined;
+    },
+    close: function () {
+      var target = newestLiveTarget();
+      if (target && typeof target.close === 'function') {
+        target.close();
+      } else if (target) {
+        // An older widget.js has no close(); acting on an older target
+        // instead would close a widget that is not the newest one.
+        console.warn(W_OLD_INSTANCE_CLOSE);
+      } else {
+        console.warn(W_NO_INSTANCE_CLOSE);
+      }
+      return undefined;
+    },
+    isOpen: function () {
+      var target = newestLiveTarget();
+      return !!target && typeof target.isOpen === 'function' && target.isOpen() === true;
     }
   };
 
@@ -58,6 +99,11 @@
     maxDelayMs: 300000,
     maxDelayAfterTimeoutMs: 10000,
     jitter: 0.2,
+    // Extra random wait, as a fraction of the wait, added after a 429 or 503
+    // so that clients refused together do not come back together. At most
+    // +50% of a wait of at most 30 s is 45 s, under the 60 s staleness threshold and far
+    // under the 10 min reconnect token replay window.
+    spread: 0.5,
     // After this many transport retries, a rejected fetch logs the CSP/CORS hint.
     unreachableHintAfter: 5
   };
@@ -152,6 +198,14 @@
     return Math.round(nominal * (1 - policy.jitter + 2 * policy.jitter * random));
   }
 
+  // Adds a random share of up to policy.spread of `waitMs` (at least of the
+  // one-second fallback, so a Retry-After of 0 still spreads), in whole
+  // milliseconds. `random` is a value in [0, 1).
+  function sessionSpreadDelayMs(policy, waitMs, random) {
+    var base = Math.max(waitMs, SESSION_RETRY_AFTER_FALLBACK_MS);
+    return waitMs + Math.floor(base * policy.spread * random);
+  }
+
   function isPlainSessionErrorObject(value) {
     if (!value || typeof value !== 'object') return false;
     // Prototype identity is not affected by host-page Symbol.toStringTag pollution.
@@ -209,28 +263,76 @@
     return {
       transportRetries: 0,
       rateLimited: 0,
-      unreachableHintLogged: false
+      unreachableHintLogged: false,
+      // Date.now() before which a server's Retry-After (rate_limited or a 503)
+      // asked for no new attempt, and that wait's length, which bounds the
+      // hold if the clock goes back.
+      notBefore: 0,
+      notBeforeMs: 0
     };
   }
 
-  // The lineage carries the back-off position and the rate-limit budget across
-  // operations. Exchange owns its lineage at controller scope so bfcache can
-  // replace a network operation without restarting the back-off.
+  // The Retry-After of a 503, or null. Only whole non-negative seconds count:
+  // an HTTP date depends on the visitor's clock, and an unreadable value must
+  // leave the transport back-off (and its wake) as it was. retryAfterMs keeps
+  // its own fallback for rate_limited, which the link page copies verbatim.
+  function serverRetryAfterMs(result) {
+    var value = result && result.status === 503 && result.retryAfter && result.retryAfter.trim();
+    return value && /^\d+$/.test(value) ? Number(value) * 1000 : null;
+  }
+
+  // The lineage carries the back-off position, the rate-limit budget and the
+  // server's not-before deadline across operations. Exchange owns its lineage
+  // at controller scope, and reconnect keeps one per reconnect token, so
+  // bfcache can replace a network operation without restarting the back-off
+  // or skipping the server's wait.
   function withRetry(makeRequest, policy, signal, onRetry, lineage, wake) {
     var retry = lineage || createRetryLineage();
 
-    function retryAfter(wait, code, retryWake) {
+    // A rate_limited wait: the server asked for it, so no wake shortens it.
+    function retryAfter(wait, code) {
       if (onRetry) onRetry(code);
-      return sessionDelay(wait, signal, retryWake).then(run);
+      return sessionDelay(wait, signal, null).then(run);
+    }
+
+    // Waits `floorMs`, which no wake shortens, then the rest of `waitMs`,
+    // which a wake may end; a wake during the floor ends the rest as soon as
+    // the floor is over. Aborting the operation ends either.
+    function delayWithFloor(floorMs, waitMs) {
+      if (!(floorMs > 0)) return sessionDelay(waitMs, signal, wake);
+      var woke = false;
+      var unsubscribe = wake ? wake.subscribe(function () { woke = true; }) : null;
+      function stopListening() {
+        if (unsubscribe) unsubscribe();
+      }
+      return sessionDelay(floorMs, signal, null).then(function () {
+        stopListening();
+        if (woke || waitMs <= floorMs) return undefined;
+        return sessionDelay(waitMs - floorMs, signal, wake);
+      }, function (error) {
+        stopListening();
+        throw error;
+      });
     }
 
     // Never gives up. A wake runs the next attempt at once; if it fails, the
-    // back-off continues where it was.
-    function retryTransport(mayHaveReachedServer) {
+    // back-off continues where it was. An overloaded server answers 503 with
+    // Retry-After, how long to stay away: that wait (up to the rate-limit
+    // cap) is a floor no wake shortens, and when it is the longer term the
+    // clients refused together are spread beyond it, a part a wake may end.
+    // This relies on such a 503 having done no work, so the reconnect token it
+    // was sent with is still good after the wait.
+    function retryTransport(mayHaveReachedServer, result) {
       retry.transportRetries += 1;
       var wait = sessionRetryDelayMs(policy, retry.transportRetries, Math.random());
+      var asked = serverRetryAfterMs(result);
+      var floor = asked === null ? 0 : Math.min(asked, policy.maxRateLimitWaitMs);
+      if (floor > wait) wait = sessionSpreadDelayMs(policy, floor, Math.random());
       if (mayHaveReachedServer) wait = Math.min(wait, policy.maxDelayAfterTimeoutMs);
-      return retryAfter(wait, 'network_unavailable', wake);
+      retry.notBefore = floor > 0 ? Date.now() + floor : 0;
+      retry.notBeforeMs = floor;
+      if (onRetry) onRetry('network_unavailable');
+      return delayWithFloor(floor, wait).then(run);
     }
 
     // A fetch the browser rejects outright looks the same whether the backend
@@ -260,11 +362,18 @@
             return result;
           }
           retry.rateLimited += 1;
-          // The server asked for this wait; a wake does not shorten it.
-          return retryAfter(wait, 'rate_limited', null);
+          // The server asked for at least this wait; neither a wake nor an
+          // operation that replaces this one (bfcache) shortens it. The spread
+          // stays under maxRateLimitWaitMs so that a wait the check above
+          // accepted never exceeds the give-up bound.
+          retry.notBefore = Date.now() + wait;
+          retry.notBeforeMs = wait;
+          var room = policy.maxRateLimitWaitMs - 1 - wait;
+          var spread = sessionSpreadDelayMs(policy, wait, Math.random()) - wait;
+          return retryAfter(wait + Math.max(0, Math.min(spread, room)), 'rate_limited');
         }
         if (!isKnownSessionErrorCode(code) && result.status >= 500) {
-          return retryTransport(result.status === 504);
+          return retryTransport(result.status === 504, result);
         }
         return result;
       }, function (error) {
@@ -275,7 +384,10 @@
       });
     }
 
-    return run();
+    // An operation that replaces one still inside a server's Retry-After (a
+    // bfcache restore) waits only what is left of it.
+    var heldMs = Math.min(retry.notBefore - Date.now(), retry.notBeforeMs);
+    return heldMs > 0 ? sessionDelay(heldMs, signal, null).then(run) : run();
   }
 
   // Single mode branch point: a delegated context grant switches the whole
@@ -294,9 +406,26 @@
   var iconColor = scriptTag.getAttribute('data-icon-color') || '#fff';
   var panelBgColor = scriptTag.getAttribute('data-panel-bg-color') || '#fff';
 
+  // data-hide-launcher="true" hides the floating launcher, for a page that
+  // opens and closes the chat from its own control. Read once, at load. Only
+  // "true" (trimmed, any case) hides it; a missing, empty or "false" value
+  // keeps it quietly, and any other value warns and keeps it.
+  var hideLauncherRaw = (scriptTag.getAttribute('data-hide-launcher') || '').trim().toLowerCase();
+  var hideLauncher = hideLauncherRaw === 'true';
+  if (hideLauncherRaw && hideLauncherRaw !== 'true' && hideLauncherRaw !== 'false') {
+    console.warn('Xagent Widget: data-hide-launcher must be "true" or "false"; showing the launcher.');
+  }
+
   // Read by use-websocket.ts off the iframe URL, where it outranks the browser
   // zone. Optional: absent means the iframe URL is unchanged.
   var embedTimezone = (scriptTag.getAttribute('data-timezone') || '').trim();
+  var embedShowToolCalls = scriptTag.getAttribute('data-show-tool-calls') === 'true';
+
+  // Appends name=value with the right separator. The value must already be
+  // encoded by the caller.
+  function appendParam(url, name, value) {
+    return url + (url.indexOf('?') === -1 ? '?' : '&') + name + '=' + value;
+  }
 
   function withTimezone(url) {
     if (!embedTimezone) return url;
@@ -309,7 +438,27 @@
     } catch {
       return url;
     }
-    return url + (url.indexOf('?') === -1 ? '?' : '&') + 'timezone=' + encoded;
+    return appendParam(url, 'timezone', encoded);
+  }
+
+  // The microphone is delegated to the chat iframe, and its URL marked with
+  // voice=1, unless the site sets data-voice="false". "true", an empty value,
+  // or no attribute all delegate it; any other value is treated as "false" and
+  // logs a warning. voice=1 is an unsigned hint that any page can add to the
+  // URL itself: it only says this script delegated the microphone. Whether
+  // voice calls are offered is decided by the server (the voice switch of the
+  // agent, workforce or grant, and whether the voice models are available),
+  // which the chat page reads at login or from the session payload, and which
+  // the voice endpoints check again on every request.
+  var embedVoiceRaw = (scriptTag.getAttribute('data-voice') || '').trim().toLowerCase();
+  var embedVoice = embedVoiceRaw === '' || embedVoiceRaw === 'true';
+  if (embedVoiceRaw && embedVoiceRaw !== 'true' && embedVoiceRaw !== 'false') {
+    console.warn('Xagent Widget: data-voice must be "true" or "false"; treating it as "false", so this page offers no voice calls.');
+  }
+
+  function withVoice(url) {
+    if (!embedVoice) return url;
+    return appendParam(url, 'voice', '1');
   }
 
   // Panel width: resizable via the left-edge drag handle, persisted across
@@ -418,6 +567,77 @@
       width: calc(${buttonSize} * 0.53);
       height: calc(${buttonSize} * 0.53);
       fill: currentColor;
+    }
+
+    /* An owner-set launcher icon fills the round button. */
+    .xagent-widget-fab img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      object-fit: cover;
+    }
+
+    /* Held invisible (still laid out, so the page does not shift) while the
+       owner-set appearance loads, so visitors never see the default colors
+       flash first; revealLauncher() ends it. */
+    .xagent-widget-fab-pending {
+      visibility: hidden;
+    }
+
+    /* data-hide-launcher. On desktop the panel keeps the launcher's space
+       below it, because that is where the fallback launcher reappears;
+       dropping the offset would make the panel jump when the header mounts,
+       or cover the fallback. The launcher still shows while the panel is open
+       and the chat has not confirmed its own header close control
+       (widget_chrome_ready in onChromeMessage): loading, auth-failure and
+       degraded states render no header, and the visitor must always be
+       able to close the panel. */
+    .xagent-widget-launcher-hidden .xagent-widget-fab {
+      display: none;
+    }
+
+    .xagent-widget-launcher-hidden .xagent-widget-panel.open:not(.xagent-widget-chrome-ready) ~ .xagent-widget-fab {
+      display: flex;
+    }
+
+    .xagent-widget-fab-enter {
+      animation: xagent-widget-fab-enter 0.3s ease-out backwards;
+    }
+
+    /* Repeats the entrance so adding the pulse keeps it: the enter class stays
+       on until the panel opens, so a pulse that arrives after the entrance
+       finds the same animation name already finished and does not replay it.
+       openPanel() drops both classes, so the mobile rule that hides the
+       launcher while the panel is open cannot replay them either. */
+    .xagent-widget-fab-pulse {
+      animation: xagent-widget-fab-enter 0.3s ease-out backwards,
+        xagent-widget-fab-pulse 1.6s ease-out 0.5s 3;
+    }
+
+    @keyframes xagent-widget-fab-enter {
+      from {
+        opacity: 0;
+        transform: scale(0.6);
+      }
+    }
+
+    @keyframes xagent-widget-fab-pulse {
+      0% {
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15),
+          0 0 0 0 var(--xagent-widget-pulse-color, rgba(0, 0, 0, 0.35));
+      }
+      70%,
+      100% {
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15), 0 0 0 14px rgba(0, 0, 0, 0);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .xagent-widget-fab-enter,
+      .xagent-widget-fab-pulse {
+        animation: none;
+      }
     }
 
     .xagent-widget-panel {
@@ -604,6 +824,7 @@
   // Container
   var container = document.createElement('div');
   container.className = 'xagent-widget-container';
+  if (hideLauncher) container.classList.add('xagent-widget-launcher-hidden');
 
   // Panel
   var panel = document.createElement('div');
@@ -612,6 +833,14 @@
   // Iframe
   var iframe = document.createElement('iframe');
   iframe.className = 'xagent-widget-iframe';
+  // The chat is cross-origin to the host page, so the embedder must delegate
+  // each powerful feature here. clipboard-write: without it the chat's copy
+  // buttons could only rely on the legacy execCommand fallback. microphone:
+  // needed for voice calls. Delegating it only lets the chat page request the
+  // microphone, which it does only after the visitor starts a call, and the
+  // visitor still has to agree in the browser's permission prompt. It is
+  // delegated unless the site sets data-voice="false".
+  iframe.setAttribute('allow', embedVoice ? 'clipboard-write; microphone' : 'clipboard-write');
   panel.appendChild(iframe);
 
   // Left-edge resize handle
@@ -846,7 +1075,7 @@
     torndown = true;
     // open() falls back to an older live instance from now on, and nothing
     // this instance still holds can be delivered.
-    openMessageSlot = null;
+    openMessages = [];
     var openTargets = xagentOpenTargets();
     var openTargetIndex = openTargets.indexOf(openTarget);
     if (openTargetIndex !== -1) openTargets.splice(openTargetIndex, 1);
@@ -861,6 +1090,7 @@
     // A host SPA removing the widget while open must not leave the host
     // page's own scroll stranded locked -- there'd be nothing left to
     // reopen and unlock it.
+    var wasOpen = isOpen;
     isOpen = false;
     applyScrollLock();
     // Belt-and-suspenders for a host SPA that re-inserts this same node
@@ -878,6 +1108,9 @@
     // permanently-inert control from looking like it still does something.
     panel.classList.remove('open', 'xagent-widget-chrome-ready');
     fab.style.display = 'none';
+    // A host control that mirrors the panel must not stay "open" for a
+    // widget that is gone.
+    if (wasOpen) announceOpenChange();
   });
 
   // FAB
@@ -885,10 +1118,159 @@
   fab.className = 'xagent-widget-fab';
   // Chat icon SVG
   var chatIcon = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg>';
-  // Close icon SVG
-  var closeIcon = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>';
+  // Minimize icon SVG (shown while the panel is open)
+  var minimizeIcon = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z"/></svg>';
 
-  fab.innerHTML = chatIcon;
+  // Owner-set launcher appearance, applied over the data-button-color /
+  // data-icon-color attributes and the defaults: an owner's saved value wins,
+  // so changing it in the dashboard needs no embed code change. A widget-key
+  // embed reads it from GET /api/widget/appearance; a session embed gets it
+  // with the agent in each session exchange and reconnect. Every value is
+  // checked again here before it is used.
+  var LAUNCHER_APPEARANCE_TIMEOUT_MS = 1500;
+  var HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+  var LAUNCHER_ICON_PATH =
+    /^\/uploads\/widget_appearance\/(agent|workforce)_\d+_[0-9a-f]{32}\.(png|jpg|webp)$/;
+  var SHORT_HEX_COLOR = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
+  var launcherIconSrc = null;
+  // An owner icon that failed to load; it is not tried again on a later
+  // appearance that names it.
+  var brokenLauncherIconSrc = null;
+  // Only an owner's explicit "pulse" turns the pulse on, so embeds without a
+  // saved choice (and the legacy token channel) look as before.
+  var launcherPulse = false;
+  var launcherRevealed = false;
+  var launcherAppearanceTimer = null;
+
+  function showClosedIcon() {
+    if (!launcherIconSrc) {
+      fab.innerHTML = chatIcon;
+      return;
+    }
+    var img = document.createElement('img');
+    img.src = launcherIconSrc;
+    img.alt = '';
+    // A broken image must not leave a blank button behind, now or on any
+    // later close.
+    var src = launcherIconSrc;
+    img.onerror = function () {
+      brokenLauncherIconSrc = src;
+      if (launcherIconSrc === src) launcherIconSrc = null;
+      if (fab.contains(img)) fab.innerHTML = chatIcon;
+    };
+    fab.innerHTML = '';
+    fab.appendChild(img);
+  }
+
+  // The pulse ring in the launcher color: #rgb and #rrggbb directly, any other
+  // CSS color (a data-button-color such as "red" or "rgb(...)") through
+  // color-mix where the browser has it; otherwise the stylesheet's gray.
+  function pulseColor(color) {
+    var value = (color || '').trim();
+    var short = SHORT_HEX_COLOR.exec(value);
+    if (short) {
+      value = '#' + short[1] + short[1] + short[2] + short[2] + short[3] + short[3];
+    }
+    if (HEX_COLOR.test(value)) {
+      var rgb = parseInt(value.slice(1), 16);
+      return 'rgba(' + ((rgb >> 16) & 255) + ', ' + ((rgb >> 8) & 255) + ', ' +
+        (rgb & 255) + ', 0.45)';
+    }
+    var mixed = 'color-mix(in srgb, ' + value + ' 45%, transparent)';
+    var canCheck = window.CSS && typeof window.CSS.supports === 'function';
+    if (value && canCheck && window.CSS.supports('color', value) &&
+        window.CSS.supports('color', mixed)) {
+      return mixed;
+    }
+    return null;
+  }
+
+  function setLauncherPulse(enabled) {
+    launcherPulse = enabled;
+    if (launcherRevealed) {
+      fab.classList.toggle('xagent-widget-fab-pulse', enabled && !hasOpened);
+    }
+  }
+
+  // Sets the whole launcher look from `appearance`: a field it does not set
+  // (or that fails its check) goes back to the attribute value or the
+  // default, so a session update after the owner cleared a field drops it.
+  // No appearance at all (a failed request) changes nothing.
+  function applyLauncherAppearance(appearance) {
+    if (!appearance || typeof appearance !== 'object') return;
+    var color = HEX_COLOR.test(appearance.launcher_color || '') ? appearance.launcher_color : '';
+    fab.style.backgroundColor = color;
+    var ring = color ? pulseColor(color) : attributePulseColor;
+    if (ring) {
+      fab.style.setProperty('--xagent-widget-pulse-color', ring);
+    } else {
+      fab.style.removeProperty('--xagent-widget-pulse-color');
+    }
+    fab.style.color = HEX_COLOR.test(appearance.launcher_icon_color || '')
+      ? appearance.launcher_icon_color
+      : '';
+    var iconSrc = LAUNCHER_ICON_PATH.test(appearance.launcher_icon_url || '')
+      ? host + appearance.launcher_icon_url
+      : null;
+    if (iconSrc === brokenLauncherIconSrc) iconSrc = null;
+    if (iconSrc !== launcherIconSrc) {
+      launcherIconSrc = iconSrc;
+      if (!isOpen) showClosedIcon();
+    }
+    setLauncherPulse(appearance.launcher_animation === 'pulse');
+  }
+
+  function revealLauncher() {
+    if (launcherRevealed) return;
+    launcherRevealed = true;
+    fab.classList.remove('xagent-widget-fab-pending');
+    fab.classList.add('xagent-widget-fab-enter');
+    setLauncherPulse(launcherPulse);
+  }
+
+  // Holds the launcher until the appearance arrives (receiveLauncherAppearance)
+  // or LAUNCHER_APPEARANCE_TIMEOUT_MS pass, when it is shown with what it has;
+  // an appearance that arrives later is still applied.
+  function holdLauncherForAppearance() {
+    fab.classList.add('xagent-widget-fab-pending');
+    launcherAppearanceTimer = setTimeout(revealLauncher, LAUNCHER_APPEARANCE_TIMEOUT_MS);
+  }
+
+  // Applies an appearance (null: none, keep the attribute colors and the
+  // defaults) and shows the launcher.
+  function receiveLauncherAppearance(appearance) {
+    if (!torndown) applyLauncherAppearance(appearance);
+    clearTimeout(launcherAppearanceTimer);
+    revealLauncher();
+  }
+
+  // A widget-key embed reads its appearance from the public endpoint. A
+  // failed request keeps the attribute colors and the defaults.
+  function loadLauncherAppearance(widgetKey) {
+    holdLauncherForAppearance();
+    var request;
+    try {
+      request = fetch(
+        host + '/api/widget/appearance?widget_key=' + encodeURIComponent(widgetKey),
+        { credentials: 'omit' }
+      );
+    } catch (err) {
+      request = Promise.reject(err);
+    }
+    Promise.resolve(request)
+      .then(function (response) {
+        return response && response.ok ? response.json() : null;
+      })
+      .then(receiveLauncherAppearance, function () {
+        receiveLauncherAppearance(null);
+      });
+  }
+
+  var attributePulseColor = pulseColor(scriptTag.getAttribute('data-button-color'));
+  if (attributePulseColor) {
+    fab.style.setProperty('--xagent-widget-pulse-color', attributePulseColor);
+  }
+  showClosedIcon();
   // In the no-ready mobile states, this is the only dismiss control the
   // panel has at all -- an unlabeled icon-only button leaves a screen
   // reader user with no way to know what it does. Kept in sync with the
@@ -897,16 +1279,21 @@
 
   var isOpen = false;
   var hasOpened = false;
+  // Whether this page view's first-open size rule (data-expanded, or an
+  // explicit open({ expanded }) in its place) has been spent. Kept apart from
+  // hasOpened, which gates data-initial-message delivery instead.
+  var initialSizeApplied = false;
   var initialMessageRequested = false;
   var initialMessageDelivered = false;
 
-  // XagentWidget.open() state for this instance: one slot for the newest
-  // unacknowledged message; whether the iframe has asked for open messages at
-  // least once (it stays set, so a reloaded iframe's next request gets the
-  // pending message again); the per-instance id counter; and this instance's
-  // entry in the shared target list, set once it registers.
-  var OPEN_OPTION_KEYS = ['message'];
-  var openMessageSlot = null;
+  // XagentWidget.open() state for this instance: the messages the iframe has
+  // not acknowledged, oldest first, posted one at a time from the front;
+  // whether the iframe has asked for open messages at least once (it stays set,
+  // so a reloaded iframe's next request gets the pending message again); the
+  // per-instance id counter; and this instance's entry in the shared target
+  // list, set once it registers.
+  var OPEN_OPTION_KEYS = ['message', 'expanded', 'continueConversation'];
+  var openMessages = [];
   var openMessageRequested = false;
   var openMessageSeq = 0;
   var openTarget = null;
@@ -983,22 +1370,71 @@
     }
   }
 
+  // The chat iframe is created lazily: nothing is loaded until the panel is
+  // first opened, so visitors who never open the chat hold no connection.
+  // Anything that must work while the panel has never been opened (an unread
+  // badge, a greeting bubble, a server push) has to live in this parent
+  // script; loading the iframe earlier is a design change, not a call site.
+  var frameLoadRequested = false;
+  function ensureFrameLoaded() {
+    if (torndown || frameLoadRequested) return;
+    frameLoadRequested = true;
+    mode.load(function () { frameLoadRequested = false; });
+  }
+
+  // Tells the host page the panel's state (OPEN_CHANGE_EVENT, whose comment
+  // covers detail.open and nested events). Called once the open or close has
+  // finished, including open()'s message delivery, so a listener sees the
+  // state already applied.
+  function announceOpenChange() {
+    window.dispatchEvent(new CustomEvent(OPEN_CHANGE_EVENT, { detail: { open: isOpen } }));
+  }
+
+  // Every open goes through here (the FAB and XagentWidget.open() alike). The
+  // first open on this page view applies data-expanded here, unless an
+  // explicit XagentWidget.open({ expanded }) already spent it, and reports the
+  // resulting size to the iframe only when the attribute asked to expand.
+  // Later opens keep whatever size was last set.
+  // Returns whether it opened the panel (false when it was already open); the
+  // caller announces that, after any delivery of its own.
   function openPanel() {
+    var wasOpen = isOpen;
+    // The launcher is the minimize control: an open while the appearance is
+    // still loading must not leave it hidden.
+    revealLauncher();
+    var expandedOnFirstOpen = false;
+    if (!initialSizeApplied) {
+      initialSizeApplied = true;
+      if (readDataExpanded()) {
+        expandedOnFirstOpen = true;
+        // Refused on a mobile viewport, where isExpanded stays false.
+        expandPanel();
+      }
+    }
     isOpen = true;
     hasOpened = true;
     panel.classList.add('open');
-    fab.innerHTML = closeIcon;
-    fab.setAttribute('aria-label', 'Close chat');
+    // The pulse only invites the first open, and the entrance has done its
+    // job by now.
+    fab.classList.remove('xagent-widget-fab-pulse');
+    fab.classList.remove('xagent-widget-fab-enter');
+    fab.innerHTML = minimizeIcon;
+    fab.setAttribute('aria-label', 'Minimize chat');
     applyScrollLock();
+    ensureFrameLoaded();
     deliverInitialMessage();
+    if (expandedOnFirstOpen) postExpandState();
+    return !wasOpen;
   }
 
   function closePanel() {
+    var wasOpen = isOpen;
     isOpen = false;
     panel.classList.remove('open');
-    fab.innerHTML = chatIcon;
+    showClosedIcon();
     fab.setAttribute('aria-label', 'Open chat');
     applyScrollLock();
+    if (wasOpen) announceOpenChange();
   }
 
   // Returns whether it actually expanded -- onChromeMessage uses this to
@@ -1012,8 +1448,9 @@
     if (isMobileViewport()) return false;
     // Expanding invalidates a drag's frozen startX/startWidth anchors the
     // same way a viewport-width change does (see onWindowResize's own
-    // cancelDrag() call) -- a drag can only still be active here via a
-    // second, independent pointer (e.g. one finger holding the handle while
+    // cancelDrag() call) -- a drag can still be active here when the host
+    // page's XagentWidget.open({ expanded: true }) arrives mid-drag, or via
+    // a second, independent pointer (e.g. one finger holding the handle while
     // another taps this menu item on a touch-capable desktop-width device),
     // since isMobileViewport()/isExpanded already block a *new* drag from
     // starting once expanded. Without this, that drag's very next
@@ -1044,13 +1481,26 @@
     if (isOpen) {
       closePanel();
     } else {
-      openPanel();
+      if (openPanel()) announceOpenChange();
     }
   };
 
   container.appendChild(panel);
   container.appendChild(fab);
   document.body.appendChild(container);
+
+  // The owner-set launcher appearance: a widget-key embed reads it from the
+  // public endpoint, a session embed is given it with the session, whose
+  // exchange runs at load (createSessionController). The legacy token channel
+  // keeps the attribute colors and the defaults.
+  var appearanceWidgetKey = mode.guest ? scriptTag.getAttribute('data-widget-key') : null;
+  if (appearanceWidgetKey) {
+    loadLauncherAppearance(appearanceWidgetKey);
+  } else if (!mode.guest) {
+    holdLauncherForAppearance();
+  } else {
+    revealLauncher();
+  }
 
   // Armed only after container is actually in the tree: subtree: true is
   // needed because "direct child of body" alone only catches container's
@@ -1087,6 +1537,19 @@
     return parsed;
   }
 
+  // Read on the first open (not at load), so a host SPA can still set the
+  // attribute before the visitor first opens the chat. Only "true" (trimmed,
+  // any case) expands; a missing, empty or "false" value quietly does not.
+  // Called once, from the first open only, so it warns at most once.
+  function readDataExpanded() {
+    var raw = (scriptTag.getAttribute('data-expanded') || '').trim().toLowerCase();
+    if (raw === 'true') return true;
+    if (raw && raw !== 'false') {
+      console.warn('Xagent Widget: data-expanded must be "true" or "false"; ignoring it.');
+    }
+    return false;
+  }
+
   // Must stay in step with MAX_INITIAL_MESSAGE_LENGTH in widget-parent-message.ts.
   var MAX_INITIAL_MESSAGE_LENGTH = 2000;
   var initialMessageWarned = false;
@@ -1103,9 +1566,9 @@
     return raw;
   }
 
-  // The iframe loads with the page while the panel is still hidden, so the
-  // message waits for the first open: sending on load would start an agent
-  // run for every page view, including visitors who never open the chat.
+  // The iframe loads only on the first open, and the message is delivered once
+  // it asks for it: sending on load would start an agent run for every page
+  // view, including visitors who never open the chat.
   // The value is host-authored: never fill it from URL parameters or other
   // visitor-controlled input, since in Session mode it runs as a signed turn.
   function deliverInitialMessage() {
@@ -1147,33 +1610,89 @@
     return value;
   }
 
+  // One of open()'s boolean options: true or false, or null when it is absent,
+  // undefined, or unusable. A non-boolean value warns with the given text; options
+  // that are not an object already got W_BAD_OPTIONS from readOpenMessage.
+  // Same rules as there: own properties only, and a throwing getter is not caught.
+  function readOpenBoolean(options, key, warning) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) return null;
+    if (!Object.prototype.hasOwnProperty.call(options, key)) return null;
+    var raw = options[key];
+    if (raw === undefined) return null;
+    if (typeof raw === 'boolean') return raw;
+    console.warn(warning);
+    return null;
+  }
+
+  // Tells the iframe's menu the panel's actual size. Sent after every size
+  // request (the host page's and the menu's own widget_expand/widget_collapse)
+  // and in reply to every widget_chrome_ready. Messages to one window arrive
+  // in the order they were posted, so the iframe always ends on the panel's
+  // last actual size.
+  function postExpandState() {
+    if (!torndown && iframe.contentWindow) {
+      iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_expand_state', expanded: isExpanded }, host);
+    }
+  }
+
   // Posted whether or not the panel is still open: the call asked for this
   // message to be sent. Before the iframe's first request there is no listener
-  // to post to, so the slot waits for that request.
+  // to post to, so the messages wait for that request. One is posted at a time
+  // and its ack brings the next, because the iframe recognizes a repeat only by
+  // the last id it accepted. continueConversation is posted only when asked for.
   function deliverOpenMessage() {
-    if (torndown || !openMessageSlot || !openMessageRequested || !iframe.contentWindow) return;
-    iframe.contentWindow.postMessage(
-      { xagent: true, v: 1, type: 'open_message', id: openMessageSlot.id, value: openMessageSlot.value },
-      host
-    );
+    if (torndown || !openMessages.length || !openMessageRequested || !iframe.contentWindow) return;
+    iframe.contentWindow.postMessage(openMessages[0], host);
   }
 
   // XagentWidget.open() for this instance. A usable message permanently spends
   // data-initial-message (marked before openPanel(), whose own delivery attempt
-  // must already see it spent), replaces any message still waiting for its ack,
-  // and goes to the iframe once the iframe listens for open messages. The panel
-  // only ever opens here, never closes. The message is host-authored in the
-  // same way as data-initial-message: never pass visitor-controlled input.
+  // must already see it spent) and goes to the iframe once the iframe listens for
+  // open messages. It starts a new conversation and replaces every message still
+  // waiting for its ack; with continueConversation it is added to the
+  // conversation already open and waits behind them instead.
+  // A boolean expanded sets the panel size before it opens (false only collapses
+  // it), on a first open takes the place of data-expanded, and is then reported
+  // to the iframe's menu. All options are read before anything changes. The
+  // panel only ever opens here, never closes. In Session mode the message runs as
+  // a signed turn. Unlike data-initial-message, which is sent without the
+  // visitor doing anything, it may be what the visitor just typed into the
+  // host page's own control; it must never be text a third party can set,
+  // such as URL parameters.
   function openFromHost(options) {
     if (torndown || !panel.isConnected) return;
     var value = readOpenMessage(options);
+    var expandedOption = readOpenBoolean(options, 'expanded', W_BAD_EXPANDED);
+    var continueOption = readOpenBoolean(options, 'continueConversation', W_BAD_CONTINUE);
     if (value !== null) {
       initialMessageDelivered = true;
       openMessageSeq += 1;
-      openMessageSlot = { id: String(openMessageSeq), value: value };
+      var openMessage = { xagent: true, v: 1, type: 'open_message', id: String(openMessageSeq), value: value };
+      if (continueOption) {
+        openMessage.continueConversation = true;
+        openMessages.push(openMessage);
+      } else {
+        openMessages = [openMessage];
+      }
     }
-    openPanel();
+    if (expandedOption !== null) {
+      initialSizeApplied = true;
+      if (expandedOption) expandPanel();
+      else if (isExpanded) collapsePanel();
+    }
+    var opened = openPanel();
+    if (expandedOption !== null) postExpandState();
     if (value !== null) deliverOpenMessage();
+    // Last, so a listener that calls open() itself delivers its message after
+    // this one's, as two sequential calls would.
+    if (opened) announceOpenChange();
+  }
+
+  // XagentWidget.close() for this instance: closes the panel the way the
+  // header's close control does, keeping the conversation and the size.
+  function closeFromHost() {
+    if (!isOpen) return;
+    closePanel();
   }
 
   // The header's close control lives inside the iframe's React app and has
@@ -1195,6 +1714,9 @@
       // parent-owned fallback so a stuck child state can never fully trap
       // the visitor behind a full-screen mobile panel with no dismiss action.
       panel.classList.add('xagent-widget-chrome-ready');
+      // Each newly mounted menu (first load, an iframe reload, a header
+      // remount) starts from its own default, so it gets the current size.
+      postExpandState();
     } else if (data.type === 'widget_chrome_not_ready') {
       panel.classList.remove('xagent-widget-chrome-ready');
     } else if (data.type === 'widget_expand') {
@@ -1206,8 +1728,10 @@
       if (!expandPanel()) {
         iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_expand_rejected' }, host);
       }
+      postExpandState();
     } else if (data.type === 'widget_collapse') {
       collapsePanel();
+      postExpandState();
     } else if (data.type === 'prompt_context_request') {
       // Only the guest channel filters unsigned values; the signed Session
       // path lands later, so Session mode stays silent.
@@ -1227,9 +1751,12 @@
       openMessageRequested = true;
       deliverOpenMessage();
     } else if (data.type === 'open_message_ack') {
-      // Only the ack for the message in the slot clears it: an ack for one a
+      // Only the ack for the message last posted clears it: an ack for one a
       // later call already replaced leaves the newer message pending.
-      if (openMessageSlot && data.id === openMessageSlot.id) openMessageSlot = null;
+      if (openMessages.length && data.id === openMessages[0].id) {
+        openMessages.shift();
+        deliverOpenMessage();
+      }
     }
   }
   window.addEventListener('message', onChromeMessage);
@@ -1240,6 +1767,8 @@
   // below removes it again.
   openTarget = {
     open: openFromHost,
+    close: closeFromHost,
+    isOpen: function () { return isOpen; },
     isLive: function () { return !torndown && panel.isConnected; }
   };
   xagentOpenTargets().push(openTarget);
@@ -1247,76 +1776,162 @@
   function createGuestMode(scriptTag, host) {
     var token = scriptTag.getAttribute('data-token') || 'default';
     var widgetKey = scriptTag.getAttribute('data-widget-key');
+    var guestScope = scriptTag.getAttribute('data-guest-scope');
+    var storageKey = 'xagent_guest_id';
 
     if (!widgetKey && token === 'default') {
       console.error('Xagent Widget: Missing data-widget-key attribute. Re-copy the embed snippet from the agent widget settings.');
       return null;
     }
 
-    return {
-      guest: true,
-      attach: function (iframe) {
-        // Generate guest_id if not exists
-        var guestId = localStorage.getItem('xagent_guest_id');
-        if (!guestId) {
-          guestId = 'guest_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
-          localStorage.setItem('xagent_guest_id', guestId);
-        }
+    if (guestScope !== null) {
+      if (!guestScope.trim()) {
+        console.error('Xagent Widget: data-guest-scope must be non-empty.');
+        return null;
+      }
+      if (!window.crypto || !window.crypto.subtle || typeof TextEncoder === 'undefined') {
+        console.error('Xagent Widget: data-guest-scope requires Web Crypto on a secure host page.');
+        return null;
+      }
+    }
 
-        function loadIframe(ticket, agentId) {
-          // The widget key is deliberately NOT placed in the iframe URL: the ticket
-          // is sufficient to authenticate, and keeping the key out of the frame
-          // means the embedded widget has no credential to fall back on.
-          var url = host + '/widget/chat/' + token + '?guest_id=' + guestId;
-          if (agentId) {
-            url += '&agent_id=' + encodeURIComponent(agentId);
-          }
-          if (ticket) {
-            url += '&embed_ticket=' + encodeURIComponent(ticket);
-          }
-          iframe.src = withTimezone(url);
-        }
+    function getOrCreateGuestId(key) {
+      var stored = localStorage.getItem(key);
+      if (!stored) {
+        stored = 'guest_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+        localStorage.setItem(key, stored);
+      }
+      return stored;
+    }
 
-        // Request a short-lived embed ticket from the top-level page. This fetch
-        // carries the embedding page's real, browser-enforced Origin header, which
-        // the backend validates against allowed_domains before signing the ticket.
-        // Fetches inside the iframe carry the iframe's own origin instead, so the
-        // ticket is how the validated embedding origin reaches the auth call.
-        if (widgetKey) {
-          fetch(host + '/api/widget/embed-ticket', {
+    var attachedIframe = null;
+    var guestId = null;
+    // False only while a scoped guest id is still being hashed. An open that
+    // arrives during that window waits for it instead of failing.
+    var guestIdSettled = false;
+    var pendingLoad = null;
+
+    function settleGuestId() {
+      guestIdSettled = true;
+      if (pendingLoad) {
+        var onFailed = pendingLoad;
+        pendingLoad = null;
+        loadGuest(onFailed);
+      }
+    }
+
+    function loadGuest(onFailed) {
+      // Fail closed: without a guest id read at startup there is no
+      // per-visitor identity to load the chat with.
+      if (torndown || !attachedIframe || !guestId) {
+        onFailed();
+        return;
+      }
+      var iframe = attachedIframe;
+
+      function loadIframe(ticket, agentId) {
+        // The widget key is deliberately NOT placed in the iframe URL: the ticket
+        // is sufficient to authenticate, and keeping the key out of the frame
+        // means the embedded widget has no credential to fall back on.
+        var url = host + '/widget/chat/' + token + '?guest_id=' + guestId;
+        if (agentId) {
+          url += '&agent_id=' + encodeURIComponent(agentId);
+        }
+        if (ticket) {
+          url += '&embed_ticket=' + encodeURIComponent(ticket);
+        }
+        if (embedShowToolCalls) {
+          url = appendParam(url, 'process_view', 'tools');
+        }
+        iframe.src = withTimezone(withVoice(url));
+      }
+
+      // Request a short-lived embed ticket from the top-level page. This fetch
+      // carries the embedding page's real, browser-enforced Origin header, which
+      // the backend validates against allowed_domains before signing the ticket.
+      // Fetches inside the iframe carry the iframe's own origin instead, so the
+      // ticket is how the validated embedding origin reaches the auth call.
+      if (widgetKey) {
+        var request;
+        try {
+          request = fetch(host + '/api/widget/embed-ticket', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ widget_key: widgetKey })
-          })
-            .then(function (res) {
-              if (!res.ok) {
-                // Fail closed: no ticket means auth would fail, and loading the
-                // iframe anyway would let a non-allowlisted embed slip through the
-                // direct-visit path. Surface an actionable error instead — 429 is
-                // rate limiting (transient, high traffic), distinct from the
-                // domain-allowlist / stale-snippet causes behind a 403.
-                if (res.status === 429) {
-                  console.error('Xagent Widget: embed authorization rate-limited (HTTP 429), usually transient under high traffic. Reload the page to try again.');
-                } else {
-                  console.error('Xagent Widget: embed authorization failed (HTTP ' + res.status + '). Check that this page is in the agent\'s allowed domains and that the embed snippet is current.');
-                }
-                return null;
-              }
-              return res.json();
-            })
-            .then(function (data) {
-              if (!data || !data.ticket) {
-                return;
-              }
-              loadIframe(data.ticket, data.agent_id);
-            })
-            .catch(function (err) {
-              console.error('Xagent Widget: embed authorization request failed (' + err + ').');
-            });
-        } else {
-          // Deprecated data-token channel (dead server-side); loaded without a ticket.
-          loadIframe(null, null);
+          });
+        } catch (err) {
+          console.error('Xagent Widget: embed authorization request failed (' + err + ').');
+          onFailed();
+          return;
         }
+        request
+          .then(function (res) {
+            if (!res.ok) {
+              // Fail closed: no ticket means auth would fail, and loading the
+              // iframe anyway would let a non-allowlisted embed slip through the
+              // direct-visit path. Surface an actionable error instead — 429 is
+              // rate limiting (transient, high traffic), distinct from the
+              // domain-allowlist / stale-snippet causes behind a 403.
+              if (res.status === 429) {
+                console.error('Xagent Widget: embed authorization rate-limited (HTTP 429), usually transient under high traffic. Close and reopen the chat to try again.');
+              } else {
+                console.error('Xagent Widget: embed authorization failed (HTTP ' + res.status + '). Check that this page is in the agent\'s allowed domains and that the embed snippet is current.');
+              }
+              return null;
+            }
+            return res.json();
+          })
+          .then(function (data) {
+            if (!data || !data.ticket) {
+              onFailed();
+              return;
+            }
+            loadIframe(data.ticket, data.agent_id);
+          })
+          .catch(function (err) {
+            console.error('Xagent Widget: embed authorization request failed (' + err + ').');
+            onFailed();
+          });
+      } else {
+        // Deprecated data-token channel (dead server-side); loaded without a ticket.
+        loadIframe(null, null);
+      }
+    }
+
+    return {
+      guest: true,
+      attach: function (iframe) {
+        // Read at script execution, not on first open: an embedding app may
+        // bind this id to its signed-in person right before loading the script.
+        if (guestScope === null) {
+          guestIdSettled = true;
+          guestId = getOrCreateGuestId(storageKey);
+          attachedIframe = iframe;
+          return;
+        }
+
+        // Keep the host's scope out of storage and requests. If it cannot be
+        // resolved, leave the iframe unloaded rather than reuse a shared guest.
+        attachedIframe = iframe;
+        window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(guestScope))
+          .then(function (digest) {
+            if (torndown || !iframe.isConnected) return;
+            var hex = Array.from(new Uint8Array(digest), function (byte) {
+              return byte.toString(16).padStart(2, '0');
+            }).join('');
+            guestId = getOrCreateGuestId(storageKey + ':' + hex);
+          })
+          .catch(function () {
+            console.error('Xagent Widget: could not initialize data-guest-scope. Check that local storage is available.');
+          })
+          .then(settleGuestId);
+      },
+      load: function (onFailed) {
+        if (!guestIdSettled) {
+          pendingLoad = onFailed;
+          return;
+        }
+        loadGuest(onFailed);
       }
     };
   }
@@ -1389,6 +2004,7 @@
       exchangeRetry: createRetryLineage(),
       reconnectRetry: null,
       detached: false,
+      frameLoadStarted: false,
       observer: null,
       inflight: { exchange: null, reconnect: null },
       recoveryFlight: null,
@@ -1406,7 +2022,6 @@
 
     function attach(iframe) {
       state.iframe = iframe;
-      iframe.src = withTimezone(host + '/widget/chat/session');
       window.addEventListener('message', onMessage);
       window.addEventListener('pageshow', onPageShow);
       window.addEventListener('pagehide', onPageHide);
@@ -1485,6 +2100,20 @@
       if (document.visibilityState === 'visible') state.wake.fire();
     }
 
+    // Called on the first open. The exchange already ran at load (the grant
+    // expires within minutes), so this only navigates the iframe and wakes an
+    // exchange that is waiting out a transport back-off. A recovery counted
+    // before the first open (a bfcache restore re-running the exchange) never
+    // had a connection that could prove stability, so it must not use up the
+    // rapid-recovery budget of the first connection.
+    function load() {
+      if (state.detached || !state.iframe) return;
+      state.frameLoadStarted = true;
+      state.rapidRecoveries = 0;
+      state.iframe.src = withTimezone(withVoice(host + '/widget/chat/session'));
+      state.wake.fire();
+    }
+
     // Capture exactly which operations the browser freezes. A later pageshow
     // may cancel those operations, but must not cancel recovery started by an
     // earlier pageshow for the same navigation.
@@ -1499,8 +2128,9 @@
 
     // Scripts do not re-run on a bfcache restore. Consume each persisted
     // pagehide once, retire only work frozen by that transition, and keep a
-    // still-fresh confirmed session instead of speculatively replaying its
-    // rotate-on-use reconnect credential.
+    // confirmed session instead of speculatively replaying its rotate-on-use
+    // reconnect credential while it is still fresh, or while no iframe has
+    // been loaded yet to use it (the first ready refreshes it then).
     function onPageShow(event) {
       if (!event.persisted) return;
       if (state.detached) return;
@@ -1517,7 +2147,8 @@
       cancelInflightIfCurrent('reconnect', frozenReconnect);
       if (state.recoveryFlight === frozenRecoveryFlight) state.recoveryFlight = null;
       state.recoverableCode = null;
-      if (state.session && !isStale(state.session.session_token_expires_at)) {
+      if (state.session &&
+          (!state.frameLoadStarted || !isStale(state.session.session_token_expires_at))) {
         // A persisted restore reuses the token lineage but starts a new
         // parent/iframe delivery epoch; the pagehide-invalidated ID cannot
         // establish post-restore stability.
@@ -1542,6 +2173,8 @@
       } else if (data.type === 'session_connection_open') {
         if (!isNonBlankString(data.session_delivery_id)) return;
         beginStability(data.session_delivery_id);
+      } else if (data.type === 'session_connection_closed') {
+        if (data.session_delivery_id === state.awaitedDeliveryId) invalidateStability();
       }
     }
 
@@ -1716,12 +2349,19 @@
           return;
         }
         applySession(payload);
+        // The agent's appearance (validated again by applyLauncherAppearance)
+        // styles the launcher; each reconnect replaces it with the owner's
+        // latest, fields the owner cleared included. The server leaves the
+        // key out when the owner set nothing, which is the default look.
+        var appearance = payload.session.agent.appearance;
+        receiveLauncherAppearance(isRecord(appearance) ? appearance : {});
         flush();
         return;
       }
 
       var failure = classifySessionFailure(result);
       recordFailure(failure.code, result.status, failure.reason);
+      receiveLauncherAppearance(null);
     }
 
     function postJson(url, body, timeoutMs, operationSignal) {
@@ -1880,6 +2520,6 @@
       });
     }
 
-    return { attach: attach };
+    return { attach: attach, load: load };
   }
 })();

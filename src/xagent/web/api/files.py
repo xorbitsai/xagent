@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, NamedTuple, NoReturn, Optional, Tuple, cast
+from typing import Annotated, Any, Dict, NamedTuple, NoReturn, Optional, Tuple, cast
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
@@ -34,6 +34,7 @@ from ...config import (
     get_file_delivery_redirect_enabled,
     get_file_delivery_signed_url_ttl_seconds,
     get_file_stream_ticket_ttl_seconds,
+    get_read_file_document_cache_ttl_seconds,
     get_storage_root,
     get_uploads_dir,
 )
@@ -43,9 +44,15 @@ from ...core.execution_scope import resolve_execution_scope
 from ...core.file_storage import get_user_file_storage, normalize_storage_key
 from ...core.tools.adapters.vibe.file_tool import read_file
 from ...core.tools.core import pptx_conversion
+from ...core.tools.core.document_cache import (
+    cache_dir_for_scope,
+    content_sha256,
+    remove_cached_document,
+)
 from ...core.tools.core.file_analysis import collect_pptx_slide_blocks
 from ...core.utils.svg import rasterize_svg_bytes
 from ...core.workspace import scoped_user_root
+from .. import browser_idle
 from .. import jwt_codec as jwt
 from ..auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from ..auth_dependencies import (
@@ -75,11 +82,18 @@ from ..services.db_runtime import (
     run_db_io_cancellation_safe,
 )
 from ..services.external_media import (
+    FACEBOOK_MAX_IMAGE_BYTES,
     ExternalMediaPurpose,
     ExternalMediaTicketRejected,
     ExternalMediaUnavailable,
+    connector_image_filename,
+    delivered_connector_image_media_type,
+    delivered_image_media_type,
     instagram_image_requires_normalization,
     instagram_jpeg_bytes,
+    local_record_path_is_trusted,
+    open_delivery_file,
+    read_instagram_source,
     redeem_external_media_ticket,
 )
 from ..services.kb_file_service import (
@@ -94,9 +108,12 @@ from ..services.managed_file_ref import (
     DurableStorageOperationError,
     ManagedFileRef,
     UploadedFileLocalPathRecord,
+    checksum_to_sha256_hex,
     guess_media_type,
     log_durable_storage_fault,
 )
+from ..services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+from ..services.task_workspace_cleanup import capture_workspace_cleanup_target
 from ..services.uploaded_file_cleanup_publication import (
     FilePublicationUnavailable,
     async_managed_copy,
@@ -113,6 +130,7 @@ from ..services.uploaded_file_store import (
     register_local_uploads_sync,
     upload_path_is_registered_sync,
 )
+from ..services.writer_workers import run_tracked, run_tracked_to_completion
 from .auth import create_access_token
 from .legacy_file import (
     infer_user_id_from_legacy_path,
@@ -951,15 +969,18 @@ def _resolve_public_preview_target(
 
 @dataclass(frozen=True)
 class PublicFileCredential:
-    """Guest credential presented to one public file request.
+    """Credential presented to one public file request.
 
     ``token`` is a guest token from the Authorization header; ``ticket_claims``
-    are the claims of a file ticket already verified against the route file.
+    are the claims of a guest file ticket already verified against the route
+    file. ``user`` is the signed-in user a login Bearer token or a signed-in
+    file stream ticket resolved to.
     """
 
-    # repr=False on both: neither credential may be rendered in logs/tracebacks.
+    # repr=False on all: no credential may be rendered in logs/tracebacks.
     token: str | None = field(default=None, repr=False)
     ticket_claims: dict[str, Any] | None = field(default=None, repr=False)
+    user: User | None = field(default=None, repr=False)
 
 
 def _validate_public_task_file_access(
@@ -967,24 +988,58 @@ def _validate_public_task_file_access(
     file_record: UploadedFile,
     credential: PublicFileCredential,
 ) -> dict[str, Any] | None:
-    """Apply guest-token isolation without changing normal file capabilities.
+    """Apply per-file access rules for the public file routes.
 
-    Ordinary signed-in tasks use the unguessable file ID as the capability for
-    public preview and download URLs. Share and widget tasks additionally bind
-    file access to a guest credential -- the guest token in the Authorization
-    header, or a file-bound ticket minted from it -- which must resolve to the
-    same task. Credentials are only interpreted for guest-bound files, so a
-    signed-in client's own Bearer header on this route is simply unused.
+    A signed-in credential (login Bearer token or signed-in file stream
+    ticket) must belong to the file's owner or an administrator, for guest and
+    non-guest files alike. Share and widget tasks otherwise bind file access to
+    a guest credential -- the guest token in the Authorization header, or a
+    file-bound ticket minted from it -- which must resolve to the same task.
 
-    Returns the guest claims that were validated for a guest-bound file (so a
-    ticket can be minted from them), or ``None`` when the file is not
-    guest-bound and no credential was consulted.
+    Every other file needs a guest credential, and only two kinds of file
+    accept one: a guest task's files, and a guest's task-less draft uploads
+    (``upload_source == TASKLESS_SHARE_UPLOAD_SOURCE``), which must belong to
+    the owner the credential's share or widget deployment runs as. Anything
+    else -- including a request with no credential -- is refused with the same
+    403 as a guest file without a credential.
+
+    Returns the guest claims that were validated (so a ticket can be minted
+    from them), or ``None`` when a signed-in credential was accepted.
     """
     if (
         file_record.detached_reason is not None
         or file_record.storage_status == "compensating"
     ):
         raise HTTPException(status_code=403, detail="Access denied")
+
+    if credential.user is not None:
+        _check_file_access(file_record, credential.user)
+        return None
+
+    guest_claims = _guest_claims_for_public_file(db, file_record, credential)
+    if guest_claims is not None:
+        return guest_claims
+
+    if (
+        file_record.task_id is None
+        and file_record.upload_source == TASKLESS_SHARE_UPLOAD_SOURCE
+    ):
+        from .public_chat_access import resolve_taskless_draft_guest
+
+        owner_id, claims = resolve_taskless_draft_guest(credential, db)
+        if owner_id != _file_user_id_value(file_record):
+            raise HTTPException(status_code=403, detail="Access denied")
+        return claims
+
+    raise HTTPException(status_code=403, detail="Public file access token required")
+
+
+def _guest_claims_for_public_file(
+    db: Session,
+    file_record: UploadedFile,
+    credential: PublicFileCredential,
+) -> dict[str, Any] | None:
+    """Validate the guest credential for a guest task's file, else ``None``."""
     if not file_record.task_id:
         return None
 
@@ -1022,23 +1077,52 @@ def _public_file_credential(
     file_id: str,
     ticket: Optional[str] = Query(default=None),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security),
+    db: Session = Depends(get_db),
 ) -> PublicFileCredential:
-    """Collect the guest credential for a public file route.
+    """Collect the credential for a public file route.
 
-    The guest token is only read from the Authorization header; the retired
-    ``?token=`` query parameter is ignored. A present ``ticket`` is verified on
-    its own (signature, expiry, purpose, binding to this route's file id) and
-    never falls through to the header, mirroring the stream-ticket contract.
+    Credentials are only read from the Authorization header and ``?ticket=``;
+    the retired ``?token=`` query parameter is ignored. A present ``ticket`` is
+    verified on its own (signature, expiry, purpose, binding to this route's
+    file id) and never falls through to the header, mirroring the stream-ticket
+    contract. It is either a signed-in file stream ticket or a guest file
+    ticket, told apart by its signed ``type``. A Bearer token is a login access
+    token when it says so and otherwise a guest token.
     """
     from .public_chat_access import verify_public_file_ticket
 
     if ticket:
+        if _signed_claim_type(ticket) == FILE_STREAM_TICKET_TYPE:
+            return PublicFileCredential(
+                user=_user_from_stream_ticket(db, ticket, file_id)
+            )
         return PublicFileCredential(
             ticket_claims=verify_public_file_ticket(ticket, file_id)
         )
-    return PublicFileCredential(
-        token=credentials.credentials if credentials is not None else None
-    )
+    if credentials is None:
+        return PublicFileCredential()
+    token = credentials.credentials
+    if _signed_claim_type(token) == "access":
+        return PublicFileCredential(user=get_current_user(credentials, db))
+    return PublicFileCredential(token=token)
+
+
+def _signed_claim_type(token: str) -> object:
+    """The ``type`` claim of a correctly signed token, else ``None``.
+
+    Only used to pick which verifier owns the token; expiry is left to that
+    verifier so each keeps its own rejection contract.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_sub": False, "verify_exp": False},
+        )
+    except jwt.JWTError:
+        return None
+    return claims.get("type")
 
 
 def _find_registered_preview_asset(
@@ -1237,7 +1321,7 @@ def _get_file_record(db: Session, file_id: str) -> UploadedFile:
 
 
 def _resolve_file_path(
-    db: Session, file_id_or_path: str, user_id: int
+    db: Session, file_id_or_path: str, user_id: int, is_admin: bool
 ) -> Tuple[Optional[UploadedFile], Path, int]:
     """
     Resolve file_id or legacy path to file record and actual path.
@@ -1251,12 +1335,15 @@ def _resolve_file_path(
         db: Database session
         file_id_or_path: Either a UUID file_id or a legacy file path
         user_id: Current user's ID for permission checks
+        is_admin: Whether the caller may reach other users' files
 
     Returns:
         Tuple of (file_record or None, file_path, owner_user_id)
 
     Raises:
-        HTTPException: If file is not found
+        HTTPException: If file is not found, or a non-admin's legacy path
+            resolves outside their own uploads root (reported as 404 so that
+            foreign files are indistinguishable from missing ones).
     """
     # If it's a valid UUID, try to find by file_id (new system)
     if is_valid_uuid(file_id_or_path):
@@ -1266,10 +1353,13 @@ def _resolve_file_path(
             .first()
         )
         if file_record:
+            owner_user_id = _file_user_id_value(file_record)
+            if owner_user_id != user_id and not is_admin:
+                raise HTTPException(status_code=404, detail="File not found")
             return (
                 file_record,
                 Path(str(file_record.storage_path)),
-                _file_user_id_value(file_record),
+                owner_user_id,
             )
 
     # For legacy paths, resolve from filesystem
@@ -1277,8 +1367,10 @@ def _resolve_file_path(
     file_path = resolve_legacy_file_path(file_id_or_path, user_id)
     owner_user_id = user_id
 
-    # If not found and user is admin, try to infer owner from path and search all users
-    if file_path is None:
+    # Only admins may resolve another user's legacy path; for anyone else the
+    # inferred owner would always be rejected below, so skip the lookup (and
+    # its cross-user filesystem scan) entirely.
+    if file_path is None and is_admin:
         # Try to infer the correct user_id from the path
         inferred_user_id = infer_user_id_from_legacy_path(db, file_id_or_path)
         if inferred_user_id is not None:
@@ -1286,13 +1378,20 @@ def _resolve_file_path(
             if file_path is not None:
                 owner_user_id = inferred_user_id
 
-        # If still not found and user is admin, try searching in all user directories
-        if file_path is None and _is_admin_user_by_id(db, user_id):
+        # If still not found, try searching in all user directories
+        if file_path is None:
             result = resolve_legacy_file_path_cross_user(file_id_or_path)
             if result is not None:
                 file_path, owner_user_id = result
 
     if file_path is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    # A foreign file must look missing: a legacy path that leaves the caller's
+    # own uploads root is refused exactly like a nonexistent one.
+    if not is_admin and (
+        not _is_under_uploads(file_path, user_id) or owner_user_id != user_id
+    ):
         raise HTTPException(status_code=404, detail="File not found")
 
     # Try to find a matching database record (might exist for backfilled files)
@@ -1303,14 +1402,6 @@ def _resolve_file_path(
     )
 
     return (file_record, file_path, owner_user_id)
-
-
-def _is_admin_user_by_id(db: Session, user_id: int) -> bool:
-    """Check if a user is admin by user ID."""
-    from ..models.user import User
-
-    user = db.query(User).filter(User.id == user_id).first()
-    return user is not None and getattr(user, "is_admin", False)
 
 
 def _check_file_access(file_record: UploadedFile, user: User) -> None:
@@ -1685,7 +1776,7 @@ async def download_file(
     db: Session = Depends(get_db),
 ) -> Any:
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions
@@ -1699,9 +1790,6 @@ async def download_file(
             ),
         )
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         media_type = guess_media_type(file_name)
 
@@ -1749,8 +1837,8 @@ async def download_file(
 # The ticket only proves "a recent Bearer-authenticated request minted this
 # for this exact file_id" — it resolves the *same* User the Bearer header
 # would, so it grants no privilege beyond what that user's own Bearer token
-# already grants, and _check_file_access/_is_admin_user below still enforce
-# ownership exactly as they do for the Bearer path. Binding the ticket to one
+# already grants, and _resolve_file_path below still enforces ownership
+# exactly as it does for the Bearer path. Binding the ticket to one
 # file_id means a leaked ticket can only be replayed against that one file,
 # not enumerated against others. Unlike a Bearer header, though, this
 # credential rides in a URL a media element loads directly — the frontend
@@ -1788,26 +1876,46 @@ def external_media_file(
             file_id=file_id,
             ticket=ticket,
         )
-    except ExternalMediaTicketRejected:
+    except ExternalMediaTicketRejected as exc:
+        if exc.purpose is ExternalMediaPurpose.CONNECTOR_IMAGE:
+            _log_connector_image_refusal(exc.file_id, exc.reason)
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired external media ticket",
         ) from None
 
     record = redeemed.record
+    instagram = redeemed.purpose is ExternalMediaPurpose.INSTAGRAM_PUBLISH
+    connector_image = redeemed.purpose is ExternalMediaPurpose.CONNECTOR_IMAGE
+    if not (
+        instagram
+        or connector_image
+        or redeemed.purpose is ExternalMediaPurpose.FACEBOOK_PUBLISH
+    ):
+        # A purpose with no delivery branch is refused like an invalid ticket,
+        # so the set of purposes is not revealed.
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired external media ticket",
+        )
     file_ref = ManagedFileRef(record)
     try:
         path = file_ref.materialize(
-            allow_existing_local=_is_under_uploads(
-                file_ref.local_path,
-                int(record.user_id),
+            allow_existing_local=local_record_path_is_trusted(
+                record, file_ref.local_path
             )
         )
     except DurableObjectIntegrityError as exc:
+        if connector_image:
+            _log_connector_image_refusal(str(record.file_id), "integrity_failed")
         raise _file_integrity_failed() from exc
     except (DurableObjectMissingError, FilePublicationUnavailable) as exc:
+        if connector_image:
+            _log_connector_image_refusal(str(record.file_id), "file_unavailable")
         raise HTTPException(status_code=404, detail="File not found") from exc
     except DurableStorageOperationError as exc:
+        if connector_image:
+            _log_connector_image_refusal(str(record.file_id), "storage_unavailable")
         _raise_durable_storage_unavailable(
             exc,
             "external media delivery",
@@ -1819,42 +1927,72 @@ def external_media_file(
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
     }
+    # Everything sent comes from this one descriptor, opened without following
+    # links, so a path replaced after the checks above cannot change the bytes.
     try:
-        normalize_for_instagram = (
-            redeemed.purpose is ExternalMediaPurpose.INSTAGRAM_PUBLISH
-            and instagram_image_requires_normalization(path)
-        )
-    except ExternalMediaUnavailable as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    if normalize_for_instagram:
+        delivered = open_delivery_file(record, path)
+    except OSError:
+        if connector_image:
+            _log_connector_image_refusal(str(record.file_id), "file_unavailable")
+        raise HTTPException(status_code=404, detail="File not found") from None
+    normalize_for_instagram = False
+    with delivered:
         try:
-            content = instagram_jpeg_bytes(path)
+            if instagram:
+                # Check, convert or send one bounded copy; Pillow never reads
+                # the file itself.
+                source = read_instagram_source(delivered)
+                normalize_for_instagram = instagram_image_requires_normalization(source)
+                source.seek(0)
+                # A JPEG that needs no conversion is within
+                # INSTAGRAM_MAX_JPEG_BYTES, so it is sent as read.
+                content = (
+                    instagram_jpeg_bytes(source)
+                    if normalize_for_instagram
+                    else source.getvalue()
+                )
+            else:
+                content = delivered.read(FACEBOOK_MAX_IMAGE_BYTES + 1)
+                if len(content) > FACEBOOK_MAX_IMAGE_BYTES:
+                    raise ExternalMediaUnavailable(
+                        "Registered image exceeds the delivery size limit"
+                    )
         except ExternalMediaUnavailable as exc:
+            if connector_image:
+                _log_connector_image_refusal(str(record.file_id), "unprocessable")
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        return Response(
-            content=content,
-            media_type="image/jpeg",
-            headers={
-                **response_headers,
-                "Content-Disposition": _content_disposition_header(
-                    "inline", f"{Path(str(record.filename)).stem}.jpg"
-                ),
-            },
-        )
+        except OSError:
+            if connector_image:
+                _log_connector_image_refusal(str(record.file_id), "file_unavailable")
+            raise HTTPException(status_code=404, detail="File not found") from None
 
-    return FileResponse(
-        path,
-        media_type=(
-            "image/jpeg"
-            if redeemed.purpose is ExternalMediaPurpose.INSTAGRAM_PUBLISH
-            else redeemed.media_type
-        ),
+    filename = str(record.filename)
+    if normalize_for_instagram:
+        filename = f"{Path(filename).stem}.jpg"
+    if instagram:
+        media_type = "image/jpeg"
+    elif connector_image:
+        media_type = delivered_connector_image_media_type(content, redeemed.media_type)
+        filename = connector_image_filename(str(record.file_id), media_type)
+    else:
+        media_type = delivered_image_media_type(content, redeemed.media_type)
+    return Response(
+        content=content,
+        media_type=media_type,
         headers={
             **response_headers,
-            "Content-Disposition": _content_disposition_header(
-                "inline", str(record.filename)
-            ),
+            "Content-Disposition": _content_disposition_header("inline", filename),
         },
+    )
+
+
+def _log_connector_image_refusal(file_id: str | None, reason: str) -> None:
+    """Record a refused connector-image delivery; ``reason`` is a bounded label."""
+    logger.warning(
+        "External media delivery refused purpose=%s file_id=%s reason=%s",
+        ExternalMediaPurpose.CONNECTOR_IMAGE.value,
+        file_id,
+        reason,
     )
 
 
@@ -1893,6 +2031,9 @@ def _user_from_stream_ticket(db: Session, ticket: str, file_id: str) -> User:
 
     user = db.query(User).filter(User.username == username, User.id == user_id).first()
     if user is None or not matches_user_session(user, claims):
+        raise HTTPException(status_code=401, detail="Invalid or expired ticket")
+    # A ticket never outlives its login's idle deadline or revocation.
+    if browser_idle.session_rejected(db, user, claims):
         raise HTTPException(status_code=401, detail="Invalid or expired ticket")
     return user
 
@@ -1972,10 +2113,41 @@ def _user_from_bearer_or_stream_ticket(
     return _AuthenticatedFileRequest(get_current_user(credentials, db), False)
 
 
+def check_ticket_scope(
+    db: Session, file_id: str, scope_file_id: str, user: User
+) -> None:
+    """Allow a ticket for ``file_id`` only inside ``scope_file_id``'s owner.
+
+    Untrusted HTML previewed by a signed-in user can reference arbitrary
+    file IDs; signing them with the viewer's identity would let the document
+    obtain tickets for files it should never reach (for example when the
+    viewer is an administrator). A scoped mint therefore requires that the
+    viewer can access the scope file (the HTML) and that the target file
+    belongs to the same owner as the HTML. Raises 403 otherwise.
+    """
+    if not (is_valid_uuid(scope_file_id) and is_valid_uuid(file_id)):
+        raise HTTPException(status_code=403, detail="Access denied")
+    records = {
+        str(record.file_id): record
+        for record in db.query(UploadedFile)
+        .filter(UploadedFile.file_id.in_({scope_file_id, file_id}))
+        .all()
+    }
+    scope_record = records.get(scope_file_id)
+    target_record = records.get(file_id)
+    if scope_record is None or target_record is None:
+        raise HTTPException(status_code=403, detail="Access denied")
+    _check_file_access(scope_record, user)
+    if _file_user_id_value(target_record) != _file_user_id_value(scope_record):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+
 @file_router.get("/stream-tickets/{file_id:path}", response_model=None)
 async def issue_preview_stream_ticket(
     file_id: str,
     user: User = Depends(get_current_user),
+    scope_file_id: Annotated[Optional[str], Query()] = None,
+    db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Mint a short-lived ticket for streaming this one file via query param.
 
@@ -1991,10 +2163,19 @@ async def issue_preview_stream_ticket(
     by) ``preview_file`` when the ticket is redeemed — this endpoint only
     needs to know a Bearer-authenticated user is asking, the same
     precondition ``preview_file`` already requires today.
+
+    With ``scope_file_id`` (the document the URL is embedded in, e.g. a
+    previewed HTML page) the mint additionally requires that ``file_id`` is
+    owned by the same user as that document; see ``check_ticket_scope``.
+    Callers that invoke this function directly with ``(file_id, user)`` get
+    the unscoped behaviour, since the default is a plain ``None``.
     """
+    if scope_file_id:
+        check_ticket_scope(db, file_id, scope_file_id, user)
     ticket = create_access_token(
         {
             **user_session_claims(user),
+            **browser_idle.request_session_claims(user),
             "type": FILE_STREAM_TICKET_TYPE,
             "file_id": file_id,
         },
@@ -2022,7 +2203,7 @@ async def preview_file(
     user, via_stream_ticket = auth
     cache_headers = _PUBLIC_PREVIEW_CACHE_HEADERS if via_stream_ticket else None
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions
@@ -2098,9 +2279,6 @@ async def preview_file(
                 public_validation=via_stream_ticket,
             )
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         media_type = guess_media_type(file_name)
 
@@ -2159,7 +2337,7 @@ async def preview_pptx_as_pdf(
     UX regression flagged in PR #542 review.
     """
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Resolve the local .pptx path. If the file is backed by durable
@@ -2189,8 +2367,6 @@ async def preview_pptx_as_pdf(
         else:
             _ensure_under_uploads(full_path, owner_user_id)
     else:
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         _ensure_under_uploads(full_path, owner_user_id)
 
@@ -2242,10 +2418,7 @@ async def issue_public_file_ticket(
     on every use. The long-lived guest token never appears in a URL. Its
     lifetime is ``XAGENT_FILE_STREAM_TICKET_TTL_SECONDS``.
     """
-    from .public_chat_access import (
-        create_public_file_ticket,
-        decode_public_guest_token,
-    )
+    from .public_chat_access import create_public_file_ticket
 
     if credentials is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -2257,12 +2430,12 @@ async def issue_public_file_ticket(
     if file_record is None:
         raise HTTPException(status_code=404, detail="File not found")
     guest_claims = _validate_public_task_file_access(
-        db, file_record, PublicFileCredential(token=credentials.credentials)
+        db,
+        file_record,
+        PublicFileCredential(token=credentials.credentials),
     )
     if guest_claims is None:
-        # Not a guest-bound file: the file id alone already opens it, but the
-        # mint still requires a genuine guest token rather than none at all.
-        guest_claims = decode_public_guest_token(credentials.credentials)
+        raise HTTPException(status_code=403, detail="Access denied")
     ttl_seconds = get_file_stream_ticket_ttl_seconds()
     ticket = create_public_file_ticket(
         guest_claims, file_id=file_id, ttl_seconds=ttl_seconds
@@ -2289,9 +2462,11 @@ async def public_download_file(
     ``/api/files/download/{file_id}`` route would 401 every plain
     browser navigation.
 
-    For ordinary files the ``file_id`` is the only required capability,
-    matching the ``public/preview`` contract. Files of share/widget guest
-    tasks additionally need a guest credential: the guest token in the
+    A login Bearer token or a signed-in file stream ticket
+    (``GET /stream-tickets/{file_id}``) must belong to the file's owner or an
+    administrator. Without one, only a guest credential opens a file, and only
+    a share/widget guest task's file or that deployment owner's guest draft
+    upload: the guest token in the
     ``Authorization`` header, or -- for plain browser navigations, which
     cannot send that header -- a short-lived ``?ticket=`` minted by
     ``POST /public/tickets/{file_id}``. The public frontend adds that ticket
@@ -2356,6 +2531,7 @@ async def public_download_file(
         path=str(target_path),
         filename=file_name,
         media_type=guess_media_type(file_name),
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -2382,6 +2558,16 @@ async def public_preview_file(
         file_ref = ManagedFileRef(file_record)
         base_path = file_ref.local_path
         owner_user_id = _file_user_id_value(file_record)
+        if relative_path and credential.user is None:
+            # A guest's relative target is only checked against the base
+            # file's directory. A task-less draft, or any file stored directly
+            # in the owner's upload root, would expose the owner's other files.
+            user_root = scoped_user_root(get_uploads_dir(), owner_user_id)
+            if (
+                file_record.task_id is None
+                or base_path.parent.resolve() == user_root.resolve()
+            ):
+                raise HTTPException(status_code=403, detail="Access denied")
         if file_ref.has_durable_object and not relative_path:
             try:
                 target_path = await async_managed_copy(
@@ -2492,6 +2678,151 @@ async def backfill_files(
         raise HTTPException(status_code=500, detail=f"Backfill failed: {str(e)}") from e
 
 
+def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
+    """Name the upload a cache warning is about, without its path.
+
+    Only the canonical 36-character spelling of a UUID this system writes is
+    repeated: it points at nothing on disk. ``uuid.UUID`` also parses spellings
+    the system never writes, and a row from before UUIDs may carry the file's
+    own name as its id, just as a legacy route id *is* the deleted file's path.
+    Everything else is named the way a row with no id at all is.
+    """
+    if file_record is None:
+        return "a legacy upload"
+    file_id = str(file_record.file_id)
+    if not is_valid_uuid(file_id) or str(UUID(file_id)) != file_id:
+        return "a legacy upload"
+    return f"file {file_id}"
+
+
+def _document_cache_local_sha256(
+    file_path: Path,
+    subject: str,
+    owner_user_id: int,
+    task_id: Optional[int],
+) -> Optional[str]:
+    """Hash the local file a delete is about to remove, in a worker thread.
+
+    This is the fallback for a record from before checksums and for a legacy
+    path with no record at all: the whole file is streamed through the hash,
+    so it runs off the event loop and only after the connection the row was
+    read through has been returned.
+
+    The hash names the entries a delete clears, so it is skipped when there is
+    nothing for it to name: a cache that is off stores nothing a read would
+    find, and a directory that is not there holds no entry. A file that belongs
+    to a task may have been read under that task's scope, which is only known
+    once the scope resolves, so such a file is judged by the cache root those
+    scope directories live under rather than by the unscoped one.
+
+    Hashing is cache work, so a probe that cannot answer -- a directory that
+    cannot be searched, a storage root that cannot be resolved -- is taken as
+    no answer at all, and a local file that cannot be read does not fail the
+    delete either. All either costs is the ability to name the entries here,
+    and a file that is not there names nothing: there is nothing left to hash.
+
+    Args:
+        file_path: The local file to hash.
+        subject: The upload as a warning names it.
+        owner_user_id: The owner whose cache directories the reads wrote to.
+        task_id: The file's task, or None when it belongs to none.
+
+    Returns:
+        The digest, or None when the cache holds nothing to name for these
+        bytes or the local file cannot be hashed -- not there, or not readable.
+    """
+    if get_read_file_document_cache_ttl_seconds() <= 0:
+        return None
+    try:
+        # Both directories come from the cache itself, so no private path name
+        # is spelled out here.
+        probe = cache_dir_for_scope(owner_user_id, ())
+        if task_id is not None:
+            probe = probe.parent
+        if not probe.is_dir():
+            return None
+    except (OSError, RuntimeError):
+        # A directory that cannot be probed says nothing about what is in it,
+        # so the file is hashed as it would be without the probe.
+        pass
+    try:
+        # ``is_file`` is inside the guard with the hash: a missing file is
+        # False, but a directory that cannot be traversed or a volume error
+        # raises, and either would fail the delete.
+        if not file_path.is_file():
+            return None
+        return content_sha256(file_path)
+    except OSError as exc:
+        logger.warning(
+            "Could not hash the local file of %s for the document cache (%s)",
+            subject,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _remove_document_cache_entries(
+    subject: str,
+    owner_user_id: int,
+    task_id: Optional[int],
+    sha256: str,
+) -> None:
+    """Delete the entries that hold a deleted file's text.
+
+    The owner is the file's, not the caller's: an admin may be deleting someone
+    else's file, and it was that owner's reads that wrote the entries. Those
+    reads ran under the owner's unscoped directory or, when the file belongs to
+    a task, under that task's scope, so both are cleared with the same scope
+    capture the other deletion paths use. Two candidate scopes can name one
+    directory, which is then visited once.
+
+    A scope that will not resolve, and a removal that fails, do not reach the
+    caller: the file and its row are already deleted, so a retry finds nothing
+    and answers 404, and -- unlike the files-only task deletion, which reports a
+    failure the host can re-run -- there is nothing left here to re-run. One
+    directory that cannot be cleared does not skip the next, which may be the
+    one holding the text; naming a directory is part of that same per-directory
+    guard, since a directory that cannot be named cannot be cleared. Each
+    failure is one warning naming the upload but never its name or path.
+    """
+    scopes: list[tuple[str, ...]] = [()]
+    if task_id is not None:
+        try:
+            target = capture_workspace_cleanup_target(
+                task_id, owner_user_id, prefer_active_scope=False
+            )
+        except Exception as exc:
+            # Not raised to the caller even for a driver error: the file and
+            # its row are already deleted, and a retry of the request would
+            # only find 404, so this one deletion is reported as done.
+            logger.warning(
+                "Task %s scope did not resolve (%s); the document cache entries "
+                "of %s in that scope were not removed",
+                task_id,
+                type(exc).__name__,
+                subject,
+            )
+        else:
+            # A fresh capture always records the scope as a tuple; only a
+            # target read back from a removal obligation carries None, and
+            # this is not one of those.
+            scopes.append(cast(tuple[str, ...], target.scope_segments))
+    cleared: set[Path] = set()
+    for scope_segments in scopes:
+        try:
+            scope_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+            if scope_dir in cleared:
+                continue
+            cleared.add(scope_dir)
+            remove_cached_document(owner_user_id, scope_segments, sha256)
+        except Exception as exc:
+            logger.warning(
+                "Could not remove the document cache entries of %s in one scope (%s)",
+                subject,
+                type(exc).__name__,
+            )
+
+
 @file_router.delete("/{file_id:path}")
 async def delete_file(
     file_id: str,
@@ -2499,7 +2830,7 @@ async def delete_file(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     file_record, file_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions
@@ -2507,13 +2838,53 @@ async def delete_file(
         _check_file_access(file_record, user)
         file_name = str(file_record.filename)
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = file_path.name
 
     _ensure_under_uploads(file_path, owner_user_id)
     legacy_cache_source = file_path.resolve() if file_record is None else None
+    # The document cache entries are addressed by content and live under the
+    # file owner's scopes, so the digest, the task whose scope holds them and
+    # the name a warning uses are all taken before anything is deleted. The
+    # cache owner is the row's when there is one: a row can outlive a move of
+    # its file under another user's directory, and it is the row's owner whose
+    # reads the entries belong to. Every path check above stays with the
+    # directory's owner.
+    document_cache_owner_user_id = (
+        _file_user_id_value(file_record) if file_record is not None else owner_user_id
+    )
+    document_cache_subject = _document_cache_log_subject(file_record)
+    document_cache_task_id = (
+        int(file_record.task_id)
+        if file_record is not None and file_record.task_id is not None
+        else None
+    )
+    # A stored checksum is parsed, not hashed, so this runs in the request's
+    # event loop.
+    document_cache_sha256 = (
+        checksum_to_sha256_hex(str(file_record.checksum or ""))
+        if file_record is not None
+        else None
+    )
+    if document_cache_sha256 is None:
+        # Only a record from before checksums and a legacy path with no record
+        # read the local file through the hash. That walks the whole file, so
+        # the connection the row was read through is returned first, as the
+        # upload route does; the session re-acquires one when the row is next
+        # read.
+        row_id = file_record.id if file_record is not None else None
+        release_db_connection_if_clean(db)
+        document_cache_sha256 = await run_tracked(
+            _document_cache_local_sha256,
+            file_path,
+            document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
+        )
+        # Returning the connection rolled the session back, which expired the
+        # row, and another request may have deleted it while this one waited on
+        # the worker; a row that is gone now is a file that is gone.
+        if file_record is not None and db.get(UploadedFile, row_id) is None:
+            raise HTTPException(status_code=404, detail="File not found")
 
     if file_record:
         storage_key = str(file_record.storage_key or "")
@@ -2561,6 +2932,27 @@ async def delete_file(
     else:
         assert legacy_cache_source is not None
         delete_legacy_preview_caches(legacy_cache_source)
+
+    # Runs after the source file is gone, so a read that asks for this upload
+    # path and has not reached the write's check yet cannot publish its entry
+    # back (``document_cache._write_entry`` stores nothing once the path it was
+    # given is gone). A path the deletion leaves in place -- a workspace copy
+    # -- still exists and stores what it parses, and the instant between that
+    # check and the write stays outside this.
+    #
+    # It deletes files under the shared storage root, so it runs as a tracked
+    # writer and to completion: the file and its row are already deleted, so a
+    # request cancelled while it waits for the worker settles the removal first
+    # and raises the cancellation after it, and the text does not stay on disk
+    # for its whole lifetime.
+    if document_cache_sha256 is not None:
+        await run_tracked_to_completion(
+            _remove_document_cache_entries,
+            document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
+            document_cache_sha256,
+        )
 
     return {
         "success": True,

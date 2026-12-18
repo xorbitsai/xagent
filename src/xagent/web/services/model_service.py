@@ -19,6 +19,7 @@ from xagent.core.model.image.base import (
     retry_image_call,
 )
 
+from ...core.model.asr.adapter import supports_batch_asr
 from ...core.model.chat.basic.base import BaseLLM
 from ...core.model.image.dashscope import DashScopeImageModel
 from ...core.model.image.gemini import GeminiImageModel
@@ -27,7 +28,7 @@ from ...core.model.image.xinference import XinferenceImageModel
 from ...core.model.video.base import BaseVideoModel
 from ...core.retry import create_retry_wrapper
 from ..models.model import Model as DBModel
-from .llm_utils import AutoModelUnavailableError
+from .llm_utils import PLATFORM_MODEL_MANAGER, AutoModelUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,113 @@ def _is_model_visible_to_user(
             user_id,
         )
         return False
+
+
+def rank_name_matched_models(
+    db: Session, candidates: list[Any], user_id: Optional[int]
+) -> list[Any]:
+    """Return the *candidates* that *user_id* may use, best match first.
+
+    *candidates* are active ``models`` rows that share the ``model_name`` a
+    caller asked for. Visibility matches ``_is_model_visible_to_user``: the
+    model visibility hook can hide a row, otherwise the user sees rows they
+    own and rows shared by a user ``_get_visible_user_ids`` returns. Without
+    a user (standalone / non-web context) only that shared part applies, so
+    another user's private row is never returned.
+
+    Order: the user's own rows, then platform-managed rows, then other shared
+    rows; ties by primary key, so the choice does not depend on scan order.
+    """
+    from ..models.user import UserModel
+
+    pks = [int(row.id) for row in candidates]
+    if not pks:
+        return []
+
+    sharer_ids = set(_get_visible_user_ids(db, user_id))
+    owned: set[int] = set()
+    shared: set[int] = set()
+    for pk, link_user_id, is_owner, is_shared in db.query(
+        UserModel.model_id,
+        UserModel.user_id,
+        UserModel.is_owner,
+        UserModel.is_shared,
+    ).filter(UserModel.model_id.in_(pks)):
+        if user_id is not None and link_user_id == user_id and is_owner:
+            owned.add(pk)
+        if is_shared and link_user_id in sharer_ids:
+            shared.add(pk)
+
+    visible = [
+        row
+        for row in candidates
+        if (int(row.id) in owned or int(row.id) in shared)
+        and _passes_model_visibility_hook(db, user_id, row)
+    ]
+
+    def _rank(row: Any) -> tuple[int, int]:
+        if int(row.id) in owned:
+            tier = 0
+        elif row.managed_by == PLATFORM_MODEL_MANAGER:
+            tier = 1
+        else:
+            tier = 2
+        return tier, int(row.id)
+
+    return sorted(visible, key=_rank)
+
+
+def usable_models(
+    db: Session, user_id: int, *, among_ids: Optional[list[int]] = None
+) -> list[DBModel]:
+    """Return the active models *user_id* may use, best match first.
+
+    Same visibility as ``_is_model_visible_to_user`` plus the active check,
+    evaluated for a set of rows. A coarse SQL pass keeps active models that
+    have a link row the user owns or a shared link row from a visible user;
+    it also keeps models the user only has a non-owner link to, so
+    ``rank_name_matched_models`` makes the exact decision and applies the
+    model visibility hook. When *among_ids* is given, only those primary keys
+    are considered, and an empty list considers none.
+
+    The coarse pass selects ``models`` rows through ``IN (subquery)``. It must
+    not join the link table and de-duplicate whole ``models`` rows: that
+    needs an equality operator on the JSON ``abilities`` column, which
+    PostgreSQL does not have. Database errors propagate.
+    """
+    from sqlalchemy import select
+
+    from ..models.user import UserModel
+
+    visible_links = select(UserModel.model_id).where(
+        build_user_model_visibility_filter(user_id, _get_visible_user_ids(db, user_id))
+    )
+    query = db.query(DBModel).filter(
+        DBModel.is_active.is_(True), DBModel.id.in_(visible_links)
+    )
+    if among_ids is not None:
+        query = query.filter(DBModel.id.in_(among_ids))
+    return rank_name_matched_models(db, query.all(), user_id)
+
+
+def slot_assignable_models(
+    db: Session, user_id: int, *, among_ids: Optional[list[int]] = None
+) -> list[DBModel]:
+    """Return the models *user_id* can put in an agent model slot.
+
+    The usable models whose category is ``llm``, because slot resolution at
+    run time only accepts chat models. Code that needs this rule calls this
+    function instead of repeating the category test. It is not applied
+    everywhere: ``POST /v1/agents`` and ``POST /v1/agents/from-template``
+    accept a model of any category, and slot resolution at run time does not
+    call this function. The ``unresolved_models`` field description of
+    ``V1AgentDetail`` lists where run time differs.
+    """
+    return [
+        model
+        for model in usable_models(db, user_id, among_ids=among_ids)
+        if model.category == "llm"
+    ]
 
 
 def _create_default_llm_instance(
@@ -1345,6 +1453,8 @@ def _get_models_by_category(
                 or ability not in abilities
             ):
                 continue
+            if ability == "asr" and not supports_batch_asr(db_model):
+                continue
 
             model_provider = str(db_model.model_provider).strip().lower()
             # api_key may be empty for self-hosted Xinference (no auth);
@@ -1539,7 +1649,11 @@ def get_default_asr_model(
                         .first()
                     )
 
-                    if asr_default and asr_default.model:
+                    if (
+                        asr_default
+                        and asr_default.model
+                        and supports_batch_asr(asr_default.model)
+                    ):
                         if _is_model_visible_to_user(
                             model_db, asr_default.model.id, user_id
                         ):
@@ -1563,15 +1677,17 @@ def get_default_asr_model(
                             _get_visible_user_ids(model_db, user_id)
                         ),
                     )
-                    .limit(1)
                     .all()
                 )
 
-                if admin_asr_defaults:
+                for asr_default in admin_asr_defaults:
+                    if not supports_batch_asr(asr_default.model):
+                        continue
                     try:
-                        return get_asr_model_instance(admin_asr_defaults[0].model)
+                        return get_asr_model_instance(asr_default.model)
                     except Exception as e:
                         logger.warning(f"Failed to create ASR model instance: {e}")
+                        break
 
         except Exception as e:
             logger.warning(f"Database query failed for ASR model: {e}")

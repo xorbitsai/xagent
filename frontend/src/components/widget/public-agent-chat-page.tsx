@@ -3,23 +3,41 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Loader2, MessageSquarePlus } from "lucide-react"
 import { ChatStartScreen } from "@/components/chat/ChatStartScreen"
+import { WidgetVoiceConversation } from "@/components/chat/widget-voice-conversation"
 import { TaskConversationPanel } from "@/components/task/task-conversation-panel"
-import { iconButtonClassName, WidgetChromeControls } from "@/components/widget/widget-chrome-controls"
+import { WidgetChatStartScreen, WidgetWelcomeMessage } from "@/components/widget/widget-chat-start"
+import {
+  iconButtonClassName,
+  tintedIconButtonClassName,
+  WidgetChromeControls,
+} from "@/components/widget/widget-chrome-controls"
 import { AppProvider, useApp, type AppProviderTransportConfig } from "@/contexts/app-context-chat"
 import { useWidgetInitialMessage } from "@/hooks/use-widget-initial-message"
 import { useWidgetOpenMessage, W_SEND_FAILED } from "@/hooks/use-widget-open-message"
 import { resolveReportedTimezone } from "@/hooks/use-websocket"
 import { usePublicFileAccessPolicy } from "@/contexts/file-access-context"
+import { VoiceCallStoreProvider } from "@/contexts/voice-call-store"
+import { classifyWidgetVoiceEvent, WIDGET_BUSY_TASK_STATUSES, widgetAnswerRequestId } from "@/hooks/use-widget-voice-call"
 import { useI18n } from "@/contexts/i18n-context"
 import { uploadPublicChatFile } from "@/lib/public-chat-file-upload"
 import { normalizeUploadFileIds } from "@/lib/upload-file-ids"
 import { clientErrorTranslationKey } from "@/lib/client-errors"
 import { notifySendFailure } from "@/lib/send-failure-notice"
+import { pageMayUseMicrophone } from "@/lib/widget-microphone"
 import { normalizeTaskStatus } from "@/lib/task-status"
 import { requestPromptContext } from "@/lib/widget-parent-message"
 import {
+  DEFAULT_WIDGET_CHAT_APPEARANCE,
+  parseWidgetChatAppearance,
+  readableTextColor,
+  type WidgetChatAppearance,
+} from "@/lib/widget-appearance"
+import {
   getApiUrl,
+  getWsUrl,
 } from "@/lib/utils"
+import type { VoiceAudioTransport } from "@/lib/voice-audio"
+import { websocketAuthProtocols } from "@/lib/websocket-auth"
 
 interface PublicAgentChatPageProps {
   authMode: "widget" | "share"
@@ -28,6 +46,7 @@ interface PublicAgentChatPageProps {
   searchAgentId?: number | null
   embedTicket?: string | null
   widgetKey?: string | null
+  showToolProcess?: boolean
 }
 
 type PublicAuthResult = {
@@ -39,6 +58,27 @@ type PublicAuthResult = {
   suggested_prompts?: string[] | null
   // Set instead of agent_id when the share token exposes a workforce.
   workforce_id?: number | null
+  // The server offers voice calls to this widget visitor. Missing means no.
+  voice_enabled?: boolean | null
+  // The owner-set widget appearance; see parseWidgetChatAppearance.
+  appearance?: unknown
+}
+
+// A voice call is offered only to an embedded widget whose server said so, and
+// only where the page can use the microphone: as a top-level page, or in an
+// iframe widget.js delegated the microphone to (it adds voice=1 unless the
+// site set data-voice="false"), and only where pageMayUseMicrophone() finds
+// the page secure and not blocked by a permissions policy. voice=1 is an
+// unsigned hint that any page can add to the URL itself and is not a
+// permission: whether voice calls are offered is decided by the server
+// (voice_enabled in the login response), and the voice endpoints check again
+// on every request.
+function widgetVoiceCallOffered(authMode: "widget" | "share", voiceEnabled: boolean | null | undefined): boolean {
+  if (authMode !== "widget" || voiceEnabled !== true) return false
+  let topLevel = false
+  try { topLevel = window.self === window.top } catch { topLevel = false }
+  const delegated = topLevel || new URLSearchParams(window.location.search).get("voice") === "1"
+  return delegated && pageMayUseMicrophone()
 }
 
 interface PublicConversationContentProps {
@@ -52,7 +92,11 @@ interface PublicConversationContentProps {
   agentLogo: string | null
   agentDescription: string | null
   suggestedPrompts: string[]
+  // Only the embedded widget has one; share links keep the default look.
+  appearance?: WidgetChatAppearance
   onAuthInvalidated?: () => void
+  voiceCallOffered?: boolean
+  showToolProcess?: boolean
 }
 
 // WS-close reasons that mean "this session isn't usable as-is" rather than a
@@ -128,15 +172,16 @@ const isShareTokenExpired = (token: string): boolean => {
 // read back under guest B's token (two-tab race, post-expiry re-auth, or a
 // pre-#973 legacy token), which would otherwise leave that task permanently
 // unreachable. Falls back to a stable bucket on any decode failure.
-const shareGuestIdFromToken = (token: string): string => {
+const guestIdFromToken = (token: string, fallback = "anonymous"): string => {
   const guestId = decodeJwtClaims(token)?.guest_id
-  return typeof guestId === "string" && guestId ? guestId : "anonymous"
+  return typeof guestId === "string" && guestId ? guestId : fallback
 }
 
 type PublicMessageConfig = Record<string, unknown>
 
 function PublicConversationContent({
   authMode,
+  showToolProcess = false,
   routeToken,
   normalizedGuestId,
   accessToken,
@@ -146,7 +191,9 @@ function PublicConversationContent({
   agentLogo,
   agentDescription,
   suggestedPrompts,
+  appearance = DEFAULT_WIDGET_CHAT_APPEARANCE,
   onAuthInvalidated,
+  voiceCallOffered = false,
 }: PublicConversationContentProps) {
   const {
     state,
@@ -154,8 +201,12 @@ function PublicConversationContent({
     sendMessage,
     setTaskId,
     connectionError,
+    connectionPhase,
+    isConnected,
+    isMessageDeliveryPending,
     voiceInputEnabled,
     isSendInFlight,
+    isTurnStarting,
   } = useApp()
   const { t } = useI18n()
   const [createTaskError, setCreateTaskError] = useState<string | null>(null)
@@ -169,7 +220,7 @@ function PublicConversationContent({
     // task minted under one guest is never read back under another's token — a
     // two-tab race, a post-expiry re-auth, or a pre-#973 legacy token would
     // otherwise leave that task permanently unreachable. #973.
-    ? `${authMode}_task_${routeToken}_${agentId ?? "anonymous"}_${shareGuestIdFromToken(accessToken)}`
+    ? `${authMode}_task_${routeToken}_${agentId ?? "anonymous"}_${guestIdFromToken(accessToken)}`
     // Include the owner id so two different widgets embedded on the same site
     // (which share a guest id) don't collide on one stored task. A workforce
     // widget has no agentId, so fall back to its workforceId.
@@ -403,18 +454,34 @@ function PublicConversationContent({
   // is ended once while that reset is still being applied.
   const resetIssuedForTaskIdRef = useRef<number | null>(null)
 
-  // XagentWidget.open(message) from the host page always starts a new
-  // conversation, one message at a time. A message waits in the hook's slot
-  // while any send is in flight: a task being created (isBootstrappingTask) or
-  // a send anywhere on the page that has not settled (isSendInFlight), whose
-  // queued delivery a reset would fail. With a conversation open it is first
-  // ended the way the "new conversation" control ends it, and the send runs in
-  // a later render. The taskId read here and the handleSend called here belong
-  // to the same render, so that handleSend already sees no conversation.
+  const taskStatus = state.currentTask?.status || ""
+  // Whether words that must not enter the turn in progress have to wait.
+  const turnBusy = state.taskId === null
+    ? isBootstrappingTask || isSendInFlight
+    : state.isProcessing || isMessageDeliveryPending || !isConnected || isSendInFlight
+      || WIDGET_BUSY_TASK_STATUSES.includes(taskStatus)
+
+  // XagentWidget.open(message) from the host page starts a new conversation,
+  // one message at a time. A message waits in the hook while any send is in
+  // flight: a task being created (isBootstrappingTask) or a send anywhere on the
+  // page that has not settled (isSendInFlight), whose queued delivery a reset
+  // would fail. With a conversation open it is first ended the way the "new
+  // conversation" control ends it, and the send runs in a later render. The
+  // taskId read here and the handleSend called here belong to the same render,
+  // so that handleSend already sees no conversation.
+  // With continueConversation an open conversation is kept instead. The server
+  // would put a message sent during a turn into the answer being written, so the
+  // message waits until no turn runs or is about to start, and until a new
+  // connection has replayed the conversation, which is what shows its status.
+  // It is then sent as a typed one is, also as the answer when the task waits on
+  // a question. With the connection gone for good nothing more will show: the
+  // send fails and the visitor is told.
   useEffect(() => {
     if (!openRequest) return
     if (!hasResolvedStoredTask || isBootstrappingTask || isSendInFlight) return
-    if (state.taskId !== null) {
+    const continued = openRequest.continueConversation && state.taskId !== null
+    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || state.isHistoryLoading)) return
+    if (!continued && state.taskId !== null) {
       if (resetIssuedForTaskIdRef.current !== state.taskId) {
         resetIssuedForTaskIdRef.current = state.taskId
         handleNewConversation()
@@ -422,30 +489,81 @@ function PublicConversationContent({
       return
     }
     resetIssuedForTaskIdRef.current = null
-    takeOpenRequest(openRequest.seq)
+    if (!takeOpenRequest(openRequest.seq)) return
     openingTaskCreatedRef.current = false
-    handleSend(openRequest.message, undefined, []).catch((error: unknown) => {
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
+    handleSend(openRequest.message, requestId ? { metadata: { request_id: requestId } } : undefined, []).catch((error: unknown) => {
       console.warn(W_SEND_FAILED)
-      // The notice the start screen's input raises for its own failed send,
-      // from the same helper. Once the task exists that input has been
-      // replaced, so a lost connection shows nothing; every other failure
-      // raises the toast. A header error, when there is one, is handleSend's own.
+      // The notice the chat's input raises for its own failed send, from the
+      // same helper. Once this message's own task exists the start screen's
+      // input has been replaced, so a lost connection shows nothing; every other
+      // failure raises the toast. A header error, when there is one, is
+      // handleSend's own.
       notifySendFailure(error, t, { suppressConnectionLost: openingTaskCreatedRef.current })
     })
   }, [
+    connectionPhase,
     handleNewConversation,
     handleSend,
     hasResolvedStoredTask,
     isBootstrappingTask,
     isSendInFlight,
+    isTurnStarting,
     openRequest,
+    state.currentTask,
+    state.isHistoryLoading,
     state.taskId,
     t,
     takeOpenRequest,
+    turnBusy,
   ])
+
+  const [voiceOpen, setVoiceOpen] = useState(false)
+  const voiceTransport = useMemo<VoiceAudioTransport>(() => ({
+    // Same handshake credential as the chat socket; the server picks the models.
+    openAsrSocket: () => new WebSocket(`${getWsUrl().replace(/\/$/, "")}/api/widget/voice/asr`, websocketAuthProtocols(accessToken)),
+    startFrame: { type: "start", format: "pcm", sample_rate: 16000 },
+    requestTts: (text, signal) => fetch(`${getApiUrl()}/api/widget/voice/tts`, {
+      method: "POST", signal,
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }),
+    classify: classifyWidgetVoiceEvent,
+  }), [accessToken])
+  // Not connected yet, or a first message still in flight, only holds the
+  // words back (turnBusy); a lost connection is what ends the call.
+  const voiceDisabled = state.taskId !== null && connectionPhase === "lost"
+  // Spoken words are sent exactly as the composer sends typed ones: with the
+  // call's client message id, and answering the question the task is waiting
+  // on (the same request id the conversation panel hands the composer).
+  const sendSpoken = useCallback((text: string, clientMessageId: string) => {
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
+    return handleSend(text, { clientMessageId, ...(requestId ? { metadata: { request_id: requestId } } : {}) }, [])
+  }, [handleSend, state.currentTask, state.taskId])
+  const openVoiceCall = useCallback(() => setVoiceOpen(true), [])
+  const VoiceScope = voiceCallOffered ? VoiceCallStoreProvider : React.Fragment
 
   const resolvedAgentName = state.currentTask?.agentName || agentName || t("widgetChat.title")
   const resolvedAgentLogo = state.currentTask?.agentLogoUrl || agentLogo || null
+  const resolvedAgentLogoSrc = resolvedAgentLogo
+    ? resolvedAgentLogo.startsWith("http") ? resolvedAgentLogo : `${getApiUrl()}${resolvedAgentLogo.startsWith("/") ? "" : "/"}${resolvedAgentLogo}`
+    : null
+  // The owner's header logo stands for the agent in the header and beside the
+  // welcome message; without one the agent's own logo does.
+  // An owner logo that fails to load (deleted, unreachable) falls back to the
+  // agent's own logo rather than a broken image.
+  const [ownerLogoFailed, setOwnerLogoFailed] = useState(false)
+  const ownerLogoSrc = appearance.headerLogoPath && !ownerLogoFailed
+    ? `${getApiUrl()}${appearance.headerLogoPath}`
+    : null
+  const avatarSrc = ownerLogoSrc ?? resolvedAgentLogoSrc
+  const handleAvatarError = ownerLogoSrc ? () => setOwnerLogoFailed(true) : undefined
+  const headerColor = appearance.headerColor
+  const headerStyle = headerColor
+    ? { backgroundColor: headerColor, color: readableTextColor(headerColor) }
+    : undefined
+  const welcomeMessage = appearance.welcomeMessage || t("widgetChat.messages.welcome")
+  const chatStyle = authMode === "widget"
   const shouldShowStartScreen = !state.taskId && hasResolvedStoredTask
   const showStatus = !createTaskError
   const statusText = state.isHistoryLoading
@@ -456,14 +574,21 @@ function PublicConversationContent({
 
   return (
     <div className="h-screen flex flex-col bg-background">
-      <div className="flex-none p-4 border-b bg-card text-card-foreground shadow-sm z-10">
+      <div
+        className={headerStyle
+          ? "flex-none p-4 shadow-sm z-10"
+          : "flex-none p-4 border-b bg-card text-card-foreground shadow-sm z-10"}
+        style={headerStyle}
+        data-testid="widget-chat-header"
+      >
         <div className="flex items-center gap-3">
           <div className="flex items-center justify-center w-8 h-8 rounded-full bg-primary/10 text-primary overflow-hidden">
-            {resolvedAgentLogo ? (
+            {avatarSrc ? (
               <img
-                src={resolvedAgentLogo.startsWith("http") ? resolvedAgentLogo : `${getApiUrl()}${resolvedAgentLogo.startsWith("/") ? "" : "/"}${resolvedAgentLogo}`}
+                src={avatarSrc}
                 alt={resolvedAgentName}
                 className="w-full h-full object-cover"
+                onError={handleAvatarError}
               />
             ) : (
               <div className="w-5 h-5 rounded-full bg-primary/20" />
@@ -472,9 +597,13 @@ function PublicConversationContent({
           <div>
             <h1 className="text-sm font-semibold">{resolvedAgentName}</h1>
             {showStatus ? (
-              <p className="text-xs text-muted-foreground">{statusText}</p>
+              // Full text color on an owner header: the contrast choice only
+              // just clears AA on a mid-tone color, with nothing to spare.
+              <p className={headerStyle ? "text-xs" : "text-xs text-muted-foreground"}>{statusText}</p>
             ) : (
-              <p className="text-xs text-destructive">{createTaskError}</p>
+              // On a header in the owner's color the error keeps the header's
+              // text color, so it stays readable whatever the color is.
+              <p className={headerStyle ? "text-xs font-medium" : "text-xs text-destructive"}>{createTaskError}</p>
             )}
           </div>
           {/* A standalone share link has no parent widget.js to signal, so
@@ -499,16 +628,50 @@ function PublicConversationContent({
                 label: t("widgetChat.newConversation"),
                 onClick: handleNewConversation,
               } : undefined}
+              buttonClassName={headerStyle ? tintedIconButtonClassName : undefined}
             />
           )}
         </div>
       </div>
 
+      <VoiceScope>
+      {voiceCallOffered && (
+        <WidgetVoiceConversation
+          transport={voiceTransport}
+          taskId={state.taskId}
+          messages={state.messages}
+          busy={turnBusy}
+          waiting={taskStatus === "waiting_for_user"}
+          disabled={voiceDisabled}
+          onSend={sendSpoken}
+          // The widget socket accepts no pause: talking over the answer stops
+          // the speech, and the words go once the current run has finished.
+          onInterrupt={() => false}
+          open={voiceOpen}
+          onOpenChange={setVoiceOpen}
+        />
+      )}
       <div className="flex-1 min-h-0">
         {!hasResolvedStoredTask && !state.taskId ? (
           <div className="flex h-full items-center justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
+        ) : shouldShowStartScreen && chatStyle ? (
+          <WidgetChatStartScreen
+            welcomeMessage={welcomeMessage}
+            agentName={resolvedAgentName}
+            avatarUrl={avatarSrc}
+            onAvatarError={handleAvatarError}
+            prompts={suggestedPrompts}
+            onSend={(message, files, config) => handleSend(message, config, files)}
+            isSending={isBootstrappingTask || state.isProcessing}
+            inputValue={draftMessage}
+            onInputChange={setDraftMessage}
+            files={draftFiles}
+            onFilesChange={setDraftFiles}
+            voiceInputEnabled={voiceInputEnabled}
+            onVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
+          />
         ) : shouldShowStartScreen ? (
           <div className="h-full overflow-y-auto">
             <main className="container max-w-4xl mx-auto px-4 py-8">
@@ -527,6 +690,8 @@ function PublicConversationContent({
                 compactInput={true}
                 deferFileUpload={true}
                 voiceInputEnabled={voiceInputEnabled}
+                onVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
+                voiceConversationSource={voiceCallOffered ? "provided" : "account"}
                 autoFocus={true}
                 inputMinHeightClass="min-h-[44px]"
               />
@@ -539,18 +704,27 @@ function PublicConversationContent({
             showTokenUsage={false}
             showDagPreview={false}
             showTaskFiles={false}
-            // A visitor on a customer's site gets the answer, not the run: no
-            // reasoning, no tool arguments, no raw tool output. Share links
-            // keep the trace — #1041 scopes the hiding to the widget only.
+            // Widgets can opt into tool activity. Share links keep their full trace.
             showProcessView={authMode === "share"}
+            toolCallsOnly={showToolProcess}
             hideFileUpload={false}
             hideConfig={true}
             compactInput={true}
             deferFileUpload={true}
             onSend={handleSend}
+            onProvidedVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
+            leadingContent={chatStyle ? (
+              <WidgetWelcomeMessage
+                text={welcomeMessage}
+                agentName={resolvedAgentName}
+                avatarUrl={avatarSrc}
+                onAvatarError={handleAvatarError}
+              />
+            ) : undefined}
           />
         )}
       </div>
+      </VoiceScope>
     </div>
   )
 }
@@ -562,6 +736,7 @@ export function PublicAgentChatPage({
   searchAgentId = null,
   embedTicket = null,
   widgetKey = null,
+  showToolProcess = false,
 }: PublicAgentChatPageProps) {
   const { t } = useI18n()
   const normalizedGuestId = authMode === "widget" ? (guestId || "anonymous") : null
@@ -744,8 +919,9 @@ export function PublicAgentChatPage({
     <AppProvider token={publicAccessToken} transport={transport}>
       <PublicConversationContent
         authMode={authMode}
+        showToolProcess={authMode === "widget" && showToolProcess}
         routeToken={routeToken}
-        normalizedGuestId={normalizedGuestId}
+        normalizedGuestId={guestIdFromToken(resolvedAuthResult.access_token, normalizedGuestId ?? "anonymous")}
         accessToken={resolvedAuthResult.access_token}
         agentId={resolvedAuthResult.agent_id ?? searchAgentId ?? null}
         workforceId={resolvedAuthResult.workforce_id ?? null}
@@ -753,7 +929,9 @@ export function PublicAgentChatPage({
         agentLogo={resolvedAuthResult.agent_logo ?? null}
         agentDescription={resolvedAuthResult.agent_description ?? null}
         suggestedPrompts={resolvedAuthResult.suggested_prompts ?? []}
+        appearance={authMode === "widget" ? parseWidgetChatAppearance(resolvedAuthResult.appearance) : undefined}
         onAuthInvalidated={onAuthInvalidated}
+        voiceCallOffered={widgetVoiceCallOffered(authMode, resolvedAuthResult.voice_enabled)}
       />
     </AppProvider>
   )

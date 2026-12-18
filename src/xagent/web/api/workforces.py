@@ -5,7 +5,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
@@ -14,6 +22,7 @@ from ..auth_dependencies import get_current_user
 from ..models.agent import Agent, is_workforce_generated_manager_agent
 from ..models.database import get_db
 from ..models.deployment import Deployment, DeploymentOwnerType
+from ..models.task import Task
 from ..models.trigger import AgentTrigger
 from ..models.user import User
 from ..models.workforce import (
@@ -42,6 +51,21 @@ from ..services.deployments import (
 from ..services.llm_utils import AutoModelUnavailableError
 from ..services.task_agent_execution import load_agent_execution_detail
 from ..services.triggers import unregister_deleted_trigger_bindings
+from ..services.widget_appearance import (
+    WidgetAppearance,
+    WidgetAppearanceImageResponse,
+    get_workforce_appearance,
+    put_workforce_appearance,
+    read_image_upload,
+    upload_workforce_appearance_image,
+)
+from ..services.widget_voice_switch import (
+    OwnerCaller,
+    OwnerWidgetVoiceResponse,
+    WidgetVoiceSwitchRequest,
+    get_workforce_voice,
+    put_workforce_voice,
+)
 from ..services.workforce_access import (
     can_create_workforce,
     can_edit_workforce,
@@ -1133,6 +1157,82 @@ async def update_workforce_widget(
     return _serialize_workforce_widget(workforce, deployment)
 
 
+@router.get("/{workforce_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def get_workforce_widget_voice(
+    workforce_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> OwnerWidgetVoiceResponse:
+    """Whether widget voice is on for this workforce, and whether it can work.
+
+    Gated on ``can_edit_workforce``. A workforce without a deployment row has
+    voice off. The voice provider is asked only while the switch is on.
+    """
+    # Plain values first: the request session returns its connection next.
+    caller = OwnerCaller.of(user)
+    return await get_workforce_voice(db, caller, workforce_id)
+
+
+@router.put("/{workforce_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def put_workforce_widget_voice(
+    workforce_id: int,
+    request: WidgetVoiceSwitchRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> OwnerWidgetVoiceResponse:
+    """Turn widget voice on or off for this workforce's widget.
+
+    The widget must already have a deployment row (it never creates one), and
+    turning voice on needs an active workforce.
+    """
+    caller = OwnerCaller.of(user)
+    return await put_workforce_voice(db, caller, workforce_id, request.enabled)
+
+
+@router.get("/{workforce_id}/widget-appearance", response_model=WidgetAppearance)
+async def get_workforce_widget_appearance(
+    workforce_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearance:
+    """The look of this workforce's embedded widget.
+
+    Gated on ``can_edit_workforce``. Every default without a deployment row.
+    """
+    return get_workforce_appearance(db, user, workforce_id)
+
+
+@router.put("/{workforce_id}/widget-appearance", response_model=WidgetAppearance)
+async def put_workforce_widget_appearance(
+    workforce_id: int,
+    request: WidgetAppearance,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearance:
+    """Replace the look of this workforce's embedded widget.
+
+    The widget must already have a deployment row (this never creates one).
+    Fields left out or ``null`` return to the widget's defaults.
+    """
+    return await put_workforce_appearance(db, user, workforce_id, request)
+
+
+@router.post(
+    "/{workforce_id}/widget-appearance/images",
+    response_model=WidgetAppearanceImageResponse,
+)
+async def upload_workforce_widget_appearance_image(
+    workforce_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearanceImageResponse:
+    """Upload a PNG, JPEG or WebP image (at most 1 MB) for this workforce's
+    widget."""
+    data = await read_image_upload(file)
+    return await upload_workforce_appearance_image(db, user, workforce_id, data)
+
+
 @router.post(
     "/{workforce_id}/widget-key/rotate", response_model=WorkforceWidgetResponse
 )
@@ -1347,8 +1447,16 @@ async def list_workforce_runs(
         query = query.filter(WorkforceRun.is_preview.is_(False))
 
     total = query.count()
+    # Loaded without structured_output_record: reading the column from these objects, or
+    # from the same rows reached again through Session.get or a relationship in this
+    # session, raises; do not keep using these Task objects after a commit, because the
+    # reload after a commit reads the column back.
     runs = (
-        query.options(selectinload(WorkforceRun.task))
+        query.options(
+            selectinload(WorkforceRun.task).defer(
+                cast(Any, Task.structured_output_record), raiseload=True
+            )
+        )
         .order_by(WorkforceRun.created_at.desc(), WorkforceRun.id.desc())
         .offset((page - 1) * size)
         .limit(size)

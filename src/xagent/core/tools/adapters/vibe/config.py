@@ -75,8 +75,25 @@ async def run_with_tool_runtime_cleanup(
                 raise
 
 
+# The vendor rejected the platform's OAuth client (#3580). The connector
+# checks read it as its own class; a builtin provider's refresh names the
+# provider after a colon (``client_rejected:<provider>``).
+CLIENT_REJECTED_REASON = "client_rejected"
+_CLIENT_REJECTED_PROVIDER_REASON = re.compile(
+    r"client_rejected:[a-z0-9][a-z0-9-]{0,63}"
+)
+
+
+def is_client_rejected_reason(reason: object) -> bool:
+    return type(reason) is str and (
+        reason == CLIENT_REJECTED_REASON
+        or _CLIENT_REJECTED_PROVIDER_REASON.fullmatch(reason) is not None
+    )
+
+
 _PUBLIC_MCP_UNAVAILABLE_REASONS = frozenset(
     {
+        CLIENT_REJECTED_REASON,
         ACTOR_STDIO_SESSION_RUNTIME_UNAVAILABLE_REASON,
         ACTOR_STDIO_SHADOWED_REASON,
         NESTED_DELEGATION_NOT_APPROVABLE_REASON,
@@ -85,6 +102,7 @@ _PUBLIC_MCP_UNAVAILABLE_REASONS = frozenset(
         "authorization_required",
         "catalog_app_not_found",
         "config_load_failed",
+        "grant_not_allowed_for_task_source",
         "initialize",
         "insufficient_scope",
         "invalid_config",
@@ -100,6 +118,7 @@ _PUBLIC_MCP_UNAVAILABLE_REASONS = frozenset(
         "sandbox_list_tools",
         "sandbox_tool_wrap",
         "session_start",
+        "token_refresh_unavailable",
         "token_refresh_failed",
     }
 )
@@ -148,7 +167,11 @@ class MCPUnavailableSummary:
         )
         safe_reason = (
             reason
-            if type(reason) is str and reason in _PUBLIC_MCP_UNAVAILABLE_REASONS
+            if type(reason) is str
+            and (
+                reason in _PUBLIC_MCP_UNAVAILABLE_REASONS
+                or is_client_rejected_reason(reason)
+            )
             else _DEFAULT_MCP_UNAVAILABLE_REASON
         )
         safe_cause_type = (
@@ -424,6 +447,16 @@ class BaseToolConfig(ABC):
         """Get allowed knowledge base collections. None means all collections are allowed."""
         pass
 
+    def get_knowledge_base_team_id(self) -> Optional[int]:
+        """Get the team the governing agent's knowledge bases resolve against.
+
+        Separate from connector team visibility, so a caller can open one
+        without the other. Fail-closed default for every config that is not
+        web-backed: ``None`` keeps knowledge-base resolution keyed on the
+        runner alone.
+        """
+        return None
+
     def get_agent_creator_user_id(self) -> Optional[int]:
         """Get the governing agent's creator, for the knowledge-base seam.
 
@@ -569,6 +602,14 @@ class BaseToolConfig(ABC):
 
     def get_excluded_agent_id(self) -> Optional[int]:
         """Get agent ID to exclude from agent tools."""
+        return None
+
+    def get_excluded_model_ids(self) -> frozenset[str]:
+        """Media model ids this task excludes, inherited by delegated agents."""
+        return frozenset()
+
+    def get_allowed_model_ids(self) -> frozenset[str] | None:
+        """Media model ids this task allows, or None, inherited by delegated agents."""
         return None
 
     @abstractmethod
@@ -785,6 +826,9 @@ class ToolConfig(BaseToolConfig):
 
     def get_allowed_skills(self) -> Optional[List[str]]:
         return self.allowed_skills
+
+    def set_allowed_skills(self, allowed_skills: Optional[List[str]]) -> None:
+        self.allowed_skills = allowed_skills
 
     def get_user_id(self) -> Optional[int]:
         return self.user_id

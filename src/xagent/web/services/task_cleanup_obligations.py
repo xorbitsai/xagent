@@ -61,12 +61,15 @@ from ...config import get_task_cleanup_max_attempts
 from ...core.task_runtime import TaskRuntimeContext
 from ..models.task import Task
 from ..models.task_cleanup_obligation import TaskCleanupObligation
+from .generation import tick_allowed, wait_tick
 from .task_runtime import delete_task_extensions
 from .task_workspace_cleanup import (
     WorkspaceCleanupTarget,
+    remove_task_document_cache,
     remove_task_workspace,
     unscoped_workspace_cleanup_target,
 )
+from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +111,9 @@ MAX_ERROR_LENGTH = 2000
 #: than discharged. See :func:`workspace_obligation`.
 SCOPE_UNRESOLVED_REASON = (
     "the task's execution scope could not be resolved before its rows were "
-    "deleted; the unscoped candidates were cleared, but a workspace under a "
-    "scope segment cannot be located and needs manual reconciliation"
+    "deleted; the unscoped candidates were cleared, but a workspace or "
+    "document cache directory under a scope segment cannot be located and "
+    "needs manual reconciliation"
 )
 
 
@@ -189,8 +193,15 @@ def workspace_obligation(
     written under a scope segment is not among the candidates. Such an
     obligation is therefore never simply discharged; once its candidates are
     cleared it moves to ``abandoned`` so an operator sees it.
+
+    The locator carries the scope so the release can also remove the
+    parsed-document cache directory, which is named from it.
     """
 
+    # A target always carries the scope it captured; ``None`` exists only when
+    # an obligation is read back from a locator that predates this field (see
+    # :func:`workspace_target_from_obligation`).
+    assert target.scope_segments is not None
     return CleanupObligation(
         task_id=int(target.task_id),
         owner_id=target.owner_id,
@@ -199,6 +210,7 @@ def workspace_obligation(
         locator={
             "base_dirs": list(target.base_dirs),
             "scope_resolved": bool(scope_resolved),
+            "scope_segments": list(target.scope_segments),
         },
     )
 
@@ -273,11 +285,27 @@ def describe_cleanup_failure(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _workspace_target(obligation: RecordedCleanupObligation) -> WorkspaceCleanupTarget:
+def workspace_target_from_obligation(
+    obligation: RecordedCleanupObligation,
+) -> WorkspaceCleanupTarget:
+    """The cleanup target an obligation's locator names.
+
+    The one place a locator is read back, so the inline attempt that settles
+    an obligation and the driver that retries it act on the same target.
+
+    ``scope_segments`` is ``None`` for a locator recorded before it carried
+    the field -- obligations written by a version that did not yet need the
+    cache directory. That scope is not recoverable here, so the target says so
+    and the document cache is left to its lifetime and the periodic sweep,
+    while the workspace is removed from the candidates the locator does name.
+    """
+
+    recorded_scope = obligation.locator.get("scope_segments")
     return WorkspaceCleanupTarget(
         task_id=obligation.task_id,
         owner_id=obligation.owner_id,
         base_dirs=tuple(str(base) for base in obligation.locator.get("base_dirs", ())),
+        scope_segments=(None if recorded_scope is None else tuple(recorded_scope)),
     )
 
 
@@ -707,8 +735,13 @@ async def _release(
     """Release one obligation's resource; raise if it was not released."""
 
     if obligation.kind is CleanupResourceKind.WORKSPACE:
+        target = workspace_target_from_obligation(obligation)
         # ``rmtree`` of a possibly large tree: off the event loop.
-        await asyncio.to_thread(remove_task_workspace, _workspace_target(obligation))
+        await run_tracked(remove_task_workspace, target)
+        # The parsed-document cache is outside the workspace and named from
+        # the same target; a failure here raises like the removal above, which
+        # is this obligation's retry signal.
+        await run_tracked(remove_task_document_cache, target)
         return
     if obligation.kind is CleanupResourceKind.RUNTIME_EXTENSION:
         context = TaskRuntimeContext(
@@ -764,7 +797,7 @@ async def _warn_if_task_revived_during_release(
     a lock across.
     """
 
-    if await asyncio.to_thread(_task_id_is_live_sync, session_factory, claimed.task_id):
+    if await run_tracked(_task_id_is_live_sync, session_factory, claimed.task_id):
         logger.error(
             "Task cleanup obligation %s (task %s, %s) was released while its "
             "task id became live again; the release may have touched the new "
@@ -784,7 +817,7 @@ async def _attempt_claimed(
 ) -> CleanupObligationStatus | None:
     """Release one claimed obligation and write its outcome."""
 
-    if await asyncio.to_thread(_task_id_is_live_sync, session_factory, claimed.task_id):
+    if await run_tracked(_task_id_is_live_sync, session_factory, claimed.task_id):
         # A live task holds this id again -- SQLite reuses the highest rowid
         # once it is deleted. Whatever sits at this locator now belongs to that
         # task, so releasing it would destroy live data. (A task created in
@@ -831,7 +864,7 @@ async def _attempt_claimed(
                 "updated_at": now,
             }
             await _warn_if_task_revived_during_release(session_factory, claimed)
-            return await asyncio.to_thread(
+            return await run_tracked(
                 _settle_claim_sync, session_factory, claimed, values
             )
         except Exception as exc:  # noqa: BLE001
@@ -852,7 +885,7 @@ async def _attempt_claimed(
             now=now,
             max_attempts=max_attempts,
         )
-    return await asyncio.to_thread(_settle_claim_sync, session_factory, claimed, values)
+    return await run_tracked(_settle_claim_sync, session_factory, claimed, values)
 
 
 async def run_cleanup_obligation_batch(
@@ -874,13 +907,13 @@ async def run_cleanup_obligation_batch(
     """
 
     max_attempts = max_attempts or get_task_cleanup_max_attempts()
-    candidates = await asyncio.to_thread(
+    candidates = await run_tracked(
         _due_candidates_sync, session_factory, now=now or _utcnow(), limit=limit
     )
     report = CleanupRetryReport(due=len(candidates))
     for candidate in candidates:
         try:
-            claimed = await asyncio.to_thread(
+            claimed = await run_tracked(
                 _claim_sync,
                 session_factory,
                 candidate,
@@ -952,6 +985,9 @@ async def run_cleanup_obligation_loop(
     """
 
     while True:
+        if not await tick_allowed("task-cleanup-retry"):
+            await wait_tick("task-cleanup-retry", poll_interval_seconds)
+            continue
         backlog = False
         try:
             report = await run_cleanup_obligation_batch(
@@ -987,4 +1023,5 @@ __all__ = [
     "settle_cleanup_attempt_no_commit",
     "settle_cleanup_attempts_sync",
     "workspace_obligation",
+    "workspace_target_from_obligation",
 ]

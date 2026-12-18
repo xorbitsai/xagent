@@ -12,6 +12,7 @@ from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import clamp_limit, success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -19,6 +20,7 @@ logger = logging.getLogger("chartmogul-mcp")
 
 
 mcp = FastMCP("chartmogul-mcp")
+
 
 # ChartMogul's REST API (dev.chartmogul.com) authenticates every request with
 # HTTP Basic Auth: the account's API key as the username, empty password --
@@ -385,7 +387,7 @@ def _validated_list_result(result: Any, endpoint: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_list_customers(
     data_source_uuid: str | None = None,
     external_id: str | None = None,
@@ -440,7 +442,7 @@ def chartmogul_list_customers(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def chartmogul_create_customer(data: dict[str, Any]) -> str:
     """
     Create a customer (POST /customers).
@@ -461,7 +463,7 @@ def chartmogul_create_customer(data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_get_customer(uuid: str) -> str:
     """
     Get one customer by uuid (GET /customers/{uuid}).
@@ -482,7 +484,7 @@ def chartmogul_get_customer(uuid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_update_customer(uuid: str, data: dict[str, Any]) -> str:
     """
     Update a customer (PATCH /customers/{uuid}).
@@ -503,7 +505,7 @@ def chartmogul_update_customer(uuid: str, data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_delete_customer(uuid: str) -> str:
     """
     Permanently delete a customer, including all its associated data
@@ -526,7 +528,7 @@ def chartmogul_delete_customer(uuid: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_list_contacts(
     email: str | None = None,
     customer_uuid: str | None = None,
@@ -569,7 +571,7 @@ def chartmogul_list_contacts(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def chartmogul_create_contact(customer_uuid: str, data: dict[str, Any]) -> str:
     """
     Create a contact under a customer (POST /customers/{customer_uuid}/contacts).
@@ -601,7 +603,7 @@ def chartmogul_create_contact(customer_uuid: str, data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_get_contact(uuid: str) -> str:
     """
     Get one contact by uuid (GET /contacts/{uuid}).
@@ -618,7 +620,7 @@ def chartmogul_get_contact(uuid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_update_contact(uuid: str, data: dict[str, Any]) -> str:
     """
     Update a contact (PATCH /contacts/{uuid}).
@@ -636,7 +638,7 @@ def chartmogul_update_contact(uuid: str, data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_delete_contact(uuid: str) -> str:
     """
     Permanently delete a contact (DELETE /contacts/{uuid}). This cannot be
@@ -658,7 +660,7 @@ def chartmogul_delete_contact(uuid: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_list_opportunities(
     customer_uuid: str | None = None,
     owner: str | None = None,
@@ -715,7 +717,7 @@ def chartmogul_list_opportunities(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def chartmogul_create_opportunity(data: dict[str, Any]) -> str:
     """
     Create a sales opportunity (POST /opportunities).
@@ -737,7 +739,7 @@ def chartmogul_create_opportunity(data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_get_opportunity(uuid: str) -> str:
     """
     Get one sales opportunity by uuid (GET /opportunities/{uuid}).
@@ -760,7 +762,7 @@ def chartmogul_get_opportunity(uuid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_update_opportunity(uuid: str, data: dict[str, Any]) -> str:
     """
     Update a sales opportunity (PATCH /opportunities/{uuid}).
@@ -783,7 +785,7 @@ def chartmogul_update_opportunity(uuid: str, data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def chartmogul_delete_opportunity(uuid: str) -> str:
     """
     Permanently delete a sales opportunity (DELETE /opportunities/{uuid}).
@@ -807,7 +809,7 @@ def chartmogul_delete_opportunity(uuid: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def chartmogul_get_metrics(
     metric: MetricName,
     start_date: str,

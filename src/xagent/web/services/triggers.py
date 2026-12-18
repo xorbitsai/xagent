@@ -18,6 +18,7 @@ from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from ...config import get_host_trigger_run_timeout_seconds
 from ...core.tools.adapters.vibe.connector_runtime import (
     ERROR_RUNTIME_SECRET_UNAVAILABLE,
     ERROR_SCHEDULED_SECRET_UNAVAILABLE,
@@ -45,9 +46,8 @@ from .connector_runtime import (
     prepare_create_connector_runtime,
     reject_ephemeral_connector_runtime_payload,
 )
-from .routine_history_provenance import (
-    TRIGGER_TURN_ID_CONFIG_KEY,
-)
+from .conversation_storage_rollout import new_task_conversation_storage_version
+from .routine_history_provenance import TRIGGER_TURN_ID_CONFIG_KEY
 from .task_orchestrator import (
     TaskTurnError,
     TaskTurnNotFoundError,
@@ -56,6 +56,12 @@ from .task_orchestrator import (
     TurnKind,
 )
 from .time_utils import coerce_utc as _coerce_utc
+from .trigger_executors import (
+    HostTriggerExecutor,
+    HostTriggerRun,
+    get_trigger_executor,
+    registered_trigger_executor_kinds,
+)
 from .trigger_providers.base import TriggerConfigError
 from .trigger_providers.registry import maybe_get_trigger_provider
 from .trigger_providers.schemas import (
@@ -65,7 +71,12 @@ from .trigger_providers.schemas import (
     normalize_weekdays,
     parse_trigger_config,
 )
-from .user_oauth import get_scoped_user_oauth_account, is_ordinary_gmail
+from .user_oauth import (
+    get_scoped_user_oauth_account,
+    is_ordinary_gmail,
+    normalize_user_oauth_resource_owner_key,
+)
+from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
 
@@ -140,12 +151,15 @@ def _payload_snapshot(
     event_type: str | None,
     resource_id: str | None,
     received_at: datetime | None = None,
+    force_full_payload: bool = False,
 ) -> dict[str, Any]:
     """Conservative trigger-run snapshot: stable hash plus allow-listed metadata.
 
     Event content (e.g. Gmail sender/subject/snippet/body/headers) is never
     stored by default. Full payload content is stored only when the trigger
     explicitly opts in via store_full_payload, and then only encrypted.
+    Triggers run by a host executor always store it (encrypted): the run may
+    be started later from the database, which needs the original event.
     """
     snapshot: dict[str, Any] = {
         "payload_sha256": _payload_hash(payload),
@@ -156,7 +170,7 @@ def _payload_snapshot(
             "received_at": (received_at or _now()).isoformat(),
         },
     }
-    if _store_full_payload_enabled(trigger):
+    if force_full_payload or _store_full_payload_enabled(trigger):
         snapshot["encrypted_payload"] = encrypt_value(_json_dumps(payload))
     return snapshot
 
@@ -247,6 +261,8 @@ def _default_trigger_name(trigger_type: str) -> str:
         return "Scheduled trigger"
     if trigger_type == TriggerType.GMAIL.value:
         return "Gmail trigger"
+    if trigger_type == TriggerType.GITHUB.value:
+        return "GitHub trigger"
     return "Agent trigger"
 
 
@@ -685,6 +701,7 @@ def _validate_config(
     trigger_type: str,
     config: dict[str, Any],
     existing_config: dict[str, Any] | None = None,
+    trusted_resource_owner_key: str | None = None,
 ) -> str | None:
     """Validate config against the typed schema; return the resource identity.
 
@@ -697,6 +714,11 @@ def _validate_config(
     ``existing_config`` (an update's previous stored config, absent on
     create) enables narrow backward-compat leniency for legacy scheduled
     configs — see ``_tolerate_legacy_timezone_field``.
+
+    ``trusted_resource_owner_key`` is the owner namespace the *caller* has
+    already authorized from server-side context (a member-scoped integration).
+    A ``resource_owner_key`` inside the user-supplied config is never an
+    authority by itself; see ``_authorize_github_owner_key``.
     """
     if not isinstance(config, dict):
         raise TriggerServiceError("config must be an object")
@@ -726,7 +748,103 @@ def _validate_config(
             user_id=user_id,
             oauth_account_id=getattr(typed, "oauth_account_id", None),
         )
+    if trigger_type == TriggerType.GITHUB.value:
+        _authorize_github_owner_key(
+            typed.resource_owner_key,
+            trusted_key=trusted_resource_owner_key,
+            existing_config=existing_config,
+        )
+        _resolve_github_account_id(
+            db,
+            user_id=user_id,
+            oauth_account_id=typed.oauth_account_id,
+            resource_owner_key=typed.resource_owner_key,
+        )
+        if existing_config is not None:
+            _keep_github_binding_identity(typed, existing_config)
+        # The repository binding; the provider appends "#<hook id>" once the
+        # hook exists.
+        return str(typed.repository).lower()
     return None
+
+
+def _authorize_github_owner_key(
+    requested_key: str | None,
+    *,
+    trusted_key: str | None,
+    existing_config: dict[str, Any] | None,
+) -> None:
+    """Accept a config's owner namespace only when something trusted vouches.
+
+    The key selects another namespace's OAuth grant, so JSON from a public
+    request cannot grant it. It is accepted when the calling service passed the
+    same key as ``trusted_key``, or when it equals the key already stored on
+    this trigger (a previously authorized binding being resent unchanged).
+    """
+    if requested_key is None:
+        return
+    try:
+        trusted = normalize_user_oauth_resource_owner_key(trusted_key)
+    except ValueError:
+        trusted = None  # malformed trusted key vouches for nothing
+    if requested_key == trusted:
+        return
+    try:
+        stored = normalize_user_oauth_resource_owner_key(
+            (existing_config or {}).get("resource_owner_key")
+        )
+    except ValueError:
+        stored = None  # malformed stored value: fail closed
+    if stored is not None and requested_key == stored:
+        return
+    raise TriggerServiceError("GitHub account not found")
+
+
+def _resolve_github_account_id(
+    db: Session,
+    *,
+    user_id: int,
+    oauth_account_id: int,
+    resource_owner_key: str | None = None,
+) -> None:
+    """Require the selected account to be one of the owner's GitHub grants.
+
+    The account must live in exactly the trigger's owner namespace: ``None``
+    selects only ordinary accounts, a key selects only that key's accounts.
+    """
+    account = get_scoped_user_oauth_account(
+        db,
+        user_id=int(user_id),
+        account_id=int(oauth_account_id),
+        resource_owner_key=resource_owner_key,
+    )
+    if account is None or account.provider != "github":
+        raise TriggerServiceError("GitHub account not found")
+
+
+def _keep_github_binding_identity(typed: Any, existing_config: dict[str, Any]) -> None:
+    """Pin a GitHub trigger's repository and account for its whole lifetime.
+
+    The webhook lives on one repository and was created with one account, and
+    every teardown path depends on both staying put; changing either means
+    creating a new trigger.
+    """
+    try:
+        existing = parse_trigger_config(TriggerType.GITHUB.value, existing_config)
+    except ValidationError:
+        return  # unreadable legacy config: nothing to pin against
+    if str(typed.repository).lower() != str(existing.repository).lower():
+        raise TriggerServiceError(
+            "A GitHub trigger's repository cannot be changed; "
+            "create a new trigger for the other repository"
+        )
+    if int(typed.oauth_account_id) != int(existing.oauth_account_id) or (
+        typed.resource_owner_key != existing.resource_owner_key
+    ):
+        raise TriggerServiceError(
+            "A GitHub trigger's connected account cannot be changed; "
+            "create a new trigger to use another account"
+        )
 
 
 def _trigger_connector_runtime_payload(config: dict[str, Any] | None) -> Any:
@@ -786,7 +904,20 @@ def _register_trigger_with_provider(db: Session, trigger: AgentTrigger) -> None:
     provider = maybe_get_trigger_provider(str(trigger.type))
     if provider is None:
         return
+    trigger_id = int(trigger.id)
+    callback_id = str(trigger.callback_id) if trigger.callback_id else None
     _run_provider_coro(provider.register(db, trigger, trigger.config))
+    if callback_id is not None:
+        # The row may have been deleted during provisioning, and SQLite can
+        # hand its integer id to another trigger. Never refresh or return the
+        # row that now answers to this id.
+        current = (
+            db.query(AgentTrigger.callback_id)
+            .filter(AgentTrigger.id == trigger_id)
+            .scalar()
+        )
+        if current != callback_id:
+            raise TriggerNotFoundError("Trigger not found")
     db.refresh(trigger)
 
 
@@ -805,6 +936,29 @@ def _unregister_trigger_binding(
     _run_provider_coro(
         provider.unregister(db, trigger, config, resource_id=resource_id)
     )
+
+
+def collect_github_trigger_teardowns(
+    db: Session, *, agent_id: int | None = None, workforce_id: int | None = None
+) -> list[tuple[AgentTrigger, str, dict[str, Any], str | None]]:
+    """Snapshot an owner's GitHub triggers before its cascade delete.
+
+    A GitHub trigger's repository and account never change, so the snapshot
+    cannot go stale. Triggers are expunged so the tuples stay readable from
+    the worker threads of :func:`unregister_deleted_trigger_bindings`.
+    """
+    query = db.query(AgentTrigger).filter(AgentTrigger.type == TriggerType.GITHUB.value)
+    if agent_id is not None:
+        query = query.filter(AgentTrigger.agent_id == agent_id)
+    if workforce_id is not None:
+        query = query.filter(AgentTrigger.workforce_id == workforce_id)
+    teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]] = []
+    for trigger in query.all():
+        config = dict(trigger.config or {})
+        resource_id = str(trigger.resource_id) if trigger.resource_id else None
+        db.expunge(trigger)
+        teardowns.append((trigger, str(trigger.type), config, resource_id))
+    return teardowns
 
 
 def unregister_deleted_trigger_bindings(
@@ -939,6 +1093,8 @@ def create_agent_trigger(
     config: dict[str, Any] | None = None,
     prompt_template: str | None = None,
     secret: str | None = None,
+    executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     agent = get_owned_agent(db, user_id=user_id, agent_id=agent_id)
     if agent is None:
@@ -953,6 +1109,8 @@ def create_agent_trigger(
         config=config,
         prompt_template=prompt_template,
         secret=secret,
+        executor=executor,
+        resource_owner_key=resource_owner_key,
     )
 
 
@@ -967,6 +1125,8 @@ def create_workforce_trigger(
     config: dict[str, Any] | None = None,
     prompt_template: str | None = None,
     secret: str | None = None,
+    executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     """Create a workforce-owned trigger (workforce access checked by caller).
 
@@ -988,6 +1148,8 @@ def create_workforce_trigger(
         config=config,
         prompt_template=prompt_template,
         secret=secret,
+        executor=executor,
+        resource_owner_key=resource_owner_key,
     )
 
 
@@ -1003,6 +1165,8 @@ def _create_trigger(
     config: dict[str, Any] | None = None,
     prompt_template: str | None = None,
     secret: str | None = None,
+    executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     if (agent_id is None) == (workforce_id is None):
         raise TriggerServiceError(
@@ -1018,6 +1182,7 @@ def _create_trigger(
         user_id=user_id,
         trigger_type=resolved_type,
         config=resolved_config,
+        trusted_resource_owner_key=resource_owner_key,
     )
 
     plain_secret: str | None = None
@@ -1027,6 +1192,13 @@ def _create_trigger(
         callback_id = _new_callback_id()
         plain_secret = secret or _new_webhook_secret()
         secret_encrypted = encrypt_value(plain_secret)
+    elif resolved_type == TriggerType.GITHUB.value:
+        # The secret is installed into the GitHub hook by the provider and is
+        # never shown to the caller.
+        if secret:
+            raise TriggerServiceError("github triggers manage their own secret")
+        callback_id = _new_callback_id()
+        secret_encrypted = encrypt_value(_new_webhook_secret())
 
     next_run_at = None
     if resolved_type == TriggerType.SCHEDULED.value and enabled:
@@ -1048,6 +1220,7 @@ def _create_trigger(
         resource_id=resource_id,
         secret_encrypted=secret_encrypted,
         next_run_at=next_run_at,
+        executor=(executor or "").strip() or None,
     )
     db.add(trigger)
     db.commit()
@@ -1063,13 +1236,20 @@ def update_agent_trigger(
     agent_id: int,
     trigger_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     trigger = get_owned_trigger(
         db, user_id=user_id, agent_id=agent_id, trigger_id=trigger_id
     )
     if trigger is None:
         raise TriggerNotFoundError("Trigger not found")
-    return _apply_trigger_updates(db, trigger, user_id=user_id, updates=updates)
+    return _apply_trigger_updates(
+        db,
+        trigger,
+        user_id=user_id,
+        updates=updates,
+        resource_owner_key=resource_owner_key,
+    )
 
 
 def update_workforce_trigger(
@@ -1079,6 +1259,7 @@ def update_workforce_trigger(
     workforce_id: int,
     trigger_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     """Update a workforce-owned trigger (workforce access checked by caller)."""
     trigger = get_workforce_trigger(
@@ -1086,7 +1267,13 @@ def update_workforce_trigger(
     )
     if trigger is None:
         raise TriggerNotFoundError("Trigger not found")
-    return _apply_trigger_updates(db, trigger, user_id=user_id, updates=updates)
+    return _apply_trigger_updates(
+        db,
+        trigger,
+        user_id=user_id,
+        updates=updates,
+        resource_owner_key=resource_owner_key,
+    )
 
 
 def _apply_trigger_updates(
@@ -1095,6 +1282,7 @@ def _apply_trigger_updates(
     *,
     user_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     old_type = str(trigger.type)
     old_enabled = bool(trigger.enabled)
@@ -1118,14 +1306,29 @@ def _apply_trigger_updates(
             trigger_type=str(trigger.type),
             config=config,
             existing_config=old_config,
+            trusted_resource_owner_key=resource_owner_key,
         )
         setattr(trigger, "config", config)
+        if (
+            str(trigger.type) == TriggerType.GITHUB.value
+            and old_resource_id
+            and old_resource_id.partition("#")[0] == resource_id
+        ):
+            # Same repository: keep the recorded hook binding so the provider
+            # updates the existing hook instead of orphaning it.
+            resource_id = old_resource_id
         setattr(trigger, "resource_id", resource_id)
     if trigger.provider is None:
         setattr(trigger, "provider", str(trigger.type))
     if str(trigger.type) == TriggerType.WEBHOOK.value and trigger.callback_id is None:
         setattr(trigger, "callback_id", _new_callback_id())
-    if "secret" in updates and updates["secret"]:
+    if str(trigger.type) == TriggerType.GITHUB.value:
+        if updates.get("secret"):
+            raise TriggerServiceError("github triggers manage their own secret")
+        if updates.get("rotate_secret"):
+            # Re-registration below pushes the new secret to the GitHub hook.
+            setattr(trigger, "secret_encrypted", encrypt_value(_new_webhook_secret()))
+    elif "secret" in updates and updates["secret"]:
         plain_secret = str(updates["secret"])
         setattr(trigger, "secret_encrypted", encrypt_value(plain_secret))
     elif updates.get("rotate_secret"):
@@ -1443,6 +1646,7 @@ def _get_or_create_trigger_run(
             if resource_id is not None
             else (str(trigger.resource_id) if trigger.resource_id else None),
             received_at=received_at,
+            force_full_payload=bool(trigger.executor),
         ),
         idempotency_key=idempotency_key,
     )
@@ -1646,6 +1850,9 @@ def _attach_task_to_trigger_run(
             run=run,
             test=test,
         ),
+        conversation_storage_version=new_task_conversation_storage_version(
+            entry="trigger", owner_user_id=task_owner_user_id
+        ),
     )
     bind_create_connector_runtime_plan(task=task, plan=runtime_plan)
     db.add(task)
@@ -1688,6 +1895,11 @@ def prepare_trigger_run(
         resource_id=resource_id,
         received_at=received_at,
     )
+    if trigger.executor:
+        # Host-executed trigger: the run stays PENDING with no engine task;
+        # the host executor runs it once it is started (fire_trigger or the
+        # dispatcher).
+        return run, created
     if not created and run.task_id is not None:
         return run, False
 
@@ -1939,7 +2151,7 @@ async def _start_prepared_trigger_run_id(
     wait_for_completion: bool = False,
 ) -> bool:
     """Start one prepared trigger task from the backend process."""
-    start = await asyncio.to_thread(_load_prepared_trigger_start, run_id)
+    start = await run_tracked(_load_prepared_trigger_start, run_id)
     if start is None:
         return False
 
@@ -1963,14 +2175,14 @@ async def _start_prepared_trigger_run_id(
             actor_user_id=start.task_owner_user_id,
         )
     except TaskTurnError as exc:
-        marked_running = await asyncio.to_thread(
+        marked_running = await run_tracked(
             _mark_trigger_run_running_if_task_running,
             start.run_id,
             start.task_id,
         )
         if marked_running:
             return False
-        await asyncio.to_thread(
+        await run_tracked(
             _mark_trigger_run_failed_by_id,
             start.run_id,
             f"TaskTurnError: {exc.reason}",
@@ -1978,14 +2190,14 @@ async def _start_prepared_trigger_run_id(
         logger.info("Trigger run %s was not started: %s", start.run_id, exc.reason)
         return False
     except TaskTurnNotFoundError as exc:
-        await asyncio.to_thread(
+        await run_tracked(
             _mark_trigger_run_failed_by_id,
             start.run_id,
             f"{type(exc).__name__}: {exc}",
         )
         return False
     except Exception as exc:
-        await asyncio.to_thread(
+        await run_tracked(
             _mark_trigger_run_failed_by_id,
             start.run_id,
             f"{type(exc).__name__}: {exc}",
@@ -1993,7 +2205,7 @@ async def _start_prepared_trigger_run_id(
         logger.exception("Trigger run %s failed to start task", start.run_id)
         return False
 
-    await asyncio.to_thread(_mark_trigger_run_started, start)
+    await run_tracked(_mark_trigger_run_started, start)
 
     # Count one billable action for the trigger firing itself (webhook /
     # scheduled). Best-effort; never let metering break a trigger run.
@@ -2015,9 +2227,435 @@ async def _start_prepared_trigger_run_id(
                 return False
         elif asyncio.isfuture(started.background_task):
             await started.background_task
-        await asyncio.to_thread(_finish_trigger_run_after_task, start, started.run_id)
+        await run_tracked(_finish_trigger_run_after_task, start, started.run_id)
 
     return True
+
+
+# Set once shutdown starts: no new host run is claimed by this process. Runs
+# stay PENDING for the successor, like the release hold's deferral.
+_host_runs_closed = False
+# Delays before each attempt to write a host run's terminal state.
+_HOST_SETTLE_RETRY_DELAYS: tuple[float, ...] = (0.0, 0.5, 2.0)
+
+
+def accept_host_trigger_runs() -> None:
+    """Lift the shutdown fence: this process may claim host runs again."""
+    global _host_runs_closed
+    _host_runs_closed = False
+
+
+def _claim_pending_host_run(run_id: int) -> bool:
+    """Atomically move one PENDING run to RUNNING; True when this call won it."""
+    db = _with_session()
+    try:
+        return _claim_pending_trigger_run(db, run_id)
+    finally:
+        db.close()
+
+
+def _load_host_trigger_run(run_id: int, executor_kind: str) -> HostTriggerRun | None:
+    """Build the executor input of a run this process has claimed (RUNNING)."""
+    db = _with_session()
+    try:
+        run = db.query(TriggerRun).filter(TriggerRun.id == run_id).first()
+        if run is None:
+            return None
+        trigger = (
+            db.query(AgentTrigger)
+            .filter(AgentTrigger.id == int(run.trigger_id))
+            .first()
+        )
+        if trigger is None:
+            return None
+        try:
+            payload = decrypt_trigger_run_payload(run)
+            if not isinstance(payload, dict):
+                raise TriggerServiceError("Stored trigger payload is not an object")
+        except Exception as exc:
+            _mark_run_failed(
+                db,
+                trigger=trigger,
+                run=run,
+                error_message=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        snapshot = (
+            run.payload_snapshot if isinstance(run.payload_snapshot, dict) else {}
+        )
+        metadata = snapshot.get("metadata")
+        meta: dict[str, Any] = metadata if isinstance(metadata, dict) else {}
+        received_raw = meta.get("received_at")
+        try:
+            received_at = (
+                datetime.fromisoformat(received_raw)
+                if isinstance(received_raw, str)
+                else None
+            )
+        except ValueError:
+            received_at = None
+        test = str(run.idempotency_key).startswith(TEST_TRIGGER_RUN_KEY_PREFIX)
+        source_event_id = run.source_event_id
+        setattr(trigger, "last_run_at", run.started_at or _now())
+        setattr(trigger, "last_error", None)
+        db.add(trigger)
+        db.commit()
+        return HostTriggerRun(
+            run_id=int(run.id),
+            trigger_id=int(trigger.id),
+            user_id=int(trigger.user_id),
+            executor=executor_kind,
+            trigger_type=str(trigger.type),
+            provider=str(trigger.provider) if trigger.provider else None,
+            resource_id=meta.get("resource_id"),
+            event_type=meta.get("event_type"),
+            source_event_id=str(source_event_id) if source_event_id else None,
+            received_at=received_at,
+            payload=payload,
+            prompt=render_trigger_prompt(
+                trigger,
+                event_payload=payload,
+                source_event_id=str(source_event_id) if source_event_id else None,
+                test=test,
+            ),
+            test=test,
+        )
+    finally:
+        db.close()
+
+
+def _finish_host_trigger_run(run_id: int, error_message: str | None) -> None:
+    """Record the host executor's outcome; never overwrite a settled run."""
+    db = _with_session()
+    try:
+        status = (
+            TriggerRunStatus.FAILED.value
+            if error_message is not None
+            else TriggerRunStatus.COMPLETED.value
+        )
+        result = db.execute(
+            update(TriggerRun)
+            .where(TriggerRun.id == run_id)
+            .where(TriggerRun.status == TriggerRunStatus.RUNNING.value)
+            .values(
+                status=status,
+                error_message=error_message,
+                finished_at=_now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if error_message is not None and _rowcount(result) == 1:
+            run = db.query(TriggerRun).filter(TriggerRun.id == run_id).first()
+            if run is not None:
+                db.execute(
+                    update(AgentTrigger)
+                    .where(AgentTrigger.id == int(run.trigger_id))
+                    .values(last_error=error_message)
+                    .execution_options(synchronize_session=False)
+                )
+        db.commit()
+    finally:
+        db.close()
+
+
+async def _settle_host_trigger_run(run_id: int, error_message: str | None) -> None:
+    """Persist a host run's terminal state; never raise, never lose ownership.
+
+    The write is retried on database errors and shielded from cancellation (its
+    worker thread may still commit). When it cannot be confirmed the run is
+    recorded as unsettled in the release ledger: a run left RUNNING with no
+    in-process owner is exactly what a host must not read as settled.
+    """
+    from .release_hold import release_hold
+
+    last: Exception | None = None
+    for delay in _HOST_SETTLE_RETRY_DELAYS:
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            await asyncio.shield(
+                run_tracked(_finish_host_trigger_run, run_id, error_message)
+            )
+            return
+        except asyncio.CancelledError:
+            release_hold.record_unsettled(
+                "host_trigger_run",
+                f"run:{run_id}",
+                "settlement cancelled before the terminal write was confirmed",
+            )
+            raise
+        except Exception as exc:
+            last = exc
+            logger.warning(
+                "Terminal write for host trigger run %s failed", run_id, exc_info=True
+            )
+    release_hold.record_unsettled(
+        "host_trigger_run",
+        f"run:{run_id}",
+        f"terminal write failed: {type(last).__name__}",
+    )
+
+
+# How long a cancelled host executor gets to unwind before it is abandoned.
+_HOST_EXECUTOR_CANCEL_GRACE_SECONDS = 10.0
+
+
+def _consume_host_executor_result(task: asyncio.Future[None], run_id: int) -> None:
+    """Retrieve a finished host task's outcome so it is never left unretrieved."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning(
+            "Host executor for trigger run %s ended with an error after cancellation",
+            run_id,
+            exc_info=task.exception(),
+        )
+
+
+async def _cancel_with_grace(task: asyncio.Future[None], run_id: int) -> None:
+    """Cancel a host executor and give it a bounded grace to unwind.
+
+    One that ignores cancellation is abandoned: it keeps running with nobody
+    owning it, so the run is recorded as unsettled in the release ledger (the
+    lifecycle's own slot is freed when this returns). The task's outcome is
+    always consumed, immediately when it already finished.
+    """
+    from .release_hold import release_hold
+
+    task.cancel()
+    try:
+        await asyncio.wait({task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS)
+    finally:
+        if task.done():
+            _consume_host_executor_result(task, run_id)
+        else:
+            release_hold.record_unsettled(
+                "host_trigger_run",
+                f"run:{run_id}",
+                "host executor ignored cancellation and was abandoned",
+            )
+            task.add_done_callback(
+                lambda done: _consume_host_executor_result(done, run_id)
+            )
+
+
+async def _await_host_executor(
+    executor: HostTriggerExecutor, host_run: HostTriggerRun
+) -> str | None:
+    """Run the host executor under the run deadline.
+
+    Returns None when it finished (a raised error propagates), or the failure
+    text when the deadline expired. On expiry the coroutine is cancelled and
+    given a short grace to unwind; one that ignores cancellation is abandoned.
+    Either way the caller settles the run once: a host that finishes late can
+    no longer reach the run, because the terminal write only moves RUNNING rows.
+    """
+    timeout = get_host_trigger_run_timeout_seconds()
+    task = asyncio.ensure_future(executor(host_run))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        await _cancel_with_grace(task, host_run.run_id)
+        raise
+    if done:
+        task.result()
+        return None
+    logger.error(
+        "Host executor for trigger run %s exceeded its %gs deadline",
+        host_run.run_id,
+        timeout,
+    )
+    try:
+        await _cancel_with_grace(task, host_run.run_id)
+    except asyncio.CancelledError:
+        # Shutdown arrived during the grace: still report the deadline.
+        await _settle_host_trigger_run(
+            host_run.run_id,
+            f"TimeoutError: host executor exceeded the {timeout:g}s run deadline",
+        )
+        raise
+    return f"TimeoutError: host executor exceeded the {timeout:g}s run deadline"
+
+
+async def _execute_host_trigger_run(host_run: HostTriggerRun) -> None:
+    executor = get_trigger_executor(host_run.executor)
+    error_message: str | None = None
+    try:
+        if executor is None:  # unregistered between claim and execution
+            raise TriggerServiceError(
+                f"Trigger executor {host_run.executor!r} is not registered"
+            )
+        error_message = await _await_host_executor(executor, host_run)
+    except asyncio.CancelledError:
+        await _settle_host_trigger_run(host_run.run_id, "Cancelled: executor stopped")
+        raise
+    except Exception as exc:
+        error_message = f"{type(exc).__name__}: {exc}"
+        logger.exception("Host executor failed for trigger run %s", host_run.run_id)
+    await _settle_host_trigger_run(host_run.run_id, error_message)
+
+
+class _HostStageFailed(Exception):
+    """A claimed host run failed before its executor ran; already settled."""
+
+
+async def _host_stage(run_id: int, fn: Callable[..., Any], *args: Any) -> Any:
+    """Run one database stage of a claimed host run in a worker thread.
+
+    The thread keeps going if this coroutine is cancelled, so a cancellation
+    first waits for the thread and then settles the run by id (a no-op unless
+    the stage left it RUNNING). A failure settles the run FAILED with the
+    error, or records it as unsettled when that write cannot be confirmed.
+    """
+    fut = asyncio.ensure_future(run_tracked(fn, *args))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        await asyncio.wait({fut})
+        if not fut.cancelled():
+            fut.exception()
+        await _settle_host_trigger_run(run_id, "Cancelled: executor stopped")
+        raise
+    except Exception as exc:
+        await _settle_host_trigger_run(run_id, f"{type(exc).__name__}: {exc}")
+        raise _HostStageFailed from exc
+
+
+async def _claim_host_run(run_id: int) -> bool:
+    """Claim a PENDING run; True only when this process proved it won it.
+
+    A ``RUNNING`` row does not say which process owns it, so cleanup is
+    ownership-aware: after joining a claim thread that cancellation interrupted,
+    the run is settled only when the thread confirmed this process won the
+    conditional update. A lost claim touches nothing (another process's
+    executor may be running it), and an outcome that cannot be established is
+    recorded as unsettled evidence instead of being settled by guess.
+    """
+    from .release_hold import release_hold
+
+    fut = asyncio.ensure_future(run_tracked(_claim_pending_host_run, run_id))
+    try:
+        return bool(await asyncio.shield(fut))
+    except asyncio.CancelledError:
+        await asyncio.wait({fut})
+        if fut.cancelled():
+            raise  # the thread never started: nothing was claimed
+        if fut.exception() is not None:
+            release_hold.record_unsettled(
+                "host_trigger_run",
+                f"run:{run_id}",
+                "claim outcome unknown after cancellation",
+            )
+        elif fut.result() is True:
+            await _settle_host_trigger_run(run_id, "Cancelled: executor stopped")
+        raise
+    except Exception as exc:
+        release_hold.record_unsettled(
+            "host_trigger_run",
+            f"run:{run_id}",
+            f"claim outcome unknown: {type(exc).__name__}",
+        )
+        raise _HostStageFailed from exc
+
+
+async def _host_run_lifecycle(
+    run_id: int, executor_kind: str, started: asyncio.Future[bool]
+) -> None:
+    """Own one run from claim to durable outcome; one task per run.
+
+    Claim, materialize, execute and settle all happen here, so there is a
+    single owner to adopt into the release ledger, to join at shutdown, and to
+    settle or flag as unsettled on every exit path.
+    """
+
+    def signal(value: bool) -> None:
+        if not started.done():
+            started.set_result(value)
+
+    try:
+        try:
+            claimed = await _claim_host_run(run_id)
+            if not claimed:
+                return
+            signal(True)
+            host_run = await _host_stage(
+                run_id, _load_host_trigger_run, run_id, executor_kind
+            )
+        except _HostStageFailed:
+            return
+        if host_run is None:
+            return
+        try:
+            from .quota_hooks import record_trigger
+
+            record_trigger(host_run.user_id)
+        except Exception:
+            logger.debug("Trigger quota record failed", exc_info=True)
+        await _execute_host_trigger_run(host_run)
+    finally:
+        signal(False)
+
+
+# One lifecycle task per run id: a second start of a run already owned here
+# (direct fire racing the dispatcher) is refused instead of racing the claim.
+_host_run_tasks: dict[int, asyncio.Task[None]] = {}
+
+
+async def _start_host_trigger_run_id(
+    run_id: int,
+    executor_kind: str,
+    *,
+    wait_for_completion: bool = False,
+) -> bool:
+    """Hand one PENDING host-executed run to its executor, exactly once.
+
+    A run whose executor kind is not registered in this process stays PENDING
+    for a process that has it, and so does one offered after shutdown started.
+    The lifecycle runs as its own task, so a cancelled caller (a dispatcher
+    being stopped) cannot drop a claim that already committed.
+    """
+    if _host_runs_closed or get_trigger_executor(executor_kind) is None:
+        return False
+    if run_id in _host_run_tasks:
+        return False
+    from .release_hold import release_hold
+
+    started: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    task = asyncio.ensure_future(_host_run_lifecycle(run_id, executor_kind, started))
+    _host_run_tasks[run_id] = task
+    release_hold.adopt("host_trigger_run", f"run:{run_id}", task)
+
+    def _forget(done: asyncio.Future[Any]) -> None:
+        if _host_run_tasks.get(run_id) is done:
+            del _host_run_tasks[run_id]
+        if not started.done():
+            # Cancelled before the lifecycle ever ran: nothing was claimed.
+            started.set_result(False)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(_forget)
+    if not await asyncio.shield(started):
+        return False
+    if wait_for_completion:
+        await asyncio.shield(task)
+    return True
+
+
+async def shutdown_host_trigger_runs() -> None:
+    """Fence new claims, then cancel and drain every host run lifecycle.
+
+    No new host run is claimed from here on (they stay PENDING for the
+    successor). Each lifecycle is the single owner of its run, claims in
+    flight included: cancelling it waits for a claim thread that is still
+    running and settles the run ("Cancelled"), so nothing launches after this
+    returns and no committed claim is left without an owner. Mirrors how owned
+    agent executions are cancelled and drained at shutdown.
+    """
+    global _host_runs_closed
+    _host_runs_closed = True
+    tasks = list(_host_run_tasks.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def start_prepared_trigger_run(
@@ -2027,6 +2665,13 @@ async def start_prepared_trigger_run(
     wait_for_completion: bool = False,
 ) -> bool:
     """Start one prepared trigger task from the backend process."""
+    executor_kind = run.trigger.executor if run.trigger is not None else None
+    if executor_kind:
+        return await _start_host_trigger_run_id(
+            int(run.id),
+            str(executor_kind),
+            wait_for_completion=wait_for_completion,
+        )
     return await _start_prepared_trigger_run_id(
         int(run.id),
         wait_for_completion=wait_for_completion,
@@ -2102,6 +2747,28 @@ def _get_pending_trigger_run_ids(limit: int) -> list[int]:
         db.close()
 
 
+def _get_pending_host_trigger_runs(
+    limit: int, kinds: list[str]
+) -> list[tuple[int, str]]:
+    """Pending runs of triggers whose host executor kind is registered here."""
+    db = _with_session()
+    try:
+        rows = (
+            db.query(TriggerRun.id, AgentTrigger.executor)
+            .join(AgentTrigger, TriggerRun.trigger_id == AgentTrigger.id)
+            .filter(
+                TriggerRun.status == TriggerRunStatus.PENDING.value,
+                AgentTrigger.executor.in_(kinds),
+            )
+            .order_by(TriggerRun.created_at.asc(), TriggerRun.id.asc())
+            .limit(limit)
+            .all()
+        )
+        return [(int(row[0]), str(row[1])) for row in rows]
+    finally:
+        db.close()
+
+
 async def dispatch_pending_trigger_runs(
     db: Session,
     *,
@@ -2109,14 +2776,21 @@ async def dispatch_pending_trigger_runs(
     wait_for_completion: bool = False,
 ) -> int:
     """Start prepared trigger tasks from the backend process."""
-    pending_run_ids = await asyncio.to_thread(
-        _get_pending_trigger_run_ids,
-        max(1, min(limit, 100)),
-    )
-    if not pending_run_ids:
-        return 0
-
+    batch = max(1, min(limit, 100))
     started_count = 0
+    host_kinds = registered_trigger_executor_kinds()
+    if host_kinds:
+        for run_id, kind in await run_tracked(
+            _get_pending_host_trigger_runs, batch, host_kinds
+        ):
+            if await _start_host_trigger_run_id(
+                run_id, kind, wait_for_completion=wait_for_completion
+            ):
+                started_count += 1
+    pending_run_ids = await run_tracked(_get_pending_trigger_run_ids, batch)
+    if not pending_run_ids:
+        return started_count
+
     for run_id in pending_run_ids:
         if await _start_prepared_trigger_run_id(
             run_id,

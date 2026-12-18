@@ -118,6 +118,59 @@ def test_display_uses_occurrences_and_excludes_internal_and_child_content(canoni
         assert view.events[2]["data"]["expect_response"] is False
 
 
+@pytest.mark.parametrize("running", [True, False], ids=["run-active", "run-ended"])
+def test_replay_keeps_interrupted_start_and_earlier_steps(canonical, running):
+    """An answer cut short by a newer message replays as interrupted, not failed."""
+    factory, task_id = canonical
+    with factory() as db:
+        fact(
+            db,
+            task_id,
+            "action_start_tool",
+            "tool-start",
+            {"tool_name": "search"},
+            run_id="run",
+        )
+        fact(
+            db,
+            task_id,
+            "final_answer_start",
+            "start-1",
+            {"message_id": "final_answer_1"},
+            run_id="run",
+        )
+        fact(
+            db,
+            task_id,
+            "final_answer_delta",
+            "delta-1",
+            {"message_id": "final_answer_1", "delta": "PARTIAL"},
+            run_id="run",
+        )
+        fact(
+            db,
+            task_id,
+            "final_answer_start",
+            "start-2",
+            {"message_id": "final_answer_1", "status": "interrupted"},
+            run_id="run",
+        )
+        db.commit()
+        view = load_event_display_snapshot(
+            db, task_id, active_run_id="run" if running else None
+        )
+    by_id = {event["event_id"]: event for event in view.events}
+    assert "tool-start" in by_id
+    assert [e["type"] for e in view.events if e["event_id"].startswith("start-")] == [
+        "final_answer_start",
+        "final_answer_start",
+    ]
+    assert by_id["start-2"]["message_id"] == "final_answer_1"
+    assert by_id["start-2"]["status"] == "interrupted"
+    assert not [e for e in view.events if e["type"] == "final_answer_error"]
+    assert by_id["start-1"].get("status") == (None if running else "interrupted")
+
+
 def test_stream_boundaries_fixed_horizon_and_settlement_share_one_bubble(canonical):
     factory, task_id = canonical
     with factory() as db:
@@ -349,7 +402,7 @@ async def test_v2_log_detail_and_list_use_event_counts_activity_and_compaction(
             )
         )
         db.commit()
-        detail = await get_conversation_log_detail(task_id, db=db, user=user)
+        detail = get_conversation_log_detail(task_id, db=db, user=user)
         assert [row["id"] for row in detail["transcript"]] == [
             first.sequence,
             f"compact-{compact.event_id}",
@@ -357,7 +410,7 @@ async def test_v2_log_detail_and_list_use_event_counts_activity_and_compaction(
         ]
         assert detail["log"]["message_count"] == 2
         assert "legacy secret" not in repr(detail)
-        listed = await list_conversation_logs(
+        listed = list_conversation_logs(
             source="all",
             agent_id=None,
             search=None,
@@ -370,6 +423,151 @@ async def test_v2_log_detail_and_list_use_event_counts_activity_and_compaction(
         assert (
             listed["logs"][0]["last_activity_at"] == detail["log"]["last_activity_at"]
         )
+
+
+@pytest.mark.asyncio
+async def test_v2_export_message_count_matches_the_listing(canonical):
+    import csv
+    import io
+
+    from xagent.web.api.conversation_logs import (
+        export_conversation_logs,
+        list_conversation_logs,
+    )
+    from xagent.web.models.user import User
+
+    factory, task_id = canonical
+    with factory() as db:
+        task = db.get(Task, task_id)
+        task.source = "sdk"
+        task.is_visible = False
+        user = db.get(User, task.user_id)
+        fact(
+            db,
+            task_id,
+            "input_accepted",
+            "first",
+            {"content": "hello", "message_type": "user"},
+            flat=True,
+            turn_id="first",
+        )
+        fact(
+            db,
+            task_id,
+            "assistant_message",
+            "answer",
+            {"content": "answer", "message_type": "assistant_response"},
+            flat=True,
+        )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "audit-question",
+            {
+                "__audit_only__": True,
+                "expect_response": True,
+                "visible": True,
+                "message": "private audit",
+            },
+        )
+        db.commit()
+        listed = list_conversation_logs(
+            source="all",
+            agent_id=None,
+            search=None,
+            page=1,
+            per_page=20,
+            active_from=None,
+            active_to=None,
+            db=db,
+            user=user,
+        )
+        # The export releases the session, so it is the last use of ``db``.
+        response = export_conversation_logs(
+            source="all",
+            agent_id=None,
+            search=None,
+            active_from=None,
+            active_to=None,
+            db=db,
+            user=user,
+        )
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        await response.background()
+
+    assert listed["logs"][0]["message_count"] == 2
+    header, row = csv.reader(io.StringIO(body.decode("utf-8-sig"), newline=""))
+    exported = dict(zip(header, row))
+    assert exported["message_count"] == str(listed["logs"][0]["message_count"])
+    assert exported["last_activity_at"] == datetime.fromisoformat(
+        listed["logs"][0]["last_activity_at"]
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+V2_WINDOW_START = datetime(2026, 3, 10, tzinfo=timezone.utc)
+V2_WINDOW_END = datetime(2026, 3, 11, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inside", [True, False], ids=["inside", "outside"])
+@pytest.mark.parametrize("has_messages", [True, False], ids=["messages", "bare"])
+async def test_v2_activity_window_matches_displayed_last_activity(
+    canonical, has_messages, inside
+):
+    from xagent.web.api.conversation_logs import list_conversation_logs
+    from xagent.web.models.user import User
+
+    factory, task_id = canonical
+    in_window = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
+    before = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
+    after = datetime(2026, 3, 12, 12, tzinfo=timezone.utc)
+    target_time = in_window if inside else after
+    opposite_time = before if inside else in_window
+    with factory() as db:
+        task = db.get(Task, task_id)
+        task.source = "sdk"
+        task.is_visible = False
+        task.created_at = before
+        # With messages the event time decides; updated_at points the other way.
+        task.updated_at = opposite_time if has_messages else target_time
+        user = db.get(User, task.user_id)
+        if has_messages:
+            append_fact_no_commit(
+                db,
+                task_id=task_id,
+                kind="input_accepted",
+                key="first",
+                payload={"content": "hello", "message_type": "user"},
+                occurred_at=target_time,
+                turn_id="first",
+            )
+        db.commit()
+
+        async def listed(**window):
+            return list_conversation_logs(
+                source="all",
+                agent_id=None,
+                search=None,
+                page=1,
+                per_page=100,
+                db=db,
+                user=user,
+                **window,
+            )
+
+        unfiltered = await listed(active_from=None, active_to=None)
+        expected = {
+            row["task_id"]
+            for row in unfiltered["logs"]
+            if V2_WINDOW_START
+            <= datetime.fromisoformat(row["last_activity_at"])
+            < V2_WINDOW_END
+        }
+        assert (task_id in expected) is inside
+        windowed = await listed(active_from=V2_WINDOW_START, active_to=V2_WINDOW_END)
+        assert {row["task_id"] for row in windowed["logs"]} == expected
+        assert windowed["source_counts"]["all"] == len(expected)
 
 
 @pytest.mark.asyncio
@@ -877,3 +1075,232 @@ def test_message_empty_defaults_remain_supported(canonical, kind, payload):
             load_live_display_event(db, task_id, "empty-message")["data"]["content"]
             == expected
         )
+
+
+def test_export_transcripts_follow_the_event_display_rules(canonical):
+    from xagent.web.api.conversation_logs import (
+        _export_message_block,
+        _load_export_transcripts,
+    )
+    from xagent.web.services.message_metadata import is_display_none_metadata
+
+    factory, task_id = canonical
+    hidden = {"display": "none", "kind": "connector_settled"}
+    with factory() as db:
+        fact(
+            db,
+            task_id,
+            "input_accepted",
+            "u1",
+            {"content": "hello", "message_type": "user"},
+            flat=True,
+            turn_id="t1",
+        )
+        fact(
+            db,
+            task_id,
+            "input_accepted",
+            "hidden",
+            {"content": "settled", "message_type": "user", "message_metadata": hidden},
+            flat=True,
+            turn_id="t1",
+        )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "audit-message",
+            {"message": "secret", "expect_response": True, "__audit_only__": True},
+        )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "child",
+            {"message": "secret", "expect_response": True, "visible": True},
+            scope_id="child",
+        )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "question",
+            {"message": "Which?", "expect_response": True, "visible": True},
+            turn_id="t1",
+        )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "card",
+            {
+                "message": "Card",
+                "message_type": "result_card",
+                "metadata": {
+                    "display": "result_card",
+                    "result_card": {
+                        "title": "T",
+                        "items": ["a"],
+                        "source": {"name": "S"},
+                    },
+                },
+            },
+            turn_id="t1",
+        )
+        fact(
+            db,
+            task_id,
+            "assistant_message",
+            "answer",
+            {"content": "done", "message_type": "assistant_response"},
+            flat=True,
+            turn_id="t1",
+        )
+        db.commit()
+        # A fact appended after the display horizon is not part of the conversation.
+        horizon = db.get(Task, task_id).conversation_event_sequence
+        fact(
+            db,
+            task_id,
+            "assistant_message",
+            "late",
+            {"content": "late", "message_type": "assistant_response"},
+            flat=True,
+            turn_id="t1",
+        )
+        db.commit()
+        db.get(Task, task_id).conversation_event_sequence = horizon
+        db.commit()
+
+        # The conversation is exactly what the detail page's snapshot displays.
+        shown = [
+            message
+            for message in load_event_display_snapshot(db, task_id).messages
+            if not is_display_none_metadata(message["message_metadata"])
+        ]
+        assert [m["content"] for m in shown] == ["hello", "Which?", "Card", "done"]
+        expected = "\n\n".join(
+            _export_message_block(m["role"], m["content"], m["created_at"])
+            for m in shown
+        )
+        assert _load_export_transcripts(db, [task_id]) == {task_id: expected}
+
+
+def test_export_transcripts_put_a_null_created_at_before_timed_messages(canonical):
+    from xagent.web.api.conversation_logs import _load_export_transcripts
+
+    factory, task_id = canonical
+    with factory() as db:
+        task = db.get(Task, task_id)
+        task.conversation_storage_version = 1
+        rows = [
+            TaskChatMessage(
+                task_id=task_id,
+                user_id=task.user_id,
+                role="user",
+                content=content,
+                message_type="chat",
+                created_at=at,
+            )
+            for content, at in (
+                ("timed", datetime(2026, 9, 30, 8, 0, tzinfo=timezone.utc)),
+                ("untimed", datetime(2026, 9, 30, 9, 0, tzinfo=timezone.utc)),
+            )
+        ]
+        db.add_all(rows)
+        db.flush()
+        db.execute(
+            sa.update(TaskChatMessage)
+            .where(TaskChatMessage.id == rows[1].id)
+            .values(created_at=None)
+        )
+        db.commit()
+
+        assert _load_export_transcripts(db, [task_id]) == {
+            task_id: (
+                "[time unknown] User:\nuntimed\n\n[2026-09-30 08:00 UTC] User:\ntimed"
+            )
+        }
+
+
+@pytest.mark.asyncio
+async def test_v2_and_v1_export_conversation_across_batches_on_every_backend(
+    canonical, monkeypatch
+):
+    import csv
+    import io
+
+    from xagent.web.api import conversation_logs
+    from xagent.web.api.conversation_logs import export_conversation_logs
+    from xagent.web.models.task import TaskStatus
+    from xagent.web.models.user import User
+
+    monkeypatch.setattr(conversation_logs, "EXPORT_FETCH_BATCH", 1)
+    monkeypatch.setattr(conversation_logs, "EXPORT_MESSAGE_FETCH_ROWS", 1)
+    factory, v2_id = canonical
+    at = datetime(2026, 9, 30, tzinfo=timezone.utc)
+    with factory() as db:
+        v2 = db.get(Task, v2_id)
+        v2.source = "sdk"
+        v2.is_visible = False
+        user = db.get(User, v2.user_id)
+        expected = {}
+        for index, text in enumerate(("v2 first", "v2 second")):
+            fact(
+                db,
+                v2_id,
+                "input_accepted",
+                f"in{index}",
+                {"content": text, "message_type": "user"},
+                flat=True,
+                turn_id=f"in{index}",
+            )
+        expected[v2_id] = (
+            "[2026-09-30 00:00 UTC] User:\nv2 first\n\n"
+            "[2026-09-30 00:00 UTC] User:\nv2 second"
+        )
+        for name in ("one", "two"):
+            task = Task(
+                user_id=v2.user_id,
+                title=name,
+                description=name,
+                status=TaskStatus.COMPLETED,
+                source="sdk",
+                is_visible=False,
+            )
+            db.add(task)
+            db.flush()
+            for index, role in enumerate(("user", "assistant")):
+                db.add(
+                    TaskChatMessage(
+                        task_id=task.id,
+                        user_id=v2.user_id,
+                        role=role,
+                        content=f"{name} {role}",
+                        message_type="chat",
+                        created_at=at.replace(minute=index),
+                    )
+                )
+            expected[task.id] = (
+                f"[2026-09-30 00:00 UTC] User:\n{name} user\n\n"
+                f"[2026-09-30 00:01 UTC] Assistant:\n{name} assistant"
+            )
+        db.commit()
+        # The export releases the session, so it is the last use of ``db``.
+        response = export_conversation_logs(
+            source="all",
+            agent_id=None,
+            search=None,
+            active_from=None,
+            active_to=None,
+            db=db,
+            user=user,
+        )
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        await response.background()
+
+    header, *rows = csv.reader(io.StringIO(body.decode("utf-8-sig"), newline=""))
+    cells = {int(r[header.index("conversation_id")]): r[-1] for r in rows}
+    assert header[-1] == "conversation"
+    assert len(rows) == 3
+    assert cells == expected

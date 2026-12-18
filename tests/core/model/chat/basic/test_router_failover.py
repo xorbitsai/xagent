@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import socket
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
@@ -11,15 +14,24 @@ import openai
 import pytest
 
 from xagent.core.model.chat.basic import router as router_module
-from xagent.core.model.chat.basic.adapter import attach_chat_retry_wrapper
-from xagent.core.model.chat.basic.base import BaseLLM
-from xagent.core.model.chat.basic.call_boundary import ProviderCallError
+from xagent.core.model.chat.basic.adapter import (
+    attach_chat_retry_wrapper,
+    create_base_llm,
+)
+from xagent.core.model.chat.basic.base import BaseLLM, ChatRequestIdentity
+from xagent.core.model.chat.basic.call_boundary import (
+    ProviderCallError,
+    guard_llm_calls,
+)
+from xagent.core.model.chat.basic.openai import _model_provider_error
 from xagent.core.model.chat.basic.router import RouterLLM
 from xagent.core.model.chat.exceptions import (
     LLMEmptyContentError,
     LLMToolProtocolError,
+    ModelProviderError,
 )
 from xagent.core.model.chat.types import ChunkType, StreamChunk
+from xagent.core.model.model import ChatModelConfig
 
 PRIMARY = "deepseek/deepseek-v4-flash"
 FALLBACK = "openai/gpt-5.5"
@@ -36,6 +48,31 @@ def _status_error(cls: type[openai.APIStatusError], status: int) -> Exception:
         response=httpx.Response(status, request=_REQUEST),
         body=None,
     )
+
+
+def _gateway_stream_frame(**frame: Any) -> dict[str, Any]:
+    """An ``error`` event a Xinference Model API stream sends after its headers.
+
+    The shape is from xinference-saas docs/inference-api-errors.md, "Streaming
+    responses": ``type`` is always ``upstream_error`` and ``code`` says what
+    failed.
+    """
+    return {
+        "message": "The upstream model stream failed.",
+        "type": "upstream_error",
+        "param": None,
+        **frame,
+    }
+
+
+def _gateway_stream_error(**frame: Any) -> ModelProviderError:
+    """What the OpenAI adapter raises for that frame: the openai SDK's
+    status-less ``APIError``, wrapped."""
+    body = _gateway_stream_frame(**frame)
+    cause = openai.APIError(body["message"], _REQUEST, body=body)
+    error = _model_provider_error("OpenAI API error", cause)
+    error.__cause__ = cause
+    return error
 
 
 class _FakeLLM(BaseLLM):
@@ -293,6 +330,105 @@ async def test_sequential_stream_fails_over_on_leading_error_chunks(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "cools_down"),
+    [("upstream_error", True), ("upstream_rate_limited", False)],
+)
+async def test_sequential_stream_fails_over_on_a_gateway_stream_failure(
+    monkeypatch, code, cools_down
+):
+    models = {
+        PRIMARY: _FakeLLM("saved-primary", error=_gateway_stream_error(code=code)),
+        FALLBACK: _FakeLLM("saved-fallback"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await _collect(prepared.stream_chat(MESSAGES)) == ["saved-fallback"]
+    assert [model.calls for model in models.values()] == [1, 1]
+    # A rate limit moves only the call that hit it.
+    assert router_module._CANDIDATE_COOLDOWNS.active("saved-primary") is cools_down
+
+
+@pytest.fixture
+def failing_gateway_stream(monkeypatch):
+    """A Xinference Model API whose upstream fails after the SSE headers."""
+    requests: list[str] = []
+
+    async def handle_async_request(self, request):
+        await request.aread()
+        requests.append(str(request.url))
+        frame = {"error": _gateway_stream_frame(code="upstream_error")}
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: error\ndata: {json.dumps(frame)}\n\n".encode(),
+        )
+        response.request = request
+        return response
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
+    )
+    monkeypatch.setattr(
+        "xagent.core.model.network_policy.socket.getaddrinfo",
+        lambda *args: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    return requests
+
+
+@pytest.mark.asyncio
+async def test_sequential_stream_moves_past_a_real_gateway_stream_failure(
+    monkeypatch, failing_gateway_stream
+):
+    # The first candidate is a real OpenAI-compatible model: its SSE stream
+    # goes through the openai SDK and the adapter before the router sees it.
+    primary = create_base_llm(
+        ChatModelConfig(
+            id="saved-primary",
+            model_provider="openai",
+            model_name=PRIMARY,
+            api_key="sk-router-test",
+            max_retries=1,
+        )
+    )
+    fallback = _FakeLLM("saved-fallback")
+    router = _router(
+        monkeypatch,
+        {PRIMARY: primary, FALLBACK: fallback},  # type: ignore[dict-item]
+        mode="sequential_failover",
+    )
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await _collect(prepared.stream_chat(MESSAGES)) == ["saved-fallback"]
+    assert len(failing_gateway_stream) == 1
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sequential_stream_keeps_a_gateway_rejection(monkeypatch):
+    error = _gateway_stream_error(code="upstream_rejected", status=400)
+    models = {
+        PRIMARY: _FakeLLM("saved-primary", error=error),
+        FALLBACK: _FakeLLM("saved-fallback"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    with pytest.raises(ModelProviderError) as raised:
+        await _collect(prepared.stream_chat(MESSAGES))
+    assert raised.value is error
+    assert [model.calls for model in models.values()] == [1, 0]
+
+
+@pytest.mark.asyncio
 async def test_sequential_stream_cancellation_does_not_try_the_next_candidate(
     monkeypatch,
 ):
@@ -333,6 +469,63 @@ async def test_sequential_failover_skips_incompatible_and_smaller_candidates(
 
     assert await prepared.vision_chat(IMAGE_MESSAGES) == "saved-compatible"
     assert [model.calls for model in models.values()] == [1, 0, 0, 1]
+
+
+def _mixed_chain(monkeypatch, *, primary_error, last_error=None):
+    """DeepSeek (image) -> GLM (text only) -> DeepSeek again (image)."""
+    models = {
+        PRIMARY: _FakeLLM("saved-primary", error=primary_error),
+        THIRD: _FakeLLM("saved-text-only"),
+        FOURTH: _FakeLLM("saved-last", error=last_error),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+    monkeypatch.setattr(
+        router,
+        "_profile_input_modalities",
+        lambda model: ("text",) if model == THIRD else ("text", "image"),
+    )
+    return router, models
+
+
+@pytest.mark.asyncio
+async def test_image_call_fails_over_past_a_text_only_candidate(monkeypatch):
+    router, models = _mixed_chain(
+        monkeypatch, primary_error=_status_error(openai.InternalServerError, 503)
+    )
+
+    prepared = await router.prepare_for_call(IMAGE_MESSAGES)
+
+    assert await prepared.vision_chat(IMAGE_MESSAGES) == "saved-last"
+    assert [model.calls for model in models.values()] == [1, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_image_call_never_reaches_a_text_only_candidate_when_image_ones_fail(
+    monkeypatch,
+):
+    router, models = _mixed_chain(
+        monkeypatch,
+        primary_error=_status_error(openai.InternalServerError, 503),
+        last_error=_status_error(openai.InternalServerError, 503),
+    )
+
+    prepared = await router.prepare_for_call(IMAGE_MESSAGES)
+
+    with pytest.raises(openai.InternalServerError):
+        await prepared.vision_chat(IMAGE_MESSAGES)
+    assert [model.calls for model in models.values()] == [1, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_text_call_still_fails_over_through_every_candidate(monkeypatch):
+    router, models = _mixed_chain(
+        monkeypatch, primary_error=_status_error(openai.InternalServerError, 503)
+    )
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await prepared.chat(MESSAGES) == "saved-text-only"
+    assert [model.calls for model in models.values()] == [1, 1, 0]
 
 
 @pytest.mark.asyncio
@@ -794,7 +987,7 @@ _PROFILE_MODALITIES = {
 
 
 class _SoftModalityRoutingService:
-    """xrouter 0.3.6's modality contract: a preference, not a filter.
+    """xrouter's modality contract since 0.3.6: a preference, not a filter.
 
     Keeps only the models that accept every preferred modality when any do,
     otherwise the whole pool, and then picks the last remaining model -- a
@@ -1269,3 +1462,30 @@ async def test_error_chunk_after_output_still_starts_the_cooldown(monkeypatch):
     # ...and the next preparation goes to the fallback.
     following = await router.prepare_for_call(MESSAGES)
     assert following.model_name == FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_request_identity_tracks_the_bound_downstream_after_failover(monkeypatch):
+    primary = _FakeLLM(
+        "saved-primary", error=openai.APIConnectionError(request=_REQUEST)
+    )
+    primary._request_identity = ChatRequestIdentity(
+        "openrouter",
+        "deepseek/deepseek-v4-flash",
+        "saved-primary",
+        "openai_chat_completions",
+    )
+    fallback = _FakeLLM("saved-fallback")
+    fallback._request_identity = ChatRequestIdentity(
+        "zhipu", "glm-5", "saved-fallback", "zhipu"
+    )
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    resolved = await router.prepare_for_call(MESSAGES)
+    wrapped = guard_llm_calls(
+        attach_chat_retry_wrapper(resolved, 1), call_scope=nullcontext
+    )
+
+    assert wrapped.request_identity == primary._request_identity
+    assert await wrapped.chat(MESSAGES) == "saved-fallback"
+    assert resolved.model_name == FALLBACK
+    assert wrapped.request_identity == fallback._request_identity

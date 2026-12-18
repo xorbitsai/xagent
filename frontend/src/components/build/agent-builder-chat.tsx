@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react"
 import { Bot } from "lucide-react"
 import { ChatMessage } from "@/components/chat/ChatMessage"
-import { ChatInput } from "@/components/chat/ChatInput"
+import { ChatInput, EXECUTION_MODES } from "@/components/chat/ChatInput"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useAuth } from "@/contexts/auth-context"
 import { getApiUrl, getUploadApiUrl } from "@/lib/utils"
@@ -52,6 +52,10 @@ export interface AgentConfig {
   id?: number | string
   // Only on a create_agent result: the id names a new agent rather than one being updated.
   created?: boolean
+  // Only on a tool result: the server stored the update (status "success"); a "proposed" result stored nothing.
+  saved?: boolean
+  // Only on a tool result: the name the tool reported for the agent that `id` names.
+  reportedAgentName?: string
   name: string
   description: string
   instructions: string
@@ -100,9 +104,19 @@ interface AgentBuilderChatProps {
   onUpdateConfig: (config: Partial<AgentConfig>) => void
   availableOptions?: any
   toolCategories?: string[]
+  /**
+   * Called with true when a message is sent and with false when the
+   * assistant's turn ends, so the page knows whether a reply is running.
+   */
+  onReplyingChange?: (replying: boolean) => void
+  /**
+   * True while the user's own Create is in flight on the create page. The
+   * chat sends nothing then, from the input or from a clarification form.
+   */
+  sendBlocked?: boolean
 }
 
-export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [] }: AgentBuilderChatProps) {
+export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [], onReplyingChange, sendBlocked = false }: AgentBuilderChatProps) {
   const { t } = useI18n()
   const { token } = useAuth()
   const [messages, setMessages] = useState<Message[]>([])
@@ -123,13 +137,30 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
     })
   }, [t])
 
-  const [isLoading, setIsLoading] = useState(false)
+  const [isLoading, setIsLoadingState] = useState(false)
+  const onReplyingChangeRef = useRef(onReplyingChange)
+  onReplyingChangeRef.current = onReplyingChange
+  // Every change of the busy state is reported to the page in the same
+  // synchronous step. An effect would report it one scheduler task later,
+  // after a click could already have landed.
+  // The page is called only while the chat is mounted. React may run the
+  // effect cleanup and setup again on the same instance, so the callback ref
+  // stays in place and this flag is what gates the calls.
+  const mountedRef = useRef(false)
+  const setReplying = useCallback((replying: boolean) => {
+    setIsLoadingState(replying)
+    if (mountedRef.current) onReplyingChangeRef.current?.(replying)
+  }, [])
   const scrollRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<WebSocket | null>(null)
 
-  // Clean up WebSocket on unmount
+  // Clean up WebSocket on unmount. The page is told once that no reply is
+  // running, and is not called again afterwards.
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      onReplyingChangeRef.current?.(false)
+      mountedRef.current = false
       if (wsRef.current) {
         wsRef.current.close()
         wsRef.current = null
@@ -150,7 +181,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
   }, [messages])
 
   const handleSendMessage = useCallback(async (text: string, files?: File[], metadata?: ClarificationSendMetadata) => {
-    if ((!text.trim() && (!files || files.length === 0)) || isLoading) return false
+    if ((!text.trim() && (!files || files.length === 0)) || isLoading || sendBlocked) return false
 
     let displayMessage: string | React.ReactNode = text || t("chatPage.clarification.uploadedFiles")
     if (files && files.length > 0) {
@@ -167,7 +198,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
     const newMessages: Message[] = [...messages, { role: "user", content: displayMessage, timestamp: Date.now() }]
     setMessages(newMessages)
-    setIsLoading(true)
+    setReplying(true)
 
     // Add empty assistant message for streaming
     setMessages(prev => [...prev, { role: "assistant", content: "", traceEvents: [], timestamp: Date.now() }])
@@ -242,7 +273,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
       } catch (err) {
         console.error("Failed to upload files", err);
         toast.error(err instanceof Error ? err.message : "Failed to upload files");
-        setIsLoading(false);
+        setReplying(false);
         // Nothing was sent, so the optimistic user bubble comes back out with
         // the assistant placeholder - otherwise a resubmit (which the form's
         // "not sent" hint now invites) shows the same answer twice.
@@ -358,7 +389,9 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                 if (!data.data?.expect_response && data.data?.message_type !== "question") {
                   return
                 }
-                setIsLoading(false)
+                // Only a message that waits for the user's answer ends the busy
+                // state here; the turn keeps running after any other message.
+                if (data.data?.expect_response) setReplying(false)
                 setMessages(prev => {
                   const updated = [...prev]
                   const lastMsg = updated[updated.length - 1]
@@ -385,48 +418,52 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                   if (toolArgs && typeof toolArgs === 'object') {
                     const result = data.data.result || {};
 
-                    if (result.status === "success") {
+                    if (result.status === "success" || result.status === "proposed") {
                       const configUpdates: Partial<AgentConfig> = {};
-                      if (toolArgs.name) configUpdates.name = toolArgs.name;
-                      if (toolArgs.description) configUpdates.description = toolArgs.description;
-                      if (toolArgs.instructions) configUpdates.instructions = toolArgs.instructions;
-                      if (toolArgs.knowledge_bases) {
-                        const kbs = Array.isArray(toolArgs.knowledge_bases) ? toolArgs.knowledge_bases : [toolArgs.knowledge_bases];
+                      // A proposed result carries what the server validated and
+                      // normalised (e.g. a wrapped list split into names); the
+                      // form takes that, never the model's raw arguments.
+                      const source = result.status === "proposed" ? (result.proposed ?? {}) : toolArgs;
+                      if (source.name) configUpdates.name = source.name;
+                      if (source.description) configUpdates.description = source.description;
+                      if (source.instructions) configUpdates.instructions = source.instructions;
+                      if (source.knowledge_bases) {
+                        const kbs = Array.isArray(source.knowledge_bases) ? source.knowledge_bases : [source.knowledge_bases];
                         configUpdates.selectedKbs = kbs.map((kb: any) => typeof kb === 'string' ? kb : kb.name || kb.value).filter(Boolean);
                       }
-                      if (toolArgs.skills) {
-                        const skills = Array.isArray(toolArgs.skills) ? toolArgs.skills : [toolArgs.skills];
+                      if (source.skills) {
+                        const skills = Array.isArray(source.skills) ? source.skills : [source.skills];
                         configUpdates.selectedSkills = skills.map((skill: any) => typeof skill === 'string' ? skill : skill.name || skill.value).filter(Boolean);
                       }
-                      // Null args leave the form alone; the result, not the args, is what was stored.
-                      if (toolArgs.tool_categories != null && Array.isArray(result.tool_categories)) {
+                      if (EXECUTION_MODES.includes(source.execution_mode)) {
+                        configUpdates.executionMode = source.execution_mode;
+                      }
+                      // Null args leave the form alone; the result, not the args, holds what
+                      // the server accepted (stored on success, placed in the form on proposed).
+                      if (source.tool_categories != null && Array.isArray(result.tool_categories)) {
                         configUpdates.selectedToolCategories = result.tool_categories;
                       }
-                      if (toolArgs.suggested_prompts) {
-                        const sp = Array.isArray(toolArgs.suggested_prompts) ? toolArgs.suggested_prompts : [toolArgs.suggested_prompts];
+                      if (source.suggested_prompts) {
+                        const sp = Array.isArray(source.suggested_prompts) ? source.suggested_prompts : [source.suggested_prompts];
                         configUpdates.suggestedPrompts = sp.map((p: any) => typeof p === 'string' ? p : p.value || p.prompt).filter(Boolean);
                       }
                       if (result.agent_id) {
                         configUpdates.id = result.agent_id;
+                        if (typeof result.agent_name === "string" && result.agent_name) {
+                          configUpdates.reportedAgentName = result.agent_name;
+                        }
                         if (data.data.tool_name === "create_agent") configUpdates.created = true;
                       }
                       if (Object.keys(configUpdates).length > 0) {
+                        configUpdates.saved = result.status === "success";
                         onUpdateConfig(configUpdates);
-                      }
-
-                      // Update URL if agent was created
-                      if (result.agent_id) {
-                        const currentUrl = window.location.pathname;
-                        if (currentUrl === '/build/new' || currentUrl === '/build') {
-                          window.history.replaceState(null, '', `/build/${result.agent_id}`);
-                        }
                       }
                     }
                   }
                 }
               }
             } else if (data.type === "task_completed") {
-              setIsLoading(false)
+              setReplying(false)
               const taskCompletion = normalizeTaskCompletedMessage(data)
 
               // The backend no longer sends config_updates in task_completed.
@@ -491,7 +528,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
               currentReply = ""
             } else if (data.type === "error" || data.type === "task_error") {
-              setIsLoading(false)
+              setReplying(false)
               const processStatus =
                 normalizeTraceProcessStatus(data.task?.status) ||
                 normalizeTraceProcessStatus(data.status) ||
@@ -512,19 +549,19 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
         ws.onerror = (error) => {
           console.error("WebSocket error:", error)
-          setIsLoading(false)
+          setReplying(false)
           toast.error(t("builds.configForm.chat.errorConnection", { appName: branding.appName }))
         }
 
         ws.onclose = () => {
-          setIsLoading(false)
+          setReplying(false)
           wsRef.current = null
         }
       }
     } catch (error) {
       console.error(error)
       toast.error(t("builds.configForm.chat.errorInit") || "Failed to initialize connection.")
-      setIsLoading(false)
+      setReplying(false)
       // Same rollback as the upload failure above: nothing was sent, so both
       // optimistic bubbles come back out - the "not sent" hint invites a
       // resubmit that must not stack a duplicate answer over a blank
@@ -533,12 +570,12 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
       return false
     }
     return true
-  }, [messages, isLoading, token, agentConfig, onUpdateConfig])
+  }, [messages, isLoading, sendBlocked, token, agentConfig, onUpdateConfig, setReplying])
 
   const handleStop = () => {
     if (wsRef.current) {
       wsRef.current.close()
-      setIsLoading(false)
+      setReplying(false)
     }
   }
 
@@ -570,10 +607,11 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                 const didSend = await handleSendMessage(text, files, meta)
                 if (!didSend) {
                   // Every false return means the payload never went out -
-                  // empty input, a send already in flight, upload failure, or
-                  // a connection setup throw - so "not_sent" is accurate and
-                  // the visitor can resubmit safely. The message is a
-                  // developer diagnostic, so it stays non-user-facing.
+                  // empty input, a send already in flight, the page blocking
+                  // sends, upload failure, or a connection setup throw - so
+                  // "not_sent" is accurate and the visitor can resubmit
+                  // safely. The message is a developer diagnostic, so it
+                  // stays non-user-facing.
                   throw createClarificationSendFailure(
                     "Failed to send interaction",
                     "not_sent",
@@ -593,7 +631,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
               setFiles([])
             }
           }}
-          isLoading={isLoading}
+          isLoading={isLoading || sendBlocked}
           hideConfig={true}
           compact={true}
           files={files}

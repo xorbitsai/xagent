@@ -23,6 +23,8 @@ from .builtin_mcp_registry import (
     _persisted_builtin_provenance_matches,
     get_builtin_execution_fields_and_optional_scopes,
 )
+from .composio_apps import normalize_oauth_grant_key
+from .connect_cards import CONNECT_CARDS
 from .models.public_mcp import PublicMCPApp
 from .oauth_account_hosts import get_oauth_account_host
 
@@ -145,6 +147,19 @@ _CATALOG_MCP_OAUTH_CREDENTIAL_PROVIDERS: dict[
 }
 
 
+def catalog_mcp_credential_provider_for_client_id(client_id: str) -> str | None:
+    """The catalog credential provider whose deployment client is ``client_id``.
+
+    Only the platform's own pre-registered client matches: a user's custom
+    server with its own static client never carries the deployment's id.
+    """
+    for provider, spec in _CATALOG_MCP_OAUTH_CREDENTIAL_PROVIDERS.items():
+        configured = spec[1]()
+        if configured and configured == client_id:
+            return provider
+    return None
+
+
 def get_catalog_mcp_oauth_credentials(
     app_id: str, credential_provider: object | None = None
 ) -> tuple[dict[str, str], tuple[str, ...]] | None:
@@ -182,20 +197,14 @@ def get_catalog_mcp_oauth_credentials(
 _APPS_REQUIRING_PROVENANCE_FOR_OAUTH_POLICY = frozenset({"word"})
 
 
-def _normalize_oauth_grant_key(value: object) -> str | None:
-    """Case/whitespace-insensitive key, matching ``normalize_catalog_key``.
-
-    Duplicated rather than imported: mcp.py imports this module, so importing
-    back would cycle. An admin-created PublicMCPApp.app_id is free-form (see
-    POST /admin/mcp/apps), so every APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT
-    membership test must normalize the same way the connector-display layer
-    does, or a differently-cased app_id (e.g. "Facebook") silently bypasses
-    the policy at whichever call site compares raw strings instead.
-    """
-    if value is None:
-        return None
-    normalized = "-".join(str(value).strip().lower().split())
-    return normalized or None
+# An admin-created PublicMCPApp.app_id is free-form (see POST /admin/mcp/apps),
+# so every APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT membership test must normalize
+# the same way the connector-display layer does (``normalize_catalog_key``), or
+# a differently-cased app_id (e.g. "Facebook") silently bypasses the policy at
+# whichever call site compares raw strings instead. The implementation lives in
+# the dependency-free composio_apps module, which this module and composio_auth
+# can both import without a cycle.
+_normalize_oauth_grant_key = normalize_oauth_grant_key
 
 
 def _oauth_policy_app_id(app_or_id: object) -> object:
@@ -329,7 +338,7 @@ def classify_app_auth(transport: Any, launch_config: Any) -> str:
     return "unconnectable"
 
 
-def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
+def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
     # One registry scan (not two - see the helper's own docstring) since
     # this runs per app on the connector-listing path.
     execution_fields, optional_oauth_scopes = (
@@ -340,6 +349,7 @@ def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
     ):
         execution_fields = None
         optional_oauth_scopes = []
+    is_builtin_definition = execution_fields is not None
     if execution_fields is None:
         execution_fields = {
             "name": app.name,
@@ -351,10 +361,29 @@ def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
 
     transport = execution_fields["transport"]
     launch_config = deepcopy(execution_fields["launch_config"])
-    # A stale or admin-edited row cannot expose Gmail while the gate is closed.
+    # Display-only data for the chat connect card. It is added to this view
+    # only: the canonical execution definition (registry row, persisted row,
+    # actor fingerprint, drift checks) never carries it, so it cannot count as
+    # a definition change. An operator's own row under a built-in's id (no
+    # matching provenance) gets none.
+    card = CONNECT_CARDS.get(app.app_id) if is_builtin_definition else None
+    if card is not None:
+        launch_config.setdefault("connect_card", deepcopy(card))
+    # A stale or admin-edited row cannot expose Gmail while the gate is closed,
+    # unless Gmail goes through Composio's Google app, which holds Google's
+    # restricted-scope approval (#3649).
     visible = bool(app.is_visible_in_connector)
     if app.app_id == "gmail" and not get_google_restricted_scopes():
-        visible = False
+        from .composio_auth import composio_app
+
+        visible = visible and composio_app("google", "gmail") is not None
+    # QuickBooks connects through Composio only: where its Composio settings
+    # are not configured a connect is refused, so the tile stays hidden. Those
+    # settings are what roll it out to a deployment.
+    if app.app_id == "quickbooks":
+        from .composio_apps import COMPOSIO_APPS, composio_config_present
+
+        visible = visible and composio_config_present(COMPOSIO_APPS["quickbooks"])
 
     app_dict: Dict[str, Any] = {
         "id": app.app_id,
@@ -378,6 +407,17 @@ def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
     account_host = get_oauth_account_host(execution_fields["provider_name"])
     if account_host is not None and app_dict["auth_type"] == "builtin_oauth":
         app_dict["oauth_account_input"] = account_host.input_metadata()
+    # The switch alone does not set ``auth_backend``: only a web connect that
+    # also goes through Composio does.
+    if app_dict["auth_type"] == "builtin_oauth":
+        from .composio_auth import AUTH_BACKEND, composio_app
+
+        composio = composio_app(execution_fields["provider_name"] or "", app.app_id)
+        if composio is not None:
+            if composio.connect_guidance is not None:
+                app_dict["connect_guidance"] = dict(composio.connect_guidance)
+            if composio.web_start:
+                app_dict["auth_backend"] = AUTH_BACKEND
     return app_dict
 
 
@@ -416,6 +456,83 @@ def get_all_mcp_apps(
         snapshot.catalog_apps if snapshot is not None else db.query(PublicMCPApp).all()
     )
     return [_app_to_dict(app) for app in apps]
+
+
+@dataclass(frozen=True)
+class CatalogRow:
+    """Plain copy of the ``PublicMCPApp`` columns ``_app_to_dict`` reads.
+
+    Deliberately not a ``PublicMCPApp``: the model is only constructed where a
+    row is created (see ``test_production_association_creation_paths_share_the_
+    model_default``), and a copy that is never attached to a session stays valid
+    after the session that loaded it is closed.
+    """
+
+    app_id: str
+    name: str
+    description: str | None
+    icon: str | None
+    transport: str
+    provider_name: str | None
+    category: str | None
+    oauth_scopes: Any
+    launch_config: Any
+    is_visible_in_connector: bool
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    """One copied catalog row. The canonical ``_app_to_dict`` view is computed
+    only for the entries a lookup matches (it is the costly part)."""
+
+    app_id: str
+    row_name: str
+    row: CatalogRow
+
+    def app(self) -> Dict[str, Any]:
+        return _app_to_dict(self.row)
+
+
+def load_catalog_entries(db: Session) -> tuple[CatalogEntry, ...]:
+    """Copy the whole catalog once (one query)."""
+    return tuple(
+        CatalogEntry(
+            str(app.app_id),
+            str(app.name),
+            CatalogRow(
+                app_id=str(app.app_id),
+                name=str(app.name),
+                description=app.description,
+                icon=app.icon,
+                transport=app.transport,
+                provider_name=app.provider_name,
+                category=app.category,
+                oauth_scopes=deepcopy(app.oauth_scopes),
+                launch_config=deepcopy(app.launch_config),
+                is_visible_in_connector=bool(app.is_visible_in_connector),
+            ),
+        )
+        for app in db.query(PublicMCPApp).all()
+    )
+
+
+def match_catalog_entries(
+    entries: Iterable[CatalogEntry], *, app_id: str | None = None, name: str = ""
+) -> list[CatalogEntry]:
+    """Entries owning ``app_id``, or (without one) the name, one per ``app_id``.
+
+    The name rule is that of ``_get_app_for_server_name``: a row matches when
+    the name equals its ``app_id`` or its stored name.
+    """
+    matches: dict[str, CatalogEntry] = {}
+    for entry in entries:
+        if (
+            entry.app_id == app_id
+            if app_id is not None
+            else name in (entry.app_id, entry.row_name)
+        ):
+            matches.setdefault(entry.app_id, entry)
+    return list(matches.values())
 
 
 def get_app_by_id(db: Session, app_id: str) -> Dict[str, Any] | None:
@@ -550,6 +667,7 @@ _CANONICAL_EMPTY_SERVER_FIELDS = (
     "runtime_input_schema",
     "runtime_bindings",
     "signed_uploads",
+    "allowed_tools",
     "docker_url",
     "docker_image",
     "docker_environment",

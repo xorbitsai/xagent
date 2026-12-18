@@ -27,7 +27,10 @@ from xagent.core.agent import (
 )
 from xagent.core.agent.checkpoint import CheckpointPersistenceError
 from xagent.core.agent.context import execution as execution_module
-from xagent.core.agent.context.execution import CLOCK_TIMEZONE_METADATA_KEY
+from xagent.core.agent.context.execution import (
+    CLOCK_TIMEZONE_METADATA_KEY,
+    TURN_CONTEXT_HEADER,
+)
 from xagent.core.agent.pattern.final_answer_stream import ReActFinalAnswerStreamer
 from xagent.core.agent.pattern.react.react import (
     _INTERACTION_TRIM_CHARS,
@@ -39,6 +42,7 @@ from xagent.core.agent.pattern.react.react import (
 from xagent.core.agent.result import tool_result_succeeded
 from xagent.core.agent.runtime import NO_DELIVERABLE_FINAL_ANSWER_REASON
 from xagent.core.file_ref import WORKSPACE_OUTPUT_FILES_TOOL_NAME
+from xagent.core.model.chat.basic.base import ChatRequestIdentity
 from xagent.core.model.chat.basic.router import RouterLLM
 from xagent.core.model.chat.exceptions import LLMToolProtocolError
 from xagent.core.model.chat.tool_protocol import (
@@ -55,8 +59,18 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
+from xagent.core.tools.core.document_pages import format_page
 from xagent.core.tools.tool_result_spill import SPILL_READ_TOOL_NAME
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
 
 
 class CalculatorArgs(BaseModel):
@@ -66,6 +80,11 @@ class CalculatorArgs(BaseModel):
 class WriteFileArgs(BaseModel):
     file_path: str
     content: str
+
+
+class ReadFileArgs(BaseModel):
+    file_path: str
+    offset: int | None = None
 
 
 class SearchArgs(BaseModel):
@@ -1134,7 +1153,8 @@ class StreamingRepeatedGuardFinalAnswerLLM:
                             "name": "react_decision",
                             "arguments": (
                                 '{"action":"final_answer",'
-                                '"reason":"已有搜索结果足够回答。"}'
+                                '"reason":"已有搜索结果足够回答。",'
+                                '"missing_verification":"None"}'
                             ),
                         },
                     }
@@ -1294,6 +1314,9 @@ class MemoryNote:
 
 
 class FakeMemoryStore:
+    def can_delete_current_scope(self) -> bool:
+        return False
+
     def __init__(self) -> None:
         self.searches: list[dict[str, Any]] = []
 
@@ -1375,8 +1398,11 @@ async def test_react_pattern_runs_tool_call_then_final_answer() -> None:
     assert llm.calls[0]["tools"][0]["function"]["name"] == "calculator"
     system_prompt = llm.calls[0]["messages"][0]["content"]
     assert "latest user message" in system_prompt
-    assert re.search(r"Turn-start date \(UTC\): \d{4}-\d{2}-\d{2}", system_prompt)
-    assert "use this date when forming search queries" in system_prompt
+    # The date is a per-turn fact, so it is in the turn context, not the system.
+    turn_prompt = llm.calls[0]["messages"][-1]["content"]
+    assert re.search(r"Turn-start date \(UTC\): \d{4}-\d{2}-\d{2}", turn_prompt)
+    assert "Turn-start date (" not in system_prompt
+    assert "use the turn-start date in the turn context" in system_prompt
     assert "not supported by the conversation" in system_prompt
     assert "available context is insufficient" in system_prompt
     assert "quantitative data" in system_prompt
@@ -1816,7 +1842,7 @@ def test_react_defaults_presentation_without_guessing_required_information(
     messages = pattern._messages_for_llm(context, has_tools=True, tool_names=tool_names)
     prompt = messages[0]["content"]
 
-    assert messages[-1]["content"] == user_request
+    assert _without_turn_context(messages[-1]["content"]) == user_request
     assert "including an unspecified output format" in prompt
     assert (
         "deliver the supported work without pausing unless "
@@ -4186,6 +4212,7 @@ async def test_react_pattern_streams_final_answer_after_repeated_guard() -> None
 
     assert result["success"] is True
     assert result["response"] == "Fallback answer."
+    assert _schema_names(llm.stream_calls[-1]) == ["final_answer"]
     assert [event["type"] for event in outbound.events] == [
         "final_answer_start",
         "final_answer_delta",
@@ -4418,7 +4445,9 @@ async def test_react_pattern_injects_memory_context_and_skill_index() -> None:
         "Do the thing",
     ]
     first_system_prompt = llm.calls[0]["messages"][0]["content"]
-    assert "Use the stored project preference." in first_system_prompt
+    # Recalled memory varies by turn, so it travels in the turn context.
+    assert "Use the stored project preference." not in first_system_prompt
+    assert "Use the stored project preference." in _all_text(llm.calls[0]["messages"])
     assert "Available skills:" in first_system_prompt
     assert "- test-skill: A test skill" in first_system_prompt
     tool_names = [
@@ -6922,6 +6951,41 @@ def test_react_decision_schema_assesses_work_before_choosing_action() -> None:
     assert parameters["additionalProperties"] is False
 
 
+@pytest.mark.parametrize("action", ["final_answer", "tool_call"])
+@pytest.mark.parametrize(
+    "placeholder", ["None", " NONE ", "None.", "N/A", "null", "nothing", "无。"]
+)
+def test_react_decision_treats_missing_verification_placeholders_as_empty(
+    action: str, placeholder: str
+) -> None:
+    response = {
+        "tool_calls": [
+            {
+                "id": "decision_placeholder",
+                "function": {
+                    "name": "react_decision",
+                    "arguments": json.dumps(
+                        {
+                            "reason": "No verification is pending.",
+                            "missing_verification": placeholder,
+                            "action": action,
+                        }
+                    ),
+                },
+            }
+        ]
+    }
+
+    decision = ReActPattern()._parse_react_decision(response)
+
+    assert decision == {
+        "action": action,
+        "reason": "No verification is pending.",
+        "supported_findings": [],
+        "missing_verification": "",
+    }
+
+
 def test_react_decision_does_not_finalize_with_missing_work() -> None:
     response = {
         "tool_calls": [
@@ -7874,7 +7938,8 @@ async def test_react_pattern_resume_waiting_after_user_response_continues() -> N
     resumed_messages = resumed_llm.calls[0]["messages"]
     assert resumed_messages[-1]["role"] == "user"
     assert "answer to a pending agent question" in resumed_messages[-1]["content"]
-    assert resumed_messages[-1]["content"].endswith("B")
+    # The turn context follows the answer it carries the pending evidence for.
+    assert _without_turn_context(resumed_messages[-1]["content"]).endswith("B")
 
 
 @pytest.mark.asyncio
@@ -9145,6 +9210,9 @@ async def test_react_pattern_runtime_injected_from_runner_style_traces_events() 
 
 class MemoryToolStore:
     """Fake memory store with both search (retrieval/dedup) and add (store)."""
+
+    def can_delete_current_scope(self) -> bool:
+        return False
 
     def __init__(self) -> None:
         self.searches: list[dict[str, Any]] = []
@@ -11565,6 +11633,14 @@ async def test_concurrent_tool_interactions_pause_in_one_deterministic_message()
         for request in pattern.waiting_for_user_request["requests"]
     ] == ["decision", "decision_2"]
     assert len(runtime.outbound_messages) == 1
+    # The waiting message records every open interaction id for a host settle.
+    open_ids = [
+        request["interaction_id"]
+        for request in pattern.waiting_for_user_request["requests"]
+    ]
+    assert open_ids and runtime.outbound_messages[0]["metadata"]["interaction_ids"] == (
+        open_ids
+    )
     assert pattern._record_for_tool_call_id("first-call").status == "waiting_for_user"
     assert pattern._record_for_tool_call_id("second-call").status == "waiting_for_user"
     assert pattern._record_for_tool_call_id("stale-mutation").status == "cancelled"
@@ -12570,52 +12646,113 @@ async def test_blank_streaming_arguments_flow_from_adapter_into_react(mocker) ->
     assert tool.calls == [{}]
 
 
-def _react_clock_prompt(timezone_name: str | None) -> str:
-    context = ExecutionContext(
-        created_at=datetime(2026, 8, 24, 22, 3, 37, tzinfo=timezone.utc)
-    )
+def _react_clock_messages(
+    timezone_name: str | None, created_at: datetime = _FROZEN_TURN_START
+) -> tuple[str, str]:
+    context = ExecutionContext(created_at=created_at)
     if timezone_name is not None:
         context.metadata[CLOCK_TIMEZONE_METADATA_KEY] = timezone_name
     context.add_user_message("how many shifts do we have on tomorrow?")
 
     messages = ReActPattern()._messages_for_llm(context, has_tools=True)
-    return messages[0]["content"]
+    return messages[0]["content"], messages[-1]["content"]
 
 
-# Covers the whole fallback instruction through the get_current_time pointer, so
-# reverting any part of it fails rather than only a change to the prefix.
-UTC_DATE_INSTRUCTION = (
-    "Turn-start date (UTC): 2026-08-24. "
-    "For recent, latest, current, or time-sensitive requests, use this "
-    "date when forming search queries and judging source relevance. If the "
+# The date is a per-turn fact in the turn context; the rule that tells the
+# model what to do with it is static and stays in the system message.
+DATE_RULE = (
+    "For recent, latest, current, or time-sensitive requests, use the "
+    "turn-start date in the turn context when forming search queries "
+    "and judging source relevance. If the "
     "exact current time matters or the turn may have crossed midnight, call "
     "the get_current_time tool if it is available."
 )
 
 
-def _date_instruction(prompt: str) -> str:
-    start = prompt.index("Turn-start date (")
-    end = prompt.index("if it is available.", start) + len("if it is available.")
-    return prompt[start:end]
-
-
 def test_tool_call_date_line_keeps_utc_wording_without_a_timezone() -> None:
-    assert _date_instruction(_react_clock_prompt(None)) == UTC_DATE_INSTRUCTION
+    system, turn = _react_clock_messages(None)
+
+    assert DATE_RULE in system
+    assert (
+        "Turn-start date (UTC): 2026-08-24 (Monday). Next 7 days: "
+        "Tue 2026-08-25, Wed 2026-08-26, Thu 2026-08-27, Fri 2026-08-28, "
+        "Sat 2026-08-29, Sun 2026-08-30, Mon 2026-08-31."
+    ) in turn.splitlines()
+    assert "Turn-start date (" not in system
 
 
 def test_tool_call_date_line_uses_the_caller_timezone() -> None:
-    prompt = _react_clock_prompt("Australia/Melbourne")
+    system, turn = _react_clock_messages("Australia/Melbourne")
 
-    assert _date_instruction(prompt) == UTC_DATE_INSTRUCTION.replace(
-        "Turn-start date (UTC): 2026-08-24. ",
-        "Turn-start date (Australia/Melbourne): 2026-08-25. ",
-    )
+    assert "Turn-start date (Australia/Melbourne): 2026-08-25 (Tuesday)." in turn
     # The UTC date is what produced the wrong "tomorrow" in production.
-    assert "Turn-start date (UTC)" not in prompt
+    assert "Turn-start date (UTC)" not in turn
+    assert "Turn-start date (" not in system
 
 
 def test_tool_call_date_line_degrades_to_utc_for_an_unusable_timezone() -> None:
-    assert _date_instruction(_react_clock_prompt("Not/AZone")) == UTC_DATE_INSTRUCTION
+    _system, turn = _react_clock_messages("Not/AZone")
+
+    assert "Turn-start date (UTC): 2026-08-24 (Monday)." in turn
+
+
+def test_tool_call_date_line_starts_the_week_from_the_local_date() -> None:
+    _, turn = _react_clock_messages(
+        "Australia/Sydney", datetime(2026, 3, 3, 13, 30, tzinfo=timezone.utc)
+    )
+
+    assert (
+        "Turn-start date (Australia/Sydney): 2026-03-04 (Wednesday). Next 7 days: "
+        "Thu 2026-03-05, Fri 2026-03-06, Sat 2026-03-07, Sun 2026-03-08, "
+        "Mon 2026-03-09, Tue 2026-03-10, Wed 2026-03-11."
+    ) in turn.splitlines()
+    assert "2026-03-03 (" not in turn
+
+
+@pytest.mark.parametrize(
+    ("created_at", "expected"),
+    [
+        (
+            datetime(2026, 4, 28, tzinfo=timezone.utc),
+            "Turn-start date (UTC): 2026-04-28 (Tuesday). Next 7 days: "
+            "Wed 2026-04-29, Thu 2026-04-30, Fri 2026-05-01, Sat 2026-05-02, "
+            "Sun 2026-05-03, Mon 2026-05-04, Tue 2026-05-05.",
+        ),
+        (
+            datetime(2026, 12, 28, tzinfo=timezone.utc),
+            "Turn-start date (UTC): 2026-12-28 (Monday). Next 7 days: "
+            "Tue 2026-12-29, Wed 2026-12-30, Thu 2026-12-31, Fri 2027-01-01, "
+            "Sat 2027-01-02, Sun 2027-01-03, Mon 2027-01-04.",
+        ),
+    ],
+)
+def test_tool_call_date_line_crosses_calendar_boundaries(
+    created_at: datetime, expected: str
+) -> None:
+    _, turn = _react_clock_messages(None, created_at)
+
+    assert expected in turn.splitlines()
+
+
+def test_weekday_deadline_and_count_rules_stay_in_the_system_message() -> None:
+    system, utc_turn = _react_clock_messages(None)
+    local_system, local_turn = _react_clock_messages("Australia/Sydney")
+    deadline_rule = (
+        "For a weekday or a relative deadline ('by Friday', 'next Monday', "
+        "'this week'), take its date from the turn-start date and the Next 7 "
+        "days list in the turn context and state that date in your answer; "
+        "a 'by' or 'until' deadline includes items due on that date."
+    )
+    count_rule = (
+        "When you say how many items you are listing, that number must equal "
+        "the items listed."
+    )
+
+    assert system == local_system
+    assert f"{DATE_RULE} {deadline_rule} {count_rule}" in system
+    for turn in (utc_turn, local_turn):
+        assert deadline_rule not in turn
+        assert count_rule not in turn
 
 
 # ---------------------------------------------------------------------------
@@ -14507,6 +14644,106 @@ def _record_completed_calls(
         pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
 
 
+# One page of the fake document the paging tests read, in characters; the
+# number of pages it holds is _PAGE_TOTAL // _PAGE_SIZE.
+_PAGE_SIZE = 4_000
+_PAGE_TOTAL = 60_000
+
+
+def _document_page(index: int) -> str:
+    """One page of a fake document, in the format read_file hands the model."""
+    start = index * _PAGE_SIZE
+    end = min(start + _PAGE_SIZE, _PAGE_TOTAL)
+    return format_page(
+        f"page {index:02d}".ljust(end - start, "x"),
+        start,
+        end,
+        _PAGE_TOTAL,
+        _PAGE_SIZE,
+        delivered=end,
+        unseen=_PAGE_TOTAL - end,
+        incomplete=False,
+    )
+
+
+def _record_document_read(
+    pattern: ReActPattern,
+    index: int,
+    *,
+    file_path: str = "report.md",
+    offset: int | None = None,
+    tool_call_id: str | None = None,
+) -> None:
+    """Record one read_file call of page ``index``, as the loop records it."""
+    position = len(pattern.tool_ledger)
+    args: dict[str, Any] = {"file_path": file_path}
+    page_offset = index * _PAGE_SIZE if offset is None else offset
+    if page_offset:
+        args["offset"] = page_offset
+    record = ToolCallRecord(
+        tool_call_id=tool_call_id or f"call_{position}",
+        invocation_id=f"inv_{position}",
+        tool_name="read_file",
+        args=args,
+        args_hash=f"hash_{position}",
+        status="completed",
+        result=_document_page(index),
+    )
+    pattern.tool_ledger[record.invocation_id] = record
+    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
+
+
+def _record_read_result(
+    pattern: ReActPattern,
+    *,
+    offset: int,
+    result: Any,
+    status: str = "completed",
+    tool_call_id: str | None = None,
+) -> None:
+    """Record one read_file call of "report.md" that ended as ``result`` says."""
+    position = len(pattern.tool_ledger)
+    record = ToolCallRecord(
+        tool_call_id=tool_call_id or f"call_{position}",
+        invocation_id=f"inv_{position}",
+        tool_name="read_file",
+        args={"file_path": "report.md", "offset": offset},
+        args_hash=f"hash_{position}",
+        status=status,
+        result=result,
+    )
+    pattern.tool_ledger[record.invocation_id] = record
+    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
+
+
+class _FakeDocumentReadTool:
+    """A read_file stand-in handing back real-format pages of one document."""
+
+    def __init__(self, pages: list[str]) -> None:
+        self.pages = pages
+        self.calls: list[dict[str, Any]] = []
+
+        class Metadata:
+            name = "read_file"
+            description = "Read one page of a document in the workspace."
+
+        self.metadata = Metadata()
+
+    def args_type(self) -> type[BaseModel]:
+        return ReadFileArgs
+
+    async def run_json_async(self, args: dict[str, Any]) -> Any:
+        self.calls.append(args)
+        return self.pages[(args.get("offset") or 0) // _PAGE_SIZE]
+
+
+def _paging_pattern() -> ReActPattern:
+    """A pattern whose read_file and list_files counts share one tool group."""
+    pattern = ReActPattern()
+    pattern._tool_decision_groups_by_name = {"read_file": "file", "list_files": "file"}
+    return pattern
+
+
 def _react_mcp_tool_adapter(tool_name: str):
     from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
 
@@ -14520,6 +14757,72 @@ def _react_mcp_tool_adapter(tool_name: str):
         name_prefix="mcp_Xero_",
         source_server="xero",
     )
+
+
+@pytest.mark.asyncio
+async def test_react_mixed_basic_helpers_do_not_request_a_repeat_decision() -> None:
+    from xagent.core.tools.adapters.vibe.current_time_tool import (
+        CurrentTimeTool,
+        ValidateLocalTimeTool,
+    )
+
+    tools = [CurrentTimeTool(), ValidateLocalTimeTool()]
+    calls = [
+        ("get_current_time", {"timezone": "Asia/Singapore"}),
+        (
+            "validate_local_time",
+            {"local_time": "2026-11-07 09:00:00", "timezone": "Asia/Singapore"},
+        ),
+        ("get_current_time", {"timezone": "Asia/Shanghai"}),
+        (
+            "validate_local_time",
+            {"local_time": "2026-11-07 10:00:00", "timezone": "Asia/Shanghai"},
+        ),
+    ]
+    llm = FakeLLM(
+        [
+            *[
+                _tool_call_response(f"helper_{index}", name, json.dumps(args))
+                for index, (name, args) in enumerate(calls)
+            ],
+            final_answer_response("The time checks are complete."),
+        ]
+    )
+    pattern = ReActPattern(max_iterations=8)
+    context = ExecutionContext()
+    context.add_user_message("Check the current and specified times in both cities.")
+
+    result = await pattern.run(context=context, tools=tools, llm=llm)
+
+    assert result["success"] is True
+    assert len(llm.calls) == 5
+    assert all(_schema_names(call) != ["react_decision"] for call in llm.calls)
+    helper_records = [
+        record
+        for record in pattern.tool_ledger.values()
+        if record.tool_name in {tool.name for tool in tools}
+    ]
+    assert [record.tool_name for record in helper_records] == [
+        name for name, _ in calls
+    ]
+    assert all(tool_result_succeeded(record.result) for record in helper_records)
+
+
+def test_react_repeated_basic_helper_still_requests_a_repeat_decision() -> None:
+    from xagent.core.tools.adapters.vibe.current_time_tool import CurrentTimeTool
+
+    pattern = ReActPattern()
+    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
+        [CurrentTimeTool()]
+    )
+    _record_completed_calls(pattern, [("get_current_time", {}) for _ in range(4)])
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "get_current_time"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+    assert metadata["tool_name"] == "get_current_time"
+    assert metadata["consecutive_tool_calls"] == 4
 
 
 def test_react_repeated_guard_counts_each_decision_group_separately() -> None:
@@ -14565,7 +14868,36 @@ def test_react_repeated_guard_marks_paged_runs() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" in prompt
-    assert "more pages may exist" in prompt
+    assert (
+        "The tool's own pagination and truncation guidance takes precedence over "
+        "this paragraph" in prompt
+    )
+    assert (
+        "to fetch the next page only while the latest user request needs data the "
+        "results in context do not hold yet and more pages exist or may exist" in prompt
+    )
+    assert (
+        "A request for the whole list or document, such as a summary of it, needs "
+        "every page" in prompt
+    )
+    assert (
+        "once the results hold what the request needs, such as a requested sample "
+        "or first N items, stop paging and go on with any other work it asks for"
+        in prompt
+    )
+    assert (
+        "More pages exist when the latest result's paging fields or notes give a "
+        "next offset, cursor, or page, or say more follows, even if the page is "
+        "short or states a total, unless they also say there is no next page" in prompt
+    )
+    assert (
+        "a short or empty page, a no-next-page marker, or a total the results have "
+        "reached means no more pages exist" in prompt
+    )
+    assert "a full page with no paging fields means more pages may exist" in prompt
+    assert "comes first" not in prompt
+    assert "explicit total" not in prompt
+    assert "no total or last-page marker" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -14699,3 +15031,261 @@ def test_react_repeated_guard_leaves_unpaged_runs_unmarked() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" not in prompt
+
+
+@pytest.mark.parametrize("reads", [4, 5, 9], ids=["fourth", "fifth", "ninth"])
+def test_react_reading_the_pages_in_order_asks_for_no_decision(reads: int) -> None:
+    """A document read page after page is not a loop to break."""
+    pattern = _paging_pattern()
+    for index in range(reads):
+        _record_document_read(pattern, index)
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+def test_react_the_work_tool_threshold_still_asks_about_a_tenth_page() -> None:
+    pattern = _paging_pattern()
+    for index in range(10):
+        _record_document_read(pattern, index)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "work_tool_attempts"
+    assert metadata["paginated"] is True
+
+
+def test_react_listing_a_directory_between_pages_asks_for_no_decision() -> None:
+    pattern = _paging_pattern()
+    for index in range(3):
+        _record_document_read(pattern, index)
+    listed = ToolCallRecord(
+        tool_call_id="call_list",
+        invocation_id="inv_list",
+        tool_name="list_files",
+        args={"directory_path": "."},
+        args_hash="hash_list",
+        status="completed",
+        result={"files": []},
+    )
+    pattern.tool_ledger[listed.invocation_id] = listed
+    pattern.tool_call_id_index[listed.tool_call_id] = listed.invocation_id
+    for index in range(3, 6):
+        _record_document_read(pattern, index)
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+def test_react_two_documents_read_alternately_ask_for_no_decision() -> None:
+    pattern = _paging_pattern()
+    for index in range(4):
+        _record_document_read(pattern, index, file_path="report.md")
+        _record_document_read(pattern, index, file_path="appendix.md")
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+@pytest.mark.parametrize(
+    "last_read",
+    [
+        {"index": 2},
+        {"index": 4},
+        {"index": 3, "offset": 12_001},
+        {"index": 0},
+        {"index": 3, "file_path": "input/report.md"},
+    ],
+    ids=["reread", "skipped", "off_by_one", "from_the_start", "other_name"],
+)
+def test_react_a_read_that_is_not_the_next_page_still_asks_for_a_decision(
+    last_read: dict[str, Any],
+) -> None:
+    pattern = _paging_pattern()
+    for index in range(3):
+        _record_document_read(pattern, index)
+    _record_document_read(pattern, **last_read)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_a_look_alike_page_at_offset_zero_still_asks_for_a_decision() -> None:
+    """A footer that continues at 0 asks for a read that starts the file over."""
+    pattern = _paging_pattern()
+    page = format_page(
+        "body text",
+        0,
+        100,
+        200,
+        100,
+        delivered=100,
+        unseen=100,
+        incomplete=False,
+    )
+    look_alike = page.rsplit("\n", 1)[0] + "\n[continues: next_offset=0] x"
+    for _ in range(4):
+        _record_read_result(pattern, offset=0, result=look_alike)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_reading_the_first_page_again_after_the_last_still_asks() -> None:
+    """A read with no offset after the last page starts the file over."""
+    pattern = _paging_pattern()
+    for index in range(12, _PAGE_TOTAL // _PAGE_SIZE):
+        _record_document_read(pattern, index)
+    _record_document_read(pattern, 0)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+@pytest.mark.parametrize(
+    ("reread_index", "reused_id"),
+    [(1, "A"), (3, "D")],
+    ids=["first_id", "last_id"],
+)
+def test_react_a_page_reread_under_a_reused_provider_id_still_asks_for_a_decision(
+    reread_index: int, reused_id: str
+) -> None:
+    """A reused provider id hides earlier calls; the run is still not in order."""
+    pattern = _paging_pattern()
+    for index, call_id in enumerate(("A", "B", "C", "D")):
+        _record_document_read(pattern, index, tool_call_id=call_id)
+    for _ in range(2):
+        _record_document_read(pattern, reread_index, tool_call_id=reused_id)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_a_failed_read_never_continues_a_document() -> None:
+    """A failed page read is not the read a continuation is measured from."""
+    pattern = _paging_pattern()
+    for index, call_id in enumerate(("A", "B", "C", "D", "E")):
+        _record_document_read(pattern, index, tool_call_id=call_id)
+    _record_read_result(
+        pattern,
+        offset=5 * _PAGE_SIZE,
+        result={"success": False, "error": "the page could not be read"},
+        status="failed",
+        tool_call_id="A",
+    )
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+    # The read after it succeeds, but the read it would continue from failed.
+    _record_document_read(pattern, 6, tool_call_id="F")
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+@pytest.mark.asyncio
+async def test_react_five_pages_in_a_row_never_ask_whether_to_continue() -> None:
+    """The model reads five pages and answers, with no decision turn between."""
+    tool = _FakeDocumentReadTool([_document_page(index) for index in range(5)])
+    calls: list[dict[str, Any]] = []
+    for index in range(5):
+        args: dict[str, Any] = {"file_path": "report.md"}
+        if index:
+            args["offset"] = index * _PAGE_SIZE
+        calls.append(
+            _tool_call_response(f"call_page_{index}", "read_file", json.dumps(args))
+        )
+    llm = FakeLLM([*calls, final_answer_response("The report is summarised.")])
+    pattern = ReActPattern(max_iterations=8)
+    context = ExecutionContext()
+    context.add_user_message("Summarise the report.")
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm)
+
+    assert result["success"] is True
+    assert len(tool.calls) == 5
+    assert all(_schema_names(call) != ["react_decision"] for call in llm.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_retry", [False, True])
+async def test_tool_call_observation_keeps_the_existing_execution_path(
+    protocol_retry: bool,
+) -> None:
+    class PermissiveCalculator(FakeTool):
+        async def run_json_async(self, args: dict[str, Any]) -> Any:
+            self.calls.append(args)
+            return {"result": 4}
+
+    class ObservedLLM(FakeLLM):
+        request_identity = ChatRequestIdentity(
+            "zhipu", "glm-5", "saved-config", "zhipu"
+        )
+
+    work_batch = {
+        "tool_calls": [
+            {
+                "id": "call-work",
+                "function": {"name": "calculator", "arguments": '{"expression":4}'},
+            }
+        ]
+    }
+    final_batch = {
+        "tool_calls": [
+            {
+                "id": "call-final",
+                "function": {
+                    "name": "final_answer",
+                    "arguments": '{"answer":"Four.","response_language":"English","outcome":"completed"}',
+                },
+            }
+        ]
+    }
+    responses = [work_batch, final_batch]
+    if protocol_retry:
+        responses.insert(
+            0,
+            tool_protocol_error_response(
+                ToolProtocolViolation(
+                    provider="zhipu",
+                    code="malformed_tool_arguments",
+                    message="Invalid provider tool protocol.",
+                )
+            ),
+        )
+    llm = ObservedLLM(responses)
+    tool = PermissiveCalculator()
+    context = ExecutionContext()
+    context.add_user_message("Calculate 2+2.")
+    tracer = TraceEventRecorder()
+    result = await ReActPattern(max_iterations=2).run(
+        context=context, tools=[tool], llm=llm, runtime=PatternRuntime(tracer=tracer)
+    )
+
+    assert result["success"] is True
+    assert tool.calls == [{"expression": 4}]
+    observations = [
+        event["data"]["tool_call_observation"]
+        for event in tracer.events
+        if "tool_call_observation" in event["data"]
+    ]
+    assert len(observations) == 2
+    work_observation = observations[0]
+    assert work_observation["finding_count"] == 1
+    assert work_observation["findings"] == [
+        {"call_index": 0, "reason": "schema_mismatch"}
+    ]
+    assert work_observation["offered_tool_count"] == len(
+        llm.calls[int(protocol_retry)]["tools"]
+    )
+    assert observations[1]["finding_count"] == 0

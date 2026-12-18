@@ -52,6 +52,20 @@ const ev = (event_type: string, data: Record<string, unknown>) => ({
 
 const stepStart = ev("dag_step_start", { step_name: "Search" })
 
+it("shows tool activity even when full trace events are unavailable", () => {
+  const tool = { tool_name: "web_search", tool_call_id: "search-1" }
+  const steps = processTraceEvents([
+    ev("tool_execution_start", tool),
+    ev("tool_execution_end", { ...tool, success: true }),
+  ], t, "completed", undefined, true)
+
+  expect(steps).toMatchObject([{
+    stepName: "traceEventRenderer.toolCallsLabel",
+    status: "completed",
+    actions: [{ type: "tool", status: "completed", data: { tool: "web_search" } }],
+  }])
+})
+
 describe("processTraceEvents DAG step outcomes", () => {
   it.each([undefined, "failed", "completed"])(
     "keeps a failed DAG step separate from successful siblings when task status is %s",

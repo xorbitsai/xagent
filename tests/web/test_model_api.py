@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 from types import SimpleNamespace
@@ -23,7 +24,7 @@ from xagent.web.api.auth import auth_router
 from xagent.web.api.model import model_router
 from xagent.web.models.auth_database import get_auth_db
 from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
-from xagent.web.models.database import Base, get_db, get_engine
+from xagent.web.models.database import Base, get_db, get_engine, get_session_local
 from xagent.web.models.model import Model as DBModel
 from xagent.web.models.user import UserDefaultModel, UserModel
 from xagent.web.services.llm_utils import (
@@ -279,6 +280,59 @@ def _platform_config(model_id: str, category: str = "llm"):
     return ChatModelConfig(**common, model_name="gpt-4", abilities=["chat"])
 
 
+@pytest.mark.parametrize("provider", ["xinference", "elevenlabs"])
+def test_speech_defaults_survive_create_read_update_and_clear(
+    test_db, regular_headers, sample_speech_model_data, provider
+):
+    settings = {
+        "language": "en",
+        "voice": "configured-voice",
+        "format": "pcm",
+        "sample_rate": 16000,
+    }
+    payload = {**sample_speech_model_data, "model_provider": provider, **settings}
+    created = client.post("/api/models/", json=payload, headers=regular_headers)
+    assert created.status_code == 200, created.text
+    saved = created.json()
+    assert {key: saved[key] for key in settings} == settings
+    model_id = saved["model_id"]
+    detail_url = f"/api/models/by-id/{model_id}"
+
+    detail = client.get(detail_url, headers=regular_headers)
+    assert detail.status_code == 200
+    assert {key: detail.json()[key] for key in settings} == settings
+    listed = client.get("/api/models/", headers=regular_headers)
+    assert listed.status_code == 200
+    listed_model = next(item for item in listed.json() if item["model_id"] == model_id)
+    assert {key: listed_model[key] for key in settings} == settings
+
+    db = next(get_db())
+    try:
+        config = CoreStorage(db, DBModel).load(model_id)
+        assert {key: getattr(config, key) for key in settings} == settings
+    finally:
+        db.close()
+
+    changed = {"voice": "updated-voice", "sample_rate": 24000}
+    updated = client.put(detail_url, json=changed, headers=regular_headers)
+    assert updated.status_code == 200, updated.text
+    expected = {**settings, **changed}
+    refreshed = client.get("/api/models/", headers=regular_headers)
+    refreshed_model = next(
+        item for item in refreshed.json() if item["model_id"] == model_id
+    )
+    assert {key: refreshed_model[key] for key in expected} == expected
+
+    cleared = client.put(
+        detail_url, json={key: None for key in settings}, headers=regular_headers
+    )
+    assert cleared.status_code == 200, cleared.text
+    reread = client.get(detail_url, headers=regular_headers)
+    assert {key: reread.json()[key] for key in settings} == {
+        key: None for key in settings
+    }
+
+
 @pytest.mark.parametrize("path", ["/api/models/", "/api/models/register"])
 def test_user_creation_rejects_platform_namespace(
     test_db, regular_headers, sample_model_data, path
@@ -293,6 +347,95 @@ def test_user_creation_rejects_platform_namespace(
         assert db.query(DBModel).filter_by(model_id="platform/forged").first() is None
     finally:
         db.close()
+
+
+@pytest.fixture
+def realtime_asr_record(regular_headers, sample_speech_model_data):
+    payload = {
+        **sample_speech_model_data,
+        "model_id": "live-only-asr",
+        "model_name": "scribe_v2_realtime",
+        "model_provider": "elevenlabs",
+        "abilities": ["asr"],
+    }
+    response = client.post("/api/models/", json=payload, headers=regular_headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_file_transcription_rejects_live_only_asr_before_provider_call(
+    realtime_asr_record, regular_headers, explicit
+):
+    with patch("xagent.core.model.asr.adapter.get_asr_model_instance") as factory:
+        response = client.post(
+            "/api/models/speech/transcribe",
+            headers=regular_headers,
+            files={"file": ("voice.wav", b"audio", "audio/wav")},
+            data={"model_id": realtime_asr_record["model_id"]} if explicit else {},
+        )
+    assert response.status_code == (400 if explicit else 404), response.text
+    factory.assert_not_called()
+
+
+def test_live_only_asr_cannot_become_file_asr_default(
+    realtime_asr_record, regular_headers
+):
+    response = client.post(
+        "/api/models/user-default",
+        headers=regular_headers,
+        json={"model_id": realtime_asr_record["id"], "config_type": "asr"},
+    )
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.parametrize("legacy_default", [False, True])
+def test_file_asr_resolution_skips_realtime_candidates_and_legacy_defaults(
+    realtime_asr_record,
+    regular_user,
+    regular_headers,
+    sample_speech_model_data,
+    legacy_default,
+):
+    response = client.post(
+        "/api/models/",
+        headers=regular_headers,
+        json={
+            **sample_speech_model_data,
+            "model_id": "batch-asr",
+            "model_name": "scribe_v2",
+            "model_provider": "elevenlabs",
+            "abilities": ["asr"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    if legacy_default:
+        db = next(get_db())
+        try:
+            db.add(
+                UserDefaultModel(
+                    user_id=regular_user["id"],
+                    model_id=realtime_asr_record["id"],
+                    config_type="asr",
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+    fake = SimpleNamespace(
+        transcribe=AsyncMock(return_value="recognized"), aclose=AsyncMock()
+    )
+    with patch(
+        "xagent.core.model.asr.adapter.get_asr_model_instance", return_value=fake
+    ) as factory:
+        transcribed = client.post(
+            "/api/models/speech/transcribe",
+            headers=regular_headers,
+            files={"file": ("voice.wav", b"audio", "audio/wav")},
+        )
+    assert transcribed.status_code == 200, transcribed.text
+    assert transcribed.json()["model_id"] == "batch-asr"
+    assert factory.call_args.args[0].model_name == "scribe_v2"
 
 
 @pytest.mark.parametrize("path", ["/api/models/", "/api/models/register"])
@@ -633,6 +776,134 @@ def test_xinference_tts_models_route_is_removed():
 
     assert response.status_code == 404
     list_models.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_speech_voice_listing_uses_accessible_model_and_closes_client(
+    test_db, regular_headers, sample_speech_model_data, monkeypatch, caplog, failure
+):
+    created = client.post(
+        "/api/models/",
+        json={
+            **sample_speech_model_data,
+            "model_provider": "elevenlabs",
+            "model_name": "eleven_v3",
+            "abilities": ["tts"],
+        },
+        headers=regular_headers,
+    )
+    assert created.status_code == 200, created.text
+    model_id = created.json()["model_id"]
+    provider = SimpleNamespace(
+        api_key="synthetic-secret",
+        supports_voice_listing=True,
+        get_streaming_capabilities=AsyncMock(return_value={"streaming": True}),
+        list_available_voices=AsyncMock(
+            return_value=[
+                {"voice_id": "voice-one", "name": "Rachel", "extra": "private metadata"}
+            ]
+        ),
+        aclose=AsyncMock(),
+    )
+    if failure:
+        provider.list_available_voices.side_effect = RuntimeError("synthetic-secret")
+    factory = Mock(return_value=provider)
+    monkeypatch.setattr(model_module, "get_tts_model_instance", factory)
+    assert client.get(
+        "/api/models/speech/voices", params={"model_id": model_id}
+    ).status_code in {401, 403}
+    factory.assert_not_called()
+    assert (
+        client.get(
+            "/api/models/speech/voices",
+            params={"model_id": "missing"},
+            headers=regular_headers,
+        ).status_code
+        == 404
+    )
+    factory.assert_not_called()
+    with monkeypatch.context() as hidden:
+        hidden.setattr(model_module, "_passes_model_visibility_hook", lambda *_: False)
+        assert (
+            client.get(
+                "/api/models/speech/voices",
+                params={"model_id": model_id},
+                headers=regular_headers,
+            ).status_code
+            == 404
+        )
+    factory.assert_not_called()
+    response = client.get(
+        "/api/models/speech/voices",
+        params={"model_id": model_id},
+        headers=regular_headers,
+    )
+    assert response.status_code == (502 if failure else 200), response.text
+    if not failure:
+        assert response.json() == [{"voice_id": "voice-one", "name": "Rachel"}]
+    assert "synthetic-secret" not in response.text + caplog.text
+    provider.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "case", ["inactive", "non_speech", "non_tts", "unsupported", "malformed_ids"]
+)
+def test_speech_voice_listing_capability_and_output_boundaries(
+    test_db, regular_headers, sample_speech_model_data, monkeypatch, case
+):
+    created = client.post(
+        "/api/models/",
+        json={
+            **sample_speech_model_data,
+            "model_provider": "elevenlabs",
+            "model_name": "eleven_v3",
+            "abilities": ["tts"],
+        },
+        headers=regular_headers,
+    )
+    assert created.status_code == 200, created.text
+    model_id = created.json()["model_id"]
+    if case in {"inactive", "non_speech", "non_tts"}:
+        with get_session_local()() as db:
+            saved = db.query(DBModel).filter_by(model_id=model_id).one()
+            if case == "inactive":
+                saved.is_active = False
+            if case == "non_speech":
+                saved.category = "llm"
+            if case == "non_tts":
+                saved.abilities = ["asr"]
+            db.commit()
+    provider = SimpleNamespace(
+        supports_voice_listing=case != "unsupported",
+        get_streaming_capabilities=AsyncMock(return_value={"streaming": True}),
+        list_available_voices=AsyncMock(
+            return_value=[
+                {"voice_id": "safe-voice", "name": "Rachel"},
+                {"voice_id": "../private"},
+                {"voice_id": 123},
+                {},
+            ]
+        ),
+        aclose=AsyncMock(),
+    )
+    factory = Mock(return_value=provider)
+    monkeypatch.setattr(model_module, "get_tts_model_instance", factory)
+    response = client.get(
+        "/api/models/speech/voices",
+        params={"model_id": model_id},
+        headers=regular_headers,
+    )
+    assert response.status_code == (
+        200 if case == "malformed_ids" else 404 if case == "inactive" else 400
+    ), response.text
+    if case in {"inactive", "non_speech", "non_tts"}:
+        factory.assert_not_called()
+    else:
+        provider.aclose.assert_awaited_once()
+        if case == "unsupported":
+            provider.list_available_voices.assert_not_called()
+        else:
+            assert response.json() == [{"voice_id": "safe-voice", "name": "Rachel"}]
 
 
 class TestModelAPI:
@@ -1693,6 +1964,117 @@ class TestModelAPI:
         assert model_module._CONNECTION_TEST_TIMEOUT_SECONDS == 60.0
         assert "60 seconds" in data["error"]
         assert "network" not in data["error"].lower()
+
+    def test_test_connection_error_never_carries_an_authorization_value(
+        self, test_db, regular_user, regular_headers, caplog
+    ):
+        """An upstream error body can echo the request's Authorization header.
+
+        The log line and the error field returned to the client must both
+        carry the redacted text, not the raw exception.
+        """
+        leak = '{"headers": {"Authorization": "Bearer sk-test"}}'
+
+        class FailingLLM:
+            async def chat(self, messages, **kwargs):
+                raise Exception(leak)
+
+        # The endpoint logs the exception itself and the process-wide record
+        # factory writes the full marker; the short ***suffix mask belongs to
+        # the response only. Install the factory explicitly: the test-suite
+        # fixture resets it to logging.LogRecord between tests.
+        record_factory = logging.getLogRecordFactory()
+        from xagent.web import logging_config
+
+        logging_config._install_record_redaction()
+        model_records: list[logging.LogRecord] = []
+        capture = logging.Handler()
+        capture.emit = model_records.append  # type: ignore[method-assign]
+        model_logger = logging.getLogger("xagent.web.api.model")
+        model_logger.addHandler(capture)
+        try:
+            with patch(
+                "xagent.core.model.chat.basic.adapter.create_base_llm",
+                return_value=FailingLLM(),
+            ):
+                with caplog.at_level(logging.ERROR, logger="xagent.web.api.model"):
+                    response = client.post(
+                        "/api/models/test-connection",
+                        json={
+                            "model_provider": "openai",
+                            "model_name": "gpt-4o-mini",
+                            "api_key": "test-api-key",
+                            "base_url": "https://api.example.com/v1",
+                            "category": "llm",
+                        },
+                        headers=regular_headers,
+                    )
+        finally:
+            model_logger.removeHandler(capture)
+            logging.setLogRecordFactory(record_factory)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "failed"
+        assert "sk-test" not in data["error"]
+        # The diagnostic header name stays readable.
+        assert "Authorization" in data["error"]
+        # Only the record this logger emitted matters here; another logger's
+        # output in caplog cannot stand in for the model.py fix.
+        failure_records = [
+            record
+            for record in model_records
+            if "Model connection test failed" in record.getMessage()
+        ]
+        assert failure_records, "the model endpoint logged no failure"
+        for record in failure_records:
+            message = record.getMessage()
+            assert "sk-test" not in message
+            assert "Authorization" in message
+            # The factory's marker, not the response's short mask.
+            assert "[REDACTED]" in message
+            assert "***" not in message
+        assert "sk-test" not in caplog.text
+
+    def test_user_default_error_log_is_redacted_by_the_factory(
+        self, test_db, regular_user, regular_headers, monkeypatch
+    ):
+        """The /user-default handler logs the exception, not safe_error."""
+        leak = '{"headers": {"Authorization": "Bearer sk-user-default"}}'
+
+        def fail(self, user):
+            raise RuntimeError(leak)
+
+        monkeypatch.setattr(model_module.ModelStore, "get_user_default_models", fail)
+
+        from xagent.web import logging_config
+
+        record_factory = logging.getLogRecordFactory()
+        logging_config._install_record_redaction()
+        model_records: list[logging.LogRecord] = []
+        capture = logging.Handler()
+        capture.emit = model_records.append  # type: ignore[method-assign]
+        model_logger = logging.getLogger("xagent.web.api.model")
+        model_logger.addHandler(capture)
+        try:
+            response = client.get("/api/models/user-default", headers=regular_headers)
+        finally:
+            model_logger.removeHandler(capture)
+            logging.setLogRecordFactory(record_factory)
+
+        assert response.status_code == 200
+        assert response.json() == []
+        failure_records = [
+            record
+            for record in model_records
+            if "Error getting user default models" in record.getMessage()
+        ]
+        assert failure_records, "the user-default endpoint logged no failure"
+        for record in failure_records:
+            message = record.getMessage()
+            assert "sk-user-default" not in message
+            assert "[REDACTED]" in message
+            assert "***" not in message
 
     def test_create_model_as_admin(
         self, test_db, admin_user, admin_headers, sample_model_data
@@ -3029,6 +3411,45 @@ class TestModelAPI:
         assert response.status_code == 500
         assert standalone_hook.calls == []
 
+    def test_transcribe_speech_refused_by_the_gate_is_a_402_without_a_call(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_speech_model_data,
+        standalone_hook,
+    ):
+        from xagent.core.model.asr.xinference import XinferenceASR
+        from xagent.web.services import quota_hooks
+
+        self._create_asr_model(regular_headers, sample_speech_model_data)
+        handle = AsyncMock()
+        gate_calls: list = []
+
+        def gate(user_id, source, model_ids):
+            gate_calls.append((user_id, source, model_ids))
+            return {"code": "ai_credits_exhausted", "message": "Out of AI credits"}
+
+        quota_hooks.set_standalone_gate_hook(gate)
+        try:
+            with patch.object(XinferenceASR, "_ensure_model_handle", handle):
+                response = client.post(
+                    "/api/models/speech/transcribe",
+                    files={"file": ("voice.wav", b"RIFF", "audio/wav")},
+                    headers=regular_headers,
+                )
+        finally:
+            quota_hooks.set_standalone_gate_hook(None)
+
+        assert response.status_code == 402
+        detail = response.json()["detail"]
+        assert detail["code"] == "standalone_usage_refused"
+        assert detail["reason"]["code"] == "ai_credits_exhausted"
+        # The request names no model: the gate gets the user's default.
+        assert gate_calls == [(regular_user["id"], "speech_transcribe", ("test-asr",))]
+        handle.assert_not_called()
+        assert standalone_hook.calls == []
+
     @pytest.mark.parametrize("category", ["embedding", "rerank"])
     def test_connection_probe_is_recorded_for_the_operator(
         self, test_db, regular_user, regular_headers, standalone_hook, category
@@ -3231,6 +3652,179 @@ class TestModelAPI:
             create_response.json()["base_url"]
             == "https://ark.ap-southeast.bytepluses.com/api/v3"
         )
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://127.0.0.1:9997/api/v3",
+            "http://169.254.169.254/latest",
+            "https://example.com/api/v3",
+        ],
+    )
+    def test_create_ark_video_model_refuses_unapproved_base_url(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+        base_url,
+    ):
+        sample_video_model_data["base_url"] = base_url
+
+        response = client.post(
+            "/api/models/",
+            json=sample_video_model_data,
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 400
+        assert "official ModelArk endpoint" in response.json()["detail"]
+        assert (
+            client.get(
+                f"/api/models/{sample_video_model_data['model_id']}",
+                headers=regular_headers,
+            ).status_code
+            == 404
+        )
+
+    def test_create_ark_video_model_accepts_operator_approved_origin(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("XAGENT_MODEL_PRIVATE_ENDPOINTS", "http://ark-gateway:8080")
+        sample_video_model_data["base_url"] = "http://ark-gateway:8080/api/v3"
+
+        response = client.post(
+            "/api/models/",
+            json=sample_video_model_data,
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 200
+
+    def test_update_ark_video_model_refuses_unapproved_base_url(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+    ):
+        model_id = sample_video_model_data["model_id"]
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+
+        response = client.put(
+            f"/api/models/{model_id}",
+            json={"base_url": "http://10.0.0.1/api/v3"},
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 400
+        stored = client.get(f"/api/models/{model_id}", headers=regular_headers)
+        assert stored.json()["base_url"] == sample_video_model_data["base_url"]
+
+    def test_update_refuses_switching_a_private_endpoint_to_ark(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+    ):
+        """Changing only the provider must not carry a stored URL past the check."""
+        sample_video_model_data["model_provider"] = "xinference"
+        sample_video_model_data["base_url"] = "http://10.0.0.1:9997"
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+
+        response = client.put(
+            f"/api/models/{sample_video_model_data['model_id']}",
+            json={"model_provider": "volcengine-ark"},
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 400
+
+    def test_update_refuses_switching_an_ark_endpoint_to_video(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+    ):
+        """Changing only the category must not carry a stored URL past the check."""
+        sample_video_model_data["category"] = "llm"
+        sample_video_model_data["base_url"] = "http://10.0.0.1/api/v3"
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+
+        response = client.put(
+            f"/api/models/{sample_video_model_data['model_id']}",
+            json={"category": "video", "abilities": ["generate"]},
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 400
+
+    def test_update_of_other_fields_is_allowed_on_a_previously_saved_row(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+        monkeypatch,
+    ):
+        """A row saved before the check can still be edited or disabled."""
+        monkeypatch.setenv("XAGENT_MODEL_PRIVATE_ENDPOINTS", "http://ark-gateway:8080")
+        sample_video_model_data["base_url"] = "http://ark-gateway:8080/api/v3"
+        model_id = sample_video_model_data["model_id"]
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+        monkeypatch.delenv("XAGENT_MODEL_PRIVATE_ENDPOINTS")
+
+        edited = client.put(
+            f"/api/models/{model_id}",
+            json={"description": "disabled until the gateway is approved"},
+            headers=regular_headers,
+        )
+        assert edited.status_code == 200
+
+        moved = client.put(
+            f"/api/models/{model_id}",
+            json={"base_url": "http://ark-gateway:8080/v3"},
+            headers=regular_headers,
+        )
+        assert moved.status_code == 400
+
+    def test_connection_test_fails_for_unapproved_ark_video_base_url(
+        self, test_db, regular_user, regular_headers
+    ):
+        response = client.post(
+            "/api/models/test-connection",
+            json={
+                "category": "video",
+                "model_provider": "volcengine-ark",
+                "model_name": "doubao-seedance-2-0-fast-260128",
+                "api_key": "test-api-key",
+                "base_url": "http://127.0.0.1:9997/api/v3",
+            },
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "failed"
+        assert "official ModelArk endpoint" in response.json()["error"]
 
     def test_list_supported_providers_includes_deepseek(
         self, test_db, regular_user, regular_headers
@@ -3777,6 +4371,9 @@ class TestModelAPI:
         class FakeResponse:
             status = 200
 
+            def raise_for_status(self):
+                pass
+
             async def __aenter__(self):
                 return self
 
@@ -3791,6 +4388,17 @@ class TestModelAPI:
                             "model_name": "Wan2.1-1.3B",
                             "model_type": "video",
                             "model_ability": ["text_to_video"],
+                        },
+                        {
+                            "id": "h3/fast",
+                            "model_name": "MiniMax-H3",
+                            "model_type": "video",
+                            "lightning_inference_steps": 8,
+                        },
+                        {
+                            "id": "h3/base",
+                            "model_name": "MiniMax-H3",
+                            "model_type": "video",
                         },
                         {
                             "id": "chat-model",
@@ -3820,7 +4428,7 @@ class TestModelAPI:
                 return FakeResponse()
 
         monkeypatch.setattr(
-            "xagent.web.services.model_list_service.aiohttp.ClientSession",
+            "xagent.core.model.video.xinference.aiohttp.ClientSession",
             FakeClientSession,
         )
 
@@ -3836,8 +4444,8 @@ class TestModelAPI:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["count"] == 1
-        assert data["models"] == [
+        assert data["count"] == 3
+        assert data["models"][:1] == [
             {
                 "id": "Wan2.1-1.3B",
                 "model_uid": "wan-video",
@@ -3848,6 +4456,10 @@ class TestModelAPI:
                 "description": "",
             }
         ]
+        assert {
+            model["model_uid"]: model.get("lightning_inference_steps")
+            for model in data["models"][1:]
+        } == {"h3/fast": 8, "h3/base": None}
         assert FakeClientSession.created_timeouts[0].total == 30.0
 
     def test_fetch_xinference_video_provider_models_handles_unexpected_response(
@@ -3855,6 +4467,9 @@ class TestModelAPI:
     ):
         class FakeResponse:
             status = 200
+
+            def raise_for_status(self):
+                pass
 
             async def __aenter__(self):
                 return self
@@ -3881,7 +4496,7 @@ class TestModelAPI:
                 return FakeResponse()
 
         monkeypatch.setattr(
-            "xagent.web.services.model_list_service.aiohttp.ClientSession",
+            "xagent.core.model.video.xinference.aiohttp.ClientSession",
             FakeClientSession,
         )
 

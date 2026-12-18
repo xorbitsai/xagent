@@ -41,7 +41,7 @@ def _test_db(monkeypatch):
     from xagent.web.models.database import init_db
 
     monkeypatch.setattr(
-        "xagent.web.api.agents.find_missing_knowledge_bases",
+        "xagent.web.services.agent_management.find_missing_knowledge_bases",
         AsyncMock(return_value=[]),
     )
 
@@ -87,6 +87,11 @@ def _headers() -> dict[str, str]:
     return _login()
 
 
+KNOWLEDGE_TOOL_DETAIL = (
+    "Knowledge bases are selected but the Knowledge tool category is not "
+    "enabled. Please enable the Knowledge tools before saving."
+)
+
 AGENT_BASE = {
     "name": "Test Agent",
     "description": "test",
@@ -113,7 +118,7 @@ class TestCreateAgentKbValidation:
             },
         )
         assert resp.status_code == 400
-        assert "Knowledge" in resp.json()["detail"]
+        assert resp.json()["detail"] == KNOWLEDGE_TOOL_DETAIL
 
     def test_create_with_kb_and_knowledge_tool_succeeds(self):
         headers = _headers()
@@ -133,7 +138,7 @@ class TestCreateAgentKbValidation:
 
     def test_create_with_missing_kb_returns_400(self, monkeypatch):
         monkeypatch.setattr(
-            "xagent.web.api.agents.find_missing_knowledge_bases",
+            "xagent.web.services.agent_management.find_missing_knowledge_bases",
             AsyncMock(return_value=["missing_kb"]),
         )
         headers = _headers()
@@ -147,7 +152,9 @@ class TestCreateAgentKbValidation:
             },
         )
         assert resp.status_code == 400
-        assert "missing_kb" in resp.json()["detail"]
+        assert resp.json()["detail"] == (
+            "Knowledge base(s) not found or not visible to this user: missing_kb"
+        )
 
     def test_create_without_kb_without_knowledge_tool_succeeds(self):
         headers = _headers()
@@ -207,7 +214,7 @@ class TestUpdateAgentKbValidation:
             json={"knowledge_bases": ["new_kb"]},
         )
         assert resp.status_code == 400
-        assert "Knowledge" in resp.json()["detail"]
+        assert resp.json()["detail"] == KNOWLEDGE_TOOL_DETAIL
 
     def test_update_remove_knowledge_tool_with_existing_kb_returns_400(self):
         headers = _headers()
@@ -238,7 +245,7 @@ class TestUpdateAgentKbValidation:
         headers = _headers()
         agent_id = self._create_agent(headers, tool_categories=["basic", "knowledge"])
         monkeypatch.setattr(
-            "xagent.web.api.agents.find_missing_knowledge_bases",
+            "xagent.web.services.agent_management.find_missing_knowledge_bases",
             AsyncMock(return_value=["missing_kb"]),
         )
         resp = client.put(
@@ -247,7 +254,9 @@ class TestUpdateAgentKbValidation:
             json={"knowledge_bases": ["missing_kb"]},
         )
         assert resp.status_code == 400
-        assert "missing_kb" in resp.json()["detail"]
+        assert resp.json()["detail"] == (
+            "Knowledge base(s) not found or not visible to this user: missing_kb"
+        )
 
     def test_update_add_kb_and_knowledge_tool_together_succeeds(self):
         headers = _headers()

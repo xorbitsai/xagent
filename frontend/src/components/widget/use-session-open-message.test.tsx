@@ -27,26 +27,29 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
-// Stands in for useWidgetOpenMessage: one slot, a newer message replaces one
-// not yet taken, and take(seq) clears only the request it names.
-let deliver: (message: string) => void = () => undefined
+// Stands in for useWidgetOpenMessage with room for a single message: a newer
+// one replaces one not yet taken, and take(seq) clears only the request it names.
+let deliver: (message: string, continueConversation?: true) => void = () => undefined
 const take = vi.fn()
 function useDriver(controls: Controls) {
   const [request, setRequest] = useState<WidgetOpenRequest | null>(null)
   const seqRef = useRef(0)
-  deliver = (message) => {
+  deliver = (message, continueConversation) => {
     seqRef.current += 1
-    setRequest({ seq: seqRef.current, message })
+    setRequest({ seq: seqRef.current, message, continueConversation })
   }
   const takeRequest = useCallback((seq: number) => {
     take(seq)
     setRequest((current) => (current?.seq === seq ? null : current))
+    return true
   }, [])
-  useSessionOpenMessage({ ...controls, request, take: takeRequest })
+  const { busy } = useSessionOpenMessage({ ...controls, request, take: takeRequest })
+  return { busy }
 }
 
 let startNewConversation = vi.fn<() => Promise<void>>()
 let sendStartMessage = vi.fn<(message: string) => Promise<void>>()
+let submitContinued = vi.fn<(message: string) => Promise<unknown>>()
 let warn: MockInstance<typeof console.warn>
 
 const controls = (overrides: Partial<Controls> = {}): Controls => ({
@@ -59,6 +62,8 @@ const controls = (overrides: Partial<Controls> = {}): Controls => ({
   isAttachmentBusy: false,
   startNewConversation,
   sendStartMessage,
+  submitContinued,
+  isContinueHeld: false,
   ...overrides,
 })
 
@@ -80,6 +85,7 @@ beforeEach(() => {
   take.mockReset()
   startNewConversation = vi.fn<() => Promise<void>>(() => new Promise(() => {}))
   sendStartMessage = vi.fn<(message: string) => Promise<void>>(() => new Promise(() => {}))
+  submitContinued = vi.fn<(message: string) => Promise<unknown>>(() => new Promise(() => {}))
   warn = vi.spyOn(console, "warn").mockImplementation(() => {})
 })
 
@@ -428,6 +434,163 @@ describe("useSessionOpenMessage", () => {
 
       expect(startNewConversation).toHaveBeenCalledTimes(1)
       expect(sent()).toEqual([["C"]])
+    })
+  })
+
+  describe("a question for the open conversation", () => {
+    const ask = (message: string) => act(() => deliver(message, true))
+    const submitted = () => submitContinued.mock.calls
+
+    it("is submitted without a reset or a first message", () => {
+      mount({ sessionConversationState: "bound" })
+      ask("A")
+
+      expect(submitted()).toEqual([["A"]])
+      expect(take.mock.calls).toEqual([[1]])
+      expect(startNewConversation).not.toHaveBeenCalled()
+      expect(sent()).toEqual([])
+    })
+
+    it.each([
+      ["the socket attaches", { sessionConversationAttachment: "pending" }, { sessionConversationAttachment: "attached" }],
+      ["the session refreshes", { status: "refreshing" }, { status: "active" }],
+      ["the agent is unknown", { hasAgent: false }, { hasAgent: true }],
+    ] as const)("stays in its slot, and counts as busy, while %s", (_name, before, after) => {
+      const { result, update } = mount({ sessionConversationState: "bound", ...before })
+      ask("A")
+      expect(submitted()).toEqual([])
+      expect(take).not.toHaveBeenCalled()
+      expect(result.current.busy).toBe(true)
+
+      update(after)
+      expect(submitted()).toEqual([["A"]])
+    })
+
+    // The page can hold a question for a whole turn.
+    it("stays in its slot while the page holds it, and counts as busy only once it can go", () => {
+      const { result, update } = mount({ sessionConversationState: "bound", status: "refreshing", isContinueHeld: true })
+      ask("A")
+      expect(result.current.busy).toBe(false)
+
+      update({ isContinueHeld: false })
+      expect(result.current.busy).toBe(true)
+      expect(submitted()).toEqual([])
+      update({ status: "active", isContinueHeld: true })
+      expect(submitted()).toEqual([])
+      expect(take).not.toHaveBeenCalled()
+      update({ isContinueHeld: false })
+      expect(submitted()).toEqual([["A"]])
+    })
+
+    it("does not wait for the question before it, and a failed one leaves only its warning", async () => {
+      const first = deferred()
+      submitContinued.mockReturnValueOnce(first.promise)
+      const { result } = mount({ sessionConversationState: "bound" })
+      ask("A")
+      ask("B")
+      expect(submitted()).toEqual([["A"], ["B"]])
+      expect(result.current.busy).toBe(false)
+
+      await settle(() => first.reject(new Error("not delivered")))
+      expect(submitted()).toEqual([["A"], ["B"]])
+      expect(warn.mock.calls).toEqual([[W_SEND_FAILED]])
+    })
+
+    it("is submitted once, even when the page renders again before it has left the slot", () => {
+      // A render React runs ahead of the one that empties the slot: the request
+      // is still there, with callbacks that are already new.
+      const request = { seq: 1, message: "A", continueConversation: true } as const
+      const takeOnce = vi.fn<(seq: number) => boolean>(() => false).mockReturnValueOnce(true)
+      const { rerender } = renderHook(
+        (props: Controls) => useSessionOpenMessage({ ...props, request, take: takeOnce }),
+        { initialProps: controls({ sessionConversationState: "bound" }) },
+      )
+      rerender(controls({ sessionConversationState: "bound", submitContinued: (message) => submitContinued(message) }))
+
+      expect(submitted()).toEqual([["A"]])
+    })
+
+    it("waits for a message that is starting a new conversation, and goes into that one", async () => {
+      const send = deferred()
+      sendStartMessage.mockReturnValueOnce(send.promise)
+      const { update, reset } = startResetFromBound()
+      ask("B")
+      expect(submitted()).toEqual([])
+
+      update({ sessionConversationState: "replacement_ready" })
+      await settle(() => reset.resolve())
+      update({ sessionConversationState: "bound" })
+      expect(submitted()).toEqual([])
+      await settle(() => send.resolve())
+
+      expect(sent()).toEqual([["A"]])
+      expect(submitted()).toEqual([["B"]])
+      expect(startNewConversation).toHaveBeenCalledTimes(1)
+    })
+
+    it("is the first message when the conversation was just replaced", () => {
+      mount({ sessionConversationState: "replacement_ready" })
+      ask("A")
+
+      expect(sent()).toEqual([["A"]])
+      expect(submitted()).toEqual([])
+    })
+
+    it.each([
+      ["the session has ended", { status: "terminal" }, W_SESSION_ENDED],
+      ["the server does not announce attaching", { sessionConversationAttachment: "unsupported" }, W_UNSUPPORTED],
+      ["the chat must be reloaded", { sessionConversationState: "reload_required" }, W_RELOAD_REQUIRED],
+    ] as const)("is dropped with a warning when %s", (_name, change, warning) => {
+      mount({ sessionConversationState: "bound", ...change })
+      ask("A")
+
+      expect(submitted()).toEqual([])
+      expect(take.mock.calls).toEqual([[1]])
+      expect(warn.mock.calls).toEqual([[warning]])
+    })
+  })
+
+  describe("busy", () => {
+    it("is true from the render the message arrives in, before it is taken", () => {
+      const { result, update } = mount({ sessionConversationAttachment: "pending" })
+      expect(result.current.busy).toBe(false)
+
+      open("A")
+      expect(result.current.busy).toBe(true)
+      expect(take).not.toHaveBeenCalled()
+
+      update({ sessionConversationAttachment: "attached" })
+      expect(take.mock.calls).toEqual([[1]])
+      expect(result.current.busy).toBe(true)
+    })
+
+    it("stays true between a confirmed reset and the send, and turns false once the send settles", async () => {
+      const send = deferred()
+      sendStartMessage.mockReturnValueOnce(send.promise)
+      const { result, update, reset } = startResetFromBound()
+      expect(result.current.busy).toBe(true)
+
+      update({ sessionConversationState: "replacement_ready" })
+      await settle(() => reset.resolve())
+      expect(sent()).toEqual([["A"]])
+      expect(result.current.busy).toBe(true)
+
+      await settle(() => send.resolve())
+      expect(result.current.busy).toBe(false)
+    })
+
+    it("turns false when a message in hand is dropped", async () => {
+      const { result, update, reset } = startResetFromBound()
+      // The new conversation is not open for a first message yet, so the
+      // message waits after its reset.
+      update({ sessionConversationState: "replacement_sending" })
+      await settle(() => reset.resolve())
+      expect(sent()).toEqual([])
+      expect(result.current.busy).toBe(true)
+
+      update({ status: "terminal" })
+
+      expect(result.current.busy).toBe(false)
     })
   })
 

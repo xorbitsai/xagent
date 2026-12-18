@@ -35,6 +35,7 @@ from .connector_runtime import (
     bind_connector_runtime_selection_snapshot,
     prepare_connector_runtime_selection_snapshot,
 )
+from .conversation_storage_rollout import new_task_conversation_storage_version
 from .db_runtime import (
     await_task_settlement,
     drain_async_task_cancellation_safe,
@@ -43,7 +44,7 @@ from .db_runtime import (
 )
 from .managed_task_lease import (
     ManagedTaskLease,
-    finalize_managed_task_lease_result,
+    finalize_managed_task_lease_result_sync,
     start_managed_task_lease,
 )
 from .mcp_runtime import MCPBuiltinOAuthActorPolicyRequiredError
@@ -63,6 +64,7 @@ from .uploaded_file_store import (
     stage_uploaded_file_from_local_path,
 )
 from .workforce_runtime import sync_workforce_run_status
+from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,9 @@ class ChannelTaskMode(StrEnum):
 
     DEFAULT = "default"
     ACTOR_INTERACTION = "actor_interaction"
+    # Only ``resume_task`` may pass this, with a policy the host resolver
+    # recomputed; channel task selection never accepts it.
+    ACTOR_RESUME = "actor_resume"
 
 
 class ChannelConfigurationError(RuntimeError):
@@ -786,6 +791,8 @@ def prepare_channel_task_no_commit(
     """Stage task selection/claim inside the caller-owned transaction."""
     if not isinstance(task_mode, ChannelTaskMode):
         raise ValueError("Unsupported channel task mode")
+    if task_mode is ChannelTaskMode.ACTOR_RESUME:
+        raise ValueError("Actor resume is not a channel task selection mode")
     if task_mode is ChannelTaskMode.ACTOR_INTERACTION:
         if active_task_id is None or active_task_id <= 0:
             raise ValueError("Actor interaction requires an active task")
@@ -941,6 +948,9 @@ def prepare_channel_task_no_commit(
                 }
                 if mcp_runtime_authorization_policy_required is True
                 else None
+            ),
+            conversation_storage_version=new_task_conversation_storage_version(
+                entry="channel", owner_user_id=owner_id
             ),
         )
         selected_refs = prepare_connector_runtime_selection_snapshot(
@@ -1115,7 +1125,7 @@ async def prepare_channel_task(
     """
 
     worker = asyncio.create_task(
-        asyncio.to_thread(
+        run_tracked(
             _prepare_channel_task_sync,
             channel_id=channel_id,
             external_user_id=external_user_id,
@@ -1198,7 +1208,7 @@ def _start_claim_compensation(
     (:func:`_record_unless_compensated`), never on how the wait ended.
     """
     return asyncio.create_task(
-        asyncio.to_thread(_compensate_channel_task_claim_sync, snapshot)
+        run_tracked(_compensate_channel_task_claim_sync, snapshot)
     )
 
 
@@ -1253,13 +1263,10 @@ def _compensate_channel_task_claim_sync(
     (websocket, A2A, V1) does on the same cancellation.
     """
 
-    SessionLocal = get_session_local()
-    with SessionLocal() as db:
-        return finalize_managed_task_lease_result(
-            db,
-            snapshot.lease,
-            status=snapshot.resumed_from_status or TaskStatus.FAILED,
-        )
+    return finalize_managed_task_lease_result_sync(
+        snapshot.lease,
+        status=snapshot.resumed_from_status or TaskStatus.FAILED,
+    )
 
 
 def _register_channel_uploaded_files_sync(

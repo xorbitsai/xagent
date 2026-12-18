@@ -8,11 +8,14 @@ export const CLIENT_ERROR_CODES = [
   "message_rate_limited",
   "message_id_conflict",
   "message_delivery_failed",
+  "input_review_blocked",
+  "input_review_unavailable",
   "message_continuation_unsupported",
   "task_pause_in_progress",
   "message_acceptance_pending",
   "task_unavailable",
   "task_busy",
+  "interaction_response_required",
   "workforce_unavailable",
   "workforce_archived",
   "message_attachment_corrupt",
@@ -22,6 +25,11 @@ export const CLIENT_ERROR_CODES = [
   "task_access_denied",
   "invalid_message",
   "message_outcome_unknown",
+  // Answers to a message sent into the turn in progress.
+  "live_input_not_running",
+  "live_input_not_started",
+  "live_input_unavailable",
+  "live_input_outcome_unknown",
   // Also sent on a terminal task_error frame's code field, by the external
   // cancel core when a turn ends interrupted after an external stop was
   // requested.
@@ -73,6 +81,10 @@ export const CLIENT_ERROR_CODES = [
 
 export type ClientErrorCode = (typeof CLIENT_ERROR_CODES)[number]
 
+export function isInputReviewErrorCode(code: unknown): boolean {
+  return code === "input_review_blocked" || code === "input_review_unavailable"
+}
+
 const CLIENT_ERROR_TRANSLATION_KEYS: Record<ClientErrorCode, TranslationKey> = {
   execution_queue_full: "clientErrors.executionQueueFull",
   message_processing_failed: "clientErrors.messageProcessingFailed",
@@ -81,11 +93,14 @@ const CLIENT_ERROR_TRANSLATION_KEYS: Record<ClientErrorCode, TranslationKey> = {
   message_rate_limited: "clientErrors.messageRateLimited",
   message_id_conflict: "clientErrors.messageIdConflict",
   message_delivery_failed: "clientErrors.messageDeliveryFailed",
+  input_review_blocked: "clientErrors.inputReviewBlocked",
+  input_review_unavailable: "clientErrors.inputReviewUnavailable",
   message_continuation_unsupported: "clientErrors.messageContinuationUnsupported",
   task_pause_in_progress: "clientErrors.taskPauseInProgress",
   message_acceptance_pending: "clientErrors.messageAcceptancePending",
   task_unavailable: "clientErrors.taskUnavailable",
   task_busy: "clientErrors.taskBusy",
+  interaction_response_required: "clientErrors.interactionResponseRequired",
   workforce_unavailable: "clientErrors.workforceUnavailable",
   workforce_archived: "clientErrors.workforceArchived",
   message_attachment_corrupt: "clientErrors.messageAttachmentCorrupt",
@@ -95,6 +110,10 @@ const CLIENT_ERROR_TRANSLATION_KEYS: Record<ClientErrorCode, TranslationKey> = {
   task_access_denied: "clientErrors.taskAccessDenied",
   invalid_message: "clientErrors.invalidMessage",
   message_outcome_unknown: "clientErrors.messageOutcomeUnknown",
+  live_input_not_running: "clientErrors.liveInputNotRunning",
+  live_input_not_started: "clientErrors.liveInputNotStarted",
+  live_input_unavailable: "clientErrors.liveInputUnavailable",
+  live_input_outcome_unknown: "clientErrors.liveInputOutcomeUnknown",
   external_turn_interrupted: "clientErrors.externalTurnInterrupted",
   external_stop_not_applied: "clientErrors.externalStopNotApplied",
   upload_too_large: "clientErrors.uploadTooLarge",
@@ -120,11 +139,14 @@ const CLIENT_ERROR_FALLBACKS: Record<ClientErrorCode, string> = {
   message_rate_limited: "You're sending messages too quickly. Please wait a moment and try again.",
   message_id_conflict: "Message id was already used for different content or files.",
   message_delivery_failed: "The message could not be delivered. Please retry the draft.",
+  input_review_blocked: "This request didn't pass input review. Please rephrase it or ask about a topic this agent supports.",
+  input_review_unavailable: "I couldn't complete the input safety check. Please try again.",
   message_continuation_unsupported: "Task does not support message continuation.",
   task_pause_in_progress: "Task pause is still being applied; please retry shortly.",
   message_acceptance_pending: "Message acceptance is still being reconciled. Please retry shortly.",
   task_unavailable: "Task is no longer available.",
   task_busy: "Task is currently busy; please wait for the previous turn to finish before sending another message.",
+  interaction_response_required: "This conversation is waiting on a question above; answer it to continue.",
   workforce_unavailable: "This workforce conversation can no longer accept messages; please start a new conversation.",
   workforce_archived: "This workforce has been archived. Unarchive and publish it before starting a new conversation, or select an active workforce.",
   message_attachment_corrupt: "A stored file for this message failed its integrity check and must be re-uploaded.",
@@ -134,6 +156,10 @@ const CLIENT_ERROR_FALLBACKS: Record<ClientErrorCode, string> = {
   task_access_denied: "You do not have access to this task.",
   invalid_message: "The message format is invalid.",
   message_outcome_unknown: "The message may or may not have been applied. Check the conversation before sending it again.",
+  live_input_not_running: "The message could not be sent now because no response is running.",
+  live_input_not_started: "The message could not be sent now because the response has not started.",
+  live_input_unavailable: "The message could not be sent now.",
+  live_input_outcome_unknown: "A message sent with Send now may not have reached the reply. If it appears in the conversation, it was sent.",
   external_turn_interrupted: "This response was interrupted.",
   external_stop_not_applied: "Stopping this response didn't go through — please try again.",
   upload_too_large: "File is too large. Please reduce the upload size and try again.",

@@ -3,6 +3,8 @@ from sqlalchemy.sql import func
 
 from .database import Base
 
+SETUP_COMPLETED_SETTING_KEY = "setup_completed"
+
 
 class SystemSetting(Base):  # type: ignore[no-any-unimported]
     __tablename__ = "system_settings"

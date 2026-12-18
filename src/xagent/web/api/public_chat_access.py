@@ -42,6 +42,9 @@ from ..services.connector_runtime import (
     bind_connector_runtime_selection_snapshot,
     prepare_connector_runtime_selection_snapshot,
 )
+from ..services.conversation_storage_rollout import (
+    new_task_conversation_storage_version,
+)
 from ..services.db_runtime import run_db_io_cancellation_safe
 from ..services.deployments import get_deployment
 from ..services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
@@ -57,6 +60,7 @@ from ..services.task_interaction_service import (
     task_is_owned_by_public_principal,
 )
 from ..services.task_runtime import sanitize_client_agent_config
+from ..services.widget_appearance import WidgetAppearance
 from ..services.workforce_runs import create_workforce_run
 from ..utils.db_timezone import format_datetime_for_api
 from ..websocket_credentials import (
@@ -93,6 +97,18 @@ MAX_TASKLESS_SHARE_UPLOAD_FILES = 10
 # the widget/share guest must not see connector key names. Kept as one
 # named constant so the four call sites cannot drift apart.
 _NO_CONNECTOR_RUNTIME_REQUIREMENTS: ConnectorRuntimeRequirementsModel | None = None
+_widget_ticket_requirements: list[Callable[[Session, int], bool]] = []
+
+
+def register_widget_ticket_requirement(
+    requirement: Callable[[Session, int], bool],
+) -> None:
+    """Require a signed visitor identity for an explicitly selected Agent Widget."""
+    _widget_ticket_requirements.append(requirement)
+
+
+def widget_requires_signed_visitor(db: Session, agent_id: int) -> bool:
+    return any(requirement(db, agent_id) for requirement in _widget_ticket_requirements)
 
 
 class PublicChatAuthResponse(BaseModel):
@@ -105,6 +121,13 @@ class PublicChatAuthResponse(BaseModel):
     suggested_prompts: list[str] = []
     # Set instead of ``agent_id`` when the share token exposes a workforce.
     workforce_id: int | None = None
+    # Whether widget voice can be offered to this guest. Only a widget guest
+    # whose entity has the voice switch on and whose deployment's voice models
+    # resolve for the owner sees True; share links never do.
+    voice_enabled: bool = False
+    # The owner-set look of an embedded widget. Set for widget guests only;
+    # share links leave it unset.
+    appearance: WidgetAppearance | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +142,7 @@ class PublicChatAccessContext:
     # Structural enforcement is tracked in #1288 (the share twin is already
     # enforced below, #1225).
     widget_workforce_id: int | None = None
+    widget_signed_visitor: bool = False
 
 
 @dataclass(frozen=True)
@@ -503,6 +527,12 @@ def get_public_chat_user(
         # message too.
         if selected_agent_id is None:
             raise _PublicTokenRejected(_PublicTokenRejectionReason.INVALID_ENTITY)
+        signed_visitor = payload.get("widget_signed_visitor") is True
+        if widget_requires_signed_visitor(db, selected_agent_id) != signed_visitor:
+            raise HTTPException(
+                status_code=403,
+                detail="Open this widget from its embedding application",
+            )
         ensure_widget_agent_available(
             db,
             selected_agent_id,
@@ -518,6 +548,7 @@ def get_public_chat_user(
             guest_id=guest_id,
             auth_mode=auth_mode,
             widget_agent_id=selected_agent_id,
+            widget_signed_visitor=signed_visitor,
         )
     except Exception as exc:
         projected = _project_public_token_failure(
@@ -650,6 +681,7 @@ _TICKET_GUEST_CLAIMS = (
     "channel_id",
     "widget_agent_id",
     "widget_workforce_id",
+    "widget_signed_visitor",
     "share_agent_id",
     "share_workforce_id",
 )
@@ -753,20 +785,29 @@ def _current_deployment_secret(db: Session, guest: dict[str, Any]) -> str | None
 
 
 def _guest_claims_from_ticket(
-    ticket_claims: dict[str, Any], db: Session, task_guest_id: object
+    ticket_claims: dict[str, Any],
+    db: Session,
+    task_guest_id: object,
+    *,
+    bind_guest: bool = True,
 ) -> dict[str, Any]:
     """Restore the guest claims a verified ticket stands for.
 
     ``task_guest_id`` is the guest the requested file's task belongs to. The
     ticket only carries a keyed binding of its guest, so it is honoured only
     when that binding matches this task's guest; the id is then restored from
-    the task (the ticket never reveals it). A rotated or removed deployment
+    the task (the ticket never reveals it). ``bind_guest=False`` is for task-less
+    draft uploads, which record no guest: the file-bound ticket stands on its
+    own and only the live deployment is rechecked. A rotated or removed deployment
     secret no longer matches the digest, which revokes the ticket exactly as
     it revokes the guest token it came from.
     """
     guest = dict(ticket_claims["guest"])
     binding = guest.pop(_GUEST_BINDING_CLAIM, None)
-    if (
+    if not bind_guest:
+        # Resolvers require a non-empty guest id; nothing reads this one.
+        task_guest_id = "taskless-draft"
+    elif (
         not isinstance(binding, str)
         or not isinstance(task_guest_id, str)
         or not task_guest_id
@@ -820,6 +861,32 @@ def resolve_public_file_guest(
     else:
         raise HTTPException(status_code=403, detail="Public file access token required")
     return resolver("", db, verified_claims=claims), claims
+
+
+def resolve_taskless_draft_guest(
+    credential: PublicFileCredential, db: Session
+) -> tuple[int, dict[str, Any]]:
+    """Resolve the guest behind a request for a task-less draft upload.
+
+    Draft uploads (``TASKLESS_SHARE_UPLOAD_SOURCE``) have no task and record no
+    guest or deployment, so the only scope is the owner: returns the owner the
+    credential's live share or widget deployment runs as, which the caller
+    compares with the file's owner, and the validated guest claims. Any guest
+    of any share/widget deployment of that owner can therefore read that
+    owner's drafts, including other guests' -- far narrower than an anonymous
+    file ID, but not per deployment or per guest.
+    """
+    if credential.ticket_claims is not None:
+        claims = _guest_claims_from_ticket(
+            credential.ticket_claims, db, None, bind_guest=False
+        )
+    elif credential.token:
+        claims = decode_public_guest_token(credential.token)
+    else:
+        raise HTTPException(status_code=403, detail="Public file access token required")
+    if claims.get("auth_mode") == "share":
+        return int(get_share_chat_user("", db, verified_claims=claims).user.id), claims
+    return int(get_public_chat_user("", db, verified_claims=claims).user.id), claims
 
 
 security = HTTPBearer()
@@ -1347,6 +1414,8 @@ async def create_public_chat_task(
     # independent of the sanitizer's reserved-key set.
     agent_config["widget_agent_id"] = access_context.widget_agent_id
     agent_config["widget_workforce_id"] = access_context.widget_workforce_id
+    if access_context.widget_signed_visitor:
+        agent_config["widget_signed_visitor"] = True
 
     agent_id = request.agent_id
     if agent_id is None and channel and channel.config:
@@ -1385,6 +1454,9 @@ async def create_public_chat_task(
         agent_config=agent_config,
         source="widget",
         is_visible=False,
+        conversation_storage_version=new_task_conversation_storage_version(
+            entry="widget", owner_user_id=int(access_context.user.id)
+        ),
     )
     selected_refs = prepare_connector_runtime_selection_snapshot(
         db=db,
@@ -1544,6 +1616,9 @@ async def create_share_chat_task(
         agent_config=agent_config,
         source="shared_link",
         is_visible=False,
+        conversation_storage_version=new_task_conversation_storage_version(
+            entry="shared_link", owner_user_id=int(access_context.user.id)
+        ),
     )
     selected_refs = prepare_connector_runtime_selection_snapshot(
         db=db,
@@ -1844,7 +1919,7 @@ async def public_chat_websocket_endpoint(
 
         if isinstance(exc, WebSocketDisconnect):
             logger.info("Public chat WebSocket disconnected: %s", exc)
-        else:
+        elif not manager.was_closed_by_server(websocket, exc):
             logger.error("Public chat WebSocket error: %s", exc)
     finally:
         manager.disconnect(websocket)
@@ -1948,7 +2023,7 @@ async def share_chat_websocket_endpoint(
 
         if isinstance(exc, WebSocketDisconnect):
             logger.info("Share chat WebSocket disconnected: %s", exc)
-        else:
+        elif not manager.was_closed_by_server(websocket, exc):
             logger.error("Share chat WebSocket error: %s", exc)
     finally:
         manager.disconnect(websocket)

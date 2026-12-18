@@ -303,6 +303,7 @@ async def _run(
         user_id=int(user.id),
         server_id=server_id,
         connector_team_id=connector_team_id,
+        mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
     )
     if server is None:
         return ConnectorProbeResult(ConnectorProbeOutcome.NOT_FOUND, server_id)
@@ -312,7 +313,7 @@ async def _run(
     if (
         app is None
         or not isinstance(app_id, str)
-        or not _owns_catalog_identity(db, server, app)
+        or not owns_catalog_identity(db, server, app)
     ):
         return ConnectorProbeResult(ConnectorProbeOutcome.NOT_DECLARED, server_id)
 
@@ -386,16 +387,15 @@ async def _call_declared_probe(
             _LISTING_OUTCOMES[listing.outcome], tool=tool_name, reason=listing.reason
         )
 
-    tool = _find_tool(listing.load_result.tools, tool_name)
+    tool = find_tool(listing.load_result.tools, tool_name)
     if tool is None:
         return result(
             ConnectorProbeOutcome.PROBE_TOOL_MISSING, tool=tool_name, reason=None
         )
 
-    timeout = get_mcp_tool_init_timeout_seconds()
     try:
         call = tool.run_json_async(dict(probe.arguments))
-        raw = await asyncio.wait_for(call, timeout or _PROBE_CALL_FALLBACK_SECONDS)
+        raw = await asyncio.wait_for(call, probe_call_timeout_seconds())
     except asyncio.TimeoutError:
         return result(
             ConnectorProbeOutcome.TIMED_OUT, tool=tool_name, reason="probe_call"
@@ -415,6 +415,13 @@ async def _call_declared_probe(
     return result(outcome, tool=tool_name, reason=reason)
 
 
+def probe_call_timeout_seconds() -> float:
+    """The bound on one probe call, which the smoke V2 engine also gives
+    each check's call: the MCP init timeout, or
+    ``_PROBE_CALL_FALLBACK_SECONDS`` when it is 0."""
+    return get_mcp_tool_init_timeout_seconds() or _PROBE_CALL_FALLBACK_SECONDS
+
+
 def evaluate_probe_result(
     raw: Any, probe: ConnectorProbe
 ) -> tuple[ConnectorProbeOutcome, str | None]:
@@ -431,7 +438,7 @@ def evaluate_probe_result(
         return ConnectorProbeOutcome.PROBE_FAILED, "invalid_result"
     if raw.get("is_error"):
         return ConnectorProbeOutcome.PROBE_FAILED, "tool_error"
-    payload = _single_json_object(raw.get("content"))
+    payload = single_json_object(raw.get("content"))
     if payload is None:
         return ConnectorProbeOutcome.PROBE_ASSERTION_FAILED, "not_a_json_object"
     if "status" in payload:
@@ -444,7 +451,7 @@ def evaluate_probe_result(
     return ConnectorProbeOutcome.OK, None
 
 
-def _single_json_object(content: Any) -> dict[str, Any] | None:
+def single_json_object(content: Any) -> dict[str, Any] | None:
     if not isinstance(content, list) or len(content) != 1:
         return None
     item = content[0]
@@ -453,12 +460,13 @@ def _single_json_object(content: Any) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Text nested past the parser's depth limit raises RecursionError.
         return None
     return parsed if isinstance(parsed, dict) else None
 
 
-def _find_tool(tools: Any, name: str) -> Any | None:
+def find_tool(tools: Any, name: str) -> Any | None:
     """The loaded adapter whose MCP tool is ``name``.
 
     The loader prefixes and sanitizes the agent-facing name, so the match is
@@ -471,7 +479,7 @@ def _find_tool(tools: Any, name: str) -> Any | None:
     return None
 
 
-def _owns_catalog_identity(db: Any, server: Any, app: Mapping[str, Any]) -> bool:
+def owns_catalog_identity(db: Any, server: Any, app: Mapping[str, Any]) -> bool:
     """Whether ``server`` is the catalog's row for ``app``, not a lookalike.
 
     OAuth-transport rows are written by the platform, so their resolution is

@@ -18,6 +18,7 @@ inherits the same validation and storage the product uses everywhere else:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,8 +28,11 @@ from sqlalchemy.orm import Session
 from ..web.models.agent import Agent
 from ..web.models.skill import UserSkill
 from ..web.models.user import User
-from ..web.services.model_service import with_default_general_model
+from ..web.services.agent_store import AgentStore
+from ..web.services.agent_versions import ConfigActor
 from .bundle import ArchivedItem, MigrationBundle
+
+logger = logging.getLogger(__name__)
 
 # xagent's scheduled triggers currently fire on a fixed interval only; standard
 # 5-field cron expressions are not yet supported by the scheduler. Until the
@@ -125,29 +129,51 @@ class MigrationLoader:
         if existing is not None:
             if instructions is not None:
                 # Re-import syncs the persona from the source of truth.
-                existing.instructions = instructions  # type: ignore[assignment]
-                self.db.commit()
+                existing_id = int(existing.id)
+                # Read before the write: on a not-found the wrapper rolls back,
+                # and an agent deleted meanwhile could not be reloaded.
+                existing_name = str(existing.name)
+                updated = AgentStore(self.db).update_agent_fields(
+                    self.user_id,
+                    existing_id,
+                    {"instructions": instructions},
+                    agent=existing,
+                    actor=ConfigActor.user(self.user_id, entry_point="import"),
+                )
+                if updated is None:
+                    logger.warning(
+                        "Persona not synced to agent %s: user %s can no longer "
+                        "manage it",
+                        existing_id,
+                        self.user_id,
+                    )
+                    report.agent_name = existing_name
+                    report.errors.append(
+                        f"agent {existing_name}: not updated, the importing "
+                        "user can no longer manage it"
+                    )
+                    return existing
             report.agent_name = str(existing.name)
             report.agent_reused = True
             return existing
 
         name = self._unique_agent_name(bundle.agent_name)
-        agent = Agent(
+        # add_agent fills the owner's default general model and records
+        # version 1 in this transaction.
+        agent = AgentStore(self.db).add_agent(
             user_id=self.user_id,
             name=name,
             # Doubles as the marker _find_migrated_agent keys re-run reuse on.
             description=f"Imported from {bundle.source}.",
             instructions=instructions,
             execution_mode="balanced",
-            # This path builds its Agent outside AgentStore.add_agent, so it
-            # has to reach for the shared fallback itself.
-            models=with_default_general_model(self.db, {}, user_id=self.user_id),
+            models={},
             knowledge_bases=[],
             skills=[],
             tool_categories=[],
             suggested_prompts=[],
+            actor=ConfigActor.user(self.user_id, entry_point="import"),
         )
-        self.db.add(agent)
         self.db.commit()
         self.db.refresh(agent)
         report.agent_name = name
@@ -231,16 +257,30 @@ class MigrationLoader:
         files: dict[str, bytes],
         slug: str | None,
     ) -> str | None:
-        """Insert one personal skill, honoring the conflict strategy.
+        """Write one personal skill, honoring the conflict strategy.
 
-        ``target_name`` is the already-normalized Skill Hub name. The actual
-        write is delegated to Skill Hub's ``_write_personal_skill`` so
-        migration inherits its name validation, path-traversal checks and
-        total-size budget. Returns the stored name, or ``None`` when a
-        conflict caused a skip.
+        ``target_name`` is the already-normalized Skill Hub name. Writes go
+        through Skill Hub's writers so migration inherits their name
+        validation, path-traversal checks and total-size budget. A new skill
+        is written by ``_write_personal_skill`` with version 1 of kind
+        ``import``. Overwriting replaces the files of the existing skill in
+        place (``_overwrite_locked_personal_skill``): the row is locked and
+        read again first, the skill keeps its id and history, an ``import``
+        version is recorded unless the files already were these, and no
+        ``skill_delete`` operation is written. When the skill found first
+        changed before its lock, the name is looked up again under the lock
+        and the skill found then is overwritten in place; when there is none,
+        the skill is created. Each write is one transaction. Returns the
+        stored name, or ``None`` when a conflict caused a skip.
         """
-        from ..web.api.skill_hub import _write_personal_skill
+        from ..web.api.skill_hub import (
+            _normalize_skill_files,
+            _overwrite_locked_personal_skill,
+            _write_personal_skill,
+        )
 
+        actor = ConfigActor.user(self.user_id, entry_point="import")
+        clawhub_slug = slug[:128] if slug else None
         existing = (
             self.db.query(UserSkill)
             .filter(UserSkill.user_id == self.user_id, UserSkill.name == target_name)
@@ -250,8 +290,44 @@ class MigrationLoader:
             if self.skill_conflict == "skip":
                 return None
             if self.skill_conflict == "overwrite":
-                self.db.delete(existing)
-                self.db.flush()
+                # Validated once, before any row is locked.
+                normalized = _normalize_skill_files(files)
+                if _overwrite_locked_personal_skill(
+                    self.db,
+                    existing,
+                    normalized,
+                    actor,
+                    origin="imported",
+                    clawhub_slug=clawhub_slug,
+                ):
+                    return target_name
+                # Since it was read, the skill was deleted (and maybe created
+                # again under this name with another id), renamed, or its id
+                # went to another skill. Look the name up again while holding
+                # the lock: on SQLite the database write lock taken above, on
+                # PostgreSQL this lookup's own. Overwrite the skill it finds;
+                # when there is none the write below creates it, and if the
+                # one found does not match its lock either, the write below
+                # answers 409.
+                current = (
+                    self.db.query(UserSkill)
+                    .filter(
+                        UserSkill.user_id == self.user_id,
+                        UserSkill.name == target_name,
+                    )
+                    .with_for_update()
+                    .populate_existing()
+                    .first()
+                )
+                if current is not None and _overwrite_locked_personal_skill(
+                    self.db,
+                    current,
+                    normalized,
+                    actor,
+                    origin="imported",
+                    clawhub_slug=clawhub_slug,
+                ):
+                    return target_name
             elif self.skill_conflict == "rename":
                 target_name = self._unique_skill_name(target_name)
 
@@ -261,7 +337,9 @@ class MigrationLoader:
             name=target_name,
             files=files,
             origin="imported",
-            clawhub_slug=slug[:128] if slug else None,
+            clawhub_slug=clawhub_slug,
+            actor=actor,
+            version_kind="import",
         )
         return target_name
 

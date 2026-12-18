@@ -34,6 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/sonner";
 import { useI18n } from "@/contexts/i18n-context";
 import { apiRequest } from "@/lib/api-wrapper";
+import { getModelSourceLabel } from "@/lib/models";
 import { cn, getApiUrl } from "@/lib/utils";
 
 import type { Model } from "./models";
@@ -52,10 +53,12 @@ interface AutoCandidate {
   target_model: Model;
 }
 
+type AutoMode = "routing" | "sequential_failover";
+
 interface AutoConfig {
   configured: boolean;
-  mode: "routing" | "sequential_failover";
-  fallback_model_id?: number;
+  mode: AutoMode;
+  fallback_model_id?: number | null;
   auto_model?: Model;
   candidates: AutoCandidate[];
 }
@@ -64,6 +67,10 @@ interface Props {
   models: Model[];
   generalDefault?: Model;
   onSuccess: () => Promise<void>;
+}
+
+function modelLabel(model: Model): string {
+  return `${model.model_name} · ${getModelSourceLabel(model)}`;
 }
 
 function normalizedValues(model: Model): string[] {
@@ -84,6 +91,24 @@ function normalizedValues(model: Model): string[] {
   return [...values];
 }
 
+// Same mapping as validate_candidate_modalities on the backend, which rejects a
+// routing candidate whose profile image, audio or video inputs differ from the
+// model abilities.
+const MODALITY_ABILITIES: Record<string, string> = {
+  image: "vision",
+  audio: "audio",
+  video: "video",
+};
+
+function modalitiesMatch(model: Model, profile: RouterProfile): boolean {
+  const abilities = model.abilities || [];
+  return Object.entries(MODALITY_ABILITIES).every(
+    ([modality, ability]) =>
+      profile.input_modalities.includes(modality) ===
+      abilities.includes(ability),
+  );
+}
+
 export function guessProfile(
   model: Model,
   profiles: RouterProfile[],
@@ -93,7 +118,10 @@ export function guessProfile(
     const profileValues = [profile.id, ...(profile.aliases || [])].map((value) =>
       value.trim().toLowerCase(),
     );
-    return profileValues.some((value) => modelValues.has(value));
+    return (
+      profileValues.some((value) => modelValues.has(value)) &&
+      modalitiesMatch(model, profile)
+    );
   })?.id;
 }
 
@@ -123,11 +151,10 @@ export function AutoModelConfigCard({
   const [profiles, setProfiles] = useState<RouterProfile[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bindings, setBindings] = useState<Record<string, string>>({});
-  const [fallbackId, setFallbackId] = useState<string>("");
-  const [mode, setMode] = useState<"routing" | "sequential_failover">(
-    "routing",
-  );
+  const [preferredFallbackId, setFallbackId] = useState<string>("");
+  const [mode, setMode] = useState<AutoMode>("routing");
   const [setAsDefault, setSetAsDefault] = useState(false);
+  const sequential = mode === "sequential_failover";
 
   const availableModels = useMemo(
     () =>
@@ -152,6 +179,12 @@ export function AutoModelConfigCard({
         .filter((model): model is Model => Boolean(model)),
     [availableModels, selectedIds],
   );
+
+  const fallbackId = selectedModels.some(
+    (model) => String(model.id) === preferredFallbackId,
+  )
+    ? preferredFallbackId
+    : String(selectedModels[0]?.id ?? "");
 
   const hydrateForm = (
     nextConfig: AutoConfig,
@@ -256,36 +289,66 @@ export function AutoModelConfigCard({
   };
 
   const duplicateProfiles = useMemo(() => {
-    if (mode === "sequential_failover") return new Set<string>();
-    const counts = Object.values(bindings).reduce<Record<string, number>>(
-      (acc, value) => {
-        if (value) acc[value] = (acc[value] || 0) + 1;
-        return acc;
-      },
-      {},
-    );
+    if (sequential) return new Set<string>();
+    const counts: Record<string, number> = {};
+    for (const model of selectedModels) {
+      const profile = bindings[String(model.id)];
+      if (profile) counts[profile] = (counts[profile] || 0) + 1;
+    }
     return new Set(
       Object.entries(counts)
         .filter(([, count]) => count > 1)
         .map(([id]) => id),
     );
-  }, [bindings, mode]);
+  }, [bindings, selectedModels, sequential]);
+
+  // A saved binding can name a profile that a newer xrouter-llm release
+  // dropped, or, in routing mode, one whose image, audio or video inputs no
+  // longer match the model's abilities. Mark the row and block saving until
+  // it is fixed instead of letting the server reject the whole form.
+  const profilesById = useMemo(
+    () => new Map(profiles.map((profile) => [profile.id, profile])),
+    [profiles],
+  );
+
+  // Saving rejects an unknown profile in both modes but compares modalities
+  // only in routing mode, so only routing marks a mismatch.
+  const bindingIssue = (
+    model: Model,
+  ): "unknownProfile" | "modalityMismatch" | null => {
+    const binding = bindings[String(model.id)];
+    if (!binding) return null;
+    const profile = profilesById.get(binding);
+    if (!profile) return "unknownProfile";
+    if (!sequential && !modalitiesMatch(model, profile)) {
+      return "modalityMismatch";
+    }
+    return null;
+  };
 
   const moveCandidate = (index: number, offset: -1 | 1) => {
+    const candidate = selectedModels[index];
+    const neighbor = selectedModels[index + offset];
+    if (!candidate || !neighbor) return;
+
     setSelectedIds((current) => {
-      const target = index + offset;
-      if (target < 0 || target >= current.length) return current;
+      const from = current.indexOf(String(candidate.id));
+      const to = current.indexOf(String(neighbor.id));
+      if (from < 0 || to < 0) return current;
       const next = [...current];
-      [next[index], next[target]] = [next[target], next[index]];
+      [next[from], next[to]] = [next[to], next[from]];
       return next;
     });
   };
 
   const canSave =
     selectedModels.length > 0 &&
-    selectedModels.every((model) => Boolean(bindings[String(model.id)])) &&
+    selectedModels.every(
+      (model) =>
+        Boolean(bindings[String(model.id)]) && bindingIssue(model) === null,
+    ) &&
     duplicateProfiles.size === 0 &&
-    (mode === "sequential_failover" || Boolean(fallbackId));
+    (sequential || Boolean(fallbackId));
 
   const save = async () => {
     if (!canSave) return;
@@ -298,8 +361,7 @@ export function AutoModelConfigCard({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             mode,
-            fallback_model_id:
-              mode === "routing" ? Number(fallbackId) : null,
+            fallback_model_id: sequential ? null : Number(fallbackId),
             set_as_default: setAsDefault,
             candidates: selectedModels.map((model) => ({
               target_model_id: model.id,
@@ -407,9 +469,7 @@ export function AutoModelConfigCard({
               <Label>{t("models.auto.mode")}</Label>
               <Select
                 value={mode}
-                onValueChange={(value) =>
-                  setMode(value as "routing" | "sequential_failover")
-                }
+                onValueChange={(value) => setMode(value as AutoMode)}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -425,9 +485,9 @@ export function AutoModelConfigCard({
               </Select>
               <p className="text-xs text-muted-foreground">
                 {t(
-                  mode === "routing"
-                    ? "models.auto.modeRoutingHelp"
-                    : "models.auto.modeSequentialHelp",
+                  sequential
+                    ? "models.auto.modeSequentialHelp"
+                    : "models.auto.modeRoutingHelp",
                 )}
               </p>
             </div>
@@ -440,7 +500,8 @@ export function AutoModelConfigCard({
                 options={availableModels.map((model) => ({
                   value: String(model.id),
                   label: model.model_name,
-                  description: model.model_provider,
+                  selectedLabel: modelLabel(model),
+                  description: getModelSourceLabel(model),
                 }))}
                 searchable
                 placeholder={t("models.auto.selectModels")}
@@ -457,13 +518,14 @@ export function AutoModelConfigCard({
                 <Label>{t("models.auto.profileBindings")}</Label>
                 {selectedModels.map((model, index) => {
                   const binding = bindings[String(model.id)] || "";
+                  const issue = bindingIssue(model);
                   return (
                     <div
                       key={model.id}
                       className="grid gap-2 rounded-lg border p-3 md:grid-cols-[1fr_1.4fr] md:items-center"
                     >
                       <div className="flex items-center gap-2">
-                        {mode === "sequential_failover" && (
+                        {sequential && (
                           <div className="flex shrink-0 gap-1">
                             <Button
                               type="button"
@@ -471,7 +533,9 @@ export function AutoModelConfigCard({
                               size="icon"
                               className="h-7 w-7"
                               disabled={index === 0}
-                              aria-label={t("models.auto.moveUp")}
+                              aria-label={t("models.auto.moveUp", {
+                                name: model.model_name,
+                              })}
                               onClick={() => moveCandidate(index, -1)}
                             >
                               <ChevronUp className="h-3.5 w-3.5" />
@@ -482,7 +546,9 @@ export function AutoModelConfigCard({
                               size="icon"
                               className="h-7 w-7"
                               disabled={index === selectedModels.length - 1}
-                              aria-label={t("models.auto.moveDown")}
+                              aria-label={t("models.auto.moveDown", {
+                                name: model.model_name,
+                              })}
                               onClick={() => moveCandidate(index, 1)}
                             >
                               <ChevronDown className="h-3.5 w-3.5" />
@@ -491,11 +557,11 @@ export function AutoModelConfigCard({
                         )}
                         <div>
                           <div className="text-sm font-medium">
-                            {mode === "sequential_failover" && `${index + 1}. `}
+                            {sequential && `${index + 1}. `}
                             {model.model_name}
                           </div>
-                          <div className="text-xs text-muted-foreground">
-                            {model.model_provider}
+                          <div className="break-all text-xs text-muted-foreground">
+                            {getModelSourceLabel(model)}
                           </div>
                         </div>
                       </div>
@@ -510,7 +576,8 @@ export function AutoModelConfigCard({
                       >
                         <SelectTrigger
                           className={cn(
-                            duplicateProfiles.has(binding) &&
+                            (duplicateProfiles.has(binding) ||
+                              issue !== null) &&
                               "border-destructive",
                           )}
                         >
@@ -526,6 +593,20 @@ export function AutoModelConfigCard({
                           ))}
                         </SelectContent>
                       </Select>
+                      {issue === "unknownProfile" && (
+                        <p className="text-xs text-destructive md:col-start-2">
+                          {t("models.auto.unknownProfile", {
+                            profile: binding,
+                          })}
+                        </p>
+                      )}
+                      {issue === "modalityMismatch" && (
+                        <p className="text-xs text-destructive md:col-start-2">
+                          {t("models.auto.profileModalityMismatch", {
+                            profile: binding,
+                          })}
+                        </p>
+                      )}
                     </div>
                   );
                 })}
@@ -537,7 +618,7 @@ export function AutoModelConfigCard({
               </div>
             )}
 
-            {mode === "routing" && (
+            {!sequential && (
               <div className="space-y-2">
                 <Label>{t("models.auto.fallback")}</Label>
                 <Select
@@ -551,7 +632,7 @@ export function AutoModelConfigCard({
                   <SelectContent>
                     {selectedModels.map((model) => (
                       <SelectItem key={model.id} value={String(model.id)}>
-                        {model.model_name}
+                        {modelLabel(model)}
                       </SelectItem>
                     ))}
                   </SelectContent>

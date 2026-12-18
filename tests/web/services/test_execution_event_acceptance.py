@@ -254,7 +254,7 @@ async def test_all_v2_readers_share_facts_with_legacy_content_blocked(
         assert steps.storage_version == 2
         with factory() as db:
             user = db.get(User, owner)
-            detail = await get_conversation_log_detail(tid, db=db, user=user)
+            detail = get_conversation_log_detail(tid, db=db, user=user)
             assert [m["content"] for m in detail["transcript"]] == [
                 "earlier",
                 "answer",
@@ -325,10 +325,9 @@ def test_existing_execution_accepts_input_with_its_command(canonical, monkeypatc
         "get_task_event_bridge",
         lambda: SimpleNamespace(require_ready=lambda: None),
     )
-    monkeypatch.setattr(existing, "notify_task_command_dispatcher", lambda: None)
     with factory() as db:
         owner = db.get(Task, tid).user_id
-    existing.enqueue_existing_execution(
+    existing.stage_existing_execution(
         task_id=tid,
         task_owner_user_id=owner,
         task_description="existing description",
@@ -543,7 +542,7 @@ def test_existing_execution_rolls_back_input_if_command_staging_fails(
         owner = db.get(Task, tid).user_id
         previous = (db.get(Task, tid).status, db.get(Task, tid).state_version)
     with pytest.raises(RuntimeError, match="command staging failed"):
-        task_existing_command.enqueue_existing_execution(
+        task_existing_command.stage_existing_execution(
             task_id=tid,
             task_owner_user_id=owner,
             task_description="existing",
@@ -557,10 +556,10 @@ def test_existing_execution_rolls_back_input_if_command_staging_fails(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shared", [False, True])
-async def test_existing_execution_applies_current_input_once(
-    canonical, monkeypatch, shared
-):
+async def test_existing_execution_applies_current_input_once(canonical, monkeypatch):
+    # The START handoff owns the lease and the accepted fact in both modes
+    # (combined mode: ``test_combined_start_consumer``), so the run only reads.
+    shared = True
     from unittest.mock import AsyncMock
 
     from xagent.web.models.task_execution_event import TaskExecutionEvent
@@ -647,24 +646,15 @@ async def test_existing_execution_applies_current_input_once(
 
     monkeypatch.setattr(task_execution, "execute_task_background", execute)
     with forbid_legacy_content(factory.kw["bind"]):
-        if shared:
-            handle = task_orchestrator._schedule_bg(
-                task_id=tid,
-                task_owner_user_id=owner,
-                task_source=None,
-                task_lease=lease,
-                payload=payload,
-                force_fresh=False,
-                context={},
-            )
-        else:
-            handle = await task_orchestrator.TaskTurnOrchestrator.schedule_existing_task_execution(
-                task_id=tid,
-                task_owner_user_id=owner,
-                task_source=None,
-                payload=payload,
-                context={},
-            )
+        handle = task_orchestrator._schedule_bg(
+            task_id=tid,
+            task_owner_user_id=owner,
+            task_source=None,
+            task_lease=lease,
+            payload=payload,
+            force_fresh=False,
+            context={},
+        )
         await handle
     assert observed == [(["earlier"], ["current description"], payload.turn_id)]
 

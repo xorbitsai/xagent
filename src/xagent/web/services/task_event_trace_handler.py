@@ -4,6 +4,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from ...core.agent.candidate_failure_trace import (
+    LLM_CANDIDATE_FAILED,
+    LLM_CANDIDATE_FAILOVER,
+)
 from ...core.agent.trace import (
     TraceAction,
     TraceCategory,
@@ -125,6 +129,10 @@ def get_event_type_mapping(event: TraceEvent) -> str:
         and category == TraceCategory.GENERAL
     ):
         return STEP_GENERAL_ERROR_EVENT_TYPE
+    elif event.event_type == LLM_CANDIDATE_FAILED:
+        return "llm_candidate_failed"
+    elif event.event_type == LLM_CANDIDATE_FAILOVER:
+        return "llm_candidate_failover"
     elif action == TraceAction.ERROR:
         return LEGACY_GENERAL_ERROR_EVENT_TYPE
     elif (
@@ -615,8 +623,14 @@ class TaskEventTraceHandler(TraceHandler):
         event_type_str, data = normalize_public_trace_event(event_type_str, data)
 
         # Create the base stream event
+        # Reuse the persisted row's event id so a live frame and the replay of
+        # the same row carry the same identity.
         stream_event = create_stream_event(
-            event_type_str, self.task_id, data, event.timestamp
+            event_type_str,
+            self.task_id,
+            data,
+            event.timestamp,
+            event_id=str(event.id),
         )
 
         # Add step_id if present (required for tool/LLM events)

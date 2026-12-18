@@ -11,7 +11,11 @@ All endpoints authenticate via ``get_principal_from_api_key`` -- an
 agent-bound key scopes to its agent's SDK tasks, a workforce-bound key
 scopes to the tasks behind its workforce's runs (``WorkforceRun.task_id``
 is a 1:1 unique binding; runs are created via
-``POST /v1/workforces/{id}/runs``). Task creation stays agent-only.
+``POST /v1/workforces/{id}/runs``), and a personal key scopes to the SDK
+tasks its holder created with a personal key. A runtime key never reaches
+a task a personal key created. Tasks are created with an agent key for
+its own agent, or with a personal key for any agent the holder can see;
+the task then runs as the holder.
 All responses use the stable ``V1ApiError`` envelope. Task turn
 lifecycle (claim RUNNING, persist messages, schedule bg, sync output)
 is delegated to ``services.task_orchestrator.TaskTurnOrchestrator``,
@@ -25,7 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Literal, NoReturn, Optional, cast
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import TypeAdapter
 from sqlalchemy import func
@@ -41,6 +45,7 @@ from ...schemas.v1 import (
     AppendMessageRequest,
     AppendMessageResponse,
     CancelQuestionResponse,
+    CancelTaskResponse,
     CreateTaskRequest,
     CreateTaskResponse,
     DeleteTaskResponse,
@@ -56,9 +61,11 @@ from ...schemas.v1 import (
     UploadFilesResponse,
 )
 from ...services import task_start as task_start_service
+from ...services.api_idempotency import IdempotencyClaim
 from ...services.db_runtime import (
     run_db_io_cancellation_safe,
 )
+from ...services.execution_result_projection import completion_outcome_fields
 from ...services.hot_path_cache import (
     cache_get,
     cache_set,
@@ -71,6 +78,18 @@ from ...services.managed_file_ref import (
     DurableStorageOperationError,
 )
 from ...services.prompt_context import validate_signed_prompt_context
+from ...services.response_format import (
+    ResponseFormatChange,
+    ResponseFormatError,
+    normalize_response_format,
+    violation_message,
+)
+from ...services.sdk_task_cancel import sdk_cancel_error_code
+from ...services.structured_output_projection import (
+    project_structured_output,
+    response_format_accepts_partial,
+    response_format_configured,
+)
 from ...services.task_auto_resume import TerminalView, status_only_terminal_view
 from ...services.task_delete import (
     TaskDeleteBusy,
@@ -88,7 +107,7 @@ from ...services.task_orchestrator import (
     TaskTurnFileBindingError,
     TaskTurnNotFoundError,
 )
-from ...services.task_start_protocol import has_queued_start
+from ...services.task_start_protocol import QUEUED_START_STATUSES, has_queued_start
 from ...services.uploaded_file_store import (
     UploadedFileVersionSnapshot,
     snapshot_uploaded_file_version,
@@ -96,8 +115,16 @@ from ...services.uploaded_file_store import (
 from ...utils.db_timezone import normalize_datetime_from_db
 from . import _events_stream
 from ._step_mapping import map_trace_events_to_public_steps
-from .deps import ApiKeyPrincipal, get_principal_from_api_key, record_key_usage
+from .deps import (
+    ApiKeyPrincipal,
+    get_principal_from_api_key,
+    record_principal_usage,
+)
 from .errors import V1ApiError, V1ErrorCode, raise_for_turn_rejection
+from .idempotency import (
+    IDEMPOTENCY_KEY_HEADER,
+    run_with_idempotency,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,18 +239,39 @@ async def upload_task_files(
 
 
 def _sdk_task_scope(principal: ApiKeyPrincipal) -> task_start_service.SdkTaskScope:
-    return task_start_service.SdkTaskScope(
-        agent_id=int(principal.agent.id) if principal.agent is not None else None,
-        workforce_id=int(principal.workforce.id)
-        if principal.workforce is not None
-        else None,
-    )
+    """The task scope of ``principal``: its bound agent or workforce, or the
+    holder of a personal key.
+
+    Any other principal has no task scope and gets the same 404 a task
+    outside its scope gets.
+    """
+    if principal.agent is not None:
+        return task_start_service.SdkTaskScope(
+            agent_id=int(principal.agent.id), workforce_id=None
+        )
+    if principal.workforce is not None:
+        return task_start_service.SdkTaskScope(
+            agent_id=None, workforce_id=int(principal.workforce.id)
+        )
+    if principal.user is not None:
+        return task_start_service.SdkTaskScope(
+            agent_id=None, workforce_id=None, user_id=int(principal.user.id)
+        )
+    raise V1ApiError(V1ErrorCode.TASK_NOT_FOUND, 404)
 
 
 def _raise_start_rejection(exc: task_start_service.TaskStartRejected) -> NoReturn:
     if exc.reason == "agent_id_required":
         raise V1ApiError(
             V1ErrorCode.INVALID_INPUT, 422, message="agent_id is required"
+        ) from exc
+    if exc.reason == "prompt_context_fields_rejected":
+        # Names only, without the reason or the declared limit.
+        raise V1ApiError(
+            V1ErrorCode.INVALID_INPUT,
+            422,
+            message="prompt_context fields this agent does not accept: "
+            + ", ".join(exc.fields),
         ) from exc
     if exc.reason == "connector_runtime_setup_failed":
         raise V1ApiError(
@@ -288,6 +336,20 @@ def _validate_prompt_context(prompt_context: dict[str, Any] | None) -> None:
         raise V1ApiError(V1ErrorCode.INVALID_INPUT, 422, message=str(exc)) from exc
 
 
+async def _normalize_request_format(raw: Any) -> ResponseFormatChange:
+    """Check the ``response_format`` of a request, off the event loop.
+
+    A rejection becomes a 422 ``invalid_input`` whose message is the rule id,
+    the path of the offending value and the fixed sentence of the rule.
+    """
+    if raw is None:
+        return None
+    try:
+        return await asyncio.to_thread(normalize_response_format, raw)
+    except ResponseFormatError as exc:
+        raise V1ApiError(V1ErrorCode.INVALID_INPUT, 422, message=str(exc)) from exc
+
+
 def _raise_v1_connector_runtime_error(exc: ConnectorRuntimeError) -> NoReturn:
     try:
         code = V1ErrorCode(exc.code)
@@ -306,12 +368,27 @@ def _validate_owner_scope(
     *,
     request_agent_id: int | None,
     request_workforce_id: int | None,
+    task_agent_id: int,
 ) -> None:
     try:
         task_start_service.validate_sdk_owner_scope(
             _sdk_task_scope(principal),
             request_agent_id=request_agent_id,
             request_workforce_id=request_workforce_id,
+            task_agent_id=task_agent_id,
+        )
+    except task_start_service.TaskStartRejected as exc:
+        _raise_start_rejection(exc)
+
+
+def _ensure_agent_reachable(
+    principal: ApiKeyPrincipal, task: Task, db: Session
+) -> None:
+    """404 ``agent_not_found`` once a personal key's holder can no longer run
+    the task's agent; see ``ensure_sdk_task_agent_reachable``."""
+    try:
+        task_start_service.ensure_sdk_task_agent_reachable(
+            db, _sdk_task_scope(principal), task
         )
     except task_start_service.TaskStartRejected as exc:
         _raise_start_rejection(exc)
@@ -325,19 +402,25 @@ def _validate_owner_scope(
 async def create_chat_task(
     request: CreateTaskRequest,
     principal: ApiKeyPrincipal = Depends(get_principal_from_api_key),
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_KEY_HEADER),
 ) -> CreateTaskResponse:
     """Create a new SDK-driven task and kick off its first turn.
 
     Single endpoint does three things atomically from the caller's
     perspective:
 
-      1. Verifies the body's ``agent_id`` matches the agent bound to
-         the presented API key. Mismatch -> 404 ``agent_not_found``
-         (404 not 403, so the existence of unrelated agents isn't
-         leaked via error code).
-      2. Persists a new :class:`Task` row owned by the agent's user,
-         with ``source='sdk'``, ``is_visible=False``, and ``input`` set
-         to the user message. Also persists the first user message to
+      1. Verifies the body's ``agent_id``: with an agent key it must be
+         the agent bound to the key; with a personal key it must be an
+         agent the key holder can see (the same set ``GET /v1/agents``
+         lists). Otherwise -> 404 ``agent_not_found`` (404 not 403, so
+         the existence of unrelated agents isn't leaked via error code),
+         decided before any file or connector input is examined.
+      2. Persists a new :class:`Task` row owned by the agent's user for
+         an agent key, or by the key holder for a personal key (the turn
+         then runs with the holder's files, connectors and skills), with
+         ``source='sdk'``, ``is_visible=False``, the credential kind,
+         and ``input`` set to the user message. Also persists the first
+         user message to
          ``task_chat_messages`` so the existing background execution
          path can consume it without special-casing this entry point.
       3. Schedules background execution via
@@ -354,9 +437,19 @@ async def create_chat_task(
         request: Validated :class:`CreateTaskRequest`. ``message.content``
             is guaranteed non-empty by Pydantic; ``agent_id`` is the
             target agent the SDK caller wants to invoke.
-        authed: ``(Agent, AgentApiKey)`` tuple resolved by the auth
-            dependency. The agent here is the *key-bound* agent, the
-            single source of truth for what this caller may touch.
+        principal: Key owner from the auth dependency: an agent key's
+            bound agent, or a personal key's holder. A workforce key
+            cannot create tasks here.
+        idempotency_key: Optional ``Idempotency-Key`` header (1-255 printable
+            ASCII characters, scoped to the key's agent, workforce or holder,
+            kept for 24 hours). The same key with the same body replays the
+            original 202 response (``Idempotent-Replayed: true``) without
+            starting another task; with a different body it is 422
+            ``idempotency_key_reused``; while the first request is still
+            running it is 409 ``idempotency_key_in_progress``. A body that
+            cannot be encoded as JSON is 422 ``invalid_input`` with the
+            header, before anything is reserved. Without the header the call
+            behaves exactly as before.
     Returns:
         :class:`CreateTaskResponse` with the new ``task_id``,
         ``agent_id``, ``status='running'`` (the atomic claim inside
@@ -366,24 +459,58 @@ async def create_chat_task(
 
     Raises:
         V1ApiError 401: missing/invalid/revoked key (raised inside
-            ``get_agent_from_api_key``; envelope is uniform with
+            ``get_principal_from_api_key``; envelope is uniform with
             other auth failures).
-        V1ApiError 404: ``request.agent_id != authed_agent.id``.
+        V1ApiError 404: ``agent_not_found`` -- the agent is not the one
+            bound to the agent key, or not one the personal key's holder
+            can see.
+        V1ApiError 422: ``prompt_context`` is malformed, a personal
+            key sent a field the agent does not declare or longer than its
+            declared length, or ``response_format`` breaks a rule (the message
+            names the rule and the path of the offending value).
         500 (V1 envelope): any unexpected exception -- the global
             handler in ``web/app.py`` translates to
             ``{"error": {"code": "internal_error", ...}}`` and the raw
             exception message stays out of the response.
     """
+    return cast(
+        CreateTaskResponse,
+        await run_with_idempotency(
+            principal=principal,
+            operation="create_task",
+            header_value=idempotency_key,
+            request=request,
+            run=lambda claim: _create_chat_task(request, principal, claim),
+        ),
+    )
+
+
+async def _create_chat_task(
+    request: CreateTaskRequest,
+    principal: ApiKeyPrincipal,
+    idempotency_claim: IdempotencyClaim | None,
+) -> CreateTaskResponse:
     agent_identity = principal.agent
     _validate_prompt_context(request.prompt_context)
-    if agent_identity is None or request.agent_id != agent_identity.id:
+    credential_kind: task_start_service.SdkCredentialKind
+    if principal.user is not None:
+        # create_sdk_task checks that the holder can see this agent.
+        agent_id = int(request.agent_id)
+        task_owner_user_id = int(principal.user.id)
+        credential_kind = "personal"
+    elif agent_identity is not None and request.agent_id == agent_identity.id:
+        agent_id = int(agent_identity.id)
+        task_owner_user_id = int(agent_identity.user_id)
+        credential_kind = "runtime"
+    else:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    format_change = await _normalize_request_format(request.response_format)
 
     try:
         started = await task_start_service.create_sdk_task(
-            agent_id=int(agent_identity.id),
-            task_owner_user_id=int(agent_identity.user_id),
-            actor_user_id=int(agent_identity.user_id),
+            agent_id=agent_id,
+            task_owner_user_id=task_owner_user_id,
+            actor_user_id=task_owner_user_id,
             message=request.message.content,
             file_ids=tuple(request.message.files or ()),
             connector_runtime_context=tuple(
@@ -393,6 +520,9 @@ async def create_chat_task(
             requested_dispatch_class=request.dispatch_class,
             requested_priority=request.priority,
             prompt_context=request.prompt_context,
+            response_format=format_change,
+            credential_kind=credential_kind,
+            idempotency_claim=idempotency_claim,
         )
     except task_start_service.TaskStartRejected as exc:
         _raise_start_rejection(exc)
@@ -405,7 +535,12 @@ async def create_chat_task(
     except DurableStorageOperationError as exc:
         _raise_v1_storage_unavailable(exc)
 
-    await record_key_usage(str(principal.key.key_prefix))
+    await record_principal_usage(
+        principal,
+        route="create_task",
+        task_id=started.task_id,
+        agent_id=started.agent_id,
+    )
 
     return CreateTaskResponse(
         task_id=started.task_id,
@@ -416,6 +551,8 @@ async def create_chat_task(
         state_version=started.state_version,
         control_state=started.control_state,
         dispatch_class=started.dispatch_class,
+        response_format_type=started.response_format_type,
+        response_format_name=started.response_format_name,
     )
 
 
@@ -449,17 +586,23 @@ class _TaskInfoSnapshot:
     # :func:`effective_task_snapshot` and the GET response apply the view.
     view: TerminalView | None = None
     # Set when an appended turn's START is queued and the row still holds the
-    # previous turn (see ``_QUEUED_START_STATUSES``). Applied like ``view``.
+    # previous turn (see ``QUEUED_START_STATUSES``). Applied like ``view``.
     start_queued: bool = False
-
-
-# Terminal statuses an append is accepted from. With shared execution the row
-# keeps one of them, and the previous turn's output and error, until the
-# queued START is handed off, so a caller waiting for a terminal status would
-# take the previous turn as the new one. A PAUSED row keeps reading as paused,
-# which callers already wait on. A RUNNING or WAITING_FOR_USER row has moved
-# since the START was queued, and a PENDING row already reads as pending.
-_QUEUED_START_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED)
+    # Read from the same row as ``status`` and ``run_id``: the stored
+    # structured result of the run the row shows, and whether the task has a
+    # response format configured. Raw values; the response fields come from
+    # ``project_structured_output`` applied to the effective status.
+    structured_output_record: Any = None
+    format_configured: bool = False
+    # ``task_cancelled`` when the stored row is the outcome of a cancel
+    # request, ``None`` for every other row. Cleared like ``error`` wherever
+    # the status shown is not the stored one.
+    error_code: str | None = None
+    # Read from the same row: the stored completion rating and whether the
+    # task's stored format sets accept_partial, which decides if the response
+    # carries a completion_outcome key at all.
+    completion_outcome: Any = None
+    accept_partial: bool = False
 
 
 def effective_task_snapshot(snapshot: _TaskInfoSnapshot) -> _TaskInfoSnapshot:
@@ -479,6 +622,7 @@ def effective_task_snapshot(snapshot: _TaskInfoSnapshot) -> _TaskInfoSnapshot:
             status=TaskStatus.PENDING,
             output=None,
             error=None,
+            error_code=None,
         )
     view = snapshot.view
     if view is None:
@@ -489,6 +633,7 @@ def effective_task_snapshot(snapshot: _TaskInfoSnapshot) -> _TaskInfoSnapshot:
         control_state=TaskStatus.FAILED.value,
         output=None,
         error=view.error,
+        error_code=None,
     )
 
 
@@ -695,7 +840,7 @@ def _load_task_info_snapshot(
                 db, task
             )
         view: TerminalView | None = None
-        start_queued = queued_before_row and task.status in _QUEUED_START_STATUSES
+        start_queued = queued_before_row and task.status in QUEUED_START_STATUSES
         # The view re-checks both inside its own statement; this only skips
         # the query for reads that cannot be terminal.
         if (
@@ -723,6 +868,13 @@ def _load_task_info_snapshot(
             pending_interactions=pending_interactions,
             view=view,
             start_queued=start_queued,
+            structured_output_record=task.structured_output_record,
+            format_configured=response_format_configured(task.agent_config),
+            error_code=sdk_cancel_error_code(
+                task.status, cast(str | None, task.error_message)
+            ),
+            completion_outcome=task.completion_outcome,
+            accept_partial=response_format_accepts_partial(task.agent_config),
         )
 
 
@@ -864,11 +1016,13 @@ def _get_chat_task_sync(
 
     The terminal view of a status-only caller's task is kept out of the
     cache for the same reason: automatic resume stops by writing only the
-    recovery row, and an append queues a START without touching the task
+    recovery row, and an append can queue a START without touching the task
     row's ``updated_at``, so a cached body cannot prove the view is still
     current. The cached body holds the stored values; the view is applied
     to the response after every cache read or write. A queued START is
-    applied the same way, for the same reason.
+    applied the same way, for the same reason. So are the structured output
+    fields and the completion_outcome key: the cached body holds the fields
+    as null and has no such key.
     """
 
     task = _load_task_info_snapshot(task_id, principal)
@@ -888,6 +1042,7 @@ def _get_chat_task_sync(
             status=effective.status.value,
             output=effective.output,
             error=effective.error,
+            error_code=effective.error_code,
             completed_at=None,
         )
     if task.view is not None:
@@ -897,8 +1052,29 @@ def _get_chat_task_sync(
             control_state=effective.control_state,
             output=effective.output,
             error=effective.error,
+            error_code=effective.error_code,
             completed_at=task.view.stopped_at,
         )
+    # Applied on every read, never cached: the record can change without the
+    # row's ``updated_at`` telling a cached body so, and the effective status
+    # decides whether it is shown at all.
+    overlay.update(
+        project_structured_output(
+            status=effective_task_snapshot(task).status,
+            run_id=task.run_id,
+            record=task.structured_output_record,
+            format_configured=task.format_configured,
+        ).as_dict()
+    )
+    # The key is absent unless the stored format sets accept_partial, so it is
+    # only ever added here, never passed to the cached response.
+    overlay.update(
+        completion_outcome_fields(
+            effective_task_snapshot(task).status,
+            task.completion_outcome,
+            accept_partial=task.accept_partial,
+        )
+    )
     cache_key = task_snapshot_key(task_id)
     task_updated_at = cache_version_token(task.updated_at)
     cached = cache_get(cache_key)
@@ -919,6 +1095,7 @@ def _get_chat_task_sync(
         input=task.input,
         output=task.output,
         error=task.error,
+        error_code=task.error_code,
         created_at=task.created_at,
         completed_at=completed_at,
     )
@@ -985,24 +1162,30 @@ async def append_message_to_task(
     task_id: int,
     request: AppendMessageRequest,
     principal: ApiKeyPrincipal = Depends(get_principal_from_api_key),
+    idempotency_key: Optional[str] = Header(default=None, alias=IDEMPOTENCY_KEY_HEADER),
 ) -> AppendMessageResponse:
     """Append the next user message to an existing task and kick off its next turn.
 
     Phase 1 multi-turn model is task-centric: subsequent user inputs
     extend the same ``task_id`` rather than creating a new task or a
-    new ``conversation_id``. Works for both key owner types: an
-    agent-bound key appends to its agent's SDK tasks, a workforce-bound
-    key appends to the manager tasks behind its workforce's SDK runs
-    (the workforce turn guard revalidates archive/config drift on every
-    append). This endpoint:
+    new ``conversation_id``. Works for every key type: an agent-bound
+    key appends to its agent's SDK tasks, a workforce-bound key appends
+    to the manager tasks behind its workforce's SDK runs (the workforce
+    turn guard revalidates archive/config drift on every append), and a
+    personal key appends to the tasks its holder created with a personal
+    key. This endpoint:
 
       1. Validates the path ``task_id`` exists and belongs to the
          key-bound owner (404 ``task_not_found`` otherwise).
       2. Validates ``body.agent_id`` matches the key-bound agent
          (404 ``agent_not_found`` otherwise; required for agent keys,
-         rejected for workforce keys). ``body.workforce_id``, when
+         rejected for workforce keys, optional for personal keys, where
+         it must be the task's agent). ``body.workforce_id``, when
          provided with a workforce key, must match the bound workforce
-         (404 ``workforce_not_found`` otherwise).
+         (404 ``workforce_not_found`` otherwise); a personal key never
+         passes one. For a personal key, the holder must still be able
+         to see the task's agent (404 ``agent_not_found`` otherwise),
+         checked before ``prompt_context`` and connector input.
       3. Rejects the call with 409 ``task_busy`` if the task is
          currently ``RUNNING``, or 409 ``interaction_response_required``
          if it is ``WAITING_FOR_USER`` -- that status answers a pending
@@ -1021,6 +1204,10 @@ async def append_message_to_task(
         request: Validated :class:`AppendMessageRequest`. ``message.content``
             is guaranteed non-empty by Pydantic.
         principal: Key-bound owner from the auth dependency.
+        idempotency_key: Optional ``Idempotency-Key`` header, with the same
+            semantics as on ``POST /v1/chat/tasks`` and scoped to this task:
+            a retry with the same key and body replays the original 202
+            response instead of starting another turn.
     Returns:
         :class:`AppendMessageResponse` with the task identity and an
         ``accepted_at`` timestamp.
@@ -1029,15 +1216,40 @@ async def append_message_to_task(
         V1ApiError 401: missing / invalid / revoked key.
         V1ApiError 404: task not found OR not owned by the key OR
             body.agent_id / body.workforce_id doesn't match the bound
-            owner.
+            owner OR a personal key's holder can no longer see the agent.
         V1ApiError 410: ``task_expired`` -- the retention policy expired
             a task this key could have seen; ``details`` carries
             ``task_id`` and ``expired_at``.
+        V1ApiError 422: ``prompt_context`` is malformed, sent with a
+            workforce key, or, with a personal key, has a field the agent
+            does not declare or longer than its declared length;
+            ``response_format`` is sent with a workforce key (anything but
+            null) or breaks a rule.
         V1ApiError 409: ``task_busy`` (retryable), a workforce rejection
             code (not retryable), or ``interaction_response_required``
             (use ``reply`` instead).
         500: any other unexpected error (V1 envelope via global handler).
     """
+    return cast(
+        AppendMessageResponse,
+        await run_with_idempotency(
+            principal=principal,
+            operation=f"append_message:{task_id}",
+            header_value=idempotency_key,
+            request=request,
+            run=lambda claim: _append_message_to_task(
+                task_id, request, principal, claim
+            ),
+        ),
+    )
+
+
+async def _append_message_to_task(
+    task_id: int,
+    request: AppendMessageRequest,
+    principal: ApiKeyPrincipal,
+    idempotency_claim: IdempotencyClaim | None,
+) -> AppendMessageResponse:
     _validate_prompt_context(request.prompt_context)
     if request.prompt_context is not None and principal.workforce is not None:
         raise V1ApiError(
@@ -1045,6 +1257,11 @@ async def append_message_to_task(
             422,
             message="prompt_context is not supported for workforce keys.",
         )
+    if request.response_format is not None and principal.workforce is not None:
+        raise V1ApiError(
+            V1ErrorCode.INVALID_INPUT, 422, message=violation_message("N8")
+        )
+    format_change = await _normalize_request_format(request.response_format)
     try:
         started = await task_start_service.append_sdk_turn(
             task_id=task_id,
@@ -1058,6 +1275,8 @@ async def append_message_to_task(
                 item.model_dump() for item in request.connector_runtime_context or ()
             ),
             prompt_context=request.prompt_context,
+            response_format=format_change,
+            idempotency_claim=idempotency_claim,
         )
     except task_start_service.TaskStartRejected as exc:
         _raise_start_rejection(exc)
@@ -1072,7 +1291,12 @@ async def append_message_to_task(
     except DurableStorageOperationError as exc:
         _raise_v1_storage_unavailable(exc)
 
-    await record_key_usage(str(principal.key.key_prefix))
+    await record_principal_usage(
+        principal,
+        route="append_message",
+        task_id=started.task_id,
+        agent_id=started.agent_id,
+    )
 
     return AppendMessageResponse(
         task_id=started.task_id,
@@ -1085,6 +1309,8 @@ async def append_message_to_task(
         run_id=started.run_id,
         state_version=started.state_version,
         control_state=started.control_state,
+        response_format_type=started.response_format_type,
+        response_format_name=started.response_format_name,
     )
 
 
@@ -1197,7 +1423,9 @@ async def delete_chat_task(
 
     await asyncio.shield(asyncio.create_task(_cleanup_runtime_state()))
     outcome = await finish_task_deletion(committed)
-    await record_key_usage(str(principal.key.key_prefix))
+    await record_principal_usage(
+        principal, route="delete_task", task_id=task_id, agent_id=None
+    )
     return DeleteTaskResponse(
         task_id=task_id,
         workspace_cleanup_pending=outcome.workspace_cleanup_pending,
@@ -1217,7 +1445,9 @@ async def cancel_waiting_task_question(
     """Abandon the pending question on a ``waiting_for_user`` task.
 
     Reuses ``GET``'s ownership rule (another agent's task, another user's
-    agent, a missing id, or a non-SDK task all answer 404). The pending
+    agent, a missing id, or a non-SDK task all answer 404). It does not
+    re-check, for a personal key, that the holder can still see the
+    task's agent: ending a question starts no work with it. The pending
     interaction row is terminated rather than deleted, the paused run is
     finalized to ``completed``, and the same task then accepts
     ``POST /v1/chat/tasks/{id}/messages`` (fresh connector context, same
@@ -1261,12 +1491,125 @@ async def cancel_waiting_task_question(
     except TaskTurnError as exc:
         raise_for_turn_rejection(exc.reason)
 
-    await record_key_usage(str(principal.key.key_prefix))
+    await record_principal_usage(
+        principal, route="cancel_question", task_id=result.task_id, agent_id=None
+    )
     return CancelQuestionResponse(
         task_id=result.task_id,
         status=result.status,
         run_id=result.run_id,
         state_version=result.state_version,
+    )
+
+
+@router.post(
+    "/chat/tasks/{task_id}/cancel",
+    response_model=CancelTaskResponse,
+    responses={
+        202: {
+            "model": CancelTaskResponse,
+            "description": "The cancel is recorded but not applied yet.",
+        }
+    },
+)
+async def cancel_chat_task(
+    task_id: int,
+    response: Response,
+    principal: ApiKeyPrincipal = Depends(get_principal_from_api_key),
+) -> CancelTaskResponse:
+    """Stop a task that has not ended yet.
+
+    Reuses ``GET``'s ownership rule (another agent's task, another user's
+    agent, a missing id, or a non-SDK task all answer 404) before anything
+    about the task's state is read. The cancelled task reads ``failed``
+    with ``error_code='task_cancelled'``, and accepts
+    ``POST /v1/chat/tasks/{id}/messages`` like any failed task. A workforce
+    run is cancelled as one task.
+
+    The call polls up to about 10 seconds for the cancel to be applied;
+    when this process applies the cancel itself it also waits for the run
+    to stop. 200 means the task is cancelled, including when an earlier
+    call already cancelled it; if a new turn has started since, ``status``
+    and ``run_id`` describe that turn and ``cancelled_run_id`` names the
+    cancelled one; while a later turn is queued after a completed or failed
+    run the task reads ``pending`` with a null ``error_code``, as ``GET``
+    reads it. 202 means the cancel is recorded but not applied yet, and
+    calling again reaches the same request, including after it withdrew a
+    queued turn and before it is marked done. A paused task whose
+    automatic resume gives up while the call waits is answered 202 while
+    its cancel is still recorded and the task has not moved since, since
+    the cancel still applies to it; calling again reaches that cancel too,
+    and answers 200 once it is applied.
+
+    A turn still queued to start is cancelled too. For a new task that
+    leaves the task cancelled with no ``run_id``. For a turn appended to a
+    finished or paused task it only withdraws that turn: the task keeps
+    reading as the turn before it, and ``cancelled_run_id`` names the
+    withdrawn run; calling again answers the same while the task has not
+    moved since. A queued turn that can no longer start, because the
+    task has moved since it was queued (another run, or a newer version of
+    the same one), is not the target: the task is cancelled, or answered,
+    as it is now, as if no turn were queued.
+
+    A task waiting for an answer is cancelled with its question closed,
+    unlike ``cancel-question``, which leaves the task ``completed``. A
+    paused task is cancelled and no longer resumed automatically; one that
+    reads ``failed`` -- automatic resume gave up, or its appended turn was
+    withdrawn or could not start -- has already ended. While an answer is
+    being applied the call answers 409 ``task_busy``; the resumed run can
+    then be cancelled.
+
+    Raises:
+        V1ApiError 401: missing / invalid / revoked key.
+        V1ApiError 404: task missing, not owned by the key, or not SDK-created.
+        V1ApiError 409: ``task_not_cancellable`` for a task that already
+            ended without being cancelled, including one whose run ended
+            on its own, or was replaced by another turn, while the cancel
+            was being applied; ``task_busy`` when the task cannot be
+            cancelled in its current state or changed state while the
+            cancel was applied -- retry.
+        V1ApiError 410: ``task_expired`` for a retention-expired task.
+        V1ApiError 503: the cancel could not be applied; retry.
+    """
+    from ...services.sdk_task_cancel import (
+        SdkTaskCancelBusy,
+        SdkTaskCancelFailed,
+        SdkTaskNotCancellable,
+        request_sdk_task_cancel,
+    )
+
+    try:
+        result = await request_sdk_task_cancel(
+            task_id=task_id,
+            scope=_sdk_task_scope(principal),
+        )
+    except task_start_service.TaskStartRejected as exc:
+        _raise_start_rejection(exc)
+    except SdkTaskNotCancellable as exc:
+        raise V1ApiError(
+            V1ErrorCode.TASK_NOT_CANCELLABLE, 409, message=str(exc) or None
+        ) from exc
+    except SdkTaskCancelBusy as exc:
+        raise V1ApiError(V1ErrorCode.TASK_BUSY, 409, message=str(exc)) from exc
+    except SdkTaskCancelFailed as exc:
+        raise V1ApiError(
+            V1ErrorCode.INTERNAL_ERROR,
+            503,
+            message="The cancel could not be applied; retry.",
+        ) from exc
+
+    await record_principal_usage(
+        principal, route="cancel_task", task_id=result.task_id, agent_id=None
+    )
+    if not result.cancelled:
+        response.status_code = 202
+    return CancelTaskResponse(
+        task_id=result.task_id,
+        status=result.status,
+        run_id=result.run_id,
+        state_version=result.state_version,
+        cancelled_run_id=result.cancelled_run_id,
+        error_code=result.error_code,
     )
 
 
@@ -1415,7 +1758,14 @@ async def stream_chat_task_events(
     types (each a ``event: <name>`` / ``data: <json>`` frame pair). Four
     are lifecycle-only:
       - ``task.status``: ``{status}``.
-      - ``task.completed``: ``{status, output, error}``. A failed task
+      - ``task.completed``: ``{status, output, error, structured_output,
+        structured_output_status, structured_output_reason}``. The three
+        structured fields carry the same values as the fields of the
+        same name on ``GET /v1/chat/tasks/{task_id}``. A
+        ``completion_outcome`` key follows them only when the task's
+        response format sets accept_partial; its value is completed,
+        partial or blocked, or null (null unless the task is completed
+        and the run recorded a rating). A failed task
         also ends the stream with this event rather than a separate
         one -- ``status`` is ``"failed"`` and ``error`` is set.
       - ``task.input_required``: ``{task_id, prompt}``. ``prompt`` is the
@@ -1662,7 +2012,8 @@ async def stream_chat_task_events(
       - The stream force-closes with ``task.input_required`` if the task
         is found waiting on user input (same steps-then-close shape:
         ``task.status``, the task's steps, then ``task.input_required``);
-        with ``stream.error`` if the API key is revoked/paused, the task
+        with ``stream.error`` if the API key is revoked/paused (a personal
+        key: revoked or expired), the task
         row disappears (within one watchdog cycle, 30s in production, of
         the delete: ``task_expired`` when the retention policy expired
         it, ``task_deleted`` for any other removal), the client can't

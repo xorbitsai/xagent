@@ -28,7 +28,21 @@ vi.mock("./TraceEventRenderer", async () => {
   )
   return {
     ...actual,
-    TraceEventRenderer: () => <div data-testid="trace-renderer" />,
+    // The stub below always draws something, so the visibility check that
+    // goes with the real renderer has to agree with it.
+    useTraceHasVisibleContent: () => true,
+    TraceEventRenderer: ({
+      collapseSteps,
+      events,
+      holdGenericStep,
+    }: { collapseSteps?: boolean; events?: unknown[]; holdGenericStep?: boolean }) => (
+      <div
+        data-testid="trace-renderer"
+        data-collapse-steps={String(!!collapseSteps)}
+        data-hold-generic-step={String(!!holdGenericStep)}
+        data-events={JSON.stringify(events)}
+      />
+    ),
   }
 })
 
@@ -70,6 +84,60 @@ afterEach(() => {
 })
 
 describe("ChatMessage process view", () => {
+  it("shows tool activity without reasoning, arguments or raw results", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content="Here is the answer"
+        showProcessView={false}
+        toolCallsOnly
+        traceEvents={[
+          { event_type: "llm_call_start", data: { description: "private reasoning" } },
+          {
+            event_type: "tool_execution_start",
+            data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "secret" } },
+          },
+          {
+            event_type: "tool_execution_end",
+            data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "private result" },
+          },
+          {
+            event_type: "tool_execution_failed",
+            data: { tool_name: "remote_lookup", tool_call_id: "failed-call", error: RAW_ERROR },
+          },
+          {
+            event_type: "tool_execution_end",
+            data: {
+              tool_name: "send_report",
+              tool_call_id: "cut-call",
+              success: false,
+              interrupted: true,
+              outcome_unknown: true,
+              error: "private error",
+              interrupt_reason: "private reason",
+            },
+          },
+        ]}
+      />,
+    )
+
+    expect(JSON.parse(screen.getByTestId("trace-renderer").dataset.events!)).toEqual([
+      { event_type: "tool_execution_start", data: { tool_name: "web_search", tool_call_id: "call" } },
+      { event_type: "tool_execution_end", data: { tool_name: "web_search", tool_call_id: "call", success: true } },
+      { event_type: "tool_execution_failed", data: { tool_name: "remote_lookup", tool_call_id: "failed-call" } },
+      {
+        event_type: "tool_execution_end",
+        data: {
+          tool_name: "send_report",
+          tool_call_id: "cut-call",
+          success: false,
+          interrupted: true,
+          outcome_unknown: true,
+        },
+      },
+    ])
+  })
+
   it("renders the trace for internal pages", () => {
     render(
       <ChatMessage
@@ -82,6 +150,19 @@ describe("ChatMessage process view", () => {
 
     expect(screen.getByTestId("trace-renderer")).toBeTruthy()
     expect(screen.getByText("Here is the answer")).toBeTruthy()
+  })
+
+  it("lets its own status line stand for a step that is only thinking", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={TRACE_EVENTS}
+        showProcessView={true}
+      />
+    )
+
+    expect(screen.getByTestId("trace-renderer").dataset.holdGenericStep).toBe("true")
   })
 
   it("renders the answer without the trace when the process view is off", () => {
@@ -488,5 +569,66 @@ describe("ChatMessage failure task reference", () => {
 
     fireEvent.click(screen.getByTitle("common.copy"))
     expect(writeText).toHaveBeenCalledWith(`common.errors.taskFailed\n${REFERENCE}`)
+  })
+})
+
+describe("collapsed steps leave the rest unchanged", () => {
+  const SCENARIOS: Array<[string, Partial<React.ComponentProps<typeof ChatMessage>>]> = [
+    ["a running turn", {
+      content: null,
+      traceEvents: TRACE_EVENTS,
+      showEmptyStatus: true,
+      taskStatus: "running",
+    }],
+    ["a failed turn with a body", {
+      content: RAW_ERROR,
+      traceEvents: FAILED_TRACE_EVENTS,
+      processStatus: "failed",
+      failureTaskId: 42,
+    }],
+    ["a failed turn without a body", {
+      content: null,
+      traceEvents: FAILED_TRACE_EVENTS,
+      showEmptyStatus: true,
+      taskStatus: "failed",
+    }],
+    ["a stopped turn without an answer", {
+      content: null,
+      traceEvents: TRACE_EVENTS,
+      showEmptyStatus: true,
+      taskStatus: "interrupted",
+      processStatus: "interrupted",
+    }],
+  ]
+
+  const renderScenario = (props: Partial<React.ComponentProps<typeof ChatMessage>>, collapse: boolean) => {
+    const { container, unmount } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        showProcessView={true}
+        collapseProcessSteps={collapse}
+        {...props}
+      />
+    )
+    const trace = screen.queryByTestId("trace-renderer")
+    const snapshot = {
+      text: container.textContent,
+      copyTitles: Array.from(container.querySelectorAll("button")).map((button) => button.title),
+      collapseSteps: trace?.getAttribute("data-collapse-steps") ?? null,
+    }
+    unmount()
+    return snapshot
+  }
+
+  it.each(SCENARIOS)("renders the status line, failure text and copy button of %s the same", (_label, props) => {
+    const open = renderScenario(props, false)
+    const collapsed = renderScenario(props, true)
+
+    expect(collapsed.text).toBe(open.text)
+    expect(collapsed.copyTitles).toEqual(open.copyTitles)
+    // The only difference is what the trace renderer is told.
+    expect(open.collapseSteps).toBe("false")
+    expect(collapsed.collapseSteps).toBe("true")
   })
 })

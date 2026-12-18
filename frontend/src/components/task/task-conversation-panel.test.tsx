@@ -3,7 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { ComposerAttachmentStatus } from "@/components/chat/ChatInput"
-import type { SessionStopState } from "@/contexts/app-context-chat"
+import type { MessageQueuePhase, MessageQueueState } from "@/contexts/session-message-queue"
+import type { SessionMessageQueueControls, SessionStopState } from "@/contexts/app-context-chat"
+import { VoiceCallStoreProvider, usePublishVoiceCall, useVoiceCallView } from "@/contexts/voice-call-store"
+import type { VoiceCall } from "@/hooks/use-voice-call"
 
 type PanelTraceEvent = {
   event_id?: string
@@ -26,9 +29,14 @@ const appState = vi.hoisted(() => ({
   dagExecution: null,
   steps: [],
 }))
-const realChatMessage = vi.hoisted(() => ({ enabled: false }))
+const realChatMessage = vi.hoisted(() => ({ enabled: false, virtualRenders: 0 }))
+const personaAccentColorMock = vi.hoisted(() => vi.fn())
 const openFilePreviewMock = vi.hoisted(() => vi.fn())
 const sendMessageMock = vi.hoisted(() => vi.fn())
+const voiceProps = vi.hoisted(() => ({ current: null as null | {
+  disabled: boolean; busy: boolean; onSend: (text: string, id: string) => Promise<void>; onInterrupt: () => void
+  open: boolean; onOpenChange: (open: boolean) => void
+} }))
 const pauseTaskMock = vi.hoisted(() => vi.fn())
 const resumeTaskMock = vi.hoisted(() => vi.fn())
 const stopTaskMock = vi.hoisted(() => vi.fn())
@@ -49,12 +57,36 @@ const appControls = vi.hoisted(() => ({
   isMessageDeliveryPending: false,
   isSessionInteractionLocked: false,
   connectionNotice: null as "reconnecting" | "lost" | null,
+  messageQueue: null as null | SessionMessageQueueControls,
+  newTurnDelivery: "supported",
+  sendNowDelivery: "supported",
+  sessionConversationAttachment: "attached",
+  sessionConversationState: "bound",
 }))
+const queueControls = (
+  phase: MessageQueuePhase,
+  submit: SessionMessageQueueControls["submit"] = vi.fn(),
+  items: MessageQueueState["items"] = [{ clientMessageId: "q1", text: "queued text", seq: 1, status: "waiting" }],
+): SessionMessageQueueControls => ({
+  state: {
+    items,
+    phase,
+    observed: { version: undefined, status: undefined },
+  },
+  submit,
+  continueSending: vi.fn(),
+  sendNow: vi.fn(),
+  remove: vi.fn(),
+  clear: vi.fn(),
+})
+
 const chatInputProps = vi.hoisted(() => ({
   current: null as null | {
     files?: File[]
     filesDisabled?: boolean
     voiceInputEnabled?: boolean
+    onVoiceConversation?: () => void
+    voiceConversationDisabled?: boolean
     hideFileUpload?: boolean
     isLoading?: boolean
     currentInteractionRequestId?: string
@@ -78,6 +110,7 @@ vi.mock("@/contexts/app-context-chat", async (importOriginal) => ({
     voiceInputEnabled: appControls.voiceInputEnabled,
     taskControlsEnabled: appControls.taskControlsEnabled,
     sendMessage: sendMessageMock,
+    isConnected: true,
     pauseTask: pauseTaskMock,
     resumeTask: resumeTaskMock,
     canStopTask: appControls.canStopTask,
@@ -92,7 +125,19 @@ vi.mock("@/contexts/app-context-chat", async (importOriginal) => ({
     isMessageDeliveryPending: appControls.isMessageDeliveryPending,
     isSessionInteractionLocked: appControls.isSessionInteractionLocked,
     connectionNotice: appControls.connectionNotice,
+    messageQueue: appControls.messageQueue,
+    newTurnDelivery: appControls.newTurnDelivery,
+    sendNowDelivery: appControls.sendNowDelivery,
+    sessionConversationAttachment: appControls.sessionConversationAttachment,
+    sessionConversationState: appControls.sessionConversationState,
   }),
+}))
+
+vi.mock("@/components/chat/voice-conversation", () => ({
+  VoiceConversation: (props: NonNullable<typeof voiceProps.current>) => {
+    voiceProps.current = props
+    return props.open ? <button onClick={() => props.onOpenChange(false)}>Close voice conversation</button> : null
+  },
 }))
 
 vi.mock("@/contexts/i18n-context", () => ({
@@ -132,6 +177,10 @@ vi.mock("dagre", () => {
   }
 })
 
+vi.mock("@/lib/avatar-style-extension", () => ({
+  usePersonaAccentColor: personaAccentColorMock,
+}))
+
 vi.mock("@/components/chat/ChatMessage", async () => {
   const actual = await vi.importActual<typeof import("@/components/chat/ChatMessage")>(
     "@/components/chat/ChatMessage",
@@ -150,6 +199,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactionRequestId,
     interactions,
     failureTaskId,
+    agent,
   }: {
     content?: string | null
     interactionsActive?: boolean
@@ -167,6 +217,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactionRequestId?: string
     interactions?: unknown[]
     failureTaskId?: number | null
+    agent?: { name: string; avatar?: string | null }
   }) => (
     <div
       data-testid="chat-message"
@@ -181,6 +232,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
       data-request-id={interactionRequestId || ""}
       data-interactions={JSON.stringify(interactions || [])}
       data-failure-task-id={failureTaskId ?? ""}
+      data-agent={agent ? JSON.stringify(agent) : ""}
     >
       {content}
       {onOpenExecutionPlan && traceEvents?.some((event) => {
@@ -203,8 +255,10 @@ vi.mock("@/components/chat/ChatMessage", async () => {
   // Tests that assert on the real trace rendering opt in through realChatMessage.
   return {
     ...actual,
-    ChatMessage: (props: React.ComponentProps<typeof actual.ChatMessage>) =>
-      realChatMessage.enabled ? <actual.ChatMessage {...props} /> : <MockChatMessage {...(props as React.ComponentProps<typeof MockChatMessage>)} />,
+    ChatMessage: (props: React.ComponentProps<typeof actual.ChatMessage>) => {
+      if (realChatMessage.enabled && props.isVirtual) realChatMessage.virtualRenders += 1
+      return realChatMessage.enabled ? <actual.ChatMessage {...props} /> : <MockChatMessage {...(props as React.ComponentProps<typeof MockChatMessage>)} />
+    },
   }
 })
 
@@ -220,6 +274,10 @@ vi.mock("@/components/chat/ChatInput", () => ({
     chatInputProps.current = props
     return (
       <div data-testid="chat-input">
+        {props.voiceInputEnabled && props.onVoiceConversation && <button
+          disabled={props.voiceConversationDisabled}
+          onClick={props.onVoiceConversation}
+        >Composer voice mode</button>}
         <button
           type="button"
           disabled={props.isLoading}
@@ -287,6 +345,14 @@ vi.mock("@/components/layout/center-panel", () => ({
 
 import { TaskConversationPanel } from "./task-conversation-panel"
 
+const pageCall: VoiceCall = {
+  open: true, phase: "listening", active: true, caption: "", muted: false,
+  status: "voiceConversation.states.listening", settingsLink: false, retryable: false, retryDisabled: false,
+  level: () => 0, retry: vi.fn(), end: vi.fn(), toggleMute: vi.fn(),
+}
+function PublishedCall() { usePublishVoiceCall(pageCall); return null }
+function CallPhase() { return <span data-testid="call-phase">{useVoiceCallView()?.phase ?? "none"}</span> }
+
 describe("TaskConversationPanel", () => {
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => undefined)
@@ -301,13 +367,21 @@ describe("TaskConversationPanel", () => {
     cancelTaskAutoResumeMock.mockReset()
     toastErrorMock.mockReset()
     toastInfoMock.mockReset()
+    personaAccentColorMock.mockReset()
+    personaAccentColorMock.mockReturnValue(null)
     getFileDownloadUrlMock.mockReset()
     fileAccessRequestMock.mockReset()
     chatInputProps.current = null
+    voiceProps.current = null
     appControls.isConversationResetPending = false
     appControls.isMessageDeliveryPending = false
     appControls.isSessionInteractionLocked = false
     appControls.connectionNotice = null
+    appControls.messageQueue = null
+    appControls.newTurnDelivery = "supported"
+    appControls.sendNowDelivery = "supported"
+    appControls.sessionConversationAttachment = "attached"
+    appControls.sessionConversationState = "bound"
     appControls.filesDisabled = false
     appControls.voiceInputEnabled = true
     appControls.taskControlsEnabled = true
@@ -319,6 +393,7 @@ describe("TaskConversationPanel", () => {
     cleanup()
     vi.restoreAllMocks()
     realChatMessage.enabled = false
+    realChatMessage.virtualRenders = 0
     appState.messages = []
     appState.traceEvents = []
     appState.stoppedTurnAnchorIds = []
@@ -328,6 +403,100 @@ describe("TaskConversationPanel", () => {
     appState.isProcessing = false
     appState.isHistoryLoading = false
     appState.filePreview = { isOpen: false, fileId: "", fileName: "", viewMode: "preview" }
+  })
+
+  describe("a send through the message queue", () => {
+    it.each([
+      ["sent", true, 1],
+      ["queued", false, 0],
+      ["refused", false, 0],
+    ])("a submit that was %s: file leaves the selection %s, send callback calls %s", async (outcome, removed, sends) => {
+      const submit = vi.fn(async (_text: string, _options: unknown, send: () => void | Promise<void>) => {
+        if (outcome === "refused") throw new Error("refused")
+        if (outcome === "sent") await send()
+        return outcome as "sent" | "queued"
+      })
+      appControls.messageQueue = queueControls({ kind: "idle" }, submit, [])
+      render(<TaskConversationPanel mode="page" />)
+      fireEvent.click(screen.getByRole("button", { name: "stage file" }))
+      let result: unknown
+      await act(async () => {
+        result = await Promise.resolve(chatInputProps.current!.onSend("send draft", { clientMessageId: "m1" }))
+          .then(() => "returned", (error: unknown) => error)
+      })
+      expect(result).toEqual(outcome === "refused" ? new Error("refused") : "returned")
+      expect(submit).toHaveBeenCalledWith("send draft", { hasFiles: true, clientMessageId: "m1" }, expect.any(Function))
+      expect(sendMessageMock).toHaveBeenCalledTimes(sends)
+      expect(chatInputProps.current?.files).toHaveLength(removed ? 0 : 1)
+    })
+  })
+
+  describe("message queue", () => {
+    it("lists nothing when the page offers no queue", () => {
+      render(<TaskConversationPanel mode="page" />)
+      expect(screen.queryByRole("list", { name: "messageQueue.listLabel" })).toBeNull()
+    })
+
+    it.each([
+      ["supported", "bound", true],
+      ["unsupported", "bound", false],
+      ["unknown", "bound", false],
+      ["supported", "reload_required", false],
+    ])("lists the queue above the composer; continue with %s delivery in a %s conversation is enabled: %s", (delivery, phase, enabled) => {
+      appControls.messageQueue = queueControls({ kind: "held", reason: "turn_failed" })
+      appControls.newTurnDelivery = delivery
+      appControls.sessionConversationState = phase
+      render(<TaskConversationPanel mode="page" />)
+      const list = screen.getByRole("list", { name: "messageQueue.listLabel" })
+      expect(list.compareDocumentPosition(screen.getByTestId("chat-input")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(screen.getByRole("button", { name: "messageQueue.continue" })).toHaveProperty("disabled", !enabled)
+    })
+
+    it.each([
+      ["announced", "supported", "supported", "bound", "attached", true],
+      ["not announced", "supported", "unsupported", "bound", "attached", false],
+      ["not yet known", "supported", "unknown", "bound", "attached", false],
+      ["announced, new turns not yet announced", "unknown", "supported", "bound", "attached", false],
+      ["announced without new turns", "unsupported", "supported", "bound", "attached", false],
+      ["announced, conversation not bound", "supported", "supported", "reload_required", "attached", false],
+      ["announced, conversation still attaching", "supported", "supported", "bound", "pending", false],
+    ])("passes send-now availability to the queued list [%s]", (_name, newTurn, delivery, phase, attachment, shown) => {
+      appControls.messageQueue = queueControls({ kind: "waiting", since: 1, answerRequired: false })
+      appControls.newTurnDelivery = newTurn
+      appControls.sendNowDelivery = delivery
+      appControls.sessionConversationState = phase
+      appControls.sessionConversationAttachment = attachment
+      render(<TaskConversationPanel mode="page" />)
+      expect(screen.queryByRole("button", { name: "messageQueue.sendNow" }) !== null).toBe(shown)
+    })
+
+    it.each([
+      ["the panel's own call", () => {
+        render(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+        fireEvent.click(screen.getByText("Composer voice mode"))
+        expect(screen.getByText("Close voice conversation")).toBeInTheDocument()
+      }],
+      ["a call the page runs", () => {
+        render(
+          <VoiceCallStoreProvider>
+            <PublishedCall />
+            <CallPhase />
+            <TaskConversationPanel mode="page" compactInput onProvidedVoiceConversation={vi.fn()} />
+          </VoiceCallStoreProvider>,
+        )
+        expect(screen.getByTestId("call-phase")).toHaveTextContent("listening")
+      }],
+    ])("keeps the queue listed while %s is open", (_name, startCall) => {
+      appControls.messageQueue = queueControls({ kind: "waiting", since: 1, answerRequired: false })
+      startCall()
+      expect(screen.getByRole("list", { name: "messageQueue.listLabel" })).toHaveTextContent("queued text")
+    })
+  })
+
+  it("labels the file manager icon button", () => {
+    render(<TaskConversationPanel mode="page" />)
+    expect(screen.getByRole("button", { name: "files.header.title" }))
+      .toHaveAttribute("aria-label", "files.header.title")
   })
 
   it.each(["completed", "partial", "blocked"])("shows the current settled outcome %s, including on history load", (completionOutcome) => {
@@ -624,6 +793,75 @@ describe("TaskConversationPanel", () => {
     expect(screen.queryByTestId("task-interruption-notice")).not.toBeInTheDocument()
   })
 
+  it("hands its agent to each message and tints the conversation with the avatar's color", () => {
+    const agent = { name: "Maya", avatar: null }
+    personaAccentColorMock.mockReturnValue([17, 78, 184])
+    appState.messages = [{
+      id: "user-1",
+      role: "user",
+      content: "Find flights",
+      timestamp: "2026-08-07T07:00:00Z",
+    }]
+
+    const { container } = render(<TaskConversationPanel mode="page" agent={agent} />)
+
+    expect(screen.getByTestId("chat-message")).toHaveAttribute("data-agent", JSON.stringify(agent))
+    const tinted = container.querySelector("[data-agent-accent]") as HTMLElement
+    expect(tinted).toBe(container.firstElementChild)
+    expect(tinted.style.getPropertyValue("--agent-accent")).toBe("rgb(17 78 184)")
+  })
+
+  it("holds the leading content back while the history loads", () => {
+    appState.messages = []
+    appState.isHistoryLoading = true
+
+    render(<TaskConversationPanel mode="page" leadingContent={<p data-testid="leading">Welcome</p>} />)
+
+    expect(screen.getByText("common.loading")).toBeInTheDocument()
+    expect(screen.queryByTestId("leading")).not.toBeInTheDocument()
+  })
+
+  it("draws the leading content above the first message once the history has loaded", () => {
+    appState.isHistoryLoading = false
+    appState.messages = [{
+      id: "user-1",
+      role: "user",
+      content: "Find flights",
+      timestamp: "2026-08-07T07:00:00Z",
+    }]
+
+    render(<TaskConversationPanel mode="page" leadingContent={<p data-testid="leading">Welcome</p>} />)
+
+    const leading = screen.getByTestId("leading")
+    const firstMessage = screen.getByTestId("chat-message")
+    expect(
+      leading.compareDocumentPosition(firstMessage) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  it("keeps the theme colors when the agent's avatar has no color of its own", () => {
+    const { container } = render(
+      <TaskConversationPanel mode="page" agent={{ name: "Maya", avatar: "/avatars/maya.png" }} />,
+    )
+
+    expect(container.querySelector("[data-agent-accent]")).toBeNull()
+  })
+
+  it("names no agent and sets no accent unless the caller passes one", () => {
+    appState.messages = [{
+      id: "user-1",
+      role: "user",
+      content: "Find flights",
+      timestamp: "2026-08-07T07:00:00Z",
+    }]
+
+    const { container } = render(<TaskConversationPanel mode="page" />)
+
+    expect(screen.getByTestId("chat-message")).toHaveAttribute("data-agent", "")
+    expect(container.querySelector("[data-agent-accent]")).toBeNull()
+    expect(personaAccentColorMock).toHaveBeenCalledWith(undefined)
+  })
+
   it("marks user turns with the task's Local browser context", () => {
     appState.messages = [{
       id: "user-1",
@@ -821,6 +1059,51 @@ describe("TaskConversationPanel", () => {
     rerender(<TaskConversationPanel mode="page" />)
 
     expect(chatInputProps.current?.voiceInputEnabled).toBe(false)
+  })
+
+  it("opens voice only for opted-in private chat and reuses message delivery and interruption", async () => {
+    const view = render(<TaskConversationPanel mode="page" />)
+    expect(screen.queryByText("Composer voice mode")).not.toBeInTheDocument()
+    view.rerender(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    fireEvent.click(screen.getByText("Composer voice mode"))
+    expect(screen.getByText("Close voice conversation")).toBeInTheDocument()
+    fireEvent.click(screen.getByText("Close voice conversation"))
+    expect(screen.queryByText("Close voice conversation")).not.toBeInTheDocument()
+    expect(voiceProps.current?.disabled).toBe(false)
+    await voiceProps.current?.onSend("Spoken message", "voice-message-id")
+    expect(sendMessageMock).toHaveBeenCalledWith("Spoken message", { clientMessageId: "voice-message-id", metadata: undefined }, [])
+    appState.isProcessing = true
+    view.rerender(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    voiceProps.current?.onInterrupt()
+    expect(pauseTaskMock).toHaveBeenCalledOnce()
+    appControls.isSessionInteractionLocked = true
+    view.rerender(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    expect(screen.getByText("Composer voice mode")).toBeDisabled()
+    expect(voiceProps.current?.disabled).toBe(true)
+    appControls.voiceInputEnabled = false
+    view.rerender(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    expect(screen.queryByText("Composer voice mode")).not.toBeInTheDocument()
+    appControls.voiceInputEnabled = true
+    appControls.taskControlsEnabled = false
+    view.rerender(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    expect(chatInputProps.current?.onVoiceConversation).toBeUndefined()
+  })
+
+  it("hands a provided voice call to the composer without mounting the signed-in call", () => {
+    const openVoice = vi.fn()
+    appControls.voiceInputEnabled = false
+    render(<TaskConversationPanel mode="page" onProvidedVoiceConversation={openVoice} />)
+    const props = chatInputProps.current as unknown as Record<string, unknown>
+    expect(props.voiceConversationSource).toBe("provided")
+    expect(props.onVoiceConversation).toBe(openVoice)
+    expect(props.voiceInputEnabled).toBe(false)
+    expect(voiceProps.current).toBeNull()
+  })
+
+  it("keeps the account voice source when no call is provided", () => {
+    render(<TaskConversationPanel mode="page" voiceConversationEnabled />)
+    expect((chatInputProps.current as unknown as Record<string, unknown>).voiceConversationSource).toBe("account")
+    expect(voiceProps.current).not.toBeNull()
   })
 
   it("omits task controls from ChatInput when the transport disables them", () => {
@@ -1958,6 +2241,132 @@ describe("TaskConversationPanel", () => {
       expect(container.querySelector(".animate-spin")).toBeNull()
     })
   })
+  describe("collapsed process steps", () => {
+    const traceEvent = (
+      id: string,
+      type: string,
+      stepId: string,
+      timestamp: number,
+      data: Record<string, unknown> = {},
+    ) => ({ event_id: id, event_type: type, step_id: stepId, timestamp: String(timestamp), data })
+    const task = (status: string) => ({
+      id: "42",
+      title: "Task",
+      description: "Task",
+      status,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    })
+    const question = { id: "u1", role: "user", content: "First", timestamp: "1000" }
+    // A DAG run with two steps: step A is done, step B is still running. (A
+    // react_task_end would mark the whole process completed, so the first step
+    // is closed by a dag_step_end instead.)
+    const stepA = [
+      traceEvent("root-start", "dag_execute_start", "root", 1100),
+      traceEvent("a-start", "dag_step_start", "s1", 1200, { step_name: "Step one" }),
+      traceEvent("a-end", "dag_step_end", "s1", 1300, { step_name: "Step one", result: "ok" }),
+    ]
+    const stepBRunning = [
+      traceEvent("b-start", "dag_step_start", "s2", 2000, { step_name: "Step two" }),
+      traceEvent("b-tool", "tool_execution_start", "s2", 2100, { tool_name: "web_search" }),
+    ]
+    const stepBEnd = [
+      traceEvent("b-end", "dag_step_end", "s2", 2200, { step_name: "Step two", result: "ok" }),
+      traceEvent("root-end", "dag_execute_end", "root", 2250),
+    ]
+    const answer = { id: "r1", role: "assistant", content: "done", timestamp: "2300", isResult: true }
+
+    const startRun = () => {
+      appState.messages = [question]
+      appState.traceEvents = [...stepA, ...stepBRunning]
+      appState.currentTask = task("running")
+      appState.isProcessing = true
+    }
+    const finishRun = () => {
+      appState.messages = [question, answer]
+      appState.traceEvents = [...stepA, ...stepBRunning, ...stepBEnd]
+      appState.currentTask = task("completed")
+      appState.isProcessing = false
+    }
+    const toggles = () => screen.getAllByRole("button", { name: /^traceEventRenderer\.(show|hide)Process$/ })
+    const labels = () => toggles().map((toggle) => toggle.textContent)
+    const SHOW = "traceEventRenderer.showProcess"
+    const HIDE = "traceEventRenderer.hideProcess"
+
+    beforeEach(() => {
+      realChatMessage.enabled = true
+    })
+
+    it("starts the running turn's steps collapsed, and open without the option", () => {
+      startRun()
+
+      const { unmount } = render(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      expect(labels()).toEqual([SHOW, SHOW])
+      unmount()
+
+      render(<TaskConversationPanel mode="page" />)
+      expect(labels()).toEqual([SHOW, HIDE])
+    })
+
+    it("keeps a finished turn's steps collapsed when the run ends", () => {
+      // The running turn is drawn by the timeline only: a second ChatMessage
+      // for the same events would be a second set of step toggles.
+      startRun()
+      const { rerender } = render(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      expect(realChatMessage.virtualRenders).toBe(0)
+      expect(toggles()).toHaveLength(2)
+      const stepBTitle = screen.getByRole("button", { name: /Step two/ })
+
+      finishRun()
+      rerender(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      expect(labels()).toEqual([SHOW, SHOW])
+      expect(realChatMessage.virtualRenders).toBe(0)
+      // The same DOM node survives the end of the run: the steps are not remounted.
+      expect(screen.getByRole("button", { name: /Step two/ })).toBe(stepBTitle)
+      expect(stepBTitle.isConnected).toBe(true)
+    })
+
+    it.each([
+      ["never opened", () => undefined, [SHOW, SHOW]],
+      [
+        "opened while it was running",
+        () => fireEvent.click(toggles()[1]),
+        // The step finishing folds it again.
+        [SHOW, SHOW],
+      ],
+      [
+        "opened after it had finished while the run goes on",
+        () => fireEvent.click(toggles()[0]),
+        [HIDE, SHOW],
+      ],
+    ])("ends a run with a step %s", (_label, act_, expected) => {
+      startRun()
+      const { rerender } = render(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      act_()
+
+      finishRun()
+      rerender(<TaskConversationPanel mode="page" collapseProcessSteps />)
+
+      expect(labels()).toEqual(expected)
+    })
+
+    it("keeps a step opened after the run ended open", () => {
+      startRun()
+      const { rerender } = render(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      finishRun()
+      rerender(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      fireEvent.click(toggles()[1])
+      expect(labels()).toEqual([SHOW, HIDE])
+
+      // An unrelated event in the conversation does not fold it again.
+      appState.messages = [question, answer, { id: "u2", role: "user", content: "Second", timestamp: "3000" }]
+      appState.currentTask = task("running")
+      appState.isProcessing = true
+      rerender(<TaskConversationPanel mode="page" collapseProcessSteps />)
+      expect(labels()).toEqual([SHOW, HIDE])
+    })
+  })
+
   describe("a turn the visitor stopped", () => {
     const traceEvent = (id: string, type: string, stepId: string, timestamp: number, data: Record<string, unknown> = {}) => (
       { event_id: id, event_type: type, step_id: stepId, timestamp: String(timestamp), data }
@@ -1986,6 +2395,18 @@ describe("TaskConversationPanel", () => {
       traceEvent(`${prefix}-tool`, "tool_execution_start", `react_${prefix}`, start + 100, { tool_name: "web_search" }),
     ]
     const FAILURE_TEXTS = ["traceEventRenderer.unknownError", "common.errors.unknown"]
+    // Where "Interrupted" is written. The turn's own line is plain text; a tool
+    // that was cut off is labelled on its row, which is a button. The step
+    // icon's screen-reader label carries the same words and is left out.
+    const interruptedLabels = () => {
+      const visible = screen
+        .queryAllByText("agent.layout.status.interrupted")
+        .filter((element) => !element.classList.contains("sr-only"))
+      return {
+        turn: visible.filter((element) => !element.closest("button")).length,
+        tool: visible.filter((element) => element.closest("button")).length,
+      }
+    }
 
     beforeEach(() => {
       realChatMessage.enabled = true
@@ -2029,16 +2450,12 @@ describe("TaskConversationPanel", () => {
       expect(container.querySelector(".text-red-500")).toBeNull()
       for (const text of FAILURE_TEXTS) expect(screen.queryByText(text)).toBeNull()
       expect(screen.queryByTestId("task-failure-reference")).toBeNull()
-      // No bubble says the turn was interrupted, so the process says it once.
-      // The step icon's screen-reader label carries the same words.
-      expect(
-        screen
-          .queryAllByText("agent.layout.status.interrupted")
-          .filter((element) => !element.classList.contains("sr-only"))
-      ).toHaveLength(1)
+      // No bubble says the turn was interrupted, so the process says it
+      // once for the turn.
+      expect(interruptedLabels()).toEqual({ turn: 1, tool: 1 })
     })
 
-    it("shows the interruption once, in the turn's own bubble", () => {
+    it("shows the turn's interruption once, in its own bubble", () => {
       appState.messages = [user("u1", 1000), stoppedBubble(2000)]
       appState.traceEvents = cutOffTurn("a", 1100)
       appState.stoppedTurnAnchorIds = ["u1"]
@@ -2046,13 +2463,8 @@ describe("TaskConversationPanel", () => {
       render(<TaskConversationPanel mode="page" />)
 
       expect(screen.getAllByText(STOPPED_BUBBLE)).toHaveLength(1)
-      // The step icon's screen-reader label carries the same words; only the
-      // visible "Interrupted" line must be absent.
-      expect(
-        screen
-          .queryAllByText("agent.layout.status.interrupted")
-          .filter((element) => !element.classList.contains("sr-only"))
-      ).toHaveLength(0)
+      // The bubble speaks for the turn, so only the tool's row is labelled.
+      expect(interruptedLabels()).toEqual({ turn: 0, tool: 1 })
     })
 
     it("says the turn was interrupted when there is no trace and no bubble to say it", () => {

@@ -18,6 +18,11 @@ from xagent.web.models.workforce import Workforce, WorkforceAgent, WorkforceRun
 
 from .agent_store import AgentStore
 from .hot_path_cache import invalidate_agent_cache
+from .triggers import (
+    collect_github_trigger_teardowns,
+    unregister_deleted_trigger_bindings,
+)
+from .widget_appearance import delete_image_files, snapshot_owner_images
 from .workforce_access import can_edit_workforce
 from .workforce_runtime import (
     WorkforceRunPauseTarget,
@@ -172,6 +177,7 @@ def discard_draft_workforce(
     workforce = ensure_workforce_lifecycle_access(db, user, workforce)
     workforce_id = int(workforce.id)
     deleted_manager_identity: tuple[int, int] | None = None
+    trigger_teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]] = []
 
     try:
         workforce = ensure_workforce_lifecycle_access(
@@ -196,8 +202,22 @@ def discard_draft_workforce(
             )
 
         generated_manager = _lock_generated_manager_for_discard(db, workforce)
+        # The draft's triggers cascade away with it; snapshot the ones that own
+        # external resources so their teardown can run after the commit.
+        trigger_teardowns = collect_github_trigger_teardowns(
+            db, workforce_id=workforce_id
+        )
+        # Deployment has no FK to the workforce (see the permanent delete
+        # below), so it is deleted explicitly; otherwise a later workforce
+        # that reuses this id would read its widget settings.
+        db.query(Deployment).filter(
+            Deployment.owner_type == DeploymentOwnerType.WORKFORCE.value,
+            Deployment.owner_id == workforce_id,
+        ).delete(synchronize_session=False)
         db.delete(workforce)
         db.flush()
+        # Listed before the commit: see snapshot_owner_images.
+        appearance_images = snapshot_owner_images("workforce", workforce_id)
 
         if generated_manager is not None:
             deleted_manager_identity = (
@@ -210,6 +230,17 @@ def discard_draft_workforce(
     except Exception:
         db.rollback()
         raise
+
+    delete_image_files(appearance_images)
+    if trigger_teardowns:
+        try:
+            unregister_deleted_trigger_bindings(trigger_teardowns)
+        except Exception:
+            # The discard is committed; teardown failures must not fail it.
+            logger.exception(
+                "Failed to tear down trigger bindings of discarded workforce %s",
+                workforce_id,
+            )
 
     if deleted_manager_identity is not None:
         try:
@@ -355,6 +386,8 @@ def delete_workforce_permanently(
         # discard_draft_workforce's identical db.delete(workforce) does.
         db.delete(workforce)
         db.flush()
+        # Listed before the commit: see snapshot_owner_images.
+        appearance_images = snapshot_owner_images("workforce", workforce_id)
 
         if generated_manager is not None and manager_deletable:
             deleted_manager_identity = (
@@ -368,6 +401,7 @@ def delete_workforce_permanently(
         db.rollback()
         raise
 
+    delete_image_files(appearance_images)
     if deleted_manager_identity is not None:
         try:
             invalidate_agent_cache(*deleted_manager_identity)

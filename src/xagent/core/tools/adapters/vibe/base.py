@@ -24,8 +24,9 @@ class ToolCategory(str, Enum):
     AUDIO = "audio"
     KNOWLEDGE = "knowledge"
     FILE = "file"
-    WEB_SEARCH = "web_search"
-    BASIC = "basic"
+    WEB_TOOLS = "web_tools"
+    BASIC = "basic_tools"
+    CODE_EXECUTION = "code_execution"
     BROWSER = "browser"
     PPT = "ppt"
     AGENT = "agent"
@@ -52,12 +53,31 @@ BINDING_AUTHORIZED_CATEGORIES: frozenset[str] = frozenset({ToolCategory.SSH.valu
 # Tools available regardless of category selection for spec-driven
 # (``ToolSelectionSpec``) configs: their creator registers with
 # ``selection_gate="intrinsic"`` and ``compute_allowed_names`` admits their
-# names outside the category match. An explicit NONE (zero-tools) spec still
-# excludes them. Legacy allow-list / per-user override paths do a plain name
-# intersection and are not aware of this set, so they can still drop these.
-INTRINSIC_TOOL_NAMES: frozenset[str] = frozenset(
-    {"get_current_time", "validate_local_time"}
+# names outside the category match. A NONE (zero-tools) spec excludes them,
+# except the names in ``ZERO_TOOLS_ADMITTED_TOOL_NAMES`` below. Legacy
+# allow-list / per-user override paths do a plain name intersection and are not
+# aware of this set, so they can still drop these.
+# Intrinsic tools that exist only while a host has registered the hook behind
+# them (``set_connector_resolver_hook``, ``set_result_card_source_resolver``).
+# They are admitted like the others when present; with no hook the creator
+# builds nothing. (``show_result_card`` is spelled out here because
+# ``core.agent`` cannot be imported this early; a test pins it to
+# ``RESULT_CARD_TOOL_NAME``.)
+HOST_REGISTERED_INTRINSIC_TOOL_NAMES: frozenset[str] = frozenset(
+    {"find_app_connection", "show_result_card"}
 )
+INTRINSIC_TOOL_NAMES: frozenset[str] = (
+    frozenset({"get_current_time", "validate_local_time"})
+    | HOST_REGISTERED_INTRINSIC_TOOL_NAMES
+)
+
+# The only intrinsic tool a zero-tools spec still gets: an agent saved with
+# ``tool_categories == []``. The agent builder saves ``[]`` for a new agent by
+# default, so in practice it means "nothing chosen yet", and
+# ``find_app_connection`` is how such an agent's owner connects the first app
+# from the chat. It gives no data access by itself: it only asks the owner to
+# connect an app. Every other intrinsic tool stays excluded for such agents.
+ZERO_TOOLS_ADMITTED_TOOL_NAMES: frozenset[str] = frozenset({"find_app_connection"})
 
 
 class ToolMetadata(BaseModel):
@@ -74,9 +94,16 @@ class ToolMetadata(BaseModel):
     # selection (``ToolSelectionSpec.compute_allowed_names``) matches by
     # structured equality instead of re-parsing the tool name.
     source_server: Optional[str] = None
+    # What kind of connector ``source_server`` names: ``"mcp"`` (an MCP server)
+    # or ``"custom_api"`` (a user-defined Custom API), or ``None`` when the
+    # tool has no connector origin. The same name can exist in both kinds.
+    source_kind: Optional[str] = None
     # Optional logical group used by generic agent-control heuristics that
     # should treat related tools as one repeated action stream.
     decision_group: Optional[str] = None
+    # Host-built account identity of this connector's authorization; opaque to
+    # core and shown only beside the source in the connector inventory.
+    account_identity: Optional[str] = None
     # Concurrent-execution semantics (consumed by the ReAct in-turn scheduler).
     # ``read_only`` is the stronger declaration: the tool is guaranteed not to
     # write the filesystem / DB / any shared state. ``concurrency_safe`` is the
@@ -186,6 +213,7 @@ class AbstractBaseTool(ABC, Tool):
             has_state=self.state_type() is not None,
             category=getattr(self, "category", ToolCategory.OTHER),
             source_server=getattr(self, "source_server", None),
+            source_kind=getattr(self, "source_kind", None),
             decision_group=getattr(self, "decision_group", None),
             read_only=getattr(self, "read_only", False),
             # read_only implies concurrency_safe; fall back to the explicit flag.

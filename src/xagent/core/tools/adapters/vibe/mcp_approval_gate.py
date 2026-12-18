@@ -122,10 +122,10 @@ import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event as ThreadEvent
 from threading import RLock
-from typing import Any, Literal, Optional, Type
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, Type
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -133,6 +133,9 @@ from pydantic import BaseModel
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
 from .connector_runtime import ConnectorRef
+
+if TYPE_CHECKING:
+    from .mcp_adapter import MCPWriteHint
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +217,12 @@ class ToolCallExecutionContext:
         )
 
 
+def _undeclared_hint() -> MCPWriteHint:
+    from .mcp_adapter import MCPWriteHint
+
+    return MCPWriteHint.UNDECLARED
+
+
 @dataclass(frozen=True)
 class GatedCall:
     """Canonical, immutable snapshot presented to a host approval hook.
@@ -229,6 +238,8 @@ class GatedCall:
     canonical_arguments_json: str
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
+    # Not covered by ``arguments_sha256``. Anything but READ_ONLY is a write.
+    write_hint: MCPWriteHint = field(default_factory=_undeclared_hint)
 
     @classmethod
     def from_arguments(
@@ -238,7 +249,10 @@ class GatedCall:
         tool_name: str,
         arguments: Mapping[str, Any],
         execution_context: ToolCallExecutionContext,
+        write_hint: MCPWriteHint | None = None,
     ) -> GatedCall:
+        from .mcp_adapter import MCPWriteHint
+
         canonical = json.dumps(
             dict(arguments),
             ensure_ascii=False,
@@ -255,6 +269,7 @@ class GatedCall:
             canonical_arguments_json=canonical,
             arguments_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             execution_context=execution_context,
+            write_hint=(MCPWriteHint.UNDECLARED if write_hint is None else write_hint),
         )
 
     @property
@@ -302,6 +317,7 @@ class GateDecision:
 
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
+ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
 
 
 @dataclass(frozen=True)
@@ -407,6 +423,7 @@ class _RegisteredHooks:
     resume: GateResumeHook
     timeout_seconds: float
     dispatch_observe_seconds: float
+    applies_to: ScopeHook | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -426,8 +443,16 @@ def register_mcp_approval_gate(
     resume: GateResumeHook,
     timeout_seconds: float = 10.0,
     dispatch_observe_seconds: float | None = None,
+    applies_to: ScopeHook | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
+
+    ``applies_to(context, tool_name, connector_ref)`` is an optional
+    synchronous scope predicate, evaluated on a call's first dispatch before
+    any other check. Exactly ``False`` passes the call through untouched, as
+    if the source were unregistered; anything else, including an exception,
+    keeps it in scope. Resume is never scoped: a paused interaction is already
+    in scope.
 
     ``dispatch_observe_seconds`` bounds how long the gate will wait to OBSERVE
     a connector write *this registration* has already dispatched, once its
@@ -449,6 +474,10 @@ def register_mcp_approval_gate(
         raise ValueError("task_source must be a non-empty trimmed string")
     if not callable(gate) or not callable(resume):
         raise TypeError("gate and resume hooks must be callable")
+    if applies_to is not None and (
+        not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
+    ):
+        raise TypeError("applies_to must be a synchronous callable")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     if dispatch_observe_seconds is not None and (
@@ -472,6 +501,7 @@ def register_mcp_approval_gate(
             resume=resume,
             timeout_seconds=float(timeout_seconds),
             dispatch_observe_seconds=resolved_observe_seconds,
+            applies_to=applies_to,
         )
     return handle
 
@@ -501,6 +531,10 @@ def has_approval_gate_for_source(task_source: str | None) -> bool:
     own execution context and cannot pause for approval, so the wiring uses
     this to refuse those connectors rather than let them dispatch outside the
     parent's scope. ``None`` is never gated, matching dispatch.
+
+    Deliberately ignores ``applies_to``: the delegating call's tool identity
+    is unknown here, and a child cannot pause, so a scoped source stays
+    refused rather than risk an unapproved dispatch.
     """
 
     return _registration_for(task_source) is not None
@@ -541,7 +575,14 @@ def _gated_interaction_id(task_source: str, host_interaction_id: str) -> str:
     )
 
 
-def _gated_interaction_source(interaction_id: str) -> tuple[str, str] | None:
+class GatedInteractionSource(NamedTuple):
+    """The source and host-issued id a gate-issued interaction id carries."""
+
+    task_source: str
+    host_interaction_id: str
+
+
+def gated_interaction_source(interaction_id: str) -> GatedInteractionSource | None:
     """Recover ``(task_source, host_interaction_id)`` from a gated id.
 
     Returns ``None`` for any id this wrapper did not issue, which is what
@@ -568,7 +609,10 @@ def _gated_interaction_source(interaction_id: str) -> tuple[str, str] | None:
         return None
     if length <= 0 or length > len(payload):
         return None
-    return payload[:length], payload[length:]
+    return GatedInteractionSource(payload[:length], payload[length:])
+
+
+_gated_interaction_source = gated_interaction_source
 
 
 def is_gate_issued_interaction_id(interaction_id: str) -> bool:
@@ -577,14 +621,14 @@ def is_gate_issued_interaction_id(interaction_id: str) -> bool:
     This is a shape check only: there is no MAC and no registry of issued
     ids behind it, so any string built in the gate's format is accepted.
     The prefix and length parsing lives only in
-    :func:`_gated_interaction_source`; code outside this module that needs
+    :func:`gated_interaction_source`; code outside this module that needs
     to recognise a gate-issued id must call this function instead of
     parsing the id itself. Never raises for a ``str`` input: it only
-    delegates to :func:`_gated_interaction_source`, which never raises for
+    delegates to :func:`gated_interaction_source`, which never raises for
     one.
     """
 
-    return _gated_interaction_source(interaction_id) is not None
+    return gated_interaction_source(interaction_id) is not None
 
 
 @contextmanager
@@ -621,6 +665,17 @@ async def _call_async_hook(
 ) -> Any:
     returned = _ensure_awaitable(hook(*args, **kwargs))
     return await asyncio.wait_for(returned, timeout=timeout_seconds)
+
+
+def _target_write_hint(tool: Any) -> MCPWriteHint:
+    # Lazy: mcp_adapter imports this module at load time.
+    from .mcp_adapter import MCPWriteHint
+
+    # Read through metadata: the sandbox wrapper forwards it but not ``write_hint``.
+    try:
+        return MCPWriteHint(tool.metadata.mcp_write_hint)
+    except (AttributeError, ValueError):
+        return MCPWriteHint.UNDECLARED
 
 
 def _connector_ref(connection: Mapping[str, Any]) -> ConnectorRef | None:
@@ -853,9 +908,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         target: AbstractBaseTool,
         *,
         connector_ref: ConnectorRef | None,
+        account_identity: str | None = None,
     ) -> None:
         self._target = target
         self._connector_ref = connector_ref
+        self._account_identity = account_identity
 
     @property
     def target(self) -> AbstractBaseTool:
@@ -876,8 +933,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
     @property
     def metadata(self) -> ToolMetadata:
         metadata = self._target.metadata
+        update: dict[str, Any] = {}
+        if self._account_identity and not metadata.account_identity:
+            update["account_identity"] = self._account_identity
         if not _has_registrations():
-            return metadata
+            return metadata.model_copy(update=update) if update else metadata
         # ReAct fans one user response out to every interaction paused in a
         # concurrent batch, so two gated calls batched together can both be
         # settled by a single approval. A tool that can pause for approval
@@ -897,7 +957,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # when a tool declares no explicit value) so forcing it to False buys
         # no safety, while lying about a read-only tool's nature would
         # mis-describe every wrapped MCP tool to any future consumer.
-        return metadata.model_copy(update={"concurrency_safe": False})
+        return metadata.model_copy(update={**update, "concurrency_safe": False})
 
     @property
     def is_sandboxed(self) -> bool:
@@ -963,7 +1023,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
-        registration = _registration_for(context.task_source if context else None)
+        registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: not this gate's business. Dispatch
             # exactly as the unwrapped tool would.
@@ -972,9 +1032,26 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # gate hooks are async and there is no running loop to await them on.
         raise RuntimeError(f"MCP tool {self.name} requires async approval evaluation")
 
+    def _gating_registration(
+        self, context: ToolCallExecutionContext | None
+    ) -> _RegisteredHooks | None:
+        registration = _registration_for(context.task_source if context else None)
+        if registration is None or registration.applies_to is None:
+            return registration
+        try:
+            in_scope = registration.applies_to(context, self.name, self._connector_ref)
+        except Exception:
+            logger.warning(
+                "MCP approval gate scope predicate failed; treating tool=%s as in scope",
+                self.name,
+                exc_info=True,
+            )
+            return registration
+        return None if in_scope is False else registration
+
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
-        registration = _registration_for(context.task_source if context else None)
+        registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: transparent pass-through.
             return await self._target.run_json_async(args)
@@ -994,6 +1071,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 tool_name=self.name,
                 arguments=args,
                 execution_context=context,
+                write_hint=_target_write_hint(self._target),
             )
             decision = await _call_async_hook(
                 registration.gate,
@@ -1062,10 +1140,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         response: str,
     ) -> ToolInteractionSettlement | None:
         context = current_tool_call_execution_context()
+        # Not ``_gating_registration``: a paused call stays gated whatever the scope says now.
         registration = _registration_for(context.task_source if context else None)
         # What this wrapper itself recorded at pause time, carried durably in
         # the interaction id. ``None`` means the gate never gated this call.
-        gated = _gated_interaction_source(interaction_id)
+        gated = gated_interaction_source(interaction_id)
 
         if (
             registration is None
@@ -1210,8 +1289,12 @@ def gate_mcp_tools(
     *,
     connection: Mapping[str, Any] | None = None,
     connector_ref: ConnectorRef | None = None,
+    account_identity: str | None = None,
 ) -> list[AbstractBaseTool]:
     """Wrap tools where direct and sandboxed MCP transports converge."""
 
     ref = connector_ref or _connector_ref(connection or {})
-    return [MCPApprovalGateTool(tool, connector_ref=ref) for tool in tools]
+    return [
+        MCPApprovalGateTool(tool, connector_ref=ref, account_identity=account_identity)
+        for tool in tools
+    ]

@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 
 from ..config import (
     get_shared_task_execution_enabled,
+    get_standby_enabled,
     get_task_auto_resume_poll_seconds,
     get_task_execution_role,
     get_task_lease_recovery_batch_size,
@@ -24,6 +25,7 @@ from ..config import (
     validate_encryption_config,
     validate_task_execution_host_config,
 )
+from ..core.tools.adapters.vibe.factory import ToolRegistry
 from ..core.tools.core.RAG_tools.storage.vector_backend import (
     lock_deployment_kb_engine,
 )
@@ -39,6 +41,10 @@ from .runtime_telemetry import (
 )
 from .sandbox_manager import check_sandbox_static_readiness, get_sandbox_manager
 from .services.chrome_mcp_runtime import shutdown_chrome_execution_session_pool
+from .services.conversation_storage_rollout import (
+    report_unobserved_execution_events,
+    validate_conversation_storage_rollout_at_startup,
+)
 from .services.execution_scope_snapshot import register_execution_scope_snapshot_loader
 from .services.interaction_rollout import validate_interaction_rollout_at_startup
 from .services.local_browser_runtime import (
@@ -62,6 +68,7 @@ from .services.task_execution import background_task_manager
 from .services.task_lease_recovery import run_task_lease_recovery_loop
 from .services.task_lease_service import wait_for_heartbeat_manager_idle
 from .services.task_runtime import shutdown_task_runtime_hook_executor
+from .services.turn_settlement import drain_turn_settlement_hooks
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +92,16 @@ async def run_worker(
     initialize_host: Callable[[], Awaitable[None]] | None = None,
     stop: asyncio.Event | None = None,
 ) -> None:
+    if get_standby_enabled():
+        # Without a host that activates it, a standby worker would never claim.
+        # A host with its own control channel (the SaaS pool) wraps this loop.
+        raise ValueError(
+            "XAGENT_STANDBY is not supported by the core worker entry point"
+        )
     validate_encryption_config()
     from ..core.model.network_policy import ModelNetworkPolicy
     from ..core.tools.core.mcp.http import MCPNetworkPolicy
+    from .xinference_integration import register_xinference_mcp_credentials
 
     ModelNetworkPolicy()
     MCPNetworkPolicy()
@@ -102,6 +116,7 @@ async def run_worker(
 
     await asyncio.to_thread(validate_stored_encryption_keys)
     validate_interaction_rollout_at_startup()
+    validate_conversation_storage_rollout_at_startup()
     await asyncio.to_thread(lock_deployment_kb_engine)
     recovery = None
     auto_resume = None
@@ -113,10 +128,12 @@ async def run_worker(
     try:
         if initialize_host is not None:
             await initialize_host()
+        register_xinference_mcp_credentials()
         register_local_browser_runtime()
         register_execution_scope_snapshot_loader()
         initialize_langfuse()
         telemetry = start_process_runtime_telemetry()
+        report_unobserved_execution_events(telemetry_started=telemetry is not None)
         await create_skill_manager().initialize()
         await create_template_manager().initialize()
         # Admit persistent memory before this worker starts accepting tasks.
@@ -138,6 +155,8 @@ async def run_worker(
 
             if get_sandbox_idle_ttl() is not None:
                 idle_sweep = asyncio.create_task(sandbox.run_idle_sweep_loop())
+        # Before this worker claims a task; see ToolRegistry.preload_tool_modules.
+        ToolRegistry.preload_tool_modules()
         await start_task_event_bridge()
         background_task_manager.start_accepting()
         recovery = asyncio.create_task(
@@ -170,6 +189,7 @@ async def run_worker(
                 await asyncio.gather(recovery, return_exceptions=True)
             await close_task_coordinators()
             await background_task_manager.shutdown()
+            await drain_turn_settlement_hooks()
             await wait_for_heartbeat_manager_idle()
             await stop_task_event_bridge()
             if idle_sweep is not None:

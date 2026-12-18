@@ -53,7 +53,9 @@ class FinalAnswerStreamSession:
             await self.runtime.emit_final_answer_delta(self.message_id, delta)
 
     async def emit_prefix(self, content: str) -> None:
-        if len(content) <= len(self._content):
+        # A rewritten candidate cannot be appended to a previously checked
+        # prefix. Let finish() deliver the canonical text through the guard.
+        if not content.startswith(self._content):
             return
         await self.emit_delta(content[len(self._content) :])
 
@@ -71,6 +73,12 @@ class FinalAnswerStreamSession:
     async def fail(self, error: str) -> None:
         if self.message_id is not None and not self._closed:
             await self.runtime.fail_final_answer_stream(self.message_id, error)
+            self._closed = True
+
+    async def interrupt(self) -> None:
+        """Close the stream as interrupted; later frames for it are dropped."""
+        if self.message_id is not None and not self._closed:
+            await self.runtime.interrupt_final_answer_stream(self.message_id)
             self._closed = True
 
 
@@ -183,6 +191,9 @@ class ReActFinalAnswerStreamer:
 
     async def fail(self, error: str) -> None:
         await self.emitter.fail(error)
+
+    async def interrupt(self) -> None:
+        await self.emitter.interrupt()
 
 
 def _is_tool_call_chunk(chunk: Any) -> bool:

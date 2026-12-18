@@ -125,6 +125,14 @@ class PrivateEndpointPolicy:
         except ValueError:
             return False
 
+    def origin(self, url: str) -> tuple[str, str, int]:
+        """Return the normalized ``(scheme, host, port)`` origin of ``url``.
+
+        Raises ``ValueError`` (``PrivateNetworkHostError`` for metadata and
+        unsafe literals) for URLs no model client may use.
+        """
+        return _parts(url, self.label)
+
     def destination(self, url: str) -> tuple[str, int]:
         return self._destination(_parts(url, self.label))
 

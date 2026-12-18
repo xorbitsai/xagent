@@ -10,6 +10,7 @@ directory on disk.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -18,19 +19,29 @@ from fastapi import HTTPException
 
 from tests.shared.execution_scope import register_scope_resolver
 from xagent.core.execution_scope import set_execution_scope_snapshot_loader
+from xagent.core.tools.core.document_cache import (
+    READ_FILE_CACHE_VARIANT,
+    cache_dir_for_workspace,
+    cached_extraction,
+)
+from xagent.core.workspace import TaskWorkspace
 from xagent.web.api import admin_users
 from xagent.web.api.admin_users import delete_user
 from xagent.web.api.chat import delete_task
+from xagent.web.models.database import get_session_local
 from xagent.web.models.task import Task
 from xagent.web.models.user import User
+from xagent.web.services import task_delete
 from xagent.web.services.agent_service_manager import get_agent_manager
 from xagent.web.services.execution_scope_snapshot import (
     load_task_execution_scope_snapshot,
 )
 from xagent.web.services.task_cleanup_obligations import (
+    CLAIM_LEASE,
     CleanupObligationStatus,
     CleanupResourceKind,
     list_cleanup_obligations,
+    run_cleanup_obligation_batch,
 )
 from xagent.web.services.task_runtime import (
     agent_config_with_task_extension_bindings,
@@ -49,6 +60,13 @@ def _workspace_root(tmp_path, monkeypatch) -> Iterator[Path]:
     uploads.mkdir()
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
+    # The parsed-document cache would otherwise write under a developer's own
+    # storage root; its lifetimes are pinned so a write is never skipped.
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
+    monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv(
+        "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+    )
     register_scope_resolver(None)
     set_execution_scope_snapshot_loader(load_task_execution_scope_snapshot)
 
@@ -368,7 +386,10 @@ async def test_a_stale_obligation_for_a_reused_id_does_not_swallow_the_next_one(
             [
                 workspace_obligation(
                     WorkspaceCleanupTarget(
-                        task_id=task_id, owner_id=999, base_dirs=("/earlier",)
+                        task_id=task_id,
+                        owner_id=999,
+                        base_dirs=("/earlier",),
+                        scope_segments=(),
                     ),
                     scope_resolved=False,
                 )
@@ -419,5 +440,64 @@ async def test_a_force_delete_keeps_an_unregistered_provider_owed(
             failing_provider: CleanupObligationStatus.ABANDONED,
             "not_loaded_here": CleanupObligationStatus.PENDING,
         }
+    finally:
+        db.close()
+
+
+def _write_cached_document(base: Path, *, name: str, owner_id: int) -> Path:
+    """Cache one parsed document the way a read does; return its directory."""
+    workspace = TaskWorkspace(name, str(base / name))
+    workspace.owner_user_id = owner_id
+    document = workspace.input_dir / "report.pdf"
+    document.write_bytes(b"%PDF-1.4 cached bytes")
+    cached_extraction(
+        workspace, document, READ_FILE_CACHE_VARIANT, lambda _path: "parsed text"
+    )
+    return cache_dir_for_workspace(workspace)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cache_removal_stays_pending_and_the_driver_clears_it(
+    _workspace_root: Path, monkeypatch
+) -> None:
+    """The inline attempt and the retry act on the target the obligation holds.
+
+    The workspace removal already succeeded, so what is left owed is the
+    parsed-document cache directory -- and only there can the driver prove it,
+    because the workspace is gone by the time it runs.
+    """
+    _admin_headers()
+    db = _direct_db_session()
+    try:
+        owner, task_id = _owned_task(db, "cache-retry-owner")
+        owner_id = int(owner.id)
+        workspace = _make_workspace(_workspace_root / f"user_{owner_id}", task_id)
+        cache_dir = _write_cached_document(
+            _workspace_root.parent / "probe", name=f"probe-{task_id}", owner_id=owner_id
+        )
+
+        def refuse(*args, **kwargs):
+            raise PermissionError("cache volume is read-only")
+
+        monkeypatch.setattr(task_delete, "remove_task_document_cache", refuse)
+
+        result = await delete_task(task_id, db=db, user=owner)
+
+        assert result["workspace_cleanup_pending"] is True
+        assert not workspace.exists()
+        assert cache_dir.is_dir()
+        [owed] = list_cleanup_obligations(db)
+        assert (owed.task_id, owed.owner_id) == (task_id, owner_id)
+        assert owed.status is CleanupObligationStatus.PENDING
+        assert "read-only" in (owed.last_error or "")
+
+        report = await run_cleanup_obligation_batch(
+            get_session_local(),
+            now=datetime.now(timezone.utc) + CLAIM_LEASE + timedelta(minutes=1),
+        )
+
+        assert report.completed == 1
+        assert not cache_dir.exists()
+        assert list_cleanup_obligations(db) == []
     finally:
         db.close()

@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from xagent.core.agent import ReActPattern
+from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS
 
 _tool_call_ids = itertools.count(1)
 
@@ -73,7 +74,7 @@ class FakeToolMetadata:
         *,
         concurrency_safe: bool = False,
         read_only: bool = False,
-        category: str = "basic",
+        category: str = "basic_tools",
         decision_group: str | None = None,
         description: str | None = None,
     ) -> None:
@@ -166,6 +167,10 @@ class RecordingContext:
         self.execution_id = execution_id
         self.messages: list[_RecordedMessage] = []
         self.tool_results: list[dict[str, Any]] = []
+
+    def document_page_limit(self) -> int:
+        """The page length a run would hand to a tool call it makes."""
+        return DOCUMENT_PAGE_MAX_CHARS
 
     def add_tool_result(
         self,

@@ -174,13 +174,31 @@ def test_offline_postgresql_upgrade_uses_literal_updates() -> None:
     assert "%(" not in sql
 
 
-def test_registry_matches_migration() -> None:
+def test_startup_sync_replaces_the_migrated_description(tmp_path) -> None:
+    """The registry was reworded after this migration and no later migration
+    updates the description, so the startup sync has to replace this text."""
     migration = _load_migration_module()
-    from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app
+    from xagent.web.builtin_mcp_registry import (
+        get_builtin_public_mcp_app,
+        sync_google_scope_policy,
+    )
+    from xagent.web.models.public_mcp import PublicMCPApp
 
     app = get_builtin_public_mcp_app("google-drive")
     assert app is not None
-    assert app["description"] == migration.CURRENT_DESCRIPTION
+    assert app["description"] != migration.CURRENT_DESCRIPTION
+    table = PublicMCPApp.__table__
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    table.create(engine)
+
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(table), {**app, "description": migration.CURRENT_DESCRIPTION}
+        )
+        sync_google_scope_policy(connection)
+        description = connection.execute(sa.select(table.c.description)).scalar_one()
+
+    assert description == app["description"]
 
 
 def test_revision_metadata() -> None:

@@ -88,6 +88,14 @@ def _patch_task_command_dispatcher_disabled(
     )
 
 
+def _without_sandbox_warmup(tasks: list) -> list:
+    """The image warmup runs on every startup that has a sandbox manager; these
+    tests count the migration/reconcile tasks, so identify it by name."""
+    from xagent.web.app import SANDBOX_WARMUP_TASK_NAME
+
+    return [t for t in tasks if t.get_name() != SANDBOX_WARMUP_TASK_NAME]
+
+
 @pytest.fixture(autouse=True)
 def unregister_startup_task_extensions():
     """Undo the task extensions ``startup_event()`` registers.
@@ -785,7 +793,7 @@ async def test_startup_event_skips_when_auto_migrate_disabled(
         lambda: runtime_start_order.append("admission"),
     )
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(
         web_app_module,
@@ -859,7 +867,7 @@ async def test_startup_event_skips_when_auto_migrate_disabled(
     if created_tasks:
         await asyncio.gather(*created_tasks)
 
-    assert created_tasks == []
+    assert _without_sandbox_warmup(created_tasks) == []
     assert migration_called["value"] is False
     assert lease_recovery_starts == [web_app_module.app]
     assert runtime_start_order == ["admission", "trigger", "diagnostics"]
@@ -914,7 +922,7 @@ async def test_startup_event_triggers_background_auto_migration(
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "true")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(
@@ -994,7 +1002,7 @@ async def test_startup_event_triggers_background_auto_migration(
     # orphaned temp-file cleanup task is gated off under pytest (it walks the
     # real uploads tree); its wiring/shutdown lifecycle is covered directly by
     # test_shutdown_event_stops_temp_file_cleanup_without_cancel below.
-    assert len(created_tasks) == 2
+    assert len(_without_sandbox_warmup(created_tasks)) == 2
     assert migration_called["value"] is True
     assert cleanup_scheduled == [web_app_module.app]
 
@@ -1048,7 +1056,7 @@ async def test_startup_event_no_task_when_no_table_needs_migration(
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "true")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(
@@ -1110,7 +1118,7 @@ async def test_startup_event_no_task_when_no_table_needs_migration(
     # We expect 1 task: uploaded files reconcile (runs under auto_migrate even
     # without migration needs). The orphaned temp-file cleanup task is gated off
     # under pytest; its lifecycle is covered by the dedicated shutdown test.
-    assert len(created_tasks) == 1
+    assert len(_without_sandbox_warmup(created_tasks)) == 1
     assert migration_called["value"] is False
 
 
@@ -1379,18 +1387,14 @@ async def test_failed_startup_leaves_no_unsignaled_temp_file_cleanup(
     # The sweep only runs under the auto-migrate gate, so it has to be on for
     # the failure path under test to be reachable at all.
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "true")
-    # The same genuine SANDBOX_VOLUMES/code-mount conflict as
+    # The same genuine custom-volume conflict as
     # test_startup_event_raises_on_readiness_conflict_with_probe_true. Static
     # readiness runs well before the sweep is scheduled, so this failure lands
     # ahead of every position the sweep must not be scheduled at.
-    monkeypatch.setenv("SANDBOX_VOLUMES", "/foo:/guest1:ro")
-    monkeypatch.setattr(
-        "xagent.web.sandbox_manager.build_code_mount_volumes",
-        lambda: [("/foo", "/guest2", "ro")],
-    )
+    monkeypatch.setenv("SANDBOX_VOLUMES", "/foo:/guest1:ro;/foo:/guest2:ro")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(
@@ -1471,6 +1475,14 @@ async def test_failed_startup_leaves_no_unsignaled_temp_file_cleanup(
                 os.environ["PYTEST_CURRENT_TEST"] = saved
 
     monkeypatch.setattr(web_app_module, "start_temp_file_cleanup_task", _start_ungated)
+    # The Composio reconcile pass has the same executor-thread shape, so it
+    # must not be scheduled before the failing step either.
+    reconcile_reached = []
+    monkeypatch.setattr(
+        web_app_module,
+        "start_composio_reconcile_task",
+        lambda app_instance: reconcile_reached.append(app_instance),
+    )
 
     async def _selective_to_thread(fn, *args, **kwargs):
         # The sweep must run in a real thread: the stub above blocks until the
@@ -1496,6 +1508,7 @@ async def test_failed_startup_leaves_no_unsignaled_temp_file_cleanup(
         # comes first, so the sweep was never scheduled. Without this, moving
         # the scheduling earlier could still satisfy it and pass on luck.
         assert scheduling_reached == []
+        assert reconcile_reached == []
 
         task = getattr(app.state, "temp_file_cleanup_task", None)
         stop = getattr(app.state, "temp_file_cleanup_stop", None)
@@ -1565,7 +1578,7 @@ async def test_startup_event_runs_sandbox_readiness_before_cleanup_and_warmup(
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "false")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(
@@ -1611,7 +1624,7 @@ async def test_startup_event_runs_sandbox_readiness_before_cleanup_and_warmup(
 async def test_startup_event_raises_on_readiness_conflict_with_probe_true(
     monkeypatch: pytest.MonkeyPatch, temp_lancedb_dir
 ):
-    """probe=True plus a genuine SANDBOX_VOLUMES/code-mount conflict must
+    """probe=True plus a genuine custom-volume conflict must
     fail startup outright, before cleanup()/warmup() ever run -- the actual
     static-conflict path ``check_sandbox_static_readiness`` exists to guard,
     not just the probe=False short-circuit the sibling test above covers."""
@@ -1662,17 +1675,13 @@ async def test_startup_event_raises_on_readiness_conflict_with_probe_true(
         pass
 
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "false")
-    # A genuine host-path conflict between SANDBOX_VOLUMES and the code
-    # mounts, same shape as test_sandbox_manager_readiness.py's
+    # A genuine host-path conflict between two SANDBOX_VOLUMES
+    # entries, same shape as test_sandbox_manager_readiness.py's
     # test_readiness_raises_on_host_conflict.
-    monkeypatch.setenv("SANDBOX_VOLUMES", "/foo:/guest1:ro")
-    monkeypatch.setattr(
-        "xagent.web.sandbox_manager.build_code_mount_volumes",
-        lambda: [("/foo", "/guest2", "ro")],
-    )
+    monkeypatch.setenv("SANDBOX_VOLUMES", "/foo:/guest1:ro;/foo:/guest2:ro")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(
@@ -1747,7 +1756,7 @@ async def test_startup_event_skips_sandbox_readiness_when_manager_is_none(
     monkeypatch.setenv("LANCEDB_AUTO_MIGRATE", "false")
     monkeypatch.setattr(web_app_module, "init_db", lambda: None)
     monkeypatch.setattr(
-        web_app_module, "start_file_storage_startup_sync_task", lambda _app: None
+        web_app_module, "start_file_storage_startup_sync_task", lambda _app, **_kw: None
     )
     monkeypatch.setattr(web_app_module, "_migration_task", None)
     monkeypatch.setattr(

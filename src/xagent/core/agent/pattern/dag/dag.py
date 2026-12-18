@@ -19,6 +19,7 @@ from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceE
 from ...context.enrichment import (
     enrich_context_with_memory,
     hydrate_top_level_user_request,
+    is_stale_settle_message,
     latest_pending_user_response,
     pending_user_response_marker,
     top_level_user_request,
@@ -34,7 +35,9 @@ from ...language import (
     render_structured_request_language_policy,
     serialize_pending_user_response,
 )
+from ...prompt_prefix import PROMPT_PREFIX_KEY
 from ...result import normalize_tool_failure_code, unwrap_final_answer_content
+from ...result_card import ResultCardConnector
 from ...runtime import (
     ExecutionInterrupted,
     LLMCallInterrupted,
@@ -45,6 +48,7 @@ from ..base import AgentPattern, PatternResult, RequiredToolCallError
 from ..final_answer_stream import FinalAnswerStreamSession, ToolCallStringFieldStreamer
 from ..partial_delivery import request_partial_delivery
 from ..react import ReActPattern, ReActReasoningMode
+from ..react.nul_characters import strip_nul_from_tool_arguments
 from .failure_handoff import log_step_failure, step_results_handoff
 from .plan_generator import (
     CallablePlanGenerator,
@@ -125,6 +129,10 @@ class _DAGStepRuntime:
         return self.parent.interrupt_reason
 
     @property
+    def delivers_messages(self) -> bool:
+        return self.parent.delivers_messages
+
+    @property
     def tracer(self) -> Any | None:
         return self.parent.tracer
 
@@ -156,8 +164,8 @@ class _DAGStepRuntime:
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
 
-    async def run_tool_call(self, invoke: Any) -> Any:
-        return await self.parent.run_tool_call(invoke)
+    async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
+        return await self.parent.run_tool_call(invoke, **kwargs)
 
     async def run_streaming_llm_call(
         self,
@@ -183,6 +191,9 @@ class _DAGStepRuntime:
 
     async def fail_final_answer_stream(self, message_id: str, error: str) -> None:
         del message_id, error
+
+    async def approve_waiting_result(self, result: dict[str, Any]) -> bool:
+        return await self.parent.approve_waiting_result(result)
 
     async def send_message(
         self,
@@ -305,17 +316,20 @@ class _DAGStepRuntime:
         tools: list[dict[str, Any]] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        step_metadata = {
+            "task_id": self.root_context.execution_id,
+            "step_id": self.step_id,
+            "dag_step_id": self.step_id,
+            **(metadata or {}),
+        }
         await self.parent.on_llm_start(
             context=context,
             messages=messages,
             tools=tools,
-            metadata={
-                "task_id": self.root_context.execution_id,
-                "step_id": self.step_id,
-                "dag_step_id": self.step_id,
-                **(metadata or {}),
-            },
+            metadata=step_metadata,
         )
+        if metadata is not None and PROMPT_PREFIX_KEY in step_metadata:
+            metadata[PROMPT_PREFIX_KEY] = step_metadata[PROMPT_PREFIX_KEY]
 
     async def on_llm_end(
         self,
@@ -440,6 +454,8 @@ class DAGPattern(AgentPattern):
         max_concurrency: int = 4,
         max_completion_replans: int = 3,
         user_interaction_enabled: bool = True,
+        react_agent_tool_choice: str | None = None,
+        react_agent_reasoning_effort: str | None = None,
     ) -> None:
         self.plan_generator = (
             plan_generator
@@ -451,6 +467,13 @@ class DAGPattern(AgentPattern):
         self.max_concurrency = max(1, max_concurrency)
         self.max_completion_replans = max(0, max_completion_replans)
         self.user_interaction_enabled = user_interaction_enabled
+        # The agent's tool-calling preference, handed to every step's ReAct
+        # loop. Planning, completion evaluation and the other DAG-level model
+        # calls keep their own forced tool choice.
+        self.react_agent_tool_choice = react_agent_tool_choice
+        # Likewise the agent's reasoning effort: only the steps' ReAct loops
+        # carry it.
+        self.react_agent_reasoning_effort = react_agent_reasoning_effort
         self.status = "idle"
         self.plan: ExecutionPlan | None = None
         self.active_step_id: str | None = None
@@ -458,6 +481,10 @@ class DAGPattern(AgentPattern):
         self.active_step_context: dict[str, Any] | None = None
         self.active_step_ids: list[str] = []
         self.active_step_pattern_states: dict[str, dict[str, Any]] = {}
+        # Connectors a tool of which completed in any step of this run. Shared
+        # (the same object) with every step's ``ReActPattern`` so a later or
+        # concurrent step sees what an earlier one used.
+        self.run_connectors: set[ResultCardConnector] = set()
         self.active_step_contexts: dict[str, dict[str, Any]] = {}
         # Uncommitted writes from a step checkpoint that is still in flight.
         # Never serialized: a staged entry has, by definition, no durable
@@ -516,6 +543,7 @@ class DAGPattern(AgentPattern):
                 compact_llm=kwargs.get("compact_llm"),
                 runtime=runtime,
                 memory_store=kwargs.get("memory_store"),
+                memory_tools_factory=kwargs.get("memory_tools_factory"),
                 memory_similarity_threshold=kwargs.get("memory_similarity_threshold"),
                 skill_manager=kwargs.get("skill_manager"),
                 allowed_skills=kwargs.get("allowed_skills"),
@@ -550,6 +578,7 @@ class DAGPattern(AgentPattern):
         runtime: PatternRuntime,
         compact_llm: Any | None = None,
         memory_store: Any | None = None,
+        memory_tools_factory: Any | None = None,
         memory_similarity_threshold: float | None = None,
         skill_manager: Any | None = None,
         allowed_skills: list[str] | None = None,
@@ -738,6 +767,7 @@ class DAGPattern(AgentPattern):
                 compact_llm=compact_llm,
                 runtime=runtime,
                 memory_store=memory_store,
+                memory_tools_factory=memory_tools_factory,
                 memory_similarity_threshold=memory_similarity_threshold,
                 skill_manager=skill_manager,
                 allowed_skills=allowed_skills,
@@ -755,6 +785,7 @@ class DAGPattern(AgentPattern):
         runtime: PatternRuntime,
         compact_llm: Any | None = None,
         memory_store: Any | None = None,
+        memory_tools_factory: Any | None = None,
         memory_similarity_threshold: float | None = None,
         skill_manager: Any | None = None,
         allowed_skills: list[str] | None = None,
@@ -771,6 +802,7 @@ class DAGPattern(AgentPattern):
                 compact_llm=compact_llm,
                 runtime=runtime,
                 memory_store=memory_store,
+                memory_tools_factory=memory_tools_factory,
                 memory_similarity_threshold=memory_similarity_threshold,
                 skill_manager=skill_manager,
                 allowed_skills=allowed_skills,
@@ -812,6 +844,7 @@ class DAGPattern(AgentPattern):
                     compact_llm=compact_llm,
                     runtime=runtime,
                     memory_store=memory_store,
+                    memory_tools_factory=memory_tools_factory,
                     memory_similarity_threshold=memory_similarity_threshold,
                     skill_manager=skill_manager,
                     allowed_skills=allowed_skills,
@@ -857,6 +890,7 @@ class DAGPattern(AgentPattern):
                         compact_llm=compact_llm,
                         runtime=runtime,
                         memory_store=memory_store,
+                        memory_tools_factory=memory_tools_factory,
                         memory_similarity_threshold=memory_similarity_threshold,
                         skill_manager=skill_manager,
                         allowed_skills=allowed_skills,
@@ -1047,6 +1081,7 @@ class DAGPattern(AgentPattern):
         runtime: PatternRuntime,
         compact_llm: Any | None = None,
         memory_store: Any | None = None,
+        memory_tools_factory: Any | None = None,
         memory_similarity_threshold: float | None = None,
         skill_manager: Any | None = None,
         allowed_skills: list[str] | None = None,
@@ -1109,8 +1144,11 @@ class DAGPattern(AgentPattern):
             reasoning_mode=self.react_reasoning_mode,
             finalize_after_tool_result=False,
             user_interaction_enabled=self.user_interaction_enabled,
+            agent_tool_choice=self.react_agent_tool_choice,
+            agent_reasoning_effort=self.react_agent_reasoning_effort,
         )
         react_pattern.seed_memory_input(self._memory_text(root_context))
+        react_pattern.run_connectors = self.run_connectors
         active_pattern_state = self.active_step_pattern_states.get(step.id)
         if active_pattern_state is not None:
             react_pattern.load_state(active_pattern_state)
@@ -1149,6 +1187,7 @@ class DAGPattern(AgentPattern):
                 compact_llm=compact_llm,
                 runtime=step_runtime,
                 memory_store=memory_store,
+                memory_tools_factory=memory_tools_factory,
                 memory_similarity_threshold=memory_similarity_threshold,
                 skill_manager=skill_manager,
                 allowed_skills=allowed_skills,
@@ -1320,6 +1359,12 @@ class DAGPattern(AgentPattern):
             "completion_feedback": self.completion_feedback,
             "completion_replan_count": self.completion_replan_count,
             "max_completion_replans": self.max_completion_replans,
+            "run_connectors": [
+                {"name": c.name, "kind": c.kind}
+                for c in sorted(
+                    self.run_connectors, key=lambda c: (c.name, c.kind or "")
+                )
+            ],
         }
 
     def get_execution_snapshot(self, root_context: Any) -> dict[str, Any]:
@@ -1437,6 +1482,15 @@ class DAGPattern(AgentPattern):
                     self.memory_input_text = str(child_memory_input)
                     break
         self.max_concurrency = max(1, int(state.get("max_concurrency", 4)))
+        self.run_connectors.clear()  # in place: step patterns share this set
+        for stored in state.get("run_connectors") or []:
+            if isinstance(stored, dict) and isinstance(stored.get("name"), str):
+                kind = stored.get("kind")
+                self.run_connectors.add(
+                    ResultCardConnector(
+                        stored["name"], kind if isinstance(kind, str) else None
+                    )
+                )
         feedback = state.get("completion_feedback")
         self.completion_feedback = str(feedback) if feedback else None
         self.completion_replan_count = int(state.get("completion_replan_count", 0))
@@ -1827,6 +1881,7 @@ class DAGPattern(AgentPattern):
     ) -> DAGCompletionAssessment:
         messages = self._completion_assessment_messages(context)
         tools = [self._completion_assessment_tool_schema()]
+        metadata = {"phase": "dag_completion_assessment"}
         await runtime.on_dag_execution(
             context=context,
             phase="completion_assessment",
@@ -1839,7 +1894,7 @@ class DAGPattern(AgentPattern):
             context=context,
             messages=messages,
             tools=tools,
-            metadata={"phase": "dag_completion_assessment"},
+            metadata=metadata,
         )
         final_answer_stream = FinalAnswerStreamSession(runtime)
         streamer = ToolCallStringFieldStreamer(
@@ -1869,13 +1924,13 @@ class DAGPattern(AgentPattern):
             await runtime.on_llm_error(
                 context=context,
                 error=exc,
-                metadata={"phase": "dag_completion_assessment"},
+                metadata=metadata,
             )
             raise
         await runtime.on_llm_end(
             context=context,
             response=response,
-            metadata={"phase": "dag_completion_assessment"},
+            metadata=metadata,
         )
         assessment = self._parse_completion_assessment(response)
         if assessment.complete:
@@ -2043,7 +2098,10 @@ class DAGPattern(AgentPattern):
             function_payload = self._function_payload(tool_call)
             if not function_payload or function_payload.get("name") != tool_name:
                 continue
-            return self._coerce_tool_arguments(function_payload.get("arguments", {}))
+            return strip_nul_from_tool_arguments(
+                self._coerce_tool_arguments(function_payload.get("arguments", {})),
+                tool_name=tool_name,
+            )
         raise ValueError(f"DAG completion requires a {tool_name} tool call response.")
 
     def _response_tool_calls(self, response: Any) -> list[Any]:
@@ -2301,7 +2359,35 @@ class DAGPattern(AgentPattern):
             return True
         if self.status not in {"interrupted", "waiting_for_user", "replanning"}:
             return False
-        return self._user_message_count(context) > self.planned_user_message_count
+        return bool(self._unconsumed_user_messages(context))
+
+    def _is_stale_settle_message(self, message: Any) -> bool:
+        """Whether ``message`` is a host settle that answers no waiting step.
+
+        Same rule as ReAct (``is_stale_settle_message``), applied to the
+        waiting step's request: outside ``waiting_for_user`` no request is
+        open, so every settle is stale.
+        """
+        waiting_request = None
+        if self.status == "waiting_for_user":
+            step_id = self._waiting_step_id()
+            state = self.active_step_pattern_states.get(step_id) if step_id else None
+            if isinstance(state, dict):
+                waiting_request = state.get("waiting_for_user_request")
+        return is_stale_settle_message(message, waiting_request)
+
+    def _unconsumed_user_messages(self, context: Any) -> list[tuple[int, Any]]:
+        """Root user messages after the last plan that can still drive a replan."""
+        user_messages = [
+            (index, message)
+            for index, message in enumerate(context.messages)
+            if message.role == "user"
+        ]
+        return [
+            (index, message)
+            for index, message in user_messages[self.planned_user_message_count :]
+            if not self._is_stale_settle_message(message)
+        ]
 
     def _forward_user_response_to_waiting_step(self, root_context: Any) -> bool:
         if self.status != "waiting_for_user":
@@ -2311,19 +2397,14 @@ class DAGPattern(AgentPattern):
         if step_id is None:
             return False
 
-        root_user_messages = [
-            (index, message)
-            for index, message in enumerate(root_context.messages)
-            if message.role == "user"
-        ]
-        if len(root_user_messages) <= self.planned_user_message_count:
+        new_root_messages = self._unconsumed_user_messages(root_context)
+        if not new_root_messages:
             return False
 
         active_context = self.active_step_contexts.get(step_id)
         if not active_context:
             return False
 
-        new_root_messages = root_user_messages[self.planned_user_message_count :]
         response_index, response_message = new_root_messages[0]
         pattern_state = self.active_step_pattern_states.get(step_id)
         waiting_request = (
@@ -2365,7 +2446,7 @@ class DAGPattern(AgentPattern):
             )
 
         self._set_active_step_context(step_id, child_context.to_dict())
-        self.planned_user_message_count = len(root_user_messages)
+        self.planned_user_message_count = self._user_message_count(root_context)
         # Every consumed reply stays listed until a plan absorbs them all.
         if step_id not in self.replan_owed_step_ids:
             self.replan_owed_step_ids.append(step_id)

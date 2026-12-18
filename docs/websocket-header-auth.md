@@ -1,6 +1,7 @@
 # Private WebSocket login credentials
 
-Private chat, builder chat, builder preview and progress WebSockets no longer
+Private chat, builder chat, builder preview, progress and streaming speech
+WebSockets no longer
 accept `token` or `access_token` in the query string, including empty, repeated
 and percent-encoded names. There is no query-credential fallback.
 
@@ -27,7 +28,11 @@ WebSocket URLs and navigation tickets; it cannot sanitize third-party logs or
 delete credentials already retained in historical logs.
 
 Existing user/purpose/signature/session-generation checks, task ownership,
-five-second idle revocation polling and per-message revalidation still apply.
+five-second idle revocation polling and chat-message revalidation still apply.
+Streaming speech revalidates before starting the provider session and uses the
+same revocation monitor. Individual PCM fragments and `commit`/`close` controls
+do not perform database reads; revocation during an active stream is detected
+by that monitor.
 Changing an explicit `token` prop changes the hook's in-memory login identity,
 so uploads and retries are not reused across explicit login identities.
 An auth-context refresh for the same user/session intentionally retains that
@@ -50,6 +55,11 @@ revalidation are unchanged, and the server negotiates only `xagent-auth-v1`.
 
 Public file routes (`/api/files/public/preview|download/{file_id}`) likewise
 read the guest token only from the Authorization header and ignore `?token=`.
+They never serve a request without a credential: a signed-in login Bearer or
+file stream ticket must belong to the file's owner or an administrator, and a
+guest credential opens only a guest task's files and that deployment owner's
+task-less draft uploads, never an ordinary file. A guest `relative_path` is
+refused for drafts and for files stored directly in the owner's upload root.
 URLs the browser loads itself (media elements, "Open" links, HTML-preview
 assets) cannot send that header, so the frontend exchanges it for a
 short-lived ticket bound to one file: `POST /api/files/public/tickets/{file_id}`
@@ -59,14 +69,21 @@ returns `{ticket, expires_in}`, used as `?ticket=` on those two routes
 carries no reusable identity: only a digest of the share token / widget key
 and a keyed, non-reversible binding of the guest id (never the id itself,
 which `/api/widget/auth` would re-sign into a fresh guest token). Redemption
-restores the guest from the file's own task and revalidates against the live
-deployment on every use, so disabling or rotating the link revokes it. One
+restores the guest from the file's own task (a task-less draft upload has none:
+it only requires the deployment's owner to be the file's owner, so any guest of
+that owner's share/widget deployments can read that owner's drafts) and
+revalidates against the live deployment on every use, so disabling or rotating the link revokes it. One
 exception: a ticket minted from a legacy widget token that carries no
 `widget_key` has no key digest to compare, so rotating the widget key does not
 revoke it before it expires; disabling or unpublishing the widget still does,
-as does key rotation for share-link and keyed widget tickets. A ticket is not accepted as
-a Bearer guest token, and a guest token or private stream ticket is not
-accepted as `?ticket=`. Server access and handshake logs redact credential-like
+as does key rotation for share-link and keyed widget tickets. A guest file ticket is not accepted as
+a Bearer guest token, and a guest token is not accepted as `?ticket=`. A
+signed-in file stream ticket (`GET /api/files/stream-tickets/{file_id}`) is
+also accepted as `?ticket=` on these routes: it is checked for its file
+binding and active session, and the file must belong to the ticket's user or an
+administrator. A login Bearer token is accepted with the same owner-or-admin
+check. Ordinary files requested with no credential at all are still served for
+now. Server access and handshake logs redact credential-like
 query values (`token`, `ticket`, `*_key`, ...), and the per-header lines the
 WebSocket stack logs at debug level (`--debug`) mask the
 `xagent-auth-token.` subprotocol item, `Authorization`/`Proxy-Authorization`

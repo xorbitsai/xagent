@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, cast
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -59,6 +59,35 @@ def fact_witness_committed_no_commit(db: Session, witness: FactWitness) -> bool:
         )
         is not None
     )
+
+
+# Bound the read-back's wait for an in-flight COMMIT on PostgreSQL. SQLite's
+# busy timeout bounds the same wait there.
+_WITNESS_READ_BACK_LOCK_TIMEOUT = "5s"
+
+
+def fact_witness_committed(witness: FactWitness) -> bool:
+    """Whether ``witness``'s transaction committed, read in a fresh Session.
+
+    The writing transaction held the task row until its COMMIT resolved;
+    taking the same lock first waits for that outcome, so an applied COMMIT
+    is never read as absent. It is this session's only lock, so it cannot
+    invert an order. Raises when the read itself fails: the outcome is then
+    undecided.
+    """
+    from ..models.database import get_session_local
+
+    with get_session_local()() as read_db:
+        try:
+            if read_db.get_bind().dialect.name == "postgresql":
+                read_db.execute(
+                    text("SELECT set_config('lock_timeout', :lock, true)"),
+                    {"lock": _WITNESS_READ_BACK_LOCK_TIMEOUT},
+                )
+            lock_task_execution_events_no_commit(read_db, witness.task_id)
+            return fact_witness_committed_no_commit(read_db, witness)
+        finally:
+            read_db.rollback()
 
 
 def uses_execution_events(db: Session, task_id: int) -> bool:
@@ -191,7 +220,12 @@ def load_event_chat_message(
         )
     )
     if message is not None:
-        for field in ("content", "attachments", "interactions"):
+        for field in (
+            "content",
+            "attachments",
+            "interactions",
+            "message_metadata",
+        ):
             # Supply the existing return shape without fetching or rewriting
             # the legacy content columns, even in an already populated session.
             set_committed_value(message, field, event.payload.get(field))
@@ -231,6 +265,9 @@ def stage_chat_message_no_commit(
         "delivery_status": message.delivery_status,
         "source_event_id": message.source_event_id,
     }
+    if message.message_metadata:
+        # Only present when set, so facts without metadata keep their shape.
+        payload["message_metadata"] = message.message_metadata
     # A fresh input can be withdrawn before injection and handed to a new run.
     # Acceptance is still the same occurrence; retain its original provenance.
     run_id = cast(str | None, task.run_id)

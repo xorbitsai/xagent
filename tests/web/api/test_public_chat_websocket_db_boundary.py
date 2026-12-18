@@ -503,6 +503,7 @@ def test_public_widget_guest_id_requires_nonempty_string(
         "widget_agent_id": 3,
     }
     db = MagicMock()
+    db.get.return_value = None  # Ordinary Widget with no integration binding.
     db.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
         id=1,

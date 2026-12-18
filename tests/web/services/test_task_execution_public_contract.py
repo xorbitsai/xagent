@@ -106,6 +106,25 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # delivery it claimed itself, so a claim refused for an ended run
     # withdraws the never-injected row instead of settling it unknown.
     ("delivery_claimed_fresh", False),
+    # Appended for the same reason: the facts bag this resume fills and
+    # reports its own settlement from; None makes the resume create one. The
+    # default keeps every other caller unchanged.
+    ("turn_facts", None),
+    # Appended for the same reason: the policy ``resume_task`` validated for an
+    # actor-marked task, from which the resumed run binds its own execution
+    # identity. None for every other caller.
+    ("actor_resume_policy", None),
+    # Appended for the same reason: filled with the settled result or the
+    # ending error for a caller that awaits the resume; the matching flag
+    # restores a task whose checkpoint is missing instead of failing it.
+    ("outcome_out", None),
+    ("restore_on_missing_checkpoint", False),
+    # Appended for the same reason: the host's agent configurator for an actor
+    # resume, run once per actual run after the execution identity is bound.
+    ("actor_resume_configurator", None),
+    # Appended for the same reason: given, a claim refused for a changed run
+    # writes nothing and reports it, for the reply-resume caller.
+    ("run_mismatch_out", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [
@@ -121,6 +140,9 @@ EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [
     ("task_lease", None),
     ("resolved_execution_scope", EXECUTION_SCOPE_NOT_PROVIDED),
     ("mcp_runtime_authorization_policy", None),
+    # Appended: the facts bag the scheduler reports the run's settlement
+    # from. Defaulted, so existing callers bind unchanged.
+    ("turn_facts", None),
 ]
 
 # ``BackgroundTaskManager`` methods the downstream calls, as

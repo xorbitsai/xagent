@@ -35,6 +35,7 @@ from xagent.core.agent.clarification import (
 )
 from xagent.core.agent.context import execution as execution_module
 from xagent.core.agent.context.enrichment import MEMORY_CONTEXT_METADATA_KEY
+from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
 from xagent.core.agent.grounding import step_intent_not_fact_rule
 from xagent.core.agent.language import (
     OUTPUT_LANGUAGE_METADATA_KEY,
@@ -56,6 +57,16 @@ from xagent.core.memory.core import MemoryResponse
 from xagent.core.model.chat.exceptions import ModelProviderError
 from xagent.core.model.chat.types import ChunkType, StreamChunk
 from xagent.core.task_runtime import PREFERRED_INPUT_MODALITIES_METADATA_KEY
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
+
 
 DAG_COMPLETION_TOOL_NAME = "assess_dag_completion"
 
@@ -282,6 +293,9 @@ class MemoryNote:
 
 
 class FakeMemoryStore:
+    def can_delete_current_scope(self) -> bool:
+        return False
+
     def __init__(self) -> None:
         self.searches: list[dict[str, Any]] = []
         self.added: list[Any] = []
@@ -2760,11 +2774,20 @@ async def test_dag_completion_assessment_replans_when_goal_incomplete() -> None:
         ]
     )
     pattern = DAGPattern(generator, max_completion_replans=1)
+    assessments: list[tuple[str, Any]] = []
+
+    class AssessmentTracer(TracerCheckpointStore):
+        async def trace_event(
+            self, event_type: Any, *, data: dict[str, Any], **_: Any
+        ) -> None:
+            if data.get("phase") == "dag_completion_assessment":
+                assessments.append((event_type.action.value, data.get("prompt_prefix")))
 
     result = await pattern.run(
         context=ExecutionContext(execution_id="dag-completion-replan"),
         tools=[],
         llm=llm,
+        runtime=PatternRuntime(tracer=AssessmentTracer()),
     )
 
     assert result["success"] is True
@@ -2777,6 +2800,9 @@ async def test_dag_completion_assessment_replans_when_goal_incomplete() -> None:
     assert generator.requests[1].replan is True
     assert generator.requests[1].completion_feedback == "Add a second step."
     assert generator.requests[1].completed_step_results == {"first": "first done"}
+    assert [action for action, _ in assessments] == ["start", "end", "start", "end"]
+    assert assessments[0][1] is not None and assessments[0][1] == assessments[1][1]
+    assert assessments[2][1] is not None and assessments[2][1] == assessments[3][1]
 
 
 def test_dag_completion_assessment_keeps_user_request_as_scope_authority() -> None:
@@ -2992,6 +3018,9 @@ async def test_dag_compaction_resume_keeps_request_text_out_of_memory_metadata()
     None
 ):
     class CrudMemoryStore:
+        def can_delete_current_scope(self) -> bool:
+            return False
+
         def __init__(self) -> None:
             self.notes = {
                 "existing": StoredMemoryNote(
@@ -3157,7 +3186,8 @@ async def test_dag_step_appends_current_step_boundary_after_parent_context() -> 
     messages = llm.seen_messages[0]
     assert any(
         message["role"] == "user"
-        and message["content"] == "Extract highlights and generate two posters."
+        and _without_turn_context(message["content"])
+        == "Extract highlights and generate two posters."
         for message in messages
     )
     assert messages[-1]["role"] == "user"
@@ -6689,7 +6719,8 @@ async def test_dag_dependency_summary_does_not_add_extra_system_message() -> Non
     ]
     assert len(system_messages) == 1
     assert system_messages[0]["content"].startswith("You are a precise planner.")
-    assert "Turn started at:" in system_messages[0]["content"]
+    assert "Turn started at:" not in system_messages[0]["content"]
+    assert "Turn started at:" in _all_text(child_messages)
     assert any(
         message["role"] == "user" and "Dependency results" in message["content"]
         for message in child_messages
@@ -8213,6 +8244,48 @@ async def test_restored_dag_step_instruction_drops_stale_language_policy(
     assert "Output language: Simplified Chinese" not in instruction
     # A restored step must not run without the fact-source rule.
     assert step_intent_not_fact_rule() in instruction
+
+
+@pytest.mark.asyncio
+async def test_dag_step_receives_selected_memory_tool_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = PlanStep(id="remember", task="Remember the result")
+    pattern = DAGPattern(lambda **_: build_plan(step))
+    pattern.plan = build_plan(step)
+    store = object()
+    captured: dict[str, Any] = {}
+
+    def factory(_request: object) -> list[object]:
+        return []
+
+    class CapturingReActPattern:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def seed_memory_input(self, memory_text: str) -> None:
+            del memory_text
+
+        async def run(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"success": True, "status": "completed", "output": "done"}
+
+    monkeypatch.setattr(dag_module, "ReActPattern", CapturingReActPattern)
+    root_context = ExecutionContext(execution_id="dag-memory-binding")
+    root_context.add_user_message("Remember this result.")
+
+    await pattern._execute_step_impl(
+        step=step,
+        root_context=root_context,
+        tools=[],
+        llm=object(),
+        runtime=PatternRuntime(execution_id="dag-memory-binding"),
+        memory_store=store,
+        memory_tools_factory=factory,
+    )
+
+    assert captured["memory_store"] is store
+    assert captured["memory_tools_factory"] is factory
 
 
 _FILE_REFERENCE_BLOCK = (

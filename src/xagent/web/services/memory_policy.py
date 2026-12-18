@@ -11,12 +11,14 @@ from typing import Any
 
 from ...core.execution_scope import ExecutionScope
 from ...core.memory.access_scope import MemoryAccessScope
+from ...core.memory.provenance import MemoryProvenance, validate_memory_provenance
 from ...core.memory.scope_columns import strict_user_id
 
 logger = logging.getLogger(__name__)
 
 MEMORY_POLICY_RESOLVER_FAILURE_REASON = "resolver_failed"
 MEMORY_POLICY_BINDING_FAILURE_REASON = "binding_failed"
+MEMORY_BINDING_RESOLUTION_FAILURE_REASON = "binding_resolution_failed"
 MEMORY_POLICY_TASK_MISSING_REASON = "task_missing"
 MEMORY_POLICY_TASK_LOOKUP_FAILURE_REASON = "task_lookup_failed"
 
@@ -34,12 +36,37 @@ class MemoryPolicyRequest:
 
 @dataclass(frozen=True)
 class MemoryPolicyDecision:
-    """Explicit memory eligibility and availability decision."""
+    """Explicit memory eligibility and availability decision.
+
+    ``memory_provenance`` optionally describes where memories stored during
+    this task are learned (e.g. ``{"channel_kind": "dm", "channel_id": "D1"}``).
+    The ``store_memory`` tool copies it into each new note's metadata under
+    ``"provenance"``; see ``core.memory.provenance``. It is validated and
+    frozen on construction: a value outside the ASCII identifier grammar fails
+    the resolver (and therefore memory) closed. That grammar is defense in
+    depth, not proof a value is not content; hosts must pass identifiers
+    only. It is descriptive only and never affects which memories the task
+    may read.
+
+    Like ``memory_access_scope``, it requires enabled, available memory:
+    hosts must leave ``memory_provenance`` unset (``None``) whenever they
+    return ``enabled=False`` or ``available=False``, otherwise the decision
+    is rejected and memory fails closed for the task.
+    """
 
     enabled: bool
     available: bool
     reason: str | None = None
     memory_access_scope: MemoryAccessScope | None = None
+    memory_provenance: MemoryProvenance | None = None
+
+    def __post_init__(self) -> None:
+        if self.memory_provenance is not None:
+            object.__setattr__(
+                self,
+                "memory_provenance",
+                validate_memory_provenance(self.memory_provenance),
+            )
 
 
 MemoryPolicyResolver = Callable[[MemoryPolicyRequest], MemoryPolicyDecision]
@@ -71,8 +98,15 @@ def resolve_trusted_memory_policy(
         decision = resolver(request)
         _validate_decision(decision)
         return decision
-    except Exception:
-        logger.warning("Trusted memory policy resolver failed")
+    except Exception as exc:
+        # Name the failure so a rejected decision (e.g. an invalid provenance
+        # value) is diagnosable. Validation messages name the offending key
+        # and grammar, never the rejected value, which may be content.
+        logger.warning(
+            "Trusted memory policy resolver failed (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
         return MemoryPolicyDecision(
             enabled=False,
             available=False,
@@ -101,6 +135,10 @@ def _validate_decision(decision: object) -> None:
         decision.enabled and decision.available
     ):
         raise ValueError("memory access scope requires enabled, available memory")
+    if decision.memory_provenance is not None and not (
+        decision.enabled and decision.available
+    ):
+        raise ValueError("memory provenance requires enabled, available memory")
 
 
 def memory_retrieval_scope_fingerprint(
@@ -109,6 +147,8 @@ def memory_retrieval_scope_fingerprint(
     access_scope: MemoryAccessScope | None,
     ambient_owner_user_id: int | None,
     ambient_execution_scope: ExecutionScope | None,
+    backend_identity: str | None = None,
+    route_generation: str | None = None,
 ) -> str | None:
     """Return a cache identity for the current trusted memory namespace.
 
@@ -121,6 +161,18 @@ def memory_retrieval_scope_fingerprint(
 
     if not enabled:
         return None
+    if (backend_identity is None) != (route_generation is None):
+        raise ValueError(
+            "backend_identity and route_generation must be supplied together"
+        )
+    if backend_identity is not None and (
+        not isinstance(backend_identity, str) or not backend_identity.strip()
+    ):
+        raise TypeError("backend_identity must be a non-empty string or None")
+    if route_generation is not None and (
+        not isinstance(route_generation, str) or not route_generation.strip()
+    ):
+        raise TypeError("route_generation must be a non-empty string or None")
     owner_user_id: int | None
     if access_scope is not None:
         owner_user_id = access_scope.owner_user_id
@@ -148,5 +200,11 @@ def memory_retrieval_scope_fingerprint(
         "memory_dimensions": sorted(dimensions.items()),
         "strict_memory_isolation": strict,
     }
+    # Preserve the exact legacy digest when no trusted backend binding is in
+    # use. Registered hosts add opaque routing fences without exposing either
+    # value in execution metadata.
+    if backend_identity is not None:
+        payload["backend_identity"] = backend_identity
+        payload["route_generation"] = route_generation
     serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

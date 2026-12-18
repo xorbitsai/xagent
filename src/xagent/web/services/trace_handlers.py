@@ -69,6 +69,7 @@ from ...web.services.task_lease_service import (
     lock_task_lease_no_commit,
     task_lease_attempt_predicate,
 )
+from ...web.services.tool_durations import stage_tool_duration_no_commit
 from ...web.services.trace_database import get_trace_database_runtime
 from ...web.services.trace_event_staging import (
     PreparedTracePayload,
@@ -1396,6 +1397,10 @@ class DatabaseTraceHandler(BaseTraceHandler):
                         f"Task {self.task_id} lease changed before checkpoint "
                         f"{event.id} could be persisted"
                     )
+
+            stage_tool_duration_no_commit(
+                db, event_type=event_type_str, data=data, finished_at=timestamp
+            )
 
             with observe_duration("xagent.trace.database.commit.duration"):
                 db.commit()

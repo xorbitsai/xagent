@@ -4138,3 +4138,1307 @@ def test_create_or_update_file_never_retries_on_rate_limit(monkeypatch):
     assert "rate limit" in result["message"]
     assert mock_request.call_count == 1
     sleep_mock.assert_not_called()
+
+
+# --- release tooling -------------------------------------------------------
+
+API = "https://api.github.com/repos/octocat/Hello-World"
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+
+
+def _routes(monkeypatch, routes):
+    """Mock requests.request with a (METHOD, path-after-repo) -> response map.
+
+    A value may be a MockResponse, a list of them (consumed in order, for
+    paginated routes) or an exception. Unmapped routes fail the test loudly.
+    """
+    calls = []
+
+    def fake(method, url, **kwargs):
+        assert url.startswith(API), url
+        key = (method, url[len(API) :])
+        calls.append((key, kwargs))
+        assert key in routes, f"unexpected request {key}"
+        value = routes[key]
+        if isinstance(value, list):
+            value = value.pop(0)
+        return value
+
+    monkeypatch.setattr(github.requests, "request", fake)
+    return calls
+
+
+def _err(status, message="boom", **kwargs):
+    return MockResponse(json_data={"message": message}, status_code=status, **kwargs)
+
+
+def _check(name, status="completed", conclusion="success"):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "html_url": f"https://github.com/x/{name}",
+    }
+
+
+def _status_routes(statuses=(), checks=(), combined_state="pending"):
+    return {
+        ("GET", "/commits/main/status"): MockResponse(
+            json_data={
+                "sha": SHA,
+                "state": combined_state,
+                "total_count": len(statuses),
+                "statuses": list(statuses),
+            }
+        ),
+        ("GET", "/commits/main/check-runs"): MockResponse(
+            json_data={"total_count": len(checks), "check_runs": list(checks)}
+        ),
+    }
+
+
+def _ref_status(**kwargs):
+    return json.loads(github.github_get_ref_status("octocat/Hello-World", "main"))
+
+
+def test_ref_status_all_green(monkeypatch):
+    _routes(
+        monkeypatch,
+        _status_routes(
+            statuses=[{"context": "ci/legacy", "state": "success"}],
+            checks=[_check("lint"), _check("test", conclusion="skipped")],
+            combined_state="success",
+        ),
+    )
+    result = _ref_status()
+    assert result["status"] == "success"
+    assert result["state"] == "success"
+    assert result["sha"] == SHA
+    assert result["check_runs"] == {
+        "total": 2,
+        "success": 2,
+        "failing": 0,
+        "pending": 0,
+    }
+    assert result["statuses"]["success"] == 1
+    assert result["failing"] == [] and result["pending"] == []
+
+
+def test_ref_status_failure_beats_pending_and_success(monkeypatch):
+    _routes(
+        monkeypatch,
+        _status_routes(
+            checks=[
+                _check("lint"),
+                _check("build", status="in_progress", conclusion=None),
+                _check("test", conclusion="failure"),
+            ]
+        ),
+    )
+    result = _ref_status()
+    assert result["state"] == "failure"
+    assert [c["name"] for c in result["failing"]] == ["test"]
+    assert result["failing"][0]["url"] == "https://github.com/x/test"
+    assert [c["name"] for c in result["pending"]] == ["build"]
+
+
+@pytest.mark.parametrize(
+    "conclusion", ["failure", "timed_out", "cancelled", "startup_failure"]
+)
+def test_ref_status_failing_check_conclusions(monkeypatch, conclusion):
+    _routes(monkeypatch, _status_routes(checks=[_check("x", conclusion=conclusion)]))
+    assert _ref_status()["state"] == "failure"
+
+
+def test_ref_status_legacy_status_failure_and_error(monkeypatch):
+    _routes(
+        monkeypatch,
+        _status_routes(
+            statuses=[{"context": "ci/a", "state": "error", "target_url": "http://a"}],
+            checks=[_check("lint")],
+        ),
+    )
+    result = _ref_status()
+    assert result["state"] == "failure"
+    assert result["failing"][0] == {
+        "kind": "status",
+        "name": "ci/a",
+        "state": "error",
+        "url": "http://a",
+    }
+
+
+def test_ref_status_pending_when_anything_unfinished(monkeypatch):
+    _routes(
+        monkeypatch,
+        _status_routes(
+            statuses=[{"context": "ci/a", "state": "pending"}],
+            checks=[_check("lint")],
+        ),
+    )
+    assert _ref_status()["state"] == "pending"
+
+
+def test_ref_status_action_required_is_not_green(monkeypatch):
+    _routes(
+        monkeypatch, _status_routes(checks=[_check("x", conclusion="action_required")])
+    )
+    assert _ref_status()["state"] == "pending"
+
+
+def test_ref_status_none_when_no_checks_or_statuses(monkeypatch):
+    # GitHub reports an empty combined status as "pending"; it must not leak.
+    _routes(monkeypatch, _status_routes())
+    result = _ref_status()
+    assert result["state"] == "none"
+    assert result["check_runs"]["total"] == 0
+
+
+def test_ref_status_paginates_check_runs_and_clamps_pages(monkeypatch):
+    routes = _status_routes()
+    next_link = {"Link": '<https://api.github.com/x?page=2>; rel="next"'}
+    routes[("GET", "/commits/main/check-runs")] = [
+        MockResponse(json_data={"check_runs": [_check(f"c{i}")]}, headers=next_link)
+        for i in range(github.MAX_CHECK_RUN_PAGES)
+    ]
+    calls = _routes(monkeypatch, routes)
+    result = _ref_status()
+    pages = [c[1]["params"]["page"] for c in calls if c[0][1].endswith("check-runs")]
+    assert pages == list(range(1, github.MAX_CHECK_RUN_PAGES + 1))
+    assert result["truncated"] is True
+    # Unseen checks may still fail: an all-green prefix is not reported green.
+    assert result["state"] == "pending"
+
+
+def test_ref_status_follows_next_page_to_the_end(monkeypatch):
+    routes = _status_routes()
+    routes[("GET", "/commits/main/check-runs")] = [
+        MockResponse(
+            json_data={"check_runs": [_check("a")]},
+            headers={"Link": '<https://api.github.com/x?page=2>; rel="next"'},
+        ),
+        MockResponse(json_data={"check_runs": [_check("b", conclusion="failure")]}),
+    ]
+    _routes(monkeypatch, routes)
+    result = _ref_status()
+    assert result["truncated"] is False
+    assert result["check_runs"]["total"] == 2
+    assert result["state"] == "failure"
+
+
+def test_ref_status_caps_reported_names_but_not_counts(monkeypatch):
+    checks = [_check(f"c{i}", conclusion="failure") for i in range(40)]
+    _routes(monkeypatch, _status_routes(checks=checks))
+    result = _ref_status()
+    assert result["check_runs"]["failing"] == 40
+    assert len(result["failing"]) == github.MAX_REPORTED_CHECKS
+
+
+def test_ref_status_404_and_403(monkeypatch):
+    _routes(monkeypatch, {("GET", "/commits/main/status"): _err(404, "Not Found")})
+    result = _ref_status()
+    assert result["status"] == "error" and "not found" in result["message"]
+    _routes(monkeypatch, {("GET", "/commits/main/status"): _err(403, "Forbidden")})
+    assert _ref_status()["status"] == "error"
+
+
+def test_ref_status_rejects_bad_ref(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    result = json.loads(github.github_get_ref_status("octocat/Hello-World", "a b"))
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+# latest release
+
+
+def test_latest_release_returns_summary_without_body(monkeypatch):
+    _routes(
+        monkeypatch,
+        {
+            ("GET", "/releases/latest"): MockResponse(
+                json_data={
+                    "id": 7,
+                    "tag_name": "v1.2.0",
+                    "name": "v1.2.0",
+                    "body": "notes",
+                    "published_at": "2026-01-01T00:00:00Z",
+                    "html_url": "https://github.com/x/releases/v1.2.0",
+                }
+            )
+        },
+    )
+    result = json.loads(github.github_get_latest_release("octocat/Hello-World"))
+    assert result["status"] == "success"
+    assert result["release"]["tag"] == "v1.2.0"
+    assert result["release"]["published_at"] == "2026-01-01T00:00:00Z"
+    assert "body" not in result["release"]
+    assert result["tags"] == []
+
+
+def test_latest_release_none_yet_is_not_an_error(monkeypatch):
+    _routes(
+        monkeypatch,
+        {
+            ("GET", "/releases/latest"): _err(404, "Not Found"),
+            ("GET", ""): MockResponse(json_data={"full_name": "octocat/Hello-World"}),
+            ("GET", "/tags"): MockResponse(
+                json_data=[{"name": "v0.3.0", "commit": {"sha": SHA}}]
+            ),
+        },
+    )
+    result = json.loads(github.github_get_latest_release("octocat/Hello-World", 5))
+    assert result["status"] == "success"
+    assert result["release"] is None
+    assert result["tags"] == [{"name": "v0.3.0", "sha": SHA}]
+
+
+def test_latest_release_missing_repo_is_an_error(monkeypatch):
+    _routes(
+        monkeypatch,
+        {
+            ("GET", "/releases/latest"): _err(404, "Not Found"),
+            ("GET", ""): _err(404, "Not Found"),
+        },
+    )
+    result = json.loads(github.github_get_latest_release("octocat/Hello-World"))
+    assert result["status"] == "error"
+    assert "not found" in result["message"]
+
+
+def test_latest_release_clamps_tag_limit(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {
+            ("GET", "/releases/latest"): MockResponse(json_data={"tag_name": "v1"}),
+            ("GET", "/tags"): MockResponse(json_data=[]),
+        },
+    )
+    github.github_get_latest_release("octocat/Hello-World", 5000)
+    assert calls[1][1]["params"] == {"per_page": 100}
+
+
+def test_latest_release_403(monkeypatch):
+    _routes(monkeypatch, {("GET", "/releases/latest"): _err(403, "Forbidden")})
+    assert (
+        json.loads(github.github_get_latest_release("octocat/Hello-World"))["status"]
+        == "error"
+    )
+
+
+# create release
+
+
+def _release_payload(**extra):
+    return {
+        "id": 99,
+        "tag_name": "v1.0.0",
+        "name": "v1.0.0",
+        "body": "## What's Changed\n- stuff",
+        "draft": False,
+        "prerelease": False,
+        "html_url": "https://github.com/octocat/Hello-World/releases/tag/v1.0.0",
+        **extra,
+    }
+
+
+def _create_routes(overrides=None):
+    routes = {
+        ("GET", ""): MockResponse(json_data={"default_branch": "main"}),
+        ("GET", "/commits/main"): MockResponse(json_data={"sha": SHA}),
+        ("GET", "/git/ref/tags/v1.0.0"): _err(404, "Not Found"),
+        ("POST", "/releases"): MockResponse(
+            json_data=_release_payload(), status_code=201
+        ),
+    }
+    routes.update(overrides or {})
+    return routes
+
+
+def _create(**kwargs):
+    return json.loads(
+        github.github_create_release("octocat/Hello-World", "v1.0.0", **kwargs)
+    )
+
+
+def test_create_release_new_tag_uses_default_branch_sha(monkeypatch):
+    calls = _routes(monkeypatch, _create_routes())
+    result = _create()
+    assert result["status"] == "success"
+    assert result["tag"] == "v1.0.0"
+    assert result["sha"] == SHA
+    assert result["tag_created"] is True
+    assert result["release"]["html_url"].endswith("/v1.0.0")
+    assert "What's Changed" in result["release"]["body"]
+    post = calls[-1]
+    assert post[0] == ("POST", "/releases")
+    assert post[1]["json"] == {
+        "tag_name": "v1.0.0",
+        "name": "v1.0.0",
+        "draft": False,
+        "prerelease": False,
+        "generate_release_notes": True,
+        "target_commitish": SHA,
+    }
+
+
+def test_create_release_explicit_target_and_options(monkeypatch):
+    routes = _create_routes()
+    routes[("GET", "/commits/release/1.x")] = MockResponse(json_data={"sha": OTHER_SHA})
+    calls = _routes(monkeypatch, routes)
+    result = _create(
+        target="release/1.x",
+        name="One",
+        body="hi",
+        generate_release_notes=False,
+        draft=True,
+        prerelease=True,
+    )
+    assert result["sha"] == OTHER_SHA
+    assert not any(c[0] == ("GET", "") for c in calls)  # no default-branch lookup
+    assert calls[-1][1]["json"] == {
+        "tag_name": "v1.0.0",
+        "name": "One",
+        "body": "hi",
+        "draft": True,
+        "prerelease": True,
+        "generate_release_notes": False,
+        "target_commitish": OTHER_SHA,
+    }
+
+
+def test_create_release_refuses_tag_pointing_elsewhere(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        _create_routes(
+            {
+                ("GET", "/git/ref/tags/v1.0.0"): MockResponse(
+                    json_data={"object": {"sha": OTHER_SHA, "type": "commit"}}
+                )
+            }
+        ),
+    )
+    result = _create()
+    assert result["status"] == "error"
+    assert "already exists" in result["message"]
+    assert OTHER_SHA in result["message"]
+    assert not any(c[0][0] == "POST" for c in calls)
+
+
+def test_create_release_refuses_when_tag_already_has_release(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        _create_routes(
+            {
+                ("GET", "/git/ref/tags/v1.0.0"): MockResponse(
+                    json_data={"object": {"sha": SHA, "type": "commit"}}
+                ),
+                ("GET", "/releases/tags/v1.0.0"): MockResponse(
+                    json_data=_release_payload()
+                ),
+            }
+        ),
+    )
+    result = _create()
+    assert result["status"] == "error"
+    assert "already has a release" in result["message"]
+    assert not any(c[0][0] == "POST" for c in calls)
+
+
+def test_create_release_for_existing_tag_at_target_without_release(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        _create_routes(
+            {
+                ("GET", "/git/ref/tags/v1.0.0"): MockResponse(
+                    json_data={"object": {"sha": SHA, "type": "commit"}}
+                ),
+                ("GET", "/releases/tags/v1.0.0"): _err(404, "Not Found"),
+            }
+        ),
+    )
+    result = _create()
+    assert result["status"] == "success"
+    assert result["tag_created"] is False
+    assert "target_commitish" not in calls[-1][1]["json"]
+
+
+def test_create_release_peels_annotated_tag(monkeypatch):
+    _routes(
+        monkeypatch,
+        _create_routes(
+            {
+                ("GET", "/git/ref/tags/v1.0.0"): MockResponse(
+                    json_data={"object": {"sha": "t" * 40, "type": "tag"}}
+                ),
+                ("GET", "/git/tags/" + "t" * 40): MockResponse(
+                    json_data={"object": {"sha": SHA, "type": "commit"}}
+                ),
+                ("GET", "/releases/tags/v1.0.0"): _err(404, "Not Found"),
+            }
+        ),
+    )
+    assert _create()["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "tag", ["", "  ", "refs/tags/v1", "v1 0", "v1..0", "v1:0", "/v1"]
+)
+def test_create_release_rejects_invalid_tag(monkeypatch, tag):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    result = json.loads(github.github_create_release("octocat/Hello-World", tag))
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+def test_create_release_unknown_target_404(monkeypatch):
+    routes = _create_routes()
+    routes[("GET", "/commits/nope")] = _err(404, "No commit found for SHA: nope")
+    _routes(monkeypatch, routes)
+    result = _create(target="nope")
+    assert result["status"] == "error"
+    assert "not found" in result["message"]
+
+
+def test_create_release_403_is_a_write_error(monkeypatch):
+    _routes(
+        monkeypatch, _create_routes({("POST", "/releases"): _err(403, "Forbidden")})
+    )
+    result = _create()
+    assert result["status"] == "error"
+    assert "push access" in result["message"]
+
+
+def test_create_release_422_is_labeled(monkeypatch):
+    _routes(
+        monkeypatch,
+        _create_routes({("POST", "/releases"): _err(422, "Validation Failed")}),
+    )
+    result = _create()
+    assert result["status"] == "error"
+    assert "rejected the release" in result["message"]
+
+
+def test_create_release_rejects_non_bool_flags(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    result = _create(draft="yes")
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+# update release
+
+
+def test_update_release_by_id_sends_only_given_fields(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {
+            ("PATCH", "/releases/99"): MockResponse(
+                json_data=_release_payload(body="new")
+            )
+        },
+    )
+    result = json.loads(
+        github.github_update_release("octocat/Hello-World", "99", body="new")
+    )
+    assert result["status"] == "success"
+    assert result["release"]["body"] == "new"
+    assert calls[0][1]["json"] == {"body": "new"}
+
+
+def test_update_release_by_tag_looks_up_id(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {
+            ("GET", "/releases/tags/v1.0.0"): MockResponse(json_data={"id": 99}),
+            ("PATCH", "/releases/99"): MockResponse(json_data=_release_payload()),
+        },
+    )
+    result = json.loads(
+        github.github_update_release(
+            "octocat/Hello-World", "v1.0.0", name="N", prerelease=False
+        )
+    )
+    assert result["status"] == "success"
+    assert calls[1][1]["json"] == {"name": "N", "prerelease": False}
+
+
+def test_update_release_requires_a_field(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    result = json.loads(github.github_update_release("octocat/Hello-World", "99"))
+    assert result["status"] == "error"
+    assert "Nothing to update" in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_update_release_empty_body_is_a_valid_update(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {("PATCH", "/releases/5"): MockResponse(json_data=_release_payload())},
+    )
+    github.github_update_release("octocat/Hello-World", "5", body="")
+    assert calls[0][1]["json"] == {"body": ""}
+
+
+@pytest.mark.parametrize(
+    "status,needle", [(404, "not found"), (403, "push access"), (422, "rejected")]
+)
+def test_update_release_error_mapping(monkeypatch, status, needle):
+    _routes(monkeypatch, {("PATCH", "/releases/5"): _err(status, "x")})
+    result = json.loads(
+        github.github_update_release("octocat/Hello-World", "5", body="b")
+    )
+    assert result["status"] == "error"
+    assert needle in result["message"]
+
+
+# workflow runs
+
+
+def _run(i, **extra):
+    return {
+        "id": i,
+        "name": "Publish",
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "v1.0.0",
+        "head_sha": SHA,
+        "html_url": f"https://github.com/x/actions/runs/{i}",
+        "created_at": "2026-11-05T00:00:00Z",
+        **extra,
+    }
+
+
+def test_workflow_runs_returns_summaries_and_sends_filters(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {
+            ("GET", "/actions/runs"): MockResponse(
+                json_data={"total_count": 1, "workflow_runs": [_run(1)]}
+            )
+        },
+    )
+    result = json.loads(
+        github.github_list_workflow_runs(
+            "octocat/Hello-World",
+            branch_or_tag="v1.0.0",
+            head_sha=SHA,
+            event="push",
+            limit=5,
+        )
+    )
+    assert result["status"] == "success"
+    assert result["runs"][0]["name"] == "Publish"
+    assert result["runs"][0]["conclusion"] == "success"
+    assert result["truncated"] is False
+    assert calls[0][1]["params"] == {
+        "per_page": 5,
+        "page": 1,
+        "branch": "v1.0.0",
+        "head_sha": SHA,
+        "event": "push",
+    }
+
+
+def test_workflow_runs_clamps_limit_and_reports_next_page(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        {
+            ("GET", "/actions/runs"): MockResponse(
+                json_data={"workflow_runs": []},
+                headers={"Link": '<https://api.github.com/x?page=2>; rel="next"'},
+            )
+        },
+    )
+    result = json.loads(
+        github.github_list_workflow_runs("octocat/Hello-World", limit=9999)
+    )
+    assert calls[0][1]["params"]["per_page"] == 100
+    assert result["truncated"] is True and result["next_page"] == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"head_sha": "xyz"}, {"event": "Push Event"}, {"branch_or_tag": "a b"}],
+)
+def test_workflow_runs_reject_bad_filters(monkeypatch, kwargs):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    result = json.loads(
+        github.github_list_workflow_runs("octocat/Hello-World", **kwargs)
+    )
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_workflow_runs_error_mapping(monkeypatch, status):
+    _routes(monkeypatch, {("GET", "/actions/runs"): _err(status, "x")})
+    result = json.loads(github.github_list_workflow_runs("octocat/Hello-World"))
+    assert result["status"] == "error"
+
+
+# --- update submodule ------------------------------------------------------
+
+HEAD = "1" * 40
+TREE = "2" * 40
+NEW_TREE = "3" * 40
+NEW_COMMIT = "4" * 40
+OLD_SUB = "5" * 40
+NEW_SUB = "6" * 40
+GITMODULES = (
+    '[submodule "other"]\n\tpath = other\n\turl = https://github.com/o/other.git\n'
+    '[submodule "xagent"]\n\tpath = xagent\n\turl = git@github.com:xorbitsai/xagent.git\n'
+)
+
+
+def _sub_routes(overrides=None, entry=None, gitmodules=GITMODULES):
+    entry = entry or {
+        "path": "xagent",
+        "mode": "160000",
+        "type": "commit",
+        "sha": OLD_SUB,
+    }
+    routes = {
+        ("GET", ""): MockResponse(json_data={"default_branch": "main"}),
+        ("GET", "/git/ref/heads/main"): MockResponse(
+            json_data={"object": {"sha": HEAD}}
+        ),
+        ("GET", f"/git/commits/{HEAD}"): MockResponse(
+            json_data={"tree": {"sha": TREE}}
+        ),
+        ("GET", f"/git/trees/{TREE}"): MockResponse(
+            json_data={
+                "tree": [
+                    {
+                        "path": "README.md",
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": "e" * 40,
+                    },
+                    entry,
+                ]
+            }
+        ),
+        ("GET", "/git/ref/heads/bump/xagent"): _err(404, "Not Found"),
+        ("POST", "/git/trees"): MockResponse(
+            json_data={"sha": NEW_TREE}, status_code=201
+        ),
+        ("POST", "/git/commits"): MockResponse(
+            json_data={"sha": NEW_COMMIT}, status_code=201
+        ),
+        ("POST", "/git/refs"): MockResponse(
+            json_data={"ref": "refs/heads/bump/xagent"}, status_code=201
+        ),
+        ("GET", "/contents/.gitmodules"): MockResponse(
+            json_data={
+                "encoding": "base64",
+                "content": base64.b64encode(gitmodules.encode()).decode(),
+            }
+        ),
+    }
+    routes.update(overrides or {})
+    return routes
+
+
+def _bump(**kwargs):
+    args = {"path": "xagent", "sha": NEW_SUB, "branch": "bump/xagent"}
+    args.update(kwargs)
+    return json.loads(github.github_update_submodule("octocat/Hello-World", **args))
+
+
+def _posts(calls):
+    return [c for c in calls if c[0][0] == "POST"]
+
+
+def test_update_submodule_happy_path(monkeypatch):
+    calls = _routes(monkeypatch, _sub_routes())
+    result = _bump()
+    assert result["status"] == "success"
+    assert result["updated"] is True
+    assert (result["old_sha"], result["new_sha"]) == (OLD_SUB, NEW_SUB)
+    assert result["commit_sha"] == NEW_COMMIT
+    assert result["branch"] == "bump/xagent"
+    assert result["compare_url"] == (
+        f"https://github.com/xorbitsai/xagent/compare/{OLD_SUB}...{NEW_SUB}"
+    )
+    posts = {c[0][1]: c[1]["json"] for c in _posts(calls)}
+    assert posts["/git/trees"] == {
+        "base_tree": TREE,
+        "tree": [
+            {"path": "xagent", "mode": "160000", "type": "commit", "sha": NEW_SUB}
+        ],
+    }
+    assert posts["/git/commits"] == {
+        "message": f"chore: bump xagent to {NEW_SUB[:8]}",
+        "tree": NEW_TREE,
+        "parents": [HEAD],
+    }
+    assert posts["/git/refs"] == {"ref": "refs/heads/bump/xagent", "sha": NEW_COMMIT}
+
+
+def test_update_submodule_custom_base_message_and_uppercase_sha(monkeypatch):
+    routes = _sub_routes()
+    routes[("GET", "/git/ref/heads/release/1")] = routes.pop(
+        ("GET", "/git/ref/heads/main")
+    )
+    calls = _routes(monkeypatch, routes)
+    result = _bump(
+        base="release/1", message="custom", sha=NEW_SUB.upper().replace("6", "A")
+    )
+    assert result["status"] == "success"
+    assert result["new_sha"] == "a" * 40
+    assert not any(c[0] == ("GET", "") for c in calls)
+    assert [
+        c[1]["json"]["message"] for c in _posts(calls) if c[0][1] == "/git/commits"
+    ] == ["custom"]
+
+
+def test_update_submodule_compare_url_is_optional(monkeypatch):
+    for routes in (
+        _sub_routes({("GET", "/contents/.gitmodules"): _err(404, "Not Found")}),
+        _sub_routes(gitmodules="garbage"),
+        _sub_routes(
+            gitmodules='[submodule "x"]\n\tpath = xagent\n\turl = https://gitlab.com/o/x.git\n'
+        ),
+    ):
+        _routes(monkeypatch, routes)
+        result = _bump()
+        assert result["status"] == "success"
+        assert result["compare_url"] is None
+
+
+def test_update_submodule_nested_path(monkeypatch):
+    routes = _sub_routes()
+    routes[("GET", f"/git/trees/{TREE}")] = MockResponse(
+        json_data={
+            "tree": [
+                {"path": "libs", "mode": "040000", "type": "tree", "sha": "7" * 40}
+            ]
+        }
+    )
+    routes[("GET", f"/git/trees/{'7' * 40}")] = MockResponse(
+        json_data={
+            "tree": [
+                {"path": "xagent", "mode": "160000", "type": "commit", "sha": OLD_SUB}
+            ]
+        }
+    )
+    calls = _routes(monkeypatch, routes)
+    result = _bump(path="libs/xagent")
+    assert result["status"] == "success"
+    tree_post = next(c for c in _posts(calls) if c[0][1] == "/git/trees")
+    assert tree_post[1]["json"]["tree"][0]["path"] == "libs/xagent"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"path": "xagent", "mode": "100644", "type": "blob", "sha": "e" * 40},
+        {"path": "xagent", "mode": "040000", "type": "tree", "sha": "e" * 40},
+    ],
+)
+def test_update_submodule_refuses_non_submodule(monkeypatch, entry):
+    calls = _routes(monkeypatch, _sub_routes(entry=entry))
+    result = _bump()
+    assert result["status"] == "error"
+    assert "not a submodule" in result["message"]
+    assert _posts(calls) == []
+
+
+def test_update_submodule_missing_path(monkeypatch):
+    calls = _routes(monkeypatch, _sub_routes())
+    result = _bump(path="nope")
+    assert result["status"] == "error"
+    assert "does not exist" in result["message"]
+    assert _posts(calls) == []
+
+
+def test_update_submodule_noop_when_already_at_sha(monkeypatch):
+    calls = _routes(monkeypatch, _sub_routes())
+    result = _bump(sha=OLD_SUB)
+    assert result["status"] == "success"
+    assert result["updated"] is False
+    assert "already at" in result["message"]
+    assert _posts(calls) == []
+
+
+def test_update_submodule_refuses_existing_branch_before_writing(monkeypatch):
+    calls = _routes(
+        monkeypatch,
+        _sub_routes(
+            {
+                ("GET", "/git/ref/heads/bump/xagent"): MockResponse(
+                    json_data={"object": {}}
+                )
+            }
+        ),
+    )
+    result = _bump()
+    assert result["status"] == "error"
+    assert "already exists" in result["message"]
+    assert _posts(calls) == []
+
+
+def test_update_submodule_branch_race_422(monkeypatch):
+    _routes(
+        monkeypatch,
+        _sub_routes({("POST", "/git/refs"): _err(422, "Reference already exists")}),
+    )
+    result = _bump()
+    assert result["status"] == "error"
+    assert "already exists" in result["message"]
+
+
+@pytest.mark.parametrize("sha", ["", "abc123", "g" * 40, "6" * 41, None])
+def test_update_submodule_rejects_bad_sha(monkeypatch, sha):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    assert _bump(sha=sha)["status"] == "error"
+    mock_request.assert_not_called()
+
+
+@pytest.mark.parametrize("branch", ["", "a b", "refs/heads/x", "a..b"])
+def test_update_submodule_rejects_bad_branch(monkeypatch, branch):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    assert _bump(branch=branch)["status"] == "error"
+    mock_request.assert_not_called()
+
+
+def test_update_submodule_404_on_base(monkeypatch):
+    _routes(
+        monkeypatch,
+        _sub_routes({("GET", "/git/ref/heads/main"): _err(404, "Not Found")}),
+    )
+    result = _bump()
+    assert result["status"] == "error"
+    assert "not found" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "route,status,needle",
+    [
+        ("/git/trees", 403, "push access"),
+        ("/git/commits", 403, "push access"),
+        ("/git/refs", 403, "push access"),
+        ("/git/trees", 422, "rejected the submodule update"),
+        ("/git/commits", 404, "Not Found"),
+    ],
+)
+def test_update_submodule_write_error_mapping(monkeypatch, route, status, needle):
+    _routes(monkeypatch, _sub_routes({("POST", route): _err(status, "Not Found")}))
+    result = _bump()
+    assert result["status"] == "error"
+    assert needle in result["message"]
+
+
+# --- Change statistics, branch listing and date-window commit counts --------
+# (xagent-saas#3583, #3584, #3585: Toby answered GitHub statistics questions
+# from data the connector dropped or never fetched completely.)
+
+
+def test_get_pull_request_reports_change_stats(monkeypatch):
+    """The single-PR endpoint carries changed_files/additions/deletions; the
+    tool must pass them through instead of dropping them in the summary."""
+    monkeypatch.setattr(
+        github.requests,
+        "request",
+        Mock(
+            return_value=MockResponse(
+                json_data={
+                    "number": 12,
+                    "changed_files": 7,
+                    "additions": 240,
+                    "deletions": 0,
+                    "commits": 3,
+                }
+            )
+        ),
+    )
+
+    result = json.loads(github.github_get_pull_request("octocat/Hello-World", 12))
+
+    assert result["status"] == "success"
+    assert result["change_stats"] == {
+        "changed_files": 7,
+        "additions": 240,
+        "deletions": 0,
+        "commits": 3,
+    }
+    assert result["missing_stats"] == []
+
+
+def test_get_pull_request_names_missing_change_stats_instead_of_zero(monkeypatch):
+    monkeypatch.setattr(
+        github.requests,
+        "request",
+        Mock(return_value=MockResponse(json_data={"number": 12, "additions": 5})),
+    )
+
+    result = json.loads(github.github_get_pull_request("octocat/Hello-World", 12))
+
+    assert result["change_stats"]["changed_files"] is None
+    assert result["change_stats"]["deletions"] is None
+    assert result["change_stats"]["additions"] == 5
+    assert result["missing_stats"] == ["changed_files", "deletions", "commits"]
+
+
+def _paged(pages, *, path_check=None):
+    """Mock requests.request serving `pages` in order; every page except the
+    last carries a Link rel="next"."""
+    calls = []
+
+    def fake_request(**kwargs):
+        calls.append(kwargs)
+        index = len(calls) - 1
+        if path_check is not None:
+            path_check(kwargs)
+        headers = (
+            {"Link": '<https://api.github.com/x?page=2>; rel="next"'}
+            if index < len(pages) - 1
+            else {}
+        )
+        return MockResponse(json_data=pages[index], headers=headers)
+
+    return fake_request, calls
+
+
+def test_list_branches_reads_every_page_and_matches_prefix(monkeypatch):
+    first = [{"name": f"feature-{i:03d}"} for i in range(99)] + [{"name": "xero/a"}]
+    second = [
+        {"name": "xero/b"},
+        {"name": "main"},
+        {"name": "xeroish"},
+        {"name": "feature/xero/c"},
+    ]
+    fake, calls = _paged([first, second])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_list_branches("octocat/Hello-World", prefix="xero/")
+    )
+
+    assert result["status"] == "success"
+    assert result["complete"] is True
+    assert result["total_count"] == 104
+    assert result["matching_count"] == 2
+    assert result["branches"] == ["xero/a", "xero/b"]
+    assert result["branches_listed_truncated"] is False
+    assert [c["params"]["page"] for c in calls] == [1, 2]
+    assert all(c["params"]["per_page"] == 100 for c in calls)
+    assert calls[0]["url"] == (
+        f"{github.GITHUB_BASE_URL}/repos/octocat/Hello-World/branches"
+    )
+
+
+def test_list_branches_without_prefix_returns_all_names(monkeypatch):
+    fake, _ = _paged([[{"name": "main"}, {"name": "dev"}]])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World"))
+
+    assert result["total_count"] == 2
+    assert result["branches"] == ["dev", "main"]
+
+
+def test_list_branches_fails_closed_at_page_limit(monkeypatch):
+    pages = [[{"name": f"b{p}-{i}"} for i in range(100)] for p in range(50)]
+    fake, calls = _paged(pages)
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_list_branches("octocat/Hello-World", prefix="xero/")
+    )
+
+    assert result["status"] == "error"
+    assert "incomplete" in result["message"]
+    assert "total_count" not in result
+    assert len(calls) == github.MAX_COMPLETE_SCAN_PAGES
+
+
+def test_complete_scan_fails_closed_when_time_budget_runs_out(monkeypatch):
+    clock = itertools.count(0, github.MAX_COMPLETE_SCAN_SECONDS)
+    monkeypatch.setattr(github, "_monotonic", lambda: next(clock))
+    fake, calls = _paged([[{"name": "a"}], [{"name": "b"}], [{"name": "c"}]])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World"))
+
+    assert result["status"] == "error"
+    assert "incomplete" in result["message"]
+    assert "rather than estimating" in result["message"]
+    assert len(calls) == 1
+
+
+def _commit(sha, committed_at, message="change"):
+    return {
+        "sha": sha,
+        "html_url": f"https://github.com/octocat/Hello-World/commit/{sha}",
+        "commit": {
+            "message": message,
+            "author": {"name": "Ada", "date": committed_at},
+            "committer": {"name": "GitHub", "date": committed_at},
+        },
+    }
+
+
+def test_count_commits_uses_local_day_bounds_across_dst_change(monkeypatch):
+    """Sydney moves from +10:00 to +11:00 at 02:00 on 2026-10-04, inside the
+    1-10 October window: the window starts at local midnight +10:00 and ends
+    at local midnight +11:00, and each commit is shown with its own offset."""
+    page_one = [
+        _commit("end-excluded", "2026-10-10T13:00:00Z"),
+        _commit("end-included", "2026-10-10T12:59:59Z"),
+        _commit("after-dst", "2026-10-04T16:30:00Z"),
+    ]
+    page_two = [
+        _commit("before-dst", "2026-10-03T15:30:00Z"),
+        _commit("start-included", "2026-09-30T14:00:00Z"),
+    ]
+    fake, calls = _paged([page_one, page_two])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World",
+            since_date="2026-10-01",
+            until_date="2026-10-10",
+            timezone="Australia/Sydney",
+            branch="main",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["complete"] is True
+    assert result["timezone"] == "Australia/Sydney"
+    assert result["date_basis"] == "committer_date"
+    assert result["window_start"] == "2026-10-01T00:00:00+10:00"
+    assert result["window_end"] == "2026-10-11T00:00:00+11:00"
+    assert result["commit_count"] == 4
+    assert [c["sha"] for c in result["commits"]] == [
+        "end-included",
+        "after-dst",
+        "before-dst",
+        "start-included",
+    ]
+    local_times = {c["sha"]: c["committed_at"] for c in result["commits"]}
+    assert local_times["after-dst"] == "2026-10-05T03:30:00+11:00"
+    assert local_times["before-dst"] == "2026-10-04T01:30:00+10:00"
+    assert local_times["start-included"] == "2026-10-01T00:00:00+10:00"
+    params = calls[0]["params"]
+    assert params["sha"] == "main"
+    assert params["since"] == "2026-09-30T14:00:00Z"
+    assert params["until"] == "2026-10-10T13:00:00Z"
+    assert [c["params"]["page"] for c in calls] == [1, 2]
+
+
+def test_count_commits_omits_sha_for_default_branch(monkeypatch):
+    fake, calls = _paged([[]])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World", "2026-10-01", "2026-10-01", "UTC"
+        )
+    )
+
+    assert result["commit_count"] == 0
+    assert result["complete"] is True
+    assert result["branch"] is None
+    assert "sha" not in calls[0]["params"]
+
+
+@pytest.mark.parametrize(
+    ("since_date", "until_date", "tz", "expected"),
+    [
+        ("2026-10-01", "2026-10-10", "Mars/Olympus", "IANA"),
+        ("2026-10-10", "2026-10-01", "UTC", "until_date"),
+        ("1 Oct", "2026-10-10", "UTC", "YYYY-MM-DD"),
+        ("2026-10-01", "2026-10-10", "", "timezone"),
+    ],
+)
+def test_count_commits_rejects_bad_window(
+    monkeypatch, since_date, until_date, tz, expected
+):
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+
+    result = json.loads(
+        github.github_count_commits("octocat/Hello-World", since_date, until_date, tz)
+    )
+
+    assert result["status"] == "error"
+    assert expected in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_count_commits_fails_closed_at_page_limit(monkeypatch):
+    pages = [
+        [_commit(f"c{p}-{i}", "2026-10-02T00:00:00Z") for i in range(100)]
+        for p in range(50)
+    ]
+    fake, calls = _paged(pages)
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World", "2026-10-01", "2026-10-10", "UTC"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "incomplete" in result["message"]
+    assert "commit_count" not in result
+    assert len(calls) == github.MAX_COMPLETE_SCAN_PAGES
+
+
+def test_count_commits_caps_listed_commits_but_not_the_count(monkeypatch):
+    commits = [_commit(f"c{i}", "2026-10-02T00:00:00Z") for i in range(150)]
+    fake, _ = _paged([commits[:100], commits[100:]])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World", "2026-10-01", "2026-10-10", "UTC"
+        )
+    )
+
+    assert result["commit_count"] == 150
+    assert len(result["commits"]) == github.MAX_LISTED_COMMITS
+    assert result["commits_listed_truncated"] is True
+
+
+def test_get_pull_request_does_not_take_a_boolean_for_a_statistic(monkeypatch):
+    monkeypatch.setattr(
+        github.requests,
+        "request",
+        Mock(
+            return_value=MockResponse(
+                json_data={
+                    "changed_files": True,
+                    "additions": 1,
+                    "deletions": 1,
+                    "commits": 1,
+                }
+            )
+        ),
+    )
+
+    result = json.loads(github.github_get_pull_request("octocat/Hello-World", 1))
+
+    assert result["change_stats"]["changed_files"] is None
+    assert result["missing_stats"] == ["changed_files"]
+
+
+@pytest.mark.parametrize("prefix", ["xero/*", " xero/", "xero/[ab]"])
+def test_list_branches_rejects_a_prefix_no_branch_can_match(monkeypatch, prefix):
+    """A wildcard or a space would otherwise come back as a confident
+    "0 matches, complete" -- a false statement about the repository."""
+    mock_request = Mock()
+    monkeypatch.setattr(github.requests, "request", mock_request)
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World", prefix))
+
+    assert result["status"] == "error"
+    assert "literal prefix" in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_complete_scan_fails_closed_on_mid_scan_rate_limit(monkeypatch):
+    """A rate limit on page 2 must not sleep inside the scan (its deadline
+    cannot see that sleep) and must not hand back page 1 as the total."""
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(
+                json_data=[{"name": "a"}],
+                headers={"Link": '<https://api.github.com/x?page=2>; rel="next"'},
+            ),
+            MockResponse(
+                json_data={"message": "rate limited"},
+                status_code=429,
+                headers={"Retry-After": "1"},
+            ),
+        ]
+    )
+    monkeypatch.setattr(github.requests, "request", mock_request)
+    sleep_mock = Mock()
+    monkeypatch.setattr(github, "_sleep", sleep_mock)
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World"))
+
+    assert result["status"] == "error"
+    assert "rate limited" in result["message"]
+    assert "total_count" not in result
+    assert mock_request.call_count == 2
+    sleep_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("page", "expected"),
+    [
+        ({"message": "not a list"}, "non-list page"),
+        ([{"name": "main"}, {"protected": False}], "without a name"),
+    ],
+)
+def test_list_branches_rejects_malformed_pages(monkeypatch, page, expected):
+    monkeypatch.setattr(
+        github.requests, "request", Mock(return_value=MockResponse(json_data=page))
+    )
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World"))
+
+    assert result["status"] == "error"
+    assert expected in result["message"]
+
+
+def test_count_commits_rejects_a_commit_without_committer_date(monkeypatch):
+    broken = _commit("broken", "2026-10-02T00:00:00Z")
+    del broken["commit"]["committer"]
+    fake, _ = _paged([[broken]])
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World", "2026-10-01", "2026-10-10", "UTC"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "without a committer date" in result["message"]
+
+
+def test_count_commits_limit_error_says_to_split_the_window(monkeypatch):
+    pages = [
+        [_commit(f"c{p}-{i}", "2026-10-02T00:00:00Z") for i in range(100)]
+        for p in range(50)
+    ]
+    fake, _ = _paged(pages)
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(
+        github.github_count_commits(
+            "octocat/Hello-World", "2026-10-01", "2026-10-10", "UTC"
+        )
+    )
+
+    assert "shorter date ranges" in result["message"]
+
+
+def test_list_branches_caps_listed_names_but_not_the_counts(monkeypatch):
+    pages = [[{"name": f"b{p}-{i:03d}"} for i in range(100)] for p in range(4)]
+    fake, _ = _paged(pages)
+    monkeypatch.setattr(github.requests, "request", fake)
+
+    result = json.loads(github.github_list_branches("octocat/Hello-World"))
+
+    assert result["total_count"] == 400
+    assert result["matching_count"] == 400
+    assert len(result["branches"]) == github.MAX_LISTED_BRANCHES
+    assert result["branches_listed_truncated"] is True

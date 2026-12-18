@@ -10,16 +10,34 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from xagent.core.agent import AgentExecutionAdapter, AgentExecutionConfig, ReActPattern
+from xagent.core.agent import (
+    AgentExecutionAdapter,
+    AgentExecutionConfig,
+    ExecutionContext,
+    PatternRuntime,
+    ReActPattern,
+)
+from xagent.core.agent import execution_adapter as execution_adapter_module
+from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
 from xagent.core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
 from xagent.core.agent.execution_adapter import INTERRUPTED_USER_MESSAGE
-from xagent.core.agent.result import NO_OUTPUT_PLACEHOLDER
+from xagent.core.agent.result import COMPLETION_OUTCOMES, NO_OUTPUT_PLACEHOLDER
 from xagent.core.agent.runner import UserMessageInjectionOutcome
 from xagent.core.agent.service import AgentService
 from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.task_runtime import PREFERRED_INPUT_MODALITIES_METADATA_KEY
+from xagent.core.utils.timezones import weekday_name
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
 
 
 class FakeLLM:
@@ -119,6 +137,41 @@ class RecordingRegistry:
         return StartHandle()
 
 
+class BindingSnapshotRegistry:
+    def __init__(self) -> None:
+        self.handles: dict[str, SimpleNamespace] = {}
+        self.started_runners: list[Any] = []
+        self.resumed_binding: tuple[Any, Any] | None = None
+        self.resume_kwargs: dict[str, Any] | None = None
+
+    def start(
+        self,
+        runner: Any,
+        *,
+        execution_id: str,
+        metadata: dict[str, Any],
+        **_kwargs: Any,
+    ) -> StartHandle:
+        self.started_runners.append(runner)
+        self.handles[execution_id] = SimpleNamespace(
+            runner=runner,
+            metadata=dict(metadata),
+        )
+        return StartHandle()
+
+    def get(self, execution_id: str) -> SimpleNamespace | None:
+        return self.handles.get(execution_id)
+
+    async def resume(self, execution_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.resume_kwargs = dict(kwargs)
+        runner = self.handles[execution_id].runner
+        self.resumed_binding = (
+            runner.agent.memory_store,
+            runner.agent.memory_tools_factory,
+        )
+        return {"success": True, "output": "resumed"}
+
+
 class NoSkillManager:
     async def list_skills(self) -> list[dict[str, Any]]:
         return []
@@ -135,6 +188,34 @@ class ReusedExecutionAdapter:
     async def execute(self, **kwargs: Any) -> dict[str, Any]:
         self.execute_kwargs = dict(kwargs)
         return {"success": True}
+
+
+def test_runner_pattern_kwargs_include_custom_memory_tool_factory() -> None:
+    def factory(**_kwargs: Any) -> list[Any]:
+        return []
+
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(
+            name="memory-factory-kwargs",
+            pattern="auto",
+            llm=FakeLLM([]),
+            memory_store=InMemoryMemoryStore(),
+            memory_tools_factory=factory,
+        )
+    )
+    runner, _ = adapter._build_runner()
+    pattern = runner.agent.patterns[0]
+
+    kwargs = runner._build_pattern_kwargs(
+        pattern=pattern,
+        task="remember",
+        context=ExecutionContext(execution_id="memory-factory-kwargs"),
+        tools=[],
+        runtime=PatternRuntime(execution_id="memory-factory-kwargs"),
+        streaming_handler=None,
+    )
+
+    assert kwargs["memory_tools_factory"] is factory
 
 
 def test_execution_adapter_can_disable_skills_and_preserve_internal_metadata() -> None:
@@ -176,6 +257,71 @@ def test_execution_adapter_can_disable_skills_and_preserve_internal_metadata() -
     assert metadata["builtin_agent_name"] == "internal_worker"
     assert normalized["metadata"]["agent_type"] == "builtin"
     assert normalized["metadata"]["builtin_agent_name"] == "internal_worker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern_name", ["react", "dag_plan_execute", "auto"])
+async def test_execution_binding_is_snapshotted_until_next_start_or_resume(
+    pattern_name: str,
+) -> None:
+    old_store = InMemoryMemoryStore()
+    new_store = InMemoryMemoryStore()
+
+    def old_factory(_request: object) -> list[str]:
+        return ["old"]
+
+    def new_factory(_request: object) -> list[str]:
+        return ["new"]
+
+    registry = BindingSnapshotRegistry()
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(
+            name="memory-binding-snapshot",
+            pattern=pattern_name,
+            llm=FakeLLM([]),
+            registry=cast(Any, registry),
+            memory_store=old_store,
+            memory_tools_factory=old_factory,
+            execution_metadata={
+                MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY: "old-fingerprint"
+            },
+        )
+    )
+
+    adapter.start(task="active turn", task_id="active")
+    active_runner = registry.started_runners[-1]
+
+    adapter.config.memory_store = new_store
+    adapter.config.memory_tools_factory = new_factory
+    adapter.config.execution_metadata = {
+        MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY: "new-fingerprint"
+    }
+
+    assert active_runner.agent.memory_store is old_store
+    assert active_runner.agent.memory_tools_factory is old_factory
+    assert (
+        active_runner.agent.metadata[MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY]
+        == "old-fingerprint"
+    )
+
+    adapter.start(task="next turn", task_id="next")
+    next_runner = registry.started_runners[-1]
+    assert next_runner.agent.memory_store is new_store
+    assert next_runner.agent.memory_tools_factory is new_factory
+    assert (
+        next_runner.agent.metadata[MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY]
+        == "new-fingerprint"
+    )
+
+    await adapter.resume("active")
+    assert registry.resumed_binding == (new_store, new_factory)
+    assert registry.resume_kwargs is not None
+    assert (
+        registry.resume_kwargs["metadata"][
+            MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY
+        ]
+        == "new-fingerprint"
+    )
 
 
 @pytest.mark.asyncio
@@ -497,11 +643,8 @@ async def test_request_context_timezone_reaches_both_prompt_clocks() -> None:
     )
 
     assert result["success"] is True
-    system_prompt = next(
-        message["content"]
-        for message in llm.calls[0]["messages"]
-        if message["role"] == "system"
-    )
+    # Both the turn clock and the turn-start date use the request timezone.
+    system_prompt = _all_text(llm.calls[0]["messages"])
 
     # created_at is a dataclass default_factory, so it cannot be monkeypatched
     # from here. Reading the UTC stamp back out of the prompt pins the pair
@@ -515,15 +658,13 @@ async def test_request_context_timezone_reaches_both_prompt_clocks() -> None:
         .replace(tzinfo=timezone.utc)
         .astimezone(ZoneInfo("Australia/Melbourne"))
     )
+    local_date = f"{expected_local.date()} ({weekday_name(expected_local)})"
 
     assert (
-        f"Turn started at: {expected_local.strftime('%Y-%m-%d %H:%M:%S')} "
+        f"Turn started at: {local_date} {expected_local:%H:%M:%S} "
         f"(Australia/Melbourne, UTC+" in system_prompt
     )
-    assert (
-        f"Turn-start date (Australia/Melbourne): {expected_local.date().isoformat()}. "
-        in system_prompt
-    )
+    assert f"Turn-start date (Australia/Melbourne): {local_date}." in system_prompt
 
 
 @pytest.mark.asyncio
@@ -543,11 +684,7 @@ async def test_request_context_without_timezone_keeps_utc_clocks() -> None:
     result = await adapter.execute(task="Say done", task_id="utc-exec", context={})
 
     assert result["success"] is True
-    system_prompt = next(
-        message["content"]
-        for message in llm.calls[0]["messages"]
-        if message["role"] == "system"
-    )
+    system_prompt = _all_text(llm.calls[0]["messages"])
     assert "Turn-start date (UTC): " in system_prompt
     assert " UTC. Real time keeps advancing" in system_prompt
     assert "which is" not in system_prompt
@@ -846,7 +983,9 @@ async def test_execution_adapter_includes_persisted_conversation_history() -> No
     assert result["success"] is True
     messages = llm.calls[0]["messages"]
     assert [
-        message["content"] for message in messages if message["role"] == "user"
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
     ] == [
         "用 Python 生成随机整数",
         "生成一个返回给我",
@@ -897,9 +1036,11 @@ async def test_execution_adapter_includes_persisted_execution_context_before_his
         and "Previous tool result: output/index_en.html exists." in message["content"]
         for message in messages
     )
-    assert [message["content"] for message in messages if message["role"] == "user"][
-        -2:
-    ] == ["写到文件", "继续修改文件"]
+    assert [
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
+    ][-2:] == ["写到文件", "继续修改文件"]
 
 
 @pytest.mark.asyncio
@@ -928,7 +1069,9 @@ async def test_agent_service_passes_conversation_history_to_execution_adapter() 
     assert result["success"] is True
     messages = llm.calls[0]["messages"]
     assert [
-        message["content"] for message in messages if message["role"] == "user"
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
     ] == [
         "用 Python 生成随机整数",
         "生成一个返回给我",
@@ -1870,6 +2013,33 @@ def test_execution_adapter_preserves_completion_outcome(reason: str) -> None:
     assert result["metadata"]["termination_reason"] == reason
 
 
+def _normalized_outcome(rating: Any) -> Any:
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(name="test", pattern="react", llm=FakeLLM([]))
+    )
+    result = adapter._normalize_result(
+        result={"success": True, "output": "An answer.", "completion_outcome": rating},
+        execution_type="agent_react",
+        execution_id="rating-exec",
+    )
+    return result.get("completion_outcome")
+
+
+def test_completion_outcomes_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    samples = [*sorted(COMPLETION_OUTCOMES), "other", None]
+    passed = {rating for rating in samples if _normalized_outcome(rating) is not None}
+
+    assert passed == COMPLETION_OUTCOMES
+
+    # The gate reads the shared constant: a rating added to it is let through.
+    monkeypatch.setattr(
+        execution_adapter_module,
+        "COMPLETION_OUTCOMES",
+        COMPLETION_OUTCOMES | {"extra"},
+    )
+    assert _normalized_outcome("extra") == "extra"
+
+
 @pytest.mark.parametrize("reason", [None, "provider token=secret", [], {}])
 def test_execution_adapter_does_not_promote_unknown_termination_reason(
     reason: Any,
@@ -2379,3 +2549,54 @@ def test_execution_adapter_does_not_forward_invalid_interruption_reason(
     )
     assert "interruption_reason" not in result
     assert "interruption_reason" not in result["metadata"]
+
+
+@pytest.mark.parametrize(
+    "agent_result",
+    [
+        {"success": True, "output": "ok", "finish_reason": 123},
+        {"success": True, "output": "ok", "finish_reason": "  "},
+        {"success": False, "error": "x", "empty_final_answer": "true"},
+        {"success": False, "error": "x", "empty_final_answer": 1},
+        {"success": True, "output": "ok", "metadata": {"first_answer_delta_at": 5}},
+        {"success": True, "output": "ok", "metadata": "not a dict"},
+        {"success": True, "output": "ok"},
+    ],
+)
+def test_normalize_result_lifts_only_well_typed_classification(
+    agent_result: dict[str, Any],
+) -> None:
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(name="test", pattern="react", llm=FakeLLM([]))
+    )
+
+    normalized = adapter._normalize_result(
+        result=agent_result, execution_type="agent_react", execution_id="1"
+    )
+
+    for key in ("finish_reason", "empty_final_answer", "first_answer_delta_at"):
+        assert key not in normalized
+
+
+@pytest.mark.parametrize(
+    ("agent_result", "expected"),
+    [
+        ({"success": True, "output": ""}, True),
+        ({"success": True}, True),
+        ({"success": True, "output": "ok"}, False),
+    ],
+)
+def test_normalize_result_flags_a_missing_output(
+    agent_result: dict[str, Any], expected: bool
+) -> None:
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(name="test", pattern="react", llm=FakeLLM([]))
+    )
+
+    normalized = adapter._normalize_result(
+        result=agent_result, execution_type="agent_react", execution_id="1"
+    )
+
+    assert normalized.get("output_missing", False) is expected
+    if expected:
+        assert normalized["output"] == NO_OUTPUT_PLACEHOLDER

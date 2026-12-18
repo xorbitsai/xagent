@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from tests.shared.personal_skill_tables import personal_skill_tables
 from xagent.skills.library import SkillRecord, SkillScopeContext
 from xagent.web.api import skill_hub
 from xagent.web.api.skill_hub import (
@@ -35,13 +36,10 @@ def _factory(tmp_path, name="skills.db", user_ids=(7,)):
     from sqlalchemy.orm import sessionmaker
 
     from xagent.web.models.database import Base
-    from xagent.web.models.skill import UserSkill, UserSkillFile
     from xagent.web.models.user import User
 
     engine = create_engine(f"sqlite:///{tmp_path / name}")
-    Base.metadata.create_all(
-        engine, tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__]
-    )
+    Base.metadata.create_all(engine, tables=personal_skill_tables())
     factory = sessionmaker(bind=engine)
     with factory() as db:
         for uid in user_ids:
@@ -660,4 +658,262 @@ class TestDeleteKeepsProviderNamespaces:
             )
         assert exc.value.status_code == 404
         assert _rows(db) == [(1, "broken")], "the row is stuck, not lost"
+        db.close()
+
+
+# ── editing a personal skill ─────────────────────────────────────────────────
+
+
+def _stored_file(db, name: str, path: str) -> bytes:
+    from xagent.web.models.skill import UserSkill
+
+    skill = db.query(UserSkill).filter(UserSkill.name == name).one()
+    return next(bytes(item.content) for item in skill.files if item.path == path)
+
+
+async def _edit(db, skill_md: str, name: str = "alpha"):
+    return await skill_hub.edit_installed(
+        name,
+        skill_hub.EditSkillRequest(skill_md=skill_md),
+        SimpleNamespace(),
+        SkillScopeContext(user_id=7, metadata={}),
+        db,
+        _user(),
+    )
+
+
+_PERSONAL_ENTRY = {
+    "name": "alpha",
+    "scope": "personal",
+    "source": "personal",
+    "path": "db://personal/1",
+}
+
+# The marker makes the frontmatter extractor blow the stack, which is what deep
+# YAML does; injecting it keeps the cell independent of the runner's recursion
+# limit.
+_UNPARSABLE_MARKER = "BOOM-unparsable"
+
+_REFUSED_EDITS = {
+    "blank": "  \n\t ",
+    "zero-width": "​ ﻿⁠",
+    "unparsable": f"# Alpha\n{_UNPARSABLE_MARKER}\n",
+}
+
+
+class TestEditValidatesBeforeItCommits:
+    """An edit is held to the bar a create is held to, before anything is
+    committed: a stored row is one the skill library can load."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", list(_REFUSED_EDITS))
+    async def test_a_refused_edit_leaves_the_stored_content_unchanged(
+        self, monkeypatch, tmp_path, kind
+    ):
+        from xagent.skills.parser import SkillParser
+
+        assert len(_REFUSED_EDITS) == 3
+        db = _factory(tmp_path)()
+        _write_personal_skill(
+            db=db, user=_user(), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        _install_manager(monkeypatch, lambda name: dict(_PERSONAL_ENTRY))
+        real_extract = SkillParser._extract_frontmatter
+
+        def exploding_extract(content):
+            if _UNPARSABLE_MARKER in content:
+                raise RecursionError("simulated deep-YAML stack exhaustion")
+            return real_extract(content)
+
+        monkeypatch.setattr(
+            SkillParser, "_extract_frontmatter", staticmethod(exploding_extract)
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await _edit(db, _REFUSED_EDITS[kind])
+
+        assert exc.value.status_code == 400
+        assert _stored_file(db, "alpha", "SKILL.md") == SKILL_MD
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_an_edit_does_not_re_check_attachments_it_did_not_change(
+        self, monkeypatch, tmp_path
+    ):
+        """A skill stored before attachments were bounded can hold a
+        template.md that a fresh write would now refuse. Editing SKILL.md must
+        not start failing because of a file the edit never touched."""
+        from xagent.web.models.skill import UserSkill, UserSkillFile
+
+        db = _factory(tmp_path)()
+        oversized_template = b"a" * 900_000
+        skill = UserSkill(id=1, user_id=7, name="alpha", origin="custom")
+        db.add(skill)
+        db.flush()
+        for path, content in (
+            ("SKILL.md", SKILL_MD),
+            ("template.md", oversized_template),
+        ):
+            db.add(
+                UserSkillFile(
+                    skill_id=1,
+                    path=path,
+                    content=content,
+                    size_bytes=len(content),
+                    sha256="0" * 64,
+                )
+            )
+        db.commit()
+        _install_manager(monkeypatch, lambda name: dict(_PERSONAL_ENTRY))
+
+        edited = "# Alpha\n\n## Description\nChanged.\n"
+        await _edit(db, edited)
+
+        assert _stored_file(db, "alpha", "SKILL.md") == edited.encode()
+        assert _stored_file(db, "alpha", "template.md") == oversized_template
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_a_saved_edit_the_library_does_not_return_is_not_blamed_on_the_parser(
+        self, monkeypatch, tmp_path
+    ):
+        db = _factory(tmp_path)()
+        _write_personal_skill(
+            db=db, user=_user(), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        calls: list[str] = []
+
+        def loader(name):
+            calls.append(name)
+            return dict(_PERSONAL_ENTRY) if len(calls) == 1 else None
+
+        _install_manager(monkeypatch, loader)
+
+        with pytest.raises(HTTPException) as exc:
+            await _edit(db, "# Alpha\n\n## Description\nChanged.\n")
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail == (
+            "The edit was saved, but the skill library did not return it. "
+            "Reload the skill and try again."
+        )
+        db.close()
+
+
+# ── row locks on edit and delete ─────────────────────────────────────────────
+
+
+class TestWriteRowLocks:
+    """SQLite ignores ``FOR UPDATE``, so these prove which row the lock is
+    asked for and that an edit checks its content before asking; whether the
+    lock actually holds a second writer back is covered against PostgreSQL."""
+
+    @pytest.mark.parametrize("operation", ["edit", "delete"])
+    def test_the_lock_selects_only_the_callers_row_with_that_name(
+        self, monkeypatch, tmp_path, operation
+    ):
+        from sqlalchemy.orm import Query
+
+        db = _factory(tmp_path, user_ids=(7, 8))()
+        # Rows a lock missing either condition would also select.
+        _write_personal_skill(
+            db=db, user=_user(8), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        _write_personal_skill(
+            db=db, user=_user(), name="beta", files={"SKILL.md": SKILL_MD}
+        )
+        _write_personal_skill(
+            db=db, user=_user(), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        locked: list[list[tuple[int, str]]] = []
+        real_with_for_update = Query.with_for_update
+
+        def spy(self, *args, **kwargs):
+            # The rows this query selects, read with the same filter.
+            locked.append(
+                sorted((int(row.user_id), str(row.name)) for row in self.all())
+            )
+            return real_with_for_update(self, *args, **kwargs)
+
+        monkeypatch.setattr(Query, "with_for_update", spy)
+
+        if operation == "edit":
+            skill_hub._update_personal_skill_md(
+                db=db, user=_user(), name="alpha", skill_md="# Alpha\n\nChanged.\n"
+            )
+        else:
+            _delete_personal_skill(db=db, user=_user(), name="alpha")
+
+        assert locked == [[(7, "alpha")]]
+        db.close()
+
+    def test_the_new_content_is_checked_before_the_row_is_locked(
+        self, monkeypatch, tmp_path
+    ):
+        from sqlalchemy.orm import Query
+
+        db = _factory(tmp_path)()
+        _write_personal_skill(
+            db=db, user=_user(), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        events: list[str] = []
+        real_check = skill_hub._check_skill_md_content
+        real_parse = skill_hub._assert_bundle_parses
+        real_with_for_update = Query.with_for_update
+
+        def check(content):
+            events.append("check")
+            return real_check(content)
+
+        def parse(files):
+            events.append("parse")
+            return real_parse(files)
+
+        def lock(self, *args, **kwargs):
+            events.append("lock")
+            return real_with_for_update(self, *args, **kwargs)
+
+        monkeypatch.setattr(skill_hub, "_check_skill_md_content", check)
+        monkeypatch.setattr(skill_hub, "_assert_bundle_parses", parse)
+        monkeypatch.setattr(Query, "with_for_update", lock)
+        edited = "# Alpha\n\nChanged.\n"
+
+        skill_hub._update_personal_skill_md(
+            db=db, user=_user(), name="alpha", skill_md=edited
+        )
+
+        assert events == ["check", "parse", "lock"]
+        assert _stored_file(db, "alpha", "SKILL.md") == edited.encode()
+        db.close()
+
+    @pytest.mark.parametrize("name", ["alpha", "missing"], ids=["owned", "not-owned"])
+    def test_invalid_content_is_refused_without_locking_the_row(
+        self, monkeypatch, tmp_path, name
+    ):
+        """The answer depends only on the content, so a name the caller has no
+        personal skill under gets the same 400 rather than a 404."""
+        from sqlalchemy.orm import Query
+
+        db = _factory(tmp_path)()
+        _write_personal_skill(
+            db=db, user=_user(), name="alpha", files={"SKILL.md": SKILL_MD}
+        )
+        locked: list[object] = []
+        real_with_for_update = Query.with_for_update
+
+        def spy(self, *args, **kwargs):
+            locked.append(self.column_descriptions[0]["entity"])
+            return real_with_for_update(self, *args, **kwargs)
+
+        monkeypatch.setattr(Query, "with_for_update", spy)
+
+        with pytest.raises(HTTPException) as exc:
+            skill_hub._update_personal_skill_md(
+                db=db, user=_user(), name=name, skill_md="  \n\t "
+            )
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail == "SKILL.md is empty."
+        assert locked == []
+        assert _stored_file(db, "alpha", "SKILL.md") == SKILL_MD
         db.close()

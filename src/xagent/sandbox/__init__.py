@@ -15,6 +15,7 @@ from .base import (
     SandboxContractError,
     SandboxInfo,
     SandboxInspection,
+    SandboxMount,
     SandboxMountEscapeError,
     SandboxMountIntent,
     SandboxNotFoundError,
@@ -55,29 +56,13 @@ __all__ = [
     "ResolvedSandboxRuntimeSpec",
     "ObservedRuntimeFacts",
     "SandboxInspection",
+    "SandboxMount",
     "SandboxMountIntent",
     "SpecVerdict",
     "spec_matches_inspection",
     "canonical_sandbox_path",
     "SPEC_CONTRACT_VERSION",
 ]
-
-try:
-    from .boxlite_sandbox import (
-        BoxliteSandbox,
-        BoxliteSandboxService,
-        BoxliteStore,
-        MemBoxliteStore,
-    )
-
-    __all__ += [
-        "BoxliteSandbox",
-        "BoxliteStore",
-        "MemBoxliteStore",
-        "BoxliteSandboxService",
-    ]
-except ImportError:
-    pass
 
 try:
     from .docker_sandbox import (

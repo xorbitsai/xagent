@@ -327,6 +327,58 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
             "default_scopes": ["read"],
         },
         {
+            "provider_name": "zoho-desk",
+            "name": "Zoho Desk",
+            # Left blank so ZOHO_DESK_CLIENT_ID/ZOHO_DESK_CLIENT_SECRET/
+            # ZOHO_DESK_REDIRECT_URI are read at request time, as for
+            # Zendesk. One API Console client with multi-DC enabled serves
+            # every data center. Zoho gives each enabled data center its own
+            # client secret by default; this sends one secret everywhere, so
+            # the client must have "Use the same OAuth credentials for all
+            # data centers" selected and ZOHO_DESK_CLIENT_SECRET holds that
+            # shared (default) secret.
+            "client_id": "",
+            "client_secret": "",
+            # Authorization always starts on accounts.zoho.com; Zoho then
+            # reports the account's data center. The token request and every
+            # refresh go to that data center's accounts server, taken from
+            # zoho_desk_oauth.ZOHO_DATA_CENTERS, so token_url is never used
+            # for a request; it holds the US server so the row reads as
+            # configured.
+            "auth_url": "https://accounts.zoho.com/oauth/v2/auth",
+            "token_url": "https://accounts.zoho.com/oauth/v2/token",
+            "redirect_uri": "",
+            # The connected agent and Desk organization come from a
+            # dedicated lookup in the callback (zoho_desk_oauth.
+            # fetch_identity), not from a flat userinfo endpoint.
+            "userinfo_url": "",
+            "user_id_path": "",
+            "email_path": "",
+            # Every scope is app-specific, on the catalog row below.
+            "default_scopes": [],
+        },
+        {
+            "provider_name": "shopify",
+            "name": "Shopify",
+            # Left blank so SHOPIFY_CLIENT_ID/SHOPIFY_CLIENT_SECRET/
+            # SHOPIFY_REDIRECT_URI are read at request time, as for Zendesk.
+            "client_id": "",
+            "client_secret": "",
+            # Every Shopify endpoint lives on the store's own
+            # {store}.myshopify.com host, so the authorize and token URLs come
+            # from the code-owned OAUTH_ACCOUNT_HOSTS entry. Shopify has no
+            # userinfo endpoint: the callback reads the shop's identity
+            # through shopify_oauth.fetch_shopify_shop_identity.
+            "auth_url": "",
+            "token_url": "",
+            "redirect_uri": "",
+            "userinfo_url": "",
+            "user_id_path": "",
+            "email_path": "",
+            # The connector's scopes come from its catalog row.
+            "default_scopes": [],
+        },
+        {
             "provider_name": "salesforce",
             "name": "Salesforce",
             "client_id": os.environ.get("SALESFORCE_CLIENT_ID", ""),
@@ -519,8 +571,45 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
     ]
 
 
+GOOGLE_DRIVE_PICKER_DESCRIPTION = (
+    "Access Google Drive files selected through Google's file picker or "
+    "created by this app, including reading documents and managing those files."
+)
+# While Drive goes through Composio, one card covers several connects: Toby's
+# new ones go through Composio's Google app with full Drive access, a web
+# connect stays native with the files picked in Google's Picker, and existing
+# native Toby grants keep drive.file, the files Xagent created (#3649). This
+# description has to be true of all of them.
+GOOGLE_DRIVE_COMPOSIO_DESCRIPTION = (
+    "Access the Google Drive files this app is allowed to use, including reading "
+    "documents and managing those files."
+)
+# Both defaults as worded before they stopped naming the product. Kept because
+# existing catalog rows still hold them, and sync_google_scope_policy replaces a
+# description only when it is exactly a default it knows.
+_EARLIER_GOOGLE_DRIVE_DESCRIPTIONS = (
+    "Access Google Drive files selected through Google's file picker or "
+    "created by Xagent, including reading documents and managing those files.",
+    "Access the Google Drive files Xagent is allowed to use, including reading "
+    "documents and managing those files.",
+)
+
+
+def _google_app_via_composio(app_id: str) -> bool:
+    """Whether this Google app's new connects go through Composio's Google
+    app, which holds Google's restricted-scope approval (#3649)."""
+    from .composio_apps import composio_app
+
+    return composio_app("google", app_id) is not None
+
+
 def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
     restricted_scopes = get_google_restricted_scopes()
+    # Only the actor (Toby) start goes through Composio. Gmail is hidden while
+    # the gate is closed, so its switch shows it; Drive's web connect is a
+    # working native path, so its switch changes only the description.
+    gmail_via_composio = _google_app_via_composio("gmail")
+    drive_via_composio = _google_app_via_composio("google-drive")
     zoom_meeting_write = get_zoom_meeting_write_enabled()
     return [
         {
@@ -548,8 +637,9 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             "provider_name": "google",
             "category": "Communication",
             # Keep the narrowed production row unless the review gate is open.
+            # A Composio start never sends these scopes.
             "oauth_scopes": [GOOGLE_GMAIL_SCOPE] if restricted_scopes else [],
-            "is_visible_in_connector": restricted_scopes,
+            "is_visible_in_connector": restricted_scopes or gmail_via_composio,
             "launch_config": {
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.gmail"],
@@ -559,7 +649,11 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "google-drive",
             "name": "Google Drive",
-            "description": "Access Google Drive files selected through Google's file picker or created by Xagent, including reading documents and managing those files.",
+            "description": (
+                GOOGLE_DRIVE_COMPOSIO_DESCRIPTION
+                if drive_via_composio
+                else GOOGLE_DRIVE_PICKER_DESCRIPTION
+            ),
             "icon": "https://www.google.com/s2/favicons?domain=drive.google.com&sz=128",
             "transport": "oauth",
             "provider_name": "google",
@@ -1155,8 +1249,8 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         },
         {
             "app_id": "atlassian",
-            "name": "Atlassian (Jira, Confluence, Bitbucket)",
-            "description": "Connect to Atlassian to search and work with Jira issues, Confluence pages and Bitbucket repositories through Atlassian's hosted MCP server.",
+            "name": "Confluence",
+            "description": "Connect to Atlassian to search and work with Confluence pages and Bitbucket repositories through Atlassian's hosted MCP server. For Jira, use the Jira connector.",
             "icon": "https://www.google.com/s2/favicons?domain=atlassian.com&sz=128",
             "transport": "streamable_http",
             "provider_name": None,
@@ -1174,8 +1268,13 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             # vendor's current endpoint — the legacy /v1/sse endpoint is
             # unsupported after 2026-06-30. This row sits alongside the
             # separate "jira" row (our own local Jira tool launched behind
-            # Atlassian 3LO, transport "oauth"); both are visible in the
-            # connector picker because they expose different tool sets.
+            # Atlassian 3LO, transport "oauth"). Jira is served by that row,
+            # so this one is described as the Confluence + Bitbucket
+            # connector even though the hosted server still exposes Jira
+            # tools (20261105_update_atlassian_name_and_description).
+            # The display name is just "Confluence" (the description still
+            # mentions Bitbucket); app_id stays "atlassian"
+            # (20261110_rename_atlassian_to_confluence).
             # auth.scope overrides the discovered scopes_supported, which is
             # too long to request (see ATLASSIAN_MCP_OAUTH_SCOPES);
             # auth.required_scope is the part of it a grant must include (see
@@ -1380,7 +1479,7 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "mixpanel",
             "name": "Mixpanel",
-            "description": "Connect to Mixpanel with a Service Account to query events, segmentation, retention, funnels, and user profiles, and export raw event data. Supports US, EU, and India data residency.",
+            "description": "Connect to Mixpanel with a Service Account to query events, segmentation, retention, funnels, and user profiles, and export raw event data. User profile queries need the Analyst, Admin, or Owner project role. Supports US, EU, and India data residency.",
             "icon": "https://www.google.com/s2/favicons?domain=mixpanel.com&sz=128",
             "transport": "stdio",
             "provider_name": None,
@@ -1574,11 +1673,17 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             "category": "Support",
             # "read" covers every read tool, including /search.json, which
             # has no resource-scoped variant; "tickets:write" covers create,
-            # update, delete, reply, and internal notes.
-            "oauth_scopes": ["read", "tickets:write"],
+            # update, delete, reply, and internal notes;
+            # "side_conversations:write" covers starting, replying to, and
+            # closing side conversations. A required scope, not an
+            # optional_oauth_scopes entry: Zendesk's authorize request has
+            # no optional_scope parameter. Grants made before it was added
+            # lack it until the user reconnects (20261102_zendesk_side_conv).
+            "oauth_scopes": ["read", "tickets:write", "side_conversations:write"],
             # Hidden until manually verified against a live account, same
             # precedent as the intercom row above: it ships customer-facing
-            # *write* tools (reply/internal note/create/update/delete)
+            # *write* tools (reply/internal note/create/update/delete, and
+            # side conversations that email outside recipients)
             # discoverable by every user the moment it's visible, and that
             # verification hasn't happened yet. Flip to True via a
             # follow-up once done --
@@ -1613,6 +1718,77 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "builtin_provenance": {
                     "registry": "xagent",
                     "app_id": "zendesk",
+                    "version": 1,
+                },
+            },
+        },
+        {
+            "app_id": "zoho-desk",
+            "name": "Zoho Desk",
+            "description": "Connect to Zoho Desk to search and read tickets, conversations and contacts, create and update tickets, reply to customers and add comments.",
+            "icon": "https://www.google.com/s2/favicons?domain=zoho.com&sz=128",
+            "transport": "oauth",
+            "provider_name": "zoho-desk",
+            "category": "Support",
+            # One scope per resource and action the tools use:
+            # tickets read/create/update (update covers replies and
+            # comments), contacts read, search, and basic plus organization
+            # read for departments, /myinfo and the connected organization.
+            "oauth_scopes": [
+                "Desk.tickets.READ",
+                "Desk.tickets.CREATE",
+                "Desk.tickets.UPDATE",
+                "Desk.contacts.READ",
+                "Desk.search.READ",
+                "Desk.basic.READ",
+                "Desk.organization.READ",
+            ],
+            # Hidden until verified against a live organization
+            # (xorbitsai/xagent-saas#3706), the rollout zendesk and
+            # chargebee followed; flipped by a follow-up migration.
+            "is_visible_in_connector": False,
+            # The connection stores <data center>:<org id> as instance_url
+            # (zoho_desk_oauth); the two token types below split it.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.zoho_desk"],
+                "env_mapping": {
+                    "ZOHO_DESK_ACCESS_TOKEN": "access_token",
+                    "ZOHO_DESK_DATA_CENTER": "zoho_desk_data_center",
+                    "ZOHO_DESK_ORG_ID": "zoho_desk_org_id",
+                },
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "zoho-desk",
+                    "version": 1,
+                },
+            },
+        },
+        {
+            "app_id": "quickbooks",
+            "name": "QuickBooks",
+            "description": "Connect to QuickBooks Online to query customers, vendors, invoices, bills, payments and other records, run reports such as profit and loss, balance sheet and aged receivables, and create, update, void, delete or email records with confirmation.",
+            "icon": "https://www.google.com/s2/favicons?domain=quickbooks.intuit.com&sz=128",
+            "transport": "oauth",
+            # Composio-only: there is no oauth_providers row for this
+            # provider. Every connect goes through Composio's managed
+            # QuickBooks app (composio_apps.COMPOSIO_APPS["quickbooks"]),
+            # which grants the one Accounting scope below.
+            "provider_name": "quickbooks",
+            "category": "Accounting",
+            "oauth_scopes": ["com.intuit.quickbooks.accounting"],
+            # Visible, but the catalog shows it only where its Composio
+            # settings are configured (mcp_apps): setting
+            # COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID is what rolls it out.
+            "is_visible_in_connector": True,
+            # No env_mapping: a Composio grant launches with Composio's ids
+            # instead (tools.config._composio_grant_env).
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.quickbooks"],
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "quickbooks",
                     "version": 1,
                 },
             },
@@ -1702,6 +1878,61 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             },
         },
         {
+            # Why this exists alongside the Jira row above: that connector is a
+            # per-user Atlassian OAuth login and exposes every Jira tool
+            # (search, read, update, delete, transitions, comments) across every
+            # project the login can reach, and agents bind a connector as a
+            # whole server, not tool by tool. An agent that serves guests on its
+            # owner's credentials would therefore let any visitor search and
+            # read other reporters' tickets. This row's server has exactly one
+            # tool, create, in one project fixed by its own configuration.
+            #
+            # The app_id uses the same hyphenated form as the other multi-word
+            # rows: the catalog connect flow names the server row after the
+            # app_id, and runtime identity checks key on
+            # canonicalize_builtin_identity(server name) == "jira-ticket".
+            "app_id": "jira-ticket",
+            "name": "Jira Ticket",
+            "description": "Connect a Jira Cloud site with a classic (unscoped) API token to create tickets in one fixed project. This connector can only create tickets: it cannot read, search or change existing ones.",
+            "icon": "https://www.google.com/s2/favicons?domain=atlassian.com&sz=128",
+            "transport": "stdio",
+            "provider_name": None,
+            "category": "Productivity",
+            "oauth_scopes": None,
+            # Hidden until verified against a live Jira Cloud site -- the tests
+            # stub the HTTP layer -- the same rollout freshdesk followed (seeded
+            # hidden, shown by 20261028_enable_freshdesk once verified).
+            # is_visible_in_connector is not builtin-protected, so it can be
+            # flipped without a redeploy, and a follow-up migration shows it
+            # once verification lands (xorbitsai/xagent#3661).
+            "is_visible_in_connector": False,
+            # Key-based (non-oauth), like freshdesk/zendesk: the site, account
+            # email, API token and project key are all per-user values on the
+            # existing encrypted per-user env path. The site is user-supplied
+            # but the connector accepts only one label under atlassian.net and
+            # resolves it against private addresses, as the freshdesk row does.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.jira_ticket"],
+                "required_env": [
+                    "JIRA_TICKET_SITE",
+                    "JIRA_TICKET_EMAIL",
+                    "JIRA_TICKET_API_TOKEN",
+                    "JIRA_TICKET_PROJECT_KEY",
+                ],
+                # Ownership marker, same mechanism as the OAuth rows above. It
+                # is what lets runtime code tell this built-in server from a
+                # custom server that merely shares its name, and it makes the
+                # connect flow reject such a lookalike rather than attach a
+                # user's API token to it.
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "jira-ticket",
+                    "version": 1,
+                },
+            },
+        },
+        {
             "app_id": "stripe",
             "name": "Stripe",
             "description": "Connect to Stripe with a Restricted API Key (not your full secret key) to look up customers, charges, invoices, and subscriptions, and issue refunds.",
@@ -1763,6 +1994,78 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.employment_hero"],
                 "env_mapping": {"EMPLOYMENT_HERO_ACCESS_TOKEN": "access_token"},
+            },
+        },
+        {
+            "app_id": "chargebee",
+            "name": "Chargebee",
+            "description": "Connect a Chargebee site with its site name and an API key to look up customers, subscriptions, invoices and transactions. Read-only.",
+            "icon": "https://www.google.com/s2/favicons?domain=chargebee.com&sz=128",
+            "transport": "stdio",
+            "provider_name": None,
+            "category": "Payments",
+            "oauth_scopes": None,
+            # First shipped hidden pending a check against a live Chargebee
+            # site, since the tests stub the HTTP layer
+            # (xorbitsai/xagent-saas#2467). The seed migration still inserts
+            # the row hidden; 20261203_enable_chargebee then flips it.
+            "is_visible_in_connector": True,
+            # Key-based (non-oauth), like stripe/freshdesk: the site and API
+            # key are per-user values on the existing encrypted per-user env
+            # path. The site is user-supplied, so the connector accepts only
+            # one label under chargebee.com and resolves it against private
+            # addresses, as the freshdesk row does.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.chargebee"],
+                "required_env": ["CHARGEBEE_SITE", "CHARGEBEE_API_KEY"],
+                # Ownership marker: lets runtime code tell this built-in
+                # server from a custom one that shares its name, and makes the
+                # connect flow refuse such a lookalike instead of attaching a
+                # user's API key to it.
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "chargebee",
+                    "version": 1,
+                },
+            },
+        },
+        {
+            "app_id": "cosmos",
+            "name": "Azure Cosmos DB",
+            "description": "Connect an Azure Cosmos DB (NoSQL API) account with its endpoint and a read-only key to list containers, run read-only SQL queries and read items from one database. Read-only.",
+            "icon": "https://www.google.com/s2/favicons?domain=azure.microsoft.com&sz=128",
+            "transport": "stdio",
+            "provider_name": None,
+            "category": "Operations",
+            "oauth_scopes": None,
+            # Hidden until verified against a live Cosmos DB account -- the
+            # tests mock the SDK, and that a read-only key works for reads is
+            # documented, not yet observed.
+            "is_visible_in_connector": False,
+            # Key-based (non-oauth), like aws: the endpoint, key and database
+            # are per-user values on the encrypted per-user env path. The
+            # endpoint is user-supplied, so the module accepts only
+            # *.documents.azure.{com,us,cn} account hosts and sends through
+            # the public-only session. required_env has no optional slots, so
+            # the database is required; container tools are pinned to it.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.cosmos"],
+                "required_env": ["COSMOS_ENDPOINT", "COSMOS_KEY", "COSMOS_DATABASE"],
+                # The server has no write tool; this allowlist is the second
+                # guard (see mcp_tool_allowlist.py).
+                "read_only_tools": [
+                    "cosmos_list_databases",
+                    "cosmos_list_containers",
+                    "cosmos_query_container",
+                    "cosmos_read_item",
+                ],
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "cosmos",
+                    "version": 1,
+                },
             },
         },
         {
@@ -1934,34 +2237,34 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "shopify",
             "name": "Shopify",
-            "description": "Connect a Shopify custom app with a store label (for example, acme for acme.myshopify.com) and Admin API access token. Grant write_products, write_orders, and read_customers; read_all_orders is optional for orders older than 60 days.",
+            "description": "Connect to Shopify to search and manage products, look up and update orders, and look up customers and collections. Orders older than 60 days need the read_all_orders scope, which is not requested.",
             "icon": "https://www.google.com/s2/favicons?domain=shopify.com&sz=128",
-            "transport": "stdio",
-            "provider_name": None,
+            "transport": "oauth",
+            "provider_name": "shopify",
             "category": "Commerce",
-            "oauth_scopes": None,
-            "is_visible_in_connector": True,
+            # Exactly the scopes the callback requires
+            # (shopify_oauth.SHOPIFY_REQUIRED_SCOPES). read_all_orders also
+            # needs Shopify's approval, so it is not requested.
+            "oauth_scopes": ["write_products", "write_orders", "read_customers"],
+            # Hidden until verified against a development store, as Zendesk
+            # was. Shopify App Store installs must not ask for the store
+            # name, so production shows it only once the Shopify-initiated
+            # install entry exists. Not builtin-protected: an operator shows
+            # it without a redeploy.
+            "is_visible_in_connector": False,
+            # Per-store OAuth (#2810). The store handle the grant was issued
+            # for is stored as instance_url and injected next to the token,
+            # so the connector always calls the store the token belongs to.
             "launch_config": {
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.shopify"],
-                "required_env": [
-                    "SHOPIFY_STORE_DOMAIN",
-                    "SHOPIFY_ACCESS_TOKEN",
-                ],
-                "required_admin_scopes": [
-                    "write_products",
-                    "write_orders",
-                    "read_customers",
-                ],
-                "optional_admin_scopes": ["read_all_orders"],
-                # Compatibility metadata only. Current main ignores this
-                # field; a later actor-scoped stdio runtime can recognize
-                # that credentials are personal without this PR enabling
-                # delegated/Toby access or bypassing current isolation.
-                "credential_scope": "personal",
-                # Stable ownership marker used by the seed migration. It is
-                # intentionally inside launch_config because current main
-                # has no dedicated catalog-provenance column.
+                "env_mapping": {
+                    "SHOPIFY_ACCESS_TOKEN": "access_token",
+                    "SHOPIFY_STORE_DOMAIN": "instance_url",
+                },
+                # Stable ownership marker. It is intentionally inside
+                # launch_config because current main has no dedicated
+                # catalog-provenance column.
                 "builtin_provenance": {
                     "registry": "xagent",
                     "app_id": "shopify",
@@ -2235,14 +2538,37 @@ def validate_builtin_public_mcp_apps(bind: Connection) -> list[dict[str, Any]]:
 
 
 def sync_google_scope_policy(bind: Connection) -> None:
-    """Sync only environment-owned fields on existing Google catalog rows."""
+    """Sync only environment-owned fields on existing Google catalog rows.
+
+    The review gate owns scopes and visibility, and the Gmail Composio switch
+    Gmail's visibility; a boolean has no default to tell apart from an
+    administrator's choice, so while the switch is on Gmail is shown again at
+    each startup (as it is while the gate is open). The Drive switch owns only Drive's default
+    description, which is admin-editable, so only the other switch value's
+    default and the earlier wording of either are replaced, re-checked inside
+    the UPDATE itself.
+    """
     app_ids = {"google-drive", "gmail"}
     fields = ("oauth_scopes", "is_visible_in_connector")
-    policies = {
-        row["app_id"]: {field: row[field] for field in fields}
+    expected_rows = {
+        row["app_id"]: row
         for row in get_builtin_public_mcp_app_rows()
         if row["app_id"] in app_ids
     }
+    policies: dict[str, dict[str, Any]] = {
+        app_id: {field: row[field] for field in fields}
+        for app_id, row in expected_rows.items()
+    }
+    drive_description = expected_rows["google-drive"]["description"]
+    other_drive_description = (
+        GOOGLE_DRIVE_PICKER_DESCRIPTION
+        if drive_description == GOOGLE_DRIVE_COMPOSIO_DESCRIPTION
+        else GOOGLE_DRIVE_COMPOSIO_DESCRIPTION
+    )
+    replaced_drive_descriptions = (
+        other_drive_description,
+        *_EARLIER_GOOGLE_DRIVE_DESCRIPTIONS,
+    )
     if not get_google_restricted_scopes():
         # Narrow scopes without hiding an existing production Drive connector.
         policies["google-drive"].pop("is_visible_in_connector")
@@ -2252,15 +2578,27 @@ def sync_google_scope_policy(bind: Connection) -> None:
             PUBLIC_MCP_APPS_TABLE.c.app_id,
             PUBLIC_MCP_APPS_TABLE.c.oauth_scopes,
             PUBLIC_MCP_APPS_TABLE.c.is_visible_in_connector,
+            PUBLIC_MCP_APPS_TABLE.c.description,
         ).where(PUBLIC_MCP_APPS_TABLE.c.app_id.in_(policies))
     ).mappings()
 
     for row in rows:
-        changes = {
+        changes: dict[str, Any] = {
             field: expected
             for field, expected in policies[row["app_id"]].items()
             if row[field] != expected
         }
+        if (
+            row["app_id"] == "google-drive"
+            and row["description"] in replaced_drive_descriptions
+        ):
+            changes["description"] = sa.case(
+                (
+                    PUBLIC_MCP_APPS_TABLE.c.description == row["description"],
+                    drive_description,
+                ),
+                else_=PUBLIC_MCP_APPS_TABLE.c.description,
+            )
         if not changes:
             continue
 
@@ -2432,7 +2770,8 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         )
         builtin_app_rows = get_builtin_public_mcp_app_rows()
         protected_server_identities = (
-            ("shopify", "Shopify", "shopify"),
+            # An OAuth catalog connect names the server after the app.
+            ("shopify", "Shopify", "Shopify"),
             ("excel", "Excel", "Excel"),
             ("whatsapp", "WhatsApp Business", "WhatsApp Business"),
             ("planner", "Planner", "Planner"),

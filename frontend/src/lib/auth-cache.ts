@@ -1,3 +1,9 @@
+import {
+  IDLE_SESSION_STORAGE_KEY, SESSION_END_NOTICE_KEY, markIdleActivityReported, parseIdleSession,
+  readIdleSessionRecord, writeIdleSessionRecord, writeSessionEndNotice, type IdleSessionPolicy, type IdleSessionRecord,
+  type SessionEndReason,
+} from "@/lib/idle-session"
+
 export const AUTH_CACHE_KEY = "auth_cache"
 export const AUTH_LOGIN_INTENT_KEY = "auth_login_intent"
 export const AUTH_REVOKED_LOGIN_INTENT_KEY = "auth_revoked_login_intent"
@@ -12,8 +18,8 @@ const AUTH_LOGIN_INTENT_SCHEMA_VERSION = 1
 const AUTH_MUTATION_LOCK = "xagent-auth-cache"
 const MAX_REVISION = Number.MAX_SAFE_INTEGER
 
-export interface AuthUser { id: string | number; username: string; email?: string | null; is_admin?: boolean; has_password?: boolean }
-export interface AuthCacheUser { id: string; username: string; email?: string | null; is_admin?: boolean; has_password?: boolean }
+export interface AuthUser { id: string | number; username: string; email?: string | null; first_name?: string | null; is_admin?: boolean; has_password?: boolean }
+export interface AuthCacheUser { id: string; username: string; email?: string | null; first_name?: string | null; is_admin?: boolean; has_password?: boolean }
 export interface AuthTokenPayload {
   user: AuthUser
   access_token: string
@@ -85,6 +91,7 @@ const AUTH_OWNED_LOCAL_STORAGE_KEYS = [
   AUTH_REVOKED_LOGIN_INTENT_KEY,
   LEGACY_AUTH_TOKEN_KEY,
   LEGACY_AUTH_USER_KEY,
+  IDLE_SESSION_STORAGE_KEY,
 ] as const
 
 const EMPTY_SNAPSHOT: AuthSessionSnapshot = {
@@ -143,7 +150,8 @@ function normalizeUser(value: unknown): AuthCacheUser | null {
   if (user.email !== undefined && user.email !== null && typeof user.email !== "string") return null
   if (user.is_admin !== undefined && typeof user.is_admin !== "boolean") return null
   if (user.has_password !== undefined && typeof user.has_password !== "boolean") return null
-  return { id, username: user.username, email: user.email, is_admin: user.is_admin, has_password: user.has_password }
+  const firstName = typeof user.first_name === "string" ? user.first_name : undefined
+  return { id, username: user.username, email: user.email, first_name: firstName, is_admin: user.is_admin, has_password: user.has_password }
 }
 function normalizeToken(value: unknown): string | null {
   // Signed and bearer values are opaque. Trim only to reject an all-whitespace value.
@@ -306,19 +314,30 @@ export function readAuthSessionSnapshot(): AuthSessionSnapshot {
   const inspection = inspectAuthSession()
   return inspection.status === "valid" ? inspection.projection.snapshot : EMPTY_SNAPSHOT
 }
+export type AuthSessionLineage = "same" | "replaced" | "invalid"
+/** Compare two snapshots without touching shared storage. */
+export function compareAuthSessionLineage(captured: AuthSessionSnapshot, current: AuthSessionSnapshot): AuthSessionLineage {
+  if (!captured.sessionId || current.sessionId !== captured.sessionId) return "replaced"
+  if (current.userId !== captured.userId || current.credentialRevision === null || current.profileRevision === null) {
+    return "invalid"
+  }
+  if (current.credentialRevision < (captured.credentialRevision ?? -1) || current.profileRevision < (captured.profileRevision ?? -1)) {
+    return "invalid"
+  }
+  if (current.credentialRevision === captured.credentialRevision && (current.accessToken !== captured.accessToken || current.refreshToken !== captured.refreshToken)) {
+    return "invalid"
+  }
+  if (current.profileRevision === captured.profileRevision && current.profileFingerprint !== captured.profileFingerprint) {
+    return "invalid"
+  }
+  return "same"
+}
 export function compareAuthSession(captured: AuthSessionSnapshot, inspection = inspectAuthSession()): AuthSessionComparison {
   if (inspection.status !== "valid") return { status: inspection.status, projection: null }
   const { cache, snapshot } = inspection.projection
-  if (!captured.sessionId || cache.sessionId !== captured.sessionId) return { status: "replaced", projection: null }
-  if (cache.user.id !== captured.userId || cache.credentialRevision < (captured.credentialRevision ?? -1) || cache.profileRevision < (captured.profileRevision ?? -1)) {
-    return { status: "invalid", projection: null }
-  }
-  if (cache.credentialRevision === captured.credentialRevision && (cache.token !== captured.accessToken || cache.refreshToken !== captured.refreshToken)) {
-    return { status: "invalid", projection: null }
-  }
-  if (cache.profileRevision === captured.profileRevision && snapshot.profileFingerprint !== captured.profileFingerprint) {
-    return { status: "invalid", projection: null }
-  }
+  const lineage = compareAuthSessionLineage(captured, snapshot)
+  if (lineage === "replaced") return { status: "replaced", projection: null }
+  if (lineage === "invalid") return { status: "invalid", projection: null }
   const credentialExact = cache.credentialRevision === captured.credentialRevision && cache.token === captured.accessToken && cache.refreshToken === captured.refreshToken
   const profileExact = cache.profileRevision === captured.profileRevision
   if (credentialExact && profileExact) return { status: "exact", projection: inspection.projection }
@@ -387,6 +406,8 @@ function writeNewSession(storage: AuthStorage, payload: AuthTokenPayload, markAu
     user: payload.user as AuthCacheUser, token: payload.access_token, refreshToken: payload.refresh_token || null,
     timestamp: now, expiresAt, refreshExpiresAt,
   }
+  // Idle state is bound to one login; a new lineage never inherits it.
+  storage.removeItem(IDLE_SESSION_STORAGE_KEY)
   persist(storage, cache, markAuthUpdated)
   return projectionFromCache(cache)
 }
@@ -486,7 +507,11 @@ export async function createAuthSession(value: unknown, intent?: AuthLoginIntent
     if (!intent || !hasAuthLoginIntent(storage, intent)) return { status: "superseded" as const }
     // Consume this one-shot capability before persisting its bearer response.
     replaceAuthLoginIntent(storage)
-    return { status: "created" as const, projection: writeNewSession(storage, payload, markAuthUpdated) }
+    const projection = writeNewSession(storage, payload, markAuthUpdated)
+    const idle = parseIdleSession(value)
+    if (idle) writeIdleRecordBestEffort(storage, projection.snapshot.sessionId!, idle)
+    storage.removeItem(SESSION_END_NOTICE_KEY)
+    return { status: "created" as const, projection }
   })
   return result.status === "completed" ? result.value : unavailable(result.reason)
 }
@@ -546,7 +571,14 @@ export async function commitAuthSessionRefresh(captured: AuthSessionSnapshot, va
     if (!isExactCredential(comparison)) return { status: comparison.status as "replaced" | "absent" | "expired" | "invalid" }
     const payload = parseRefreshCommitPayload(value)
     if (!payload) return { status: "invalid" as const }
-    return advanceExact(storage, comparison.projection!.cache, payload, markAuthUpdated)
+    const result = advanceExact(storage, comparison.projection!.cache, payload, markAuthUpdated)
+    const idle = parseIdleSession(value)
+    if (result.status === "updated") {
+      // A refresh without idle_session comes from a server without the feature.
+      if (idle) writeIdleRecordBestEffort(storage, result.projection.snapshot.sessionId!, idle)
+      else removeIdleRecordBestEffort(storage)
+    }
+    return result
   })
   return result.status === "completed" ? result.value : unavailable(result.reason)
 }
@@ -566,6 +598,7 @@ export async function updateAuthSessionUser(captured: AuthSessionSnapshot, next:
         ...cache.user,
         username: user.username,
         email: user.email,
+        first_name: user.first_name ?? cache.user.first_name,
         is_admin: user.is_admin,
         // Keep the password-capability marker in the canonical cache.  OIDC
         // users have no local password, and dropping this field here makes
@@ -579,13 +612,73 @@ export async function updateAuthSessionUser(captured: AuthSessionSnapshot, next:
   })
   return result.status === "completed" ? result.value : unavailable(result.reason)
 }
-export async function clearAuthSessionIfCurrent(captured: AuthSessionSnapshot): Promise<AuthConditionalClearResult> {
+export async function clearAuthSessionIfCurrent(
+  captured: AuthSessionSnapshot,
+  options: { notice?: SessionEndReason } = {},
+): Promise<AuthConditionalClearResult> {
   const result = await withMutationLock(true, async ({ storage, markAuthUpdated }) => {
     const comparison = compareCredentialSession(captured)
     if (!isExactCredential(comparison)) return { status: "not_current" as const }
-    storage.removeItem(AUTH_CACHE_KEY); markAuthUpdated(); return { status: "cleared" as const }
+    storage.removeItem(AUTH_CACHE_KEY); storage.removeItem(IDLE_SESSION_STORAGE_KEY)
+    if (options.notice) writeSessionEndNotice(storage, options.notice)
+    markAuthUpdated(); return { status: "cleared" as const }
   })
   return result.status === "completed" ? result.value : result
+}
+/**
+ * Ends the captured login after the server reported idle expiry. Only that
+ * exact login is cleared; a replacement login is left untouched and gets no
+ * sign-in-again notice.
+ */
+export function endExpiredAuthSession(captured: AuthSessionSnapshot): Promise<AuthConditionalClearResult> {
+  return clearAuthSessionIfCurrent(captured, { notice: "session_expired" })
+}
+/**
+ * The idle record is optional metadata. A login or refresh is committed even
+ * when it cannot be written (for example a full storage quota): the server has
+ * already issued, or rotated, the credentials. A record that could not be
+ * updated is removed rather than left stale.
+ */
+function writeIdleRecordBestEffort(storage: AuthStorage, sessionId: string, idle: IdleSessionPolicy): void {
+  try { writeIdleSessionRecord(storage, sessionId, idle) } catch { removeIdleRecordBestEffort(storage) }
+}
+function removeIdleRecordBestEffort(storage: Pick<Storage, "removeItem">): void {
+  try { storage.removeItem(IDLE_SESSION_STORAGE_KEY) } catch { /* the next response replaces it */ }
+}
+/** The stored idle policy of the login that is current in this browser, if the server supplied one. */
+export function readCurrentIdleSession(): IdleSessionRecord | null {
+  const storage = getAuthStorage()
+  const inspection = inspectAuthSession()
+  if (!storage || inspection.status !== "valid") return null
+  try { return readIdleSessionRecord(storage, inspection.projection.snapshot.sessionId) } catch { return null }
+}
+/**
+ * Records the `idle_session` of a verify or activity response, but only while
+ * the login that sent the request is still the current one. The lineage check
+ * and the write run under the same lock as login, refresh and clear, so a
+ * replacement login committed by another tab cannot be overwritten.
+ */
+export async function recordIdleSessionIfCurrent(captured: AuthSessionSnapshot, body: unknown): Promise<IdleSessionRecord | null> {
+  const sessionId = captured.sessionId
+  if (!sessionId || typeof body !== "object" || body === null) return null
+  const idle = parseIdleSession(body)
+  const result = await withMutationLock(true, async ({ storage }) => {
+    if (compareAuthSessionLineage(captured, readAuthSessionSnapshot()) !== "same") return null
+    if (idle) return writeIdleSessionRecord(storage, sessionId, idle)
+    // A successful response without idle_session: the server no longer has the feature.
+    storage.removeItem(IDLE_SESSION_STORAGE_KEY)
+    return null
+  })
+  return result.status === "completed" ? result.value : null
+}
+export async function markIdleActivityReportedIfCurrent(captured: AuthSessionSnapshot): Promise<void> {
+  const sessionId = captured.sessionId
+  if (!sessionId) return
+  // Best effort: the server rate-limits writes anyway.
+  await withMutationLock(true, async ({ storage }) => {
+    if (compareAuthSessionLineage(captured, readAuthSessionSnapshot()) !== "same") return
+    markIdleActivityReported(storage, sessionId)
+  })
 }
 /** Explicit logout is serialized when possible, and remains available without Web Locks. */
 export async function clearStoredAuth(): Promise<AuthLogoutResult> {
@@ -616,10 +709,14 @@ export async function clearStoredAuth(): Promise<AuthLogoutResult> {
     let credentialsCleared = true
     try {
       storage.removeItem(AUTH_CACHE_KEY)
+      storage.removeItem(IDLE_SESSION_STORAGE_KEY)
       markAuthUpdated()
     } catch {
       credentialsCleared = false
     }
+    // A deliberate sign-out is not an expiry. A poll answered while the
+    // logout request revoked the login may have written the notice already.
+    try { storage.removeItem(SESSION_END_NOTICE_KEY) } catch { /* the notice expires on its own */ }
     for (const key of [LEGACY_AUTH_TOKEN_KEY, LEGACY_AUTH_USER_KEY]) {
       try {
         storage.removeItem(key)

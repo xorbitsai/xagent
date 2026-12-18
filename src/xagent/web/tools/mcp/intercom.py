@@ -8,6 +8,7 @@ from urllib.parse import quote
 from mcp.server.fastmcp import FastMCP
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, READ_ONLY
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("intercom-mcp")
@@ -150,7 +151,7 @@ def _conversation_summary(conversation: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def intercom_search_contacts(query: str, limit: int = 10) -> str:
     """
     Search Intercom contacts whose name or email contains `query`.
@@ -179,7 +180,7 @@ def intercom_search_contacts(query: str, limit: int = 10) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def intercom_get_contact(contact_id: str) -> str:
     """
     Get an Intercom contact by id.
@@ -192,7 +193,7 @@ def intercom_get_contact(contact_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def intercom_list_conversations(
     state: str = "open", limit: int = 20, starting_after: str | None = None
 ) -> str:
@@ -253,7 +254,7 @@ def intercom_list_conversations(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def intercom_get_conversation(conversation_id: str) -> str:
     """
     Get a full Intercom conversation by id, including the message thread
@@ -283,7 +284,7 @@ def intercom_get_conversation(conversation_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def intercom_reply_to_conversation(conversation_id: str, body: str) -> str:
     """
     Reply to a customer on an Intercom conversation, as the connected admin.
@@ -307,7 +308,7 @@ def intercom_reply_to_conversation(conversation_id: str, body: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def intercom_add_internal_note(conversation_id: str, body: str) -> str:
     """
     Add an internal note to an Intercom conversation. Internal notes are only
@@ -332,7 +333,7 @@ def intercom_add_internal_note(conversation_id: str, body: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def intercom_close_conversation(conversation_id: str) -> str:
     """
     Close an Intercom conversation.

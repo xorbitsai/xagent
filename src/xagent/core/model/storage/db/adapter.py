@@ -1,8 +1,8 @@
-from typing import Any
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
-from xagent.core.model.model import (
+from ...model import (
     ChatModelConfig,
     EmbeddingModelConfig,
     ImageModelConfig,
@@ -10,14 +10,18 @@ from xagent.core.model.model import (
     MusicModelConfig,
     RerankModelConfig,
     SoundEffectModelConfig,
+    SpeechModelConfig,
     VectorDBConfig,
     VectorDBType,
     VideoModelConfig,
 )
-from xagent.core.model.storage.error import (
+from ..error import (
     ModelNotFoundError,
     UnsupportedModelCategoryError,
 )
+
+# (db, rows sharing the requested model_name) -> usable rows, best first.
+NameMatchScope = Callable[[Session, list[Any]], list[Any]]
 
 
 class SQLAlchemyModelHub:
@@ -91,6 +95,9 @@ class SQLAlchemyModelHub:
                     "temperature": model.default_temperature,
                     "max_tokens": model.default_max_tokens,
                     "context_window": model.context_window,
+                    "openrouter_provider_only": model.openrouter_provider_only,
+                    "openrouter_zdr": model.openrouter_zdr,
+                    "openrouter_data_collection": model.openrouter_data_collection,
                     "category": "llm",
                 }
             )
@@ -131,6 +138,17 @@ class SQLAlchemyModelHub:
                     "category": "rerank",
                 }
             )
+        elif isinstance(model, SpeechModelConfig):
+            db_data.update(
+                {
+                    "model_provider": model.model_provider,
+                    "category": "speech",
+                    "language": model.language,
+                    "voice": model.voice,
+                    "format": model.format,
+                    "sample_rate": model.sample_rate,
+                }
+            )
         elif isinstance(model, SoundEffectModelConfig):
             db_data.update(
                 {
@@ -161,22 +179,38 @@ class SQLAlchemyModelHub:
         self.db.add(db_model)
         self.db.commit()
 
-    def load(self, model_id: str) -> ModelConfig:
-        # Try to find by model_id first, then by model_name
+    def load(
+        self,
+        model_id: str,
+        *,
+        name_match_scope: Optional[NameMatchScope] = None,
+    ) -> ModelConfig:
+        """Load an active model by ``model_id``, falling back to ``model_name``.
+
+        ``model_id`` is unique, so an exact match wins. ``model_name`` is not:
+        several rows (possibly owned by different users) can share one. The
+        fallback therefore orders the matches by primary key, and when
+        *name_match_scope* is given it receives ``(db, matches)`` and returns
+        the matches the caller may use, best first. Multi-user callers must
+        pass a scope; without one the oldest match is used.
+        """
         db_model = (
             self.db.query(self.Model)
             .filter(self.Model.model_id == model_id)
             .filter(self.Model.is_active)
             .first()
         )
-        # If not found by model_id, try by model_name
         if not db_model:
-            db_model = (
+            matches = (
                 self.db.query(self.Model)
                 .filter(self.Model.model_name == model_id)
                 .filter(self.Model.is_active)
-                .first()
+                .order_by(self.Model.id)
+                .all()
             )
+            if matches and name_match_scope is not None:
+                matches = name_match_scope(self.db, matches)
+            db_model = matches[0] if matches else None
         if not db_model:
             raise ModelNotFoundError(model_id)
 
@@ -199,6 +233,9 @@ class SQLAlchemyModelHub:
                 default_temperature=db_model.temperature,
                 default_max_tokens=db_model.max_tokens,
                 context_window=db_model.context_window,
+                openrouter_provider_only=db_model.openrouter_provider_only,
+                openrouter_zdr=bool(db_model.openrouter_zdr),
+                openrouter_data_collection=db_model.openrouter_data_collection,
                 bedrock_region=db_model.bedrock_region,
                 bedrock_auth_mode=db_model.bedrock_auth_mode or "auto",
             )
@@ -223,6 +260,15 @@ class SQLAlchemyModelHub:
             return RerankModelConfig(
                 **common,
                 model_provider=db_model.model_provider,
+            )
+        elif db_model.category == "speech":
+            return SpeechModelConfig(
+                **common,
+                model_provider=db_model.model_provider,
+                language=db_model.language,
+                voice=db_model.voice,
+                format=db_model.format,
+                sample_rate=db_model.sample_rate,
             )
         elif db_model.category == "sound_effect":
             return SoundEffectModelConfig(
@@ -266,6 +312,9 @@ class SQLAlchemyModelHub:
                     default_temperature=db_model.temperature,
                     default_max_tokens=db_model.max_tokens,
                     context_window=db_model.context_window,
+                    openrouter_provider_only=db_model.openrouter_provider_only,
+                    openrouter_zdr=bool(db_model.openrouter_zdr),
+                    openrouter_data_collection=db_model.openrouter_data_collection,
                     bedrock_region=db_model.bedrock_region,
                     bedrock_auth_mode=db_model.bedrock_auth_mode or "auto",
                 )
@@ -289,6 +338,15 @@ class SQLAlchemyModelHub:
                 config = RerankModelConfig(
                     **common_fields,
                     model_provider=db_model.model_provider,
+                )
+            elif db_model.category == "speech":
+                config = SpeechModelConfig(
+                    **common_fields,
+                    model_provider=db_model.model_provider,
+                    language=db_model.language,
+                    voice=db_model.voice,
+                    format=db_model.format,
+                    sample_rate=db_model.sample_rate,
                 )
             elif db_model.category == "sound_effect":
                 config = SoundEffectModelConfig(

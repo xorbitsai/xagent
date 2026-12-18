@@ -9,16 +9,20 @@ import mimetypes
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, Iterable
+from contextlib import aclosing
+from contextvars import copy_context
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ...tools.core.media_errors import MediaParameterError, redact_provider_detail
 from ...utils.security import redact_sensitive_text
 from ..chat.token_context import MediaCallType
 from ..media_metering import (
     BilledStream,
     elevenlabs_billed_units,
+    iter_billed_stream,
     read_billed_stream,
     record_provider_usage,
 )
@@ -27,7 +31,7 @@ from ..public_elevenlabs import (
     close_public_elevenlabs_sync_http_client,
     create_public_elevenlabs_client,
 )
-from .base import BaseTTS, TTSResult
+from .base import BaseTTS, TTSChunk, TTSResult
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,19 @@ _GENERIC_OUTPUT_FORMATS: dict[str, str] = {
     "mulaw": "ulaw_8000",
     "alaw": "alaw_8000",
     "opus": "opus_48000_128",
+}
+_SUPPORTED_OUTPUT_FORMATS = {
+    *(
+        f"{codec}_{rate}"
+        for codec in ("pcm", "wav")
+        for rate in (8000, 16000, 22050, 24000, 32000, 44100, 48000)
+    ),
+    *(f"mp3_44100_{rate}" for rate in (32, 64, 96, 128, 192)),
+    *(f"opus_48000_{rate}" for rate in (32, 64, 96, 128, 192)),
+    "mp3_22050_32",
+    "mp3_24000_48",
+    "ulaw_8000",
+    "alaw_8000",
 }
 
 
@@ -190,6 +207,16 @@ class ElevenLabsTTS(BaseTTS):
         return self._async_client
 
     @staticmethod
+    def _validate_voice_id(voice_id: str) -> None:
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", voice_id) is None:
+            # The accepted values are the account's own voice ids, which the
+            # caller gets from list_tts_voices; there is no range to state.
+            raise MediaParameterError(
+                "ElevenLabs voice must be a valid voice ID",
+                field="voice",
+            )
+
+    @staticmethod
     def _validate_sample_rate_request(
         requested_format: Optional[str],
         sample_rate: Optional[int],
@@ -203,11 +230,15 @@ class ElevenLabsTTS(BaseTTS):
         if resolved_codec == "pcm" or resolved_sample_rate == sample_rate:
             return
 
-        raise ValueError(
+        # Which rates a format renders at is the provider's table, not a
+        # range this adapter can state: name the rejected field without
+        # inventing one.
+        raise MediaParameterError(
             "ElevenLabs sample_rate must match the resolved output format. "
             "Use format='pcm' for custom sample rates, or pass an ElevenLabs "
             f"output_format that includes {sample_rate}. Requested format "
-            f"'{requested_format}' resolves to '{output_format}'."
+            f"'{requested_format}' resolves to '{output_format}'.",
+            field="sample_rate",
         )
 
     def _resolve_output_format(
@@ -217,10 +248,12 @@ class ElevenLabsTTS(BaseTTS):
         normalized = output_format.lower()
         codec = normalized.split("_", 1)[0]
         if codec == "pcm" and sample_rate:
-            return f"pcm_{sample_rate}"
-        if "_" in normalized:
-            return normalized
-        return _GENERIC_OUTPUT_FORMATS.get(normalized, output_format)
+            output_format = f"pcm_{sample_rate}"
+        elif "_" in normalized:
+            output_format = normalized
+        else:
+            output_format = _GENERIC_OUTPUT_FORMATS.get(normalized, output_format)
+        return output_format
 
     @staticmethod
     def _validate_provider_options(options: dict[str, Any]) -> None:
@@ -241,22 +274,25 @@ class ElevenLabsTTS(BaseTTS):
         if aliases is None:
             return text
         if not isinstance(aliases, dict):
-            raise ValueError(
+            raise MediaParameterError(
                 "ElevenLabs pronunciation_aliases must be an object mapping "
-                "source phrases to spoken aliases"
+                "source phrases to spoken aliases",
+                field="pronunciation_aliases",
             )
 
         normalized_aliases: dict[str, str] = {}
         for source, alias in aliases.items():
             if not isinstance(source, str) or not source.strip():
-                raise ValueError(
+                raise MediaParameterError(
                     "ElevenLabs pronunciation_aliases source phrases must be "
-                    "non-empty strings"
+                    "non-empty strings",
+                    field="pronunciation_aliases",
                 )
             if not isinstance(alias, str) or not alias.strip():
-                raise ValueError(
+                raise MediaParameterError(
                     "ElevenLabs pronunciation_aliases spoken aliases must be "
-                    "non-empty strings"
+                    "non-empty strings",
+                    field="pronunciation_aliases",
                 )
             normalized_aliases[source] = alias
 
@@ -327,7 +363,7 @@ class ElevenLabsTTS(BaseTTS):
                 except Exception as exc:
                     logger.warning(
                         "Failed to create ElevenLabs client for temporary voice cleanup: %s",
-                        redact_sensitive_text(str(exc)),
+                        redact_provider_detail(exc),
                     )
             self._client = None
             self._async_client = None
@@ -342,7 +378,7 @@ class ElevenLabsTTS(BaseTTS):
                         logger.warning(
                             "Failed to delete temporary ElevenLabs voice clone %s: %s",
                             voice_id,
-                            redact_sensitive_text(str(exc)),
+                            redact_provider_detail(exc),
                         )
                 if deleted_voice_ids:
                     self._cloned_voice_ids = {
@@ -537,7 +573,10 @@ class ElevenLabsTTS(BaseTTS):
         """Create a persistent ElevenLabs Instant Voice Clone."""
         normalized_name = name.strip()
         if not normalized_name:
-            raise ValueError("ElevenLabs voice clone name must not be empty")
+            raise MediaParameterError(
+                "ElevenLabs voice clone name must not be empty",
+                field="name",
+            )
         if not reference_audio_files:
             raise ValueError("At least one reference audio file is required")
 
@@ -564,7 +603,9 @@ class ElevenLabsTTS(BaseTTS):
             response = await client.voices.ivc.create(**request_kwargs)
         except Exception as exc:
             redacted_error = redact_sensitive_text(str(exc))
-            logger.error("ElevenLabs voice cloning failed: %s", redacted_error)
+            logger.error(
+                "ElevenLabs voice cloning failed: %s", redact_provider_detail(exc)
+            )
             raise RuntimeError(
                 f"ElevenLabs voice cloning failed: {redacted_error}"
             ) from exc
@@ -588,39 +629,67 @@ class ElevenLabsTTS(BaseTTS):
         """Delete a persistent voice from the configured ElevenLabs account."""
         normalized_voice_id = voice_id.strip()
         if not normalized_voice_id:
-            raise ValueError("ElevenLabs voice ID must not be empty")
+            raise MediaParameterError(
+                "ElevenLabs voice ID must not be empty",
+                field="voice_id",
+            )
 
         client = self._ensure_async_client()
         try:
             await client.voices.delete(normalized_voice_id)
         except Exception as exc:
             redacted_error = redact_sensitive_text(str(exc))
-            logger.error("ElevenLabs voice deletion failed: %s", redacted_error)
+            logger.error(
+                "ElevenLabs voice deletion failed: %s", redact_provider_detail(exc)
+            )
             raise RuntimeError(
                 f"ElevenLabs voice deletion failed: {redacted_error}"
             ) from exc
 
-    async def synthesize(
+    def _synthesis_request(
         self,
         text: str,
         voice: Optional[str] = None,
         language: Optional[str] = None,
         format: Optional[str] = None,
         sample_rate: Optional[int] = None,
-        verbose: bool = False,
         **kwargs: Any,
-    ) -> Union[bytes, TTSResult]:
-        reference_audio = kwargs.pop("reference_audio", None)
+    ) -> dict[str, Any]:
         voice_id = voice or self.voice
+        self._validate_voice_id(voice_id)
         final_output_format = self._resolve_output_format(
             format or self.output_format, sample_rate or self.sample_rate
         )
+        # Keep saved models discoverable; validate the effective request before
+        # any provider client is opened, including agent-tool callers. Both
+        # checks name the parameter they reject and the values it accepts, so
+        # a caller that passed a format this client cannot produce is told
+        # what it can pass instead of "the request failed".
+        requested_format = (format or self.output_format).strip().lower()
+        if (
+            requested_format not in _GENERIC_OUTPUT_FORMATS
+            and requested_format not in _SUPPORTED_OUTPUT_FORMATS
+        ):
+            raise MediaParameterError(
+                "Unsupported ElevenLabs output format",
+                field="audio_format",
+                allowed_values={
+                    "audio_format": sorted(_GENERIC_OUTPUT_FORMATS),
+                },
+            )
+        if final_output_format not in _SUPPORTED_OUTPUT_FORMATS:
+            # The format is one this client knows but the sample rate is not
+            # one ElevenLabs renders it at; the accepted rates are a property
+            # of the provider, not a range this adapter can state.
+            raise MediaParameterError(
+                "Unsupported ElevenLabs output sample rate for this format",
+                field="sample_rate",
+            )
         self._validate_sample_rate_request(
             format or self.output_format,
             sample_rate,
             final_output_format,
         )
-        final_sample_rate = _sample_rate_from_output_format(final_output_format)
         language_code = kwargs.pop("language_code", None) or language or self.language
         voice_settings = kwargs.pop("voice_settings", None)
         pronunciation_aliases = kwargs.pop("pronunciation_aliases", None)
@@ -638,44 +707,70 @@ class ElevenLabsTTS(BaseTTS):
                 voice_settings
             )
 
+        return {
+            "text": synthesis_text,
+            "voice_id": voice_id,
+            "model_id": self.model,
+            "output_format": final_output_format,
+            **request_kwargs,
+        }
+
+    def _synthesis_error(
+        self, exc: Exception, *, streaming: bool = False
+    ) -> RuntimeError:
+        error_text = str(exc)
+        if self.api_key:
+            error_text = error_text.replace(self.api_key, "[REDACTED]")
+        if "invalid_uid" in error_text or "invalid ID has been received" in error_text:
+            message = (
+                "ElevenLabs rejected the provided voice ID. ElevenLabs voice IDs "
+                "are account-specific opaque values: call list_tts_voices or "
+                "clone_tts_voice and use an exact returned voice_id, or omit voice "
+                "to use the configured default."
+            )
+        else:
+            prefix = (
+                "ElevenLabs TTS stream failed" if streaming else "ElevenLabs TTS failed"
+            )
+            message = f"{prefix}: {redact_sensitive_text(error_text)}"
+        logger.error("%s", redact_provider_detail(message))
+        return RuntimeError(message)
+
+    async def synthesize(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        language: Optional[str] = None,
+        format: Optional[str] = None,
+        sample_rate: Optional[int] = None,
+        verbose: bool = False,
+        **kwargs: Any,
+    ) -> Union[bytes, TTSResult]:
+        reference_audio = kwargs.pop("reference_audio", None)
+        request = self._synthesis_request(
+            text, voice, language, format, sample_rate, **kwargs
+        )
+        final_output_format = request["output_format"]
+        final_sample_rate = _sample_rate_from_output_format(final_output_format)
+        language_code = request.get("language_code")
+        synthesis_text = request["text"]
+
         client = self._ensure_async_client()
         stream = BilledStream()
         try:
             if reference_audio:
-                voice_id = await self._get_or_create_cloned_voice(reference_audio)
+                request["voice_id"] = await self._get_or_create_cloned_voice(
+                    reference_audio
+                )
             audio = await read_billed_stream(
                 client.text_to_speech,
                 "convert",
-                {
-                    "text": synthesis_text,
-                    "voice_id": voice_id,
-                    "model_id": self.model,
-                    "output_format": final_output_format,
-                    **request_kwargs,
-                },
+                request,
                 self._coerce_audio_bytes,
                 stream,
             )
         except Exception as exc:
-            error_text = str(exc)
-            if (
-                "invalid_uid" in error_text
-                or "invalid ID has been received" in error_text
-            ):
-                message = (
-                    "ElevenLabs rejected the provided voice ID. ElevenLabs voice IDs "
-                    "are account-specific opaque values: call list_tts_voices or "
-                    "clone_tts_voice and use an exact returned voice_id, or omit voice "
-                    "to use the configured default."
-                )
-                logger.error("ElevenLabs TTS failed: %s", message)
-                raise RuntimeError(message) from exc
-            redacted_error = redact_sensitive_text(str(exc))
-            logger.error(
-                "ElevenLabs TTS failed: %s",
-                redacted_error,
-            )
-            raise RuntimeError(f"ElevenLabs TTS failed: {redacted_error}") from exc
+            raise self._synthesis_error(exc) from exc
         finally:
             # Once accepted, ElevenLabs charges for the text it was sent --
             # the aliased text, not the caller's -- whether or not the audio
@@ -701,10 +796,79 @@ class ElevenLabsTTS(BaseTTS):
             language=language_code,
             raw_response={
                 "model": self.model,
-                "voice_id": voice_id,
+                "voice_id": request["voice_id"],
                 "output_format": final_output_format,
             },
         )
+
+    @property
+    def supports_streaming(self) -> bool:
+        return True
+
+    async def synthesize_stream(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        language: Optional[str] = None,
+        format: Optional[str] = None,
+        sample_rate: Optional[int] = None,
+        **kwargs: Any,
+    ) -> AsyncGenerator[TTSChunk, None]:
+        """Yield provider audio immediately; callers close the iterator on interruption."""
+        reference_audio = kwargs.pop("reference_audio", None)
+        request = self._synthesis_request(
+            text, voice, language, format, sample_rate, **kwargs
+        )
+        output_format = request["output_format"]
+        client = self._ensure_async_client()
+        state = BilledStream()
+        usage_context = copy_context()
+        recorded = False
+
+        def record_charge() -> None:
+            nonlocal recorded
+            if state.accepted and not recorded:
+                recorded = True
+                usage_context.run(
+                    record_provider_usage,
+                    self,
+                    MediaCallType.TTS,
+                    len(request["text"]),
+                    provider_billed_units=elevenlabs_billed_units(state.headers),
+                )
+
+        received_audio = False
+        try:
+            if reference_audio:
+                request["voice_id"] = await self._get_or_create_cloned_voice(
+                    reference_audio
+                )
+            async with aclosing(
+                iter_billed_stream(
+                    client.text_to_speech,
+                    "stream",
+                    request,
+                    self._coerce_audio_bytes,
+                    state,
+                )
+            ) as stream:
+                async for audio in stream:
+                    # Charge before yielding, including when the consumer never
+                    # resumes the iterator after its first audio fragment.
+                    record_charge()
+                    if audio:
+                        received_audio = True
+                        yield TTSChunk(
+                            audio=audio,
+                            format=_extension_from_output_format(output_format),
+                            sample_rate=_sample_rate_from_output_format(output_format),
+                        )
+            if not received_audio:
+                raise RuntimeError("ElevenLabs TTS returned no audio data")
+        except Exception as exc:
+            raise self._synthesis_error(exc, streaming=True) from None
+        finally:
+            record_charge()
 
     @property
     def abilities(self) -> list[str]:

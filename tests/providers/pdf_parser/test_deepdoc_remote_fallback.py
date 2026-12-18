@@ -14,11 +14,13 @@ production code ever moves local-parser construction back above the remote
 dispatch, these tests fail immediately.
 """
 
+import base64
 import logging
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 import pytest
 
 from xagent.providers.pdf_parser import deepdoc as deepdoc_module
@@ -28,9 +30,13 @@ from xagent.providers.pdf_parser.deepdoc import (
     _translate_pdf_bboxes,
     _translate_remote_elements,
 )
-from xagent.providers.pdf_parser.deepdoc_remote import DeepDocRemoteError
+from xagent.providers.pdf_parser.deepdoc_remote import (
+    DeepDocRemoteError,
+    DeepDocRemoteUnavailableError,
+)
 
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
+LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 
 
 # ==========================================
@@ -104,6 +110,16 @@ def remote_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     these tests are asserting.
     """
     monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def local_models_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with local DeepDoc enabled, the shipped default.
+
+    Same reason as ``remote_env_unset``: a developer ``.env`` must not be able
+    to switch the local models off for a test that asserts the fallback runs.
+    """
+    monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
 
 
 @pytest.fixture
@@ -499,7 +515,10 @@ class TestRemoteFailureFallsBackToLocal:
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc request failed: boom")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: boom",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -539,8 +558,11 @@ class TestRemoteFailureFallsBackToLocal:
         assert fake_parser.calls[0]["file_path"] == str(pdf_file)
         assert fake_parser.calls[0]["zoomin"] == 3
 
-        # And the failure was logged rather than swallowed.
+        # And the failure was logged rather than swallowed. The client's own
+        # message has to be in the log: without ``reason=`` the fake would
+        # raise a TypeError instead, which the fallback would also swallow.
         assert "Remote DeepDoc parse failed" in captured.text
+        assert "Remote DeepDoc request failed: boom" in captured.text
         assert "falling back to local" in captured.text
 
     @pytest.mark.asyncio
@@ -561,7 +583,10 @@ class TestRemoteFailureFallsBackToLocal:
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc request failed: boom")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: boom",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -592,6 +617,9 @@ class TestRemoteFailureFallsBackToLocal:
         assert "Progress callback failed while reporting the DeepDoc fallback" in (
             captured.text
         )
+        # The fallback was driven by the client's error, not by a TypeError
+        # raised while constructing it.
+        assert "Remote DeepDoc request failed: boom" in captured.text
 
     @pytest.mark.asyncio
     async def test_remote_error_falls_back_for_an_in_memory_pdf(
@@ -602,7 +630,10 @@ class TestRemoteFailureFallsBackToLocal:
         """A BytesIO PDF falls back too, and the buffer is still readable locally."""
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc returned an unusable response")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc returned an unusable response",
+                reason=deepdoc_remote.REASON_UNUSABLE,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -617,17 +648,21 @@ class TestRemoteFailureFallsBackToLocal:
 
         stream = BytesIO(b"%PDF-1.4 not really a pdf")
         parser = DeepDocParser()
-        result = await parser._parse_impl(
-            stream,
-            file_ext=".pdf",
-            doc_id="fallback_bytesio_pdf_doc",
-        )
+        with capture_deepdoc_warnings() as captured:
+            result = await parser._parse_impl(
+                stream,
+                file_ext=".pdf",
+                doc_id="fallback_bytesio_pdf_doc",
+            )
 
         assert [segment.text for segment in result.text_segments] == [
             "Local in-memory paragraph"
         ]
         assert result.metadata["deepdoc_backend"] == "local"
         assert fake_parser.calls[0]["file_path"] is stream
+        # The fallback was driven by the client's error, not by a TypeError
+        # raised while constructing it.
+        assert "Remote DeepDoc returned an unusable response" in captured.text
 
 
 # ==========================================
@@ -692,7 +727,7 @@ class TestEnvUnsetStaysLocal:
             "Local despite a bad URL"
         ]
         assert result.metadata["deepdoc_backend"] == "local"
-        assert "parsing locally" in captured.text
+        assert "Ignoring a malformed remote DeepDoc URL" in captured.text
 
 
 # ==========================================
@@ -1441,3 +1476,311 @@ class TestUntrustedNumericMetadataIsCoerced:
                     }
                 ],
             )
+
+
+class TestRemoteOnlyPdfParsing:
+    """With the local models off, a failure is reported instead of parsed locally.
+
+    One process-wide switch decides this for every caller of the parser, so
+    there is no per-call argument to test: the environment variable is the only
+    input. ``read_file`` answers the failure from the PDF's text layer; the
+    knowledge base import fails. A local parse in between would be exactly the
+    minutes of CPU the setting exists to avoid.
+    """
+
+    @pytest.fixture(autouse=True)
+    def local_models_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+
+    @pytest.mark.asyncio
+    async def test_remote_failure_raises_the_client_reason(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "no_fallback.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_BUSY
+        assert isinstance(excinfo.value.__cause__, DeepDocRemoteError)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_document_is_reported_as_permanent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """A refusal is the document's problem: waiting for it changes nothing."""
+        pdf_file = tmp_path / "refused.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 401",
+                reason=deepdoc_remote.REASON_BUSY,
+                retryable=False,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.retryable is False
+        assert excinfo.value.retry_after_seconds is None
+
+    @pytest.mark.asyncio
+    async def test_a_busy_service_passes_its_wait_through(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "busy.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429",
+                reason=deepdoc_remote.REASON_BUSY,
+                retry_after_seconds=7.5,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.retryable is True
+        assert excinfo.value.retry_after_seconds == 7.5
+
+    @pytest.mark.asyncio
+    async def test_a_translation_failure_reports_an_unusable_response(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+        isolate_artifacts_dir: Path,
+    ) -> None:
+        """The translator's own errors are not the service's, but they are still it failing."""
+        pdf_file = tmp_path / "translation_failure.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        crop = isolate_artifacts_dir / "already_written.png"
+        crop.parent.mkdir(parents=True, exist_ok=True)
+        crop.write_bytes(b"fake png")
+
+        monkeypatch.setattr(
+            deepdoc_remote,
+            "parse_document_remote",
+            lambda *args, **kwargs: [
+                {
+                    "type": "table",
+                    "text": "<table></table>",
+                    "image": str(crop),
+                    "metadata": {"page_number": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "trips the translator",
+                    "image": None,
+                    "metadata": {"page_number": "not-a-number"},
+                },
+            ],
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_UNUSABLE
+        # A response this side could not read is not a verdict on the document,
+        # so another attempt may well not produce it.
+        assert excinfo.value.retryable is True
+        assert not crop.exists(), "crop from the discarded remote result was kept"
+
+    @pytest.mark.asyncio
+    async def test_a_crop_that_cannot_be_written_is_not_retried(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """Writing a crop touches this side's disk, not the service.
+
+        A full disk or a missing directory is there for every attempt, so the
+        failure is reported as permanent instead of sending the whole document
+        again.
+        """
+        pdf_file = tmp_path / "crop_failure.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+        def answer_with_a_crop(request: Any) -> Any:
+            return httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "table",
+                            "text": "<table></table>",
+                            "image_base64": base64.b64encode(b"fake png").decode(),
+                        }
+                    ]
+                },
+                request=request,
+            )
+
+        def with_mock_transport(*args: Any, **kwargs: Any) -> Any:
+            kwargs["_transport"] = httpx.MockTransport(answer_with_a_crop)
+            return real_parse_document_remote(*args, **kwargs)
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", with_mock_transport
+        )
+
+        def refuse_to_write_the_crop(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(
+            deepdoc_module, "_save_bytes_to_disk", refuse_to_write_the_crop
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_LOCAL_PROCESSING
+        # Re-uploading and re-recognizing would reach the same failure.
+        assert excinfo.value.retryable is False
+        assert excinfo.value.retry_after_seconds is None
+
+    @pytest.mark.asyncio
+    async def test_the_failure_reason_is_logged_without_the_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """A caller with no reader to report to -- the knowledge base import -- still gets the reason."""
+        pdf_file = tmp_path / "logged.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 504",
+                reason=deepdoc_remote.REASON_TIMEOUT,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with capture_deepdoc_warnings() as warnings:
+            with pytest.raises(DeepDocRemoteUnavailableError):
+                await DeepDocParser().parse(str(pdf_file))
+
+        assert deepdoc_remote.REASON_TIMEOUT in warnings.text
+        # The client's own detail goes into the log beside the reason: a 2xx that
+        # reported a failure in its body, or a malformed element, leaves nothing
+        # else behind on this path.
+        assert "Remote DeepDoc request failed: HTTP 504" in warnings.text
+        assert str(tmp_path) not in warnings.text
+
+    @pytest.mark.asyncio
+    async def test_an_unconfigured_remote_raises_before_the_local_parser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """No remote server and no local models means nothing to parse with."""
+        pdf_file = tmp_path / "unconfigured.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.reason == "document recognition is not configured"
+        # Nothing is going to configure a server while this job waits.
+        assert excinfo.value.retryable is False
+
+    @pytest.mark.asyncio
+    async def test_the_remote_wait_is_forwarded_and_stays_out_of_the_metadata(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "wait.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        recorded: Dict[str, Any] = {}
+
+        def fake_parse_document_remote(
+            file_path: Any, **kwargs: Any
+        ) -> List[Dict[str, Any]]:
+            recorded.update(kwargs)
+            return [{"type": "text", "text": "remote page", "image": None}]
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", fake_parse_document_remote
+        )
+
+        parser = DeepDocParser()
+        result = await parser.parse(
+            str(pdf_file),
+            doc_id="wait_doc",
+            remote_timeout_seconds=12.5,
+        )
+
+        assert recorded["timeout_seconds"] == 12.5
+        assert "remote_timeout_seconds" not in result.metadata
+        assert [segment.text for segment in result.text_segments] == ["remote page"]
+
+        # Without the keyword the client keeps its configured timeout.
+        await parser.parse(str(pdf_file), doc_id="wait_doc")
+        assert recorded["timeout_seconds"] is None
+
+    @pytest.mark.asyncio
+    async def test_non_pdf_formats_ignore_the_pdf_switches(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """Only a PDF can go remote, so none of the PDF settings can apply here."""
+        txt_file = tmp_path / "notes.txt"
+        txt_file.write_text("plain text", encoding="utf-8")
+        arm_remote_tripwire(monkeypatch)
+
+        result = await DeepDocParser().parse(
+            str(txt_file),
+            doc_id="notes",
+            remote_timeout_seconds=1.0,
+        )
+
+        assert [segment.text for segment in result.text_segments] == ["plain text"]
+        assert result.metadata["deepdoc_backend"] == "local"
+        assert "remote_timeout_seconds" not in result.metadata

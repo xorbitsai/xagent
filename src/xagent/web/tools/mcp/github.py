@@ -4,12 +4,16 @@ import logging
 import os
 import re
 import time
+from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
+from .utils import calendar_day_bounds as _calendar_day_bounds
+from .utils import resolve_zoneinfo as _resolve_zoneinfo
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("github-mcp")
@@ -654,7 +658,24 @@ def _summarize_pull_request(pr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+# Whole-PR change statistics, only present on the single-PR endpoint (the
+# list endpoint omits them), in the order they are reported.
+_PULL_REQUEST_STAT_KEYS = ("changed_files", "additions", "deletions", "commits")
+
+
+def _pull_request_change_stats(pr: dict[str, Any]) -> dict[str, int | None]:
+    """A non-integer or absent statistic becomes None (unknown) rather than
+    0 -- a missing value must not read as "nothing changed"."""
+    stats: dict[str, int | None] = {}
+    for key in _PULL_REQUEST_STAT_KEYS:
+        value = pr.get(key)
+        stats[key] = (
+            value if isinstance(value, int) and not isinstance(value, bool) else None
+        )
+    return stats
+
+
+@mcp.tool(annotations=READ_ONLY)
 def github_get_current_user() -> str:
     """
     Get the profile of the GitHub account this connector is authenticated as
@@ -683,7 +704,7 @@ def github_get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_search_repositories(
     query: str, limit: int = SEARCH_DEFAULT_LIMIT, page: int = 1
 ) -> str:
@@ -742,7 +763,7 @@ def github_search_repositories(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_repository(repo: str) -> str:
     """
     Get metadata for a repository.
@@ -758,7 +779,7 @@ def github_get_repository(repo: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_issues(
     repo: str,
     state: str = "open",
@@ -1001,7 +1022,7 @@ def github_list_issues(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_issue(repo: str, issue_number: int) -> str:
     """
     Get a single issue (or pull request, since PRs share the issue number
@@ -1021,7 +1042,7 @@ def github_get_issue(repo: str, issue_number: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_issue(repo: str, title: str, body: str = "", labels: str = "") -> str:
     """
     Create a new issue in a repository.
@@ -1048,7 +1069,7 @@ def github_create_issue(repo: str, title: str, body: str = "", labels: str = "")
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_comment_on_issue(repo: str, issue_number: int, body: str) -> str:
     """
     Add a comment to an issue or pull request.
@@ -1075,12 +1096,13 @@ def github_comment_on_issue(repo: str, issue_number: int, body: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_pull_requests(
     repo: str, state: str = "open", limit: int = 30, page: int = 1
 ) -> str:
     """
-    List pull requests in a repository.
+    List pull requests in a repository. List results carry no change
+    statistics; use github_get_pull_request for a PR's file and line counts.
     repo: "owner/repo".
     state: "open", "closed", or "all" (default "open").
     limit: max pull requests to return (default 30, capped at 100).
@@ -1116,18 +1138,29 @@ def github_list_pull_requests(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_pull_request(repo: str, pull_number: int) -> str:
     """
     Get a single pull request by number.
     repo: "owner/repo".
+
+    Also returns change_stats -- changed_files, additions, deletions and
+    commits as GitHub reports them for the whole PR. Use these to answer
+    "how many files/lines did this PR change"; github_list_pull_requests
+    does not carry them. A statistic GitHub did not return is null and named
+    in missing_stats -- report it as unavailable, never as 0.
     """
     try:
         owner, name = _parse_repo(repo)
         pull_number = _validate_positive_number(pull_number, field="pull_number")
         result = _request("GET", f"/repos/{owner}/{name}/pulls/{pull_number}")
         _require_object(result, context=f"pull request {repo}#{pull_number}")
-        return _success(pull_request=_summarize_pull_request(result))
+        change_stats = _pull_request_change_stats(result)
+        return _success(
+            pull_request=_summarize_pull_request(result),
+            change_stats=change_stats,
+            missing_stats=[key for key, value in change_stats.items() if value is None],
+        )
     except Exception as e:
         logger.error(
             f"Error fetching GitHub pull request {repo}#{pull_number}: {e}",
@@ -1136,7 +1169,7 @@ def github_get_pull_request(repo: str, pull_number: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_pull_request(
     repo: str, title: str, head: str, base: str, body: str = ""
 ) -> str:
@@ -1167,7 +1200,7 @@ def github_create_pull_request(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_branch(repo: str, branch: str, from_ref: str = "") -> str:
     """
     Create a new branch in a repository.
@@ -1272,7 +1305,7 @@ def github_create_branch(repo: str, branch: str, from_ref: str = "") -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_file_contents(repo: str, path: str, ref: str = "") -> str:
     """
     Read a file's contents, or list a directory, at a path in a repository.
@@ -1436,7 +1469,7 @@ _CONTENTS_API_MAX_BYTES = 1_000_000
 _COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def github_create_or_update_file(
     repo: str,
     path: str,
@@ -1578,12 +1611,13 @@ def github_create_or_update_file(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_commits(
     repo: str, path: str = "", limit: int = 30, page: int = 1
 ) -> str:
     """
     List recent commits in a repository.
+    To count commits within a date range, use github_count_commits instead.
     repo: "owner/repo".
     path: optional file or directory path to restrict history to.
     limit: max commits to return (default 30, capped at 100).
@@ -1634,7 +1668,274 @@ def github_list_commits(
         return _error(str(e))
 
 
-@mcp.tool()
+# Complete scans behind the statistics tools (github_list_branches,
+# github_count_commits). The paged list tools return one page with
+# truncated=true and leave paging to the model, which has undercounted in
+# production (it stopped early, or never had a tool to page with). These
+# tools answer "how many"/"which" questions, so they read every page
+# themselves and fail closed -- an error, never a partial count presented as
+# the total -- when the scan cannot finish, the same contract as xero.py's
+# list_paid_invoices.
+# 30 pages of 100 covers xorbitsai/xagent-saas's ~1,700 branches (measured
+# 2026-11-27: about 17 pages in 24 s) with room to grow, inside the time budget.
+MAX_COMPLETE_SCAN_PAGES = 30
+# Aggregate wall-clock budget for one scan, as MAX_ISSUE_LIST_SECONDS is for
+# github_list_issues: MAX_COMPLETE_SCAN_PAGES bounds request count, not time.
+# At ~1.4 s a page the budget, not the page cap, is what binds near 30 pages,
+# so a repository that size may fail closed when GitHub is slow -- an error,
+# never a wrong count.
+MAX_COMPLETE_SCAN_SECONDS = 60
+# github_count_commits always counts every commit in the window but lists at
+# most this many, so a busy window cannot flood the model's context.
+MAX_LISTED_COMMITS = 100
+# Likewise for github_list_branches' names: the counts always cover every
+# branch, but ~1,000 names would be ~60 KB of the model's context.
+MAX_LISTED_BRANCHES = 300
+
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+_NO_ESTIMATE_HINT = "Tell the user the result is unavailable rather than estimating it."
+
+
+class _IncompleteScanError(RuntimeError):
+    """A complete scan stopped before GitHub's last page."""
+
+
+def _collect_all_pages(
+    path: str, params: dict[str, Any], *, what: str, narrow_hint: str = ""
+) -> list[dict[str, Any]]:
+    """GET every page of a GitHub list endpoint, following the Link header.
+
+    Raises _IncompleteScanError when MAX_COMPLETE_SCAN_PAGES or
+    MAX_COMPLETE_SCAN_SECONDS is reached with pages still left, so callers
+    never report a partial list as complete. Rate-limit retries are off for
+    the same reason github_list_issues turns them off: the retry's sleep is
+    invisible to this scan's own deadline.
+    """
+    items: list[dict[str, Any]] = []
+    deadline = _monotonic() + MAX_COMPLETE_SCAN_SECONDS
+    for page in range(1, MAX_COMPLETE_SCAN_PAGES + 1):
+        remaining = deadline - _monotonic()
+        if page > 1 and remaining <= 0:
+            raise _IncompleteScanError(
+                f"Result incomplete: reading {what} hit the "
+                f"{MAX_COMPLETE_SCAN_SECONDS}s time limit after {page - 1} "
+                "page(s), so no count is returned. "
+                + (narrow_hint or _NO_ESTIMATE_HINT)
+            )
+        response = _request_raw(
+            "GET",
+            path,
+            params={**params, "per_page": MAX_PER_PAGE, "page": page},
+            timeout=max(1.0, min(DEFAULT_TIMEOUT_SECONDS, remaining)),
+            allow_retry=False,
+        )
+        body = response.json() if response.content else []
+        if not isinstance(body, list):
+            raise ValueError(
+                f"GitHub returned a non-list page ({type(body).__name__}) for {what}"
+            )
+        _require_object_items(body, context=what)
+        items.extend(body)
+        if "next" not in _link_header_rels(response.headers.get("Link")):
+            return items
+    raise _IncompleteScanError(
+        f"Result incomplete: {what} span more than {MAX_COMPLETE_SCAN_PAGES} "
+        f"pages ({MAX_COMPLETE_SCAN_PAGES * MAX_PER_PAGE} items), so no count "
+        "is returned. " + (narrow_hint or _NO_ESTIMATE_HINT)
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def github_list_branches(repo: str, prefix: str = "") -> str:
+    """
+    Count a repository's branches and list every branch name, or every name
+    starting with `prefix`.
+    repo: "owner/repo".
+    prefix: optional literal, case-sensitive name prefix, e.g. "xero/"
+    (default: all). Pass the bare branch-name prefix -- not "refs/heads/..."
+    -- and no wildcards such as "xero/*".
+
+    Use this for "how many branches are there" or "which branches start with
+    X". It reads every page itself: total_count counts all branches in the
+    repository and matching_count the names that start with prefix; both
+    are always complete. branches lists the matching names, sorted, up to
+    300 -- branches_listed_truncated is true when more matched than are
+    listed (narrow the prefix to see them). If the
+    repository has more branches than this tool can read, it returns an
+    error instead of a partial list -- report the count as unavailable.
+    """
+    try:
+        owner, name = _parse_repo(repo)
+        if _FORBIDDEN_BRANCH_CHARS.search(prefix):
+            # No branch name can contain these, so a "0 matches, complete"
+            # answer would state a false fact about the repository.
+            raise ValueError(
+                f"prefix contains characters no branch name can contain: "
+                f"{prefix!r} (pass a literal prefix such as 'xero/', no "
+                "wildcards or spaces)"
+            )
+        raw = _collect_all_pages(
+            f"/repos/{owner}/{name}/branches", {}, what=f"the branches of {repo}"
+        )
+        names: list[str] = []
+        for branch in raw:
+            branch_name = branch.get("name")
+            if not isinstance(branch_name, str):
+                raise ValueError(f"GitHub returned a branch without a name for {repo}")
+            names.append(branch_name)
+        matching = sorted(
+            branch_name for branch_name in names if branch_name.startswith(prefix)
+        )
+        return _success(
+            repo=repo,
+            prefix=prefix or None,
+            total_count=len(names),
+            matching_count=len(matching),
+            complete=True,
+            branches=matching[:MAX_LISTED_BRANCHES],
+            branches_listed_truncated=len(matching) > MAX_LISTED_BRANCHES,
+        )
+    except _IncompleteScanError as e:
+        logger.warning(f"Incomplete GitHub branch scan for {repo}: {e}")
+        return _error(str(e))
+    except Exception as e:
+        logger.error(f"Error listing GitHub branches for {repo}: {e}", exc_info=True)
+        return _error(str(e))
+
+
+def _parse_iso_date(value: str, *, field: str) -> date:
+    text = (value or "").strip()
+    if _ISO_DATE_RE.fullmatch(text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+    raise ValueError(
+        f"{field} must be a calendar date in YYYY-MM-DD format, got {value!r}"
+    )
+
+
+def _utc_timestamp(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@mcp.tool(annotations=READ_ONLY)
+def github_count_commits(
+    repo: str,
+    since_date: str,
+    until_date: str,
+    timezone: str,
+    branch: str = "",
+) -> str:
+    """
+    Count the commits on a branch dated on the calendar days since_date
+    through until_date (both inclusive) in a named time zone.
+    repo: "owner/repo".
+    since_date, until_date: local dates in `timezone`, YYYY-MM-DD.
+    timezone: IANA zone name such as "Australia/Sydney", "America/New_York"
+    or "UTC" -- the user's zone when known; if it is not, ask rather than
+    assume one.
+    branch: branch name (default: the repository's default branch).
+
+    Use this, not github_list_commits, for "how many commits between X and
+    Y". It converts the local days to exact instants itself, including any
+    daylight-saving change inside the window -- do not convert times
+    yourself. Dates are committer dates, which is what GitHub filters by. A
+    commit's committer date is set when it is created (or rebased, squashed
+    or cherry-picked); a commit brought in by a plain merge keeps its own
+    date rather than the merge time, and author dates can differ.
+
+    Returns commit_count, the exact window_start/window_end, and up to 100
+    commits in GitHub's order with committed_at shown in `timezone`;
+    commits_listed_truncated is true when more were counted than listed.
+    A successful result is always complete -- if the window holds more
+    commits than this tool can read, it returns an error instead of a
+    partial count; count shorter date ranges and add them up instead.
+    Always state the time zone when reporting the result.
+    """
+    try:
+        owner, name = _parse_repo(repo)
+        start_day = _parse_iso_date(since_date, field="since_date")
+        end_day = _parse_iso_date(until_date, field="until_date")
+        if end_day < start_day:
+            raise ValueError(
+                f"until_date ({end_day}) must be on or after since_date ({start_day})"
+            )
+        zone_name = (timezone or "").strip()
+        if not zone_name:
+            raise ValueError(
+                "timezone is required: an IANA zone name such as "
+                "'Australia/Sydney' or 'UTC'"
+            )
+        zone = _resolve_zoneinfo(zone_name)
+        window_start, window_end = _calendar_day_bounds(
+            start_day.isoformat(), zone_name, days=(end_day - start_day).days + 1
+        )
+        start = datetime.fromisoformat(window_start)
+        end = datetime.fromisoformat(window_end)
+        params: dict[str, Any] = {
+            "since": _utc_timestamp(start),
+            "until": _utc_timestamp(end),
+        }
+        branch_name = None
+        if branch:
+            branch_name = _validate_branch_name(branch, field="branch")
+            params["sha"] = branch_name
+        raw = _collect_all_pages(
+            f"/repos/{owner}/{name}/commits",
+            params,
+            what=f"the commits of {repo} in this date window",
+            narrow_hint=(
+                "Split the window into shorter date ranges, count each, and "
+                "add the counts; do not estimate."
+            ),
+        )
+        counted: list[dict[str, Any]] = []
+        for commit in raw:
+            details = commit.get("commit") or {}
+            committed = (details.get("committer") or {}).get("date")
+            if not isinstance(committed, str):
+                raise ValueError(
+                    f"GitHub returned commit {commit.get('sha')} without a "
+                    "committer date"
+                )
+            when = datetime.fromisoformat(committed.replace("Z", "+00:00"))
+            # GitHub's `until` is inclusive; the window's end is the next
+            # local midnight, which belongs to the following day.
+            if not start <= when < end:
+                continue
+            counted.append(
+                {
+                    "sha": commit.get("sha"),
+                    "title": str(details.get("message") or "").split("\n", 1)[0],
+                    "author": (details.get("author") or {}).get("name"),
+                    "committed_at": when.astimezone(zone).isoformat(),
+                    "html_url": commit.get("html_url"),
+                }
+            )
+        return _success(
+            repo=repo,
+            branch=branch_name,
+            timezone=zone_name,
+            date_basis="committer_date",
+            window_start=window_start,
+            window_end=window_end,
+            commit_count=len(counted),
+            complete=True,
+            commits=counted[:MAX_LISTED_COMMITS],
+            commits_listed_truncated=len(counted) > MAX_LISTED_COMMITS,
+        )
+    except _IncompleteScanError as e:
+        logger.warning(f"Incomplete GitHub commit scan for {repo}: {e}")
+        return _error(str(e))
+    except Exception as e:
+        logger.error(f"Error counting GitHub commits for {repo}: {e}", exc_info=True)
+        return _error(str(e))
+
+
+@mcp.tool(annotations=READ_ONLY)
 def github_search_code(
     query: str, limit: int = SEARCH_DEFAULT_LIMIT, page: int = 1
 ) -> str:
@@ -1690,6 +1991,870 @@ def github_search_code(
         )
     except Exception as e:
         logger.error(f"Error searching GitHub code for {query!r}: {e}", exc_info=True)
+        return _error(str(e))
+
+
+# --- Release tooling -------------------------------------------------------
+# github_get_ref_status / github_get_latest_release / github_create_release /
+# github_update_release / github_list_workflow_runs let an agent run a release
+# procedure (check CI, cut the release, watch the publish workflows) against
+# any repository the connected account can write to.
+
+# Bounded multi-page fetch for a ref's check runs (MAX_PER_PAGE each), same
+# convention as MAX_ISSUE_PAGES: a monorepo can report hundreds of checks,
+# but an unbounded loop must never hold one tool call open.
+MAX_CHECK_RUN_PAGES = 5
+# How many failing/pending check names github_get_ref_status echoes back; the
+# counts always cover everything fetched.
+MAX_REPORTED_CHECKS = 25
+MAX_RELEASE_TAGS = 100
+DEFAULT_WORKFLOW_RUN_LIMIT = 20
+
+# Check-run conclusions. "success"/"neutral"/"skipped" never block a release;
+# the failing set is any completed run that did not pass on its own merits;
+# every other completed conclusion (action_required, stale) needs a human or a
+# re-run, so it is reported as pending rather than as a pass.
+_CHECK_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+_CHECK_FAILING_CONCLUSIONS = frozenset(
+    {"failure", "timed_out", "cancelled", "startup_failure"}
+)
+_STATUS_FAILING_STATES = frozenset({"failure", "error"})
+
+_HEX_SHA_PATTERN = re.compile(r"[0-9a-fA-F]{7,40}")
+_EVENT_NAME_PATTERN = re.compile(r"[a-z_]+")
+
+
+def _validate_tag_name(value: str, *, field: str = "tag") -> str:
+    """Reject a blank, ref-qualified or git-invalid tag name. Tags follow the
+    same git-check-ref-format rules as branches, so this delegates the
+    character rules to _validate_branch_name after turning away "refs/..."
+    itself (whose error there would call the tag a "branch name")."""
+    name = _require_nonblank(value, field=field).strip()
+    if name.startswith("refs/"):
+        raise ValueError(
+            f'{field} must be a bare tag name, not a "refs/..." ref: {name!r}'
+        )
+    return _validate_branch_name(name, field=field)
+
+
+def _not_found_error(exc: "_GitHubAPIError", message: str) -> str:
+    return _error(f"{exc} -- {message}")
+
+
+def _resolve_commit_sha(owner: str, name: str, ref: str) -> str:
+    """Resolve a branch, tag or commit sha to its commit sha via the commits
+    endpoint (which, unlike /git/ref, accepts all three and peels annotated
+    tags). Raises _GitHubAPIError (404 for an unknown ref/repo)."""
+    commit = _request("GET", f"/repos/{owner}/{name}/commits/{_encode_file_path(ref)}")
+    _require_object(commit, context=f"commit '{ref}'")
+    sha = commit.get("sha")
+    if not isinstance(sha, str) or not sha:
+        raise ValueError(f"Ref '{ref}' resolved to a commit without a sha")
+    return sha
+
+
+def _default_branch(owner: str, name: str, repo: str) -> str:
+    repository = _request("GET", f"/repos/{owner}/{name}")
+    _require_object(repository, context=f"repository '{repo}'")
+    branch = repository.get("default_branch")
+    if not isinstance(branch, str) or not branch:
+        raise ValueError(
+            f"Could not determine the default branch of '{repo}'; pass target "
+            "explicitly"
+        )
+    return branch
+
+
+def _summarize_release(release: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": release.get("id"),
+        "tag": release.get("tag_name"),
+        "name": release.get("name"),
+        "body": release.get("body"),
+        "draft": release.get("draft"),
+        "prerelease": release.get("prerelease"),
+        "target_commitish": release.get("target_commitish"),
+        "published_at": release.get("published_at"),
+        "created_at": release.get("created_at"),
+        "html_url": release.get("html_url"),
+    }
+
+
+def _summarize_workflow_run(run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": run.get("id"),
+        "name": run.get("name"),
+        "event": run.get("event"),
+        "status": run.get("status"),
+        "conclusion": run.get("conclusion"),
+        "head_branch": run.get("head_branch"),
+        "head_sha": run.get("head_sha"),
+        "run_number": run.get("run_number"),
+        "html_url": run.get("html_url"),
+        "created_at": run.get("created_at"),
+    }
+
+
+def _aggregate_ci_state(*, failing: int, pending: int, passing: int) -> str:
+    """Overall CI state: any failure wins, then any pending, then success;
+    no checks and no statuses at all is "none" (distinct from success -- a
+    repo without CI must not read as green)."""
+    if failing:
+        return "failure"
+    if pending:
+        return "pending"
+    if passing:
+        return "success"
+    return "none"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def github_get_ref_status(repo: str, ref: str) -> str:
+    """
+    Report CI state for a branch, tag or commit sha, combining GitHub's
+    legacy commit statuses with check runs (GitHub Actions etc.).
+    repo: "owner/repo".
+    ref: a bare branch name, tag name or commit sha (not "refs/...").
+
+    Returns the resolved sha, an overall `state` ("success", "pending",
+    "failure" or "none" when the commit has no checks or statuses at all),
+    per-kind counts, and the failing/pending check names with URLs. A
+    cancelled, timed-out or startup-failed check counts as failing.
+    If the commit has more checks than this tool pages through, `truncated`
+    is true and a would-be "success" is reported as "pending".
+    """
+    try:
+        owner, name = _parse_repo(repo)
+        ref = _validate_branch_name(ref, field="ref")
+        encoded_ref = _encode_file_path(ref)
+        try:
+            combined = _request(
+                "GET",
+                f"/repos/{owner}/{name}/commits/{encoded_ref}/status",
+                params={"per_page": MAX_PER_PAGE},
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return _not_found_error(
+                    exc, f"repository '{repo}' or ref '{ref}' not found"
+                )
+            raise
+        _require_object(combined, context=f"status of '{ref}' in '{repo}'")
+        raw_statuses = combined.get("statuses") or []
+        _require_object_items(raw_statuses, context="commit statuses")
+
+        failing: list[dict[str, Any]] = []
+        pending: list[dict[str, Any]] = []
+        status_counts = {"total": 0, "success": 0, "failing": 0, "pending": 0}
+        for status in raw_statuses:
+            state = status.get("state")
+            entry = {
+                "kind": "status",
+                "name": status.get("context"),
+                "state": state,
+                "url": status.get("target_url"),
+            }
+            status_counts["total"] += 1
+            if state == "success":
+                status_counts["success"] += 1
+            elif state in _STATUS_FAILING_STATES:
+                status_counts["failing"] += 1
+                failing.append(entry)
+            else:
+                status_counts["pending"] += 1
+                pending.append(entry)
+        check_counts = {"total": 0, "success": 0, "failing": 0, "pending": 0}
+        truncated = False
+        page = 1
+        while True:
+            response = _request_raw(
+                "GET",
+                f"/repos/{owner}/{name}/commits/{encoded_ref}/check-runs",
+                params={"per_page": MAX_PER_PAGE, "page": page},
+            )
+            body = response.json() if response.content else {}
+            _require_object(body, context=f"check runs of '{ref}' in '{repo}'")
+            runs = body.get("check_runs") or []
+            _require_object_items(runs, context="check runs")
+            for run in runs:
+                check_counts["total"] += 1
+                run_status = run.get("status")
+                conclusion = run.get("conclusion")
+                entry = {
+                    "kind": "check_run",
+                    "name": run.get("name"),
+                    "state": conclusion if run_status == "completed" else run_status,
+                    "url": run.get("html_url") or run.get("details_url"),
+                }
+                if run_status != "completed":
+                    check_counts["pending"] += 1
+                    pending.append(entry)
+                elif conclusion in _CHECK_OK_CONCLUSIONS:
+                    check_counts["success"] += 1
+                elif conclusion in _CHECK_FAILING_CONCLUSIONS:
+                    check_counts["failing"] += 1
+                    failing.append(entry)
+                else:
+                    check_counts["pending"] += 1
+                    pending.append(entry)
+            if "next" not in _link_header_rels(response.headers.get("Link")):
+                break
+            if page >= MAX_CHECK_RUN_PAGES:
+                truncated = True
+                break
+            page += 1
+
+        state = _aggregate_ci_state(
+            failing=status_counts["failing"] + check_counts["failing"],
+            pending=status_counts["pending"] + check_counts["pending"],
+            passing=status_counts["success"] + check_counts["success"],
+        )
+        if truncated and state == "success":
+            # Unseen checks could still be failing -- never claim green.
+            state = "pending"
+        sha = combined.get("sha")
+        return _success(
+            ref=ref,
+            sha=sha,
+            state=state,
+            statuses=status_counts,
+            check_runs=check_counts,
+            failing=failing[:MAX_REPORTED_CHECKS],
+            pending=pending[:MAX_REPORTED_CHECKS],
+            truncated=truncated,
+        )
+    except Exception as e:
+        logger.error(
+            f"Error getting GitHub ref status for {repo}@{ref}: {e}", exc_info=True
+        )
+        return _error(str(e))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def github_get_latest_release(repo: str, tag_limit: int = 0) -> str:
+    """
+    Get a repository's latest published release (tag, name, published_at,
+    url). Drafts and prereleases are never "latest", per GitHub.
+    repo: "owner/repo".
+    tag_limit: also list this many tags (0 = none, capped at 100) as GitHub
+    returns them, so the next version can be inferred when a repo has few or
+    no releases.
+
+    A repo with no published release yet returns status "success" with
+    `release` null -- not an error.
+    """
+    try:
+        owner, name = _parse_repo(repo)
+        try:
+            release: dict[str, Any] | None = _request(
+                "GET", f"/repos/{owner}/{name}/releases/latest"
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            # Same 404 for "no releases" and "no such repo" -- tell them apart.
+            try:
+                _request("GET", f"/repos/{owner}/{name}")
+            except _GitHubAPIError as repo_exc:
+                if repo_exc.status_code == 404:
+                    return _not_found_error(repo_exc, f"repository '{repo}' not found")
+                raise
+            release = None
+        if release is not None:
+            _require_object(release, context=f"latest release of '{repo}'")
+            summary = _summarize_release(release)
+            summary.pop("body", None)
+        else:
+            summary = None
+        tags: list[dict[str, Any]] = []
+        try:
+            wanted = int(tag_limit or 0)
+        except (TypeError, ValueError):
+            wanted = 0
+        wanted = max(0, min(wanted, MAX_RELEASE_TAGS))
+        if wanted:
+            raw_tags = _request(
+                "GET", f"/repos/{owner}/{name}/tags", params={"per_page": wanted}
+            )
+            _require_object_items(raw_tags, context="tag list")
+            tags = [
+                {"name": tag.get("name"), "sha": (tag.get("commit") or {}).get("sha")}
+                for tag in raw_tags
+            ]
+        return _success(release=summary, tags=tags)
+    except Exception as e:
+        logger.error(
+            f"Error getting latest GitHub release for {repo}: {e}", exc_info=True
+        )
+        return _error(str(e))
+
+
+def _peel_tag_to_commit(owner: str, name: str, sha: str, obj_type: str) -> str:
+    """Follow annotated tag objects (a few levels at most) to the commit sha."""
+    for _ in range(5):
+        if obj_type != "tag":
+            return sha
+        tag_obj = _request("GET", f"/repos/{owner}/{name}/git/tags/{sha}")
+        _require_object(tag_obj, context=f"tag object {sha}")
+        target = tag_obj.get("object") or {}
+        sha = target.get("sha") or sha
+        obj_type = target.get("type") or "commit"
+    return sha
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
+def github_create_release(
+    repo: str,
+    tag: str,
+    target: str = "",
+    name: str = "",
+    body: str = "",
+    generate_release_notes: bool = True,
+    draft: bool = False,
+    prerelease: bool = False,
+) -> str:
+    """
+    Create a GitHub release, and the tag too when it does not exist yet.
+    repo: "owner/repo".
+    tag: the tag to release (e.g. "v1.2.3"), a bare name.
+    target: branch name or commit sha the new tag should point at (defaults
+    to the repo's default branch). It is resolved to a sha, which is
+    returned and is what the tag is created on.
+    name: release title (defaults to the tag).
+    body: release notes in Markdown; with generate_release_notes true,
+    GitHub prepends this to the generated notes.
+    generate_release_notes: have GitHub generate the notes (default true).
+    The final notes come back in `release.body`, so the agent can regroup
+    them and call github_update_release.
+    draft / prerelease: create as a draft / prerelease. NOTE: a draft
+    release does not create its tag until it is published.
+
+    Creating the tag by publishing a release triggers `on: push: tags`
+    workflows (watch them with github_list_workflow_runs).
+
+    Refuses when the tag already exists, with one exception: if the tag
+    already points at the requested target and has no release yet, the
+    release is created for that existing tag. This is irreversible
+    (publishing is visible and triggers workflows) -- confirm with the user
+    first.
+    """
+    try:
+        owner, repo_name = _parse_repo(repo)
+        tag = _validate_tag_name(tag)
+        for field, value in (
+            ("target", target),
+            ("name", name),
+            ("body", body),
+        ):
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"{field} must be a string, got: {type(value).__name__}"
+                )
+        for field, flag in (
+            ("generate_release_notes", generate_release_notes),
+            ("draft", draft),
+            ("prerelease", prerelease),
+        ):
+            if not isinstance(flag, bool):
+                raise ValueError(f"{field} must be a boolean, got: {flag!r}")
+
+        try:
+            if target:
+                target_ref = _validate_branch_name(target, field="target")
+            else:
+                target_ref = _validate_branch_name(
+                    _default_branch(owner, repo_name, repo), field="target"
+                )
+            target_sha = _resolve_commit_sha(owner, repo_name, target_ref)
+        except _GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return _not_found_error(
+                    exc,
+                    f"repository '{repo}' or target '{target}' not found"
+                    if target
+                    else f"repository '{repo}' not found",
+                )
+            raise
+
+        tag_exists = False
+        try:
+            existing = _request(
+                "GET",
+                f"/repos/{owner}/{repo_name}/git/ref/tags/{_encode_file_path(tag)}",
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            _require_object(existing, context=f"tag '{tag}' in '{repo}'")
+            tag_exists = True
+            obj = existing.get("object") or {}
+            tag_sha = _peel_tag_to_commit(
+                owner, repo_name, obj.get("sha") or "", obj.get("type") or "commit"
+            )
+            if tag_sha != target_sha:
+                return _error(
+                    f"Tag '{tag}' already exists in '{repo}' and points at "
+                    f"{tag_sha}, not the requested target {target_sha} "
+                    f"('{target_ref}'). Choose a new tag, or pass the sha the "
+                    "tag already points at as target"
+                )
+            try:
+                has_release = _request(
+                    "GET",
+                    f"/repos/{owner}/{repo_name}/releases/tags/{_encode_file_path(tag)}",
+                )
+            except _GitHubAPIError as exc:
+                if exc.status_code != 404:
+                    raise
+            else:
+                _require_object(has_release, context=f"release for '{tag}'")
+                return _error(
+                    f"Tag '{tag}' already exists in '{repo}' and already has a "
+                    f"release ({has_release.get('html_url')}); use "
+                    "github_update_release to change it"
+                )
+
+        json_data: dict[str, Any] = {
+            "tag_name": tag,
+            "name": name or tag,
+            "draft": draft,
+            "prerelease": prerelease,
+            "generate_release_notes": generate_release_notes,
+        }
+        if body:
+            json_data["body"] = body
+        if not tag_exists:
+            # A sha, not the branch name: the tag lands exactly on the commit
+            # that was resolved (and reported) above, even if the branch moves.
+            json_data["target_commitish"] = target_sha
+        try:
+            release = _request(
+                "POST", f"/repos/{owner}/{repo_name}/releases", json_data=json_data
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code == 403:
+                return _forbidden_write_error(exc, repo=repo)
+            if exc.status_code == 404:
+                return _not_found_error(exc, f"repository '{repo}' not found")
+            if exc.status_code == 422:
+                return _error(
+                    f"{exc} -- GitHub rejected the release for tag '{tag}' "
+                    f"(target {target_sha}); check the tag/target, or whether "
+                    "the tag or a release for it was created concurrently"
+                )
+            raise
+        _require_object(release, context=f"created release '{tag}' in '{repo}'")
+        return _success(
+            tag=tag,
+            sha=target_sha,
+            target=target_ref,
+            tag_created=not tag_exists,
+            release=_summarize_release(release),
+        )
+    except Exception as e:
+        logger.error(f"Error creating GitHub release {repo}:{tag}: {e}", exc_info=True)
+        return _error(str(e))
+
+
+@mcp.tool(annotations=OVERWRITING_WRITE)
+def github_update_release(
+    repo: str,
+    release_id_or_tag: str,
+    body: str | None = None,
+    name: str | None = None,
+    draft: bool | None = None,
+    prerelease: bool | None = None,
+) -> str:
+    """
+    Edit an existing release -- typically to replace the generated notes
+    with a regrouped body after github_create_release.
+    repo: "owner/repo".
+    release_id_or_tag: the numeric release id (from github_create_release's
+    `release.id`), or a tag name. An all-digit value is always read as an id.
+    A published release can be found by tag; find a draft by its id.
+    body / name / draft / prerelease: new values; leave None to keep the
+    current one. At least one must be given. Setting draft=false publishes a
+    draft (and creates its tag).
+    """
+    try:
+        owner, repo_name = _parse_repo(repo)
+        fields: dict[str, Any] = {}
+        if body is not None:
+            if not isinstance(body, str):
+                raise ValueError(f"body must be a string, got: {type(body).__name__}")
+            fields["body"] = body
+        if name is not None:
+            fields["name"] = _require_nonblank(name, field="name")
+        for key, flag in (("draft", draft), ("prerelease", prerelease)):
+            if flag is not None:
+                if not isinstance(flag, bool):
+                    raise ValueError(f"{key} must be a boolean, got: {flag!r}")
+                fields[key] = flag
+        if not fields:
+            raise ValueError(
+                "Nothing to update: pass at least one of body, name, draft, prerelease"
+            )
+        ident = _require_nonblank(
+            str(release_id_or_tag), field="release_id_or_tag"
+        ).strip()
+        try:
+            if ident.isdigit():
+                release_id = _validate_positive_number(ident, field="release id")
+            else:
+                found = _request(
+                    "GET",
+                    f"/repos/{owner}/{repo_name}/releases/tags/{_encode_file_path(ident)}",
+                )
+                _require_object(found, context=f"release for tag '{ident}'")
+                release_id = _validate_positive_number(
+                    found.get("id"), field="release id"
+                )
+            release = _request(
+                "PATCH",
+                f"/repos/{owner}/{repo_name}/releases/{release_id}",
+                json_data=fields,
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return _not_found_error(
+                    exc,
+                    f"release '{ident}' not found in '{repo}' (drafts cannot be "
+                    "looked up by tag; use the numeric id)",
+                )
+            if exc.status_code == 403:
+                return _forbidden_write_error(exc, repo=repo)
+            if exc.status_code == 422:
+                return _error(f"{exc} -- GitHub rejected the release update")
+            raise
+        _require_object(release, context=f"updated release '{ident}' in '{repo}'")
+        return _success(release=_summarize_release(release))
+    except Exception as e:
+        logger.error(
+            f"Error updating GitHub release {repo}:{release_id_or_tag}: {e}",
+            exc_info=True,
+        )
+        return _error(str(e))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def github_list_workflow_runs(
+    repo: str,
+    branch_or_tag: str = "",
+    head_sha: str = "",
+    event: str = "",
+    limit: int = DEFAULT_WORKFLOW_RUN_LIMIT,
+    page: int = 1,
+) -> str:
+    """
+    List recent GitHub Actions workflow runs, newest first -- e.g. to watch
+    the publish workflows a release's tag push triggered.
+    repo: "owner/repo".
+    branch_or_tag: only runs whose head branch or tag is this name (a tag
+    push's runs are filed under the tag name).
+    head_sha: only runs for this commit sha.
+    event: only runs triggered by this event, e.g. "push", "release",
+    "workflow_dispatch".
+    limit: max runs to return (default 20, capped at 100).
+    page: results page (default 1) -- pass next_page when truncated is true.
+
+    Each run: name, event, status (queued/in_progress/completed),
+    conclusion (null until completed), html_url, created_at.
+    """
+    try:
+        owner, repo_name = _parse_repo(repo)
+        start_page = max(1, int(page or 1))
+        params: dict[str, Any] = {
+            "per_page": _clamp_limit(limit, default=DEFAULT_WORKFLOW_RUN_LIMIT),
+            "page": start_page,
+        }
+        for field, value in (
+            ("branch_or_tag", branch_or_tag),
+            ("head_sha", head_sha),
+            ("event", event),
+        ):
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"{field} must be a string, got: {type(value).__name__}"
+                )
+        if branch_or_tag:
+            params["branch"] = _validate_branch_name(
+                branch_or_tag, field="branch_or_tag"
+            )
+        if head_sha:
+            sha = head_sha.strip()
+            if not _HEX_SHA_PATTERN.fullmatch(sha):
+                raise ValueError(
+                    f"head_sha must be a 7-40 character hex sha, got: {head_sha!r}"
+                )
+            params["head_sha"] = sha
+        if event:
+            event_name = event.strip()
+            if not _EVENT_NAME_PATTERN.fullmatch(event_name):
+                raise ValueError(
+                    f"event must be a lowercase event name, got: {event!r}"
+                )
+            params["event"] = event_name
+        try:
+            response = _request_raw(
+                "GET", f"/repos/{owner}/{repo_name}/actions/runs", params=params
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return _not_found_error(exc, f"repository '{repo}' not found")
+            raise
+        body = response.json() if response.content else {}
+        _require_object(body, context="workflow runs response")
+        raw_runs = body.get("workflow_runs") or []
+        _require_object_items(raw_runs, context="workflow runs")
+        has_next_page = "next" in _link_header_rels(response.headers.get("Link"))
+        return _success(
+            runs=[_summarize_workflow_run(run) for run in raw_runs],
+            total_count=body.get("total_count"),
+            truncated=has_next_page,
+            truncation_reason="more_pages" if has_next_page else None,
+            next_page=start_page + 1 if has_next_page else None,
+        )
+    except Exception as e:
+        logger.error(
+            f"Error listing GitHub workflow runs for {repo}: {e}", exc_info=True
+        )
+        return _error(str(e))
+
+
+_GITMODULES_SECTION = re.compile(r'^\s*\[submodule\s+"[^"]*"\]\s*$')
+_GITHUB_REMOTE = re.compile(
+    r"^(?:https?://(?:www\.)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"
+)
+
+
+def _submodule_compare_url(
+    owner: str, name: str, base: str, path: str, old_sha: str, new_sha: str
+) -> str | None:
+    """Best-effort compare URL for a submodule's own repo, read from
+    `.gitmodules` at `base`. Returns None (never raises) when the file is
+    missing, unparsable, or the submodule is not hosted on github.com."""
+    try:
+        response = _request(
+            "GET",
+            f"/repos/{owner}/{name}/contents/.gitmodules",
+            params={"ref": base},
+        )
+        if not isinstance(response, dict) or response.get("encoding") != "base64":
+            return None
+        text = _decode_base64_content(response.get("content") or "").decode("utf-8")
+        sections: list[dict[str, str]] = []
+        for line in text.splitlines():
+            if _GITMODULES_SECTION.match(line):
+                sections.append({})
+            elif sections and "=" in line:
+                key, _, value = line.partition("=")
+                sections[-1][key.strip()] = value.strip()
+        for section in sections:
+            if section.get("path") == path and section.get("url"):
+                match = _GITHUB_REMOTE.match(section["url"])
+                if match:
+                    return (
+                        f"https://github.com/{match.group(1)}/{match.group(2)}"
+                        f"/compare/{old_sha}...{new_sha}"
+                    )
+    except Exception:
+        logger.debug("Could not derive submodule compare URL", exc_info=True)
+    return None
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
+def github_update_submodule(
+    repo: str,
+    path: str,
+    sha: str,
+    branch: str,
+    base: str = "",
+    message: str = "",
+) -> str:
+    """
+    Point a git submodule at a new commit on a NEW branch (the contents API
+    cannot update a submodule pointer, so this uses the git data API). Open
+    the pull request afterwards with github_create_pull_request.
+    repo: "owner/repo" -- the repository that contains the submodule.
+    path: the submodule's path in that repository (e.g. "xagent"). It must
+    already be a submodule; a regular file or directory is refused.
+    sha: the full 40-character commit sha in the submodule's own repository.
+    branch: the new branch to create (bare name). Refused if it exists.
+    base: the branch to start from (defaults to the default branch).
+    message: commit message (defaults to "chore: bump <path> to <sha[:8]>").
+
+    Returns the old and new submodule sha, the new commit sha, and -- when
+    .gitmodules points at a github.com repo -- a compare URL for old...new.
+    If the submodule is already at `sha`, nothing is created and
+    `updated` is false.
+    """
+    try:
+        owner, name = _parse_repo(repo)
+        _require_nonblank(path, field="path")
+        encoded_segments = [
+            _encode_file_path_segment(seg, field="path")
+            for seg in path.strip("/").split("/")
+        ]
+        path = path.strip("/")
+        new_sha = sha.strip().lower() if isinstance(sha, str) else ""
+        if not _COMMIT_SHA_PATTERN.fullmatch(new_sha):
+            raise ValueError(
+                f"sha must be a full 40-character hex commit sha, got: {sha!r}"
+            )
+        branch = _validate_branch_name(branch, field="branch")
+        if not isinstance(base, str) or not isinstance(message, str):
+            raise ValueError("base and message must be strings")
+
+        try:
+            base_branch = (
+                _validate_branch_name(base, field="base")
+                if base
+                else _validate_branch_name(
+                    _default_branch(owner, name, repo), field="base"
+                )
+            )
+            base_ref = _request(
+                "GET",
+                f"/repos/{owner}/{name}/git/ref/heads/{_encode_file_path(base_branch)}",
+            )
+            _require_object(base_ref, context=f"ref 'heads/{base_branch}' in '{repo}'")
+            base_commit_sha = (base_ref.get("object") or {}).get("sha")
+            if not isinstance(base_commit_sha, str) or not base_commit_sha:
+                return _error(
+                    f"Ref 'heads/{base_branch}' in '{repo}' has no commit sha"
+                )
+            base_commit = _request(
+                "GET", f"/repos/{owner}/{name}/git/commits/{base_commit_sha}"
+            )
+            _require_object(base_commit, context=f"commit {base_commit_sha}")
+            tree_sha = (base_commit.get("tree") or {}).get("sha")
+            if not isinstance(tree_sha, str) or not tree_sha:
+                return _error(f"Commit {base_commit_sha} in '{repo}' has no tree sha")
+
+            # Walk the path one directory level at a time (a recursive tree
+            # fetch can be truncated on big repos) down to the entry itself.
+            entry: dict[str, Any] | None = None
+            current_tree = tree_sha
+            for index, segment in enumerate(path.split("/")):
+                tree = _request(
+                    "GET", f"/repos/{owner}/{name}/git/trees/{current_tree}"
+                )
+                _require_object(tree, context=f"tree {current_tree}")
+                items = tree.get("tree") or []
+                _require_object_items(items, context="tree entries")
+                entry = next((i for i in items if i.get("path") == segment), None)
+                if entry is None:
+                    break
+                if index < len(encoded_segments) - 1:
+                    if entry.get("type") != "tree":
+                        entry = None
+                        break
+                    current_tree = entry.get("sha") or ""
+        except _GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return _not_found_error(
+                    exc,
+                    f"repository '{repo}' or base branch '{base or 'default'}' not found",
+                )
+            raise
+
+        if entry is None:
+            return _error(f"'{path}' does not exist in '{repo}' at '{base_branch}'")
+        if entry.get("mode") != "160000" or entry.get("type") != "commit":
+            return _error(
+                f"'{path}' in '{repo}' is not a submodule (mode "
+                f"{entry.get('mode')}, type {entry.get('type')}); refusing to "
+                "replace it with a submodule pointer"
+            )
+        old_sha = entry.get("sha")
+        if old_sha == new_sha:
+            return _success(
+                updated=False,
+                message=f"Submodule '{path}' in '{repo}' is already at {new_sha}; nothing to do",
+                path=path,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                base=base_branch,
+            )
+
+        # Refuse an existing branch BEFORE writing any objects.
+        try:
+            _request(
+                "GET",
+                f"/repos/{owner}/{name}/git/ref/heads/{_encode_file_path(branch)}",
+            )
+        except _GitHubAPIError as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            return _error(
+                f"Branch '{branch}' already exists in '{repo}'; choose another name"
+            )
+
+        try:
+            new_tree = _request(
+                "POST",
+                f"/repos/{owner}/{name}/git/trees",
+                json_data={
+                    "base_tree": tree_sha,
+                    "tree": [
+                        {
+                            "path": path,
+                            "mode": "160000",
+                            "type": "commit",
+                            "sha": new_sha,
+                        }
+                    ],
+                },
+            )
+            _require_object(new_tree, context="created tree")
+            commit = _request(
+                "POST",
+                f"/repos/{owner}/{name}/git/commits",
+                json_data={
+                    "message": message or f"chore: bump {path} to {new_sha[:8]}",
+                    "tree": new_tree.get("sha"),
+                    "parents": [base_commit_sha],
+                },
+            )
+            _require_object(commit, context="created commit")
+            ref = _request(
+                "POST",
+                f"/repos/{owner}/{name}/git/refs",
+                json_data={"ref": f"refs/heads/{branch}", "sha": commit.get("sha")},
+            )
+            _require_object(ref, context=f"created branch '{branch}'")
+        except _GitHubAPIError as exc:
+            if exc.status_code == 403:
+                return _forbidden_write_error(exc, repo=repo)
+            if exc.status_code == 422 and "already exists" in str(exc).lower():
+                return _error(
+                    f"{exc} -- branch '{branch}' already exists in '{repo}'; choose another name"
+                )
+            if exc.status_code == 422:
+                return _error(
+                    f"{exc} -- GitHub rejected the submodule update (check that "
+                    f"'{path}' and sha {new_sha} are valid)"
+                )
+            raise
+        return _success(
+            updated=True,
+            path=path,
+            old_sha=old_sha,
+            new_sha=new_sha,
+            commit_sha=commit.get("sha"),
+            branch=branch,
+            base=base_branch,
+            compare_url=_submodule_compare_url(
+                owner, name, base_branch, path, str(old_sha), new_sha
+            ),
+        )
+    except Exception as e:
+        logger.error(
+            f"Error updating GitHub submodule {repo}:{path}: {e}", exc_info=True
+        )
         return _error(str(e))
 
 

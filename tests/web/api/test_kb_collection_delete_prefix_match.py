@@ -15,6 +15,8 @@ from xagent.web.models.user import User
 from xagent.web.services import kb_collection_service
 from xagent.web.services.managed_file_ref import ManagedFileRef
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 test_env = scale.test_env
 temp_uploads = scale.temp_uploads
 OTHER = scale.OTHER_TENANT

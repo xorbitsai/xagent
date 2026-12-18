@@ -1767,7 +1767,12 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "quickbooks",
             "name": "QuickBooks",
-            "description": "Connect to QuickBooks Online to query customers, vendors, invoices, bills, payments and other records, run reports such as profit and loss, balance sheet and aged receivables, and create, update, void, delete or email records with confirmation.",
+            "description": (
+                "Connect to QuickBooks Online to read the company's details, "
+                "query customers, invoices and items, read the profit and loss "
+                "and balance sheet reports, create customers and invoices, and "
+                "email an invoice with confirmation."
+            ),
             "icon": "https://www.google.com/s2/favicons?domain=quickbooks.intuit.com&sz=128",
             "transport": "oauth",
             # Composio-only: there is no oauth_providers row for this

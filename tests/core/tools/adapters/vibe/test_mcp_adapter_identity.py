@@ -473,11 +473,11 @@ def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
         ),
     )
     assert bound != first
-    retuned = {
+    updated_row = {
         **row_owned,
         "env": {**row_owned["env"], "XAGENT_MCP_CALLER_ID": "99"},
     }
-    changed = mcp_adapter_connection_fingerprint(retuned)
+    changed = mcp_adapter_connection_fingerprint(updated_row)
     assert changed is not None and changed != bound
 
     # The platform's own injected controls describe the dispatcher, not the

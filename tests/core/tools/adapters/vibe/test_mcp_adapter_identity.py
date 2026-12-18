@@ -1211,9 +1211,16 @@ def test_mutable_oauth_launcher_withholds_without_env_provenance() -> None:
             is None
         )
 
-    # Malformed provenance is not evidence either.
+    # Malformed provenance is not evidence either, and an explicit ``None`` is
+    # the same absence as a missing marker.
     for key in (OAUTH_CREDENTIAL_ENV_KEYS_KEY, DISPATCHER_ENV_KEYS_KEY):
-        for malformed in ("CUSTOM_ACCESS_TOKEN", [1], [""], {"CUSTOM": "one"}):
+        for malformed in (
+            None,
+            "CUSTOM_ACCESS_TOKEN",
+            [1],
+            [""],
+            {"CUSTOM": "one"},
+        ):
             assert (
                 builtin_oauth_launcher_identity({**connection, key: malformed}) is None
             )

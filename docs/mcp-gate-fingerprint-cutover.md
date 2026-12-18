@@ -91,7 +91,8 @@ and the host-written runtime values (recorded in `dispatcher_env_keys`) are
 excluded by provenance, not by name, so a token rotation, a proxy/TLS change or
 a task directory change keeps the approval. A configured value that overwrites
 a generated one is bound as configuration. If a populated env lacks either
-provenance marker, the launcher identity is `None` and the proof is withheld.
+provenance marker or carries one as `None`, the launcher identity is `None` and
+the proof is withheld.
 The `builtin:` value is opaque to a host: compare it by equality, never parse
 it. A stamped app id whose launcher value is `None` (missing/blank `command`,
 malformed `args`/`cwd`/`env`/provenance, an unclassified bare `*_KEY` in the
@@ -115,7 +116,8 @@ the provenance markers) withholds the proof entirely.
   `dispatcher_env_keys` (binding a row-owned value of the same name) and the
   generated credential names recorded in `oauth_credential_env_keys`, return
   `None` for an unclassified bare `*_KEY`, for malformed provenance, or when a
-  populated env lacks either provenance marker, and honour both `builtin:`
+  populated env lacks either provenance marker or carries one as `None`, and
+  honour both `builtin:`
   forms including the admin-defined form's effective non-secret routing env
   (withholding its proof when that provenance is unavailable). Keep failing
   closed while it does not. Prefer the shared helper

@@ -521,10 +521,10 @@ def builtin_oauth_launcher_identity(connection: object) -> str | None:
     ``None`` means the launcher cannot be established: missing/blank
     ``command``, malformed ``args``/``cwd``/``env``/provenance, an unclassified
     bare ``*_KEY`` in the configured env, a value strict UTF-8 cannot encode,
-    or an ``env`` populated without both provenance markers (nothing then
-    distinguishes a generated credential or host-written value from configured
-    routing, so the caller must withhold the reusable proof instead of
-    guessing).
+    or an ``env`` populated without both provenance markers present and
+    non-``None`` (nothing then distinguishes a generated credential or
+    host-written value from configured routing, so the caller must withhold the
+    reusable proof instead of guessing).
     """
 
     if not isinstance(connection, Mapping):
@@ -535,12 +535,13 @@ def builtin_oauth_launcher_identity(connection: object) -> str | None:
     env = connection.get("env")
     if isinstance(env, Mapping) and env:
         # An OAuth transport config with env values must carry the builder's
-        # provenance for both kinds of non-routing value. Without it a value
-        # could be either a generated credential, a host-written runtime value
-        # or configured routing; no reusable proof is safe.
-        if OAUTH_CREDENTIAL_ENV_KEYS_KEY not in connection:
+        # provenance for both kinds of non-routing value. A key that is absent
+        # and one set to ``None`` are the same absence -- neither names a
+        # writer -- so a value could be a generated credential, a host-written
+        # runtime value or configured routing; no reusable proof is safe.
+        if connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY) is None:
             return None
-        if DISPATCHER_ENV_KEYS_KEY not in connection:
+        if connection.get(DISPATCHER_ENV_KEYS_KEY) is None:
             return None
     launch = _stdio_connection_identity(
         command,

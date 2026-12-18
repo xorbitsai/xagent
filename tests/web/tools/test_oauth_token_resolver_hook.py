@@ -16,6 +16,7 @@ from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
     BUILTIN_OAUTH_LAUNCHER_KEY,
     ConnectorRuntimeError,
+    OAUTH_CREDENTIAL_ENV_KEYS_KEY,
     mcp_adapter_connection_fingerprint,
 )
 from xagent.core.tools.adapters.vibe.mcp_adapter import (
@@ -373,6 +374,12 @@ _CUSTOM_OAUTH_LAUNCH_CONFIG = {
     "args": ["-m", "custom_server"],
     "env_mapping": {
         "CUSTOM_ACCESS_TOKEN": "access_token",
+        # No credential marker in the name: the stdio classifier binds
+        # ``SESSION``, so only the builder's recorded
+        # ``oauth_credential_env_keys`` provenance keeps the launcher proof
+        # equal across a token rotation. If that provenance regressed, the
+        # rotation assertions below would see a different digest.
+        "SESSION": "access_token",
         "CUSTOM_INSTANCE_URL": "instance_url",
     },
     # A non-secret routing value the app forwards from the host process env.
@@ -429,6 +436,10 @@ async def test_admin_defined_oauth_app_binds_its_resolved_launcher(
     assert isinstance(launcher, str) and len(launcher) == 64
     fingerprint = mcp_adapter_connection_fingerprint(first)
     assert fingerprint == f"builtin:custom-oauth@{launcher}"
+    # ``SESSION`` carries no credential marker, so the rotation below keeps
+    # the proof only because the builder recorded it as credential provenance
+    # instead of relying on the env-name classifier.
+    assert "SESSION" in first[OAUTH_CREDENTIAL_ENV_KEYS_KEY]
 
     # Only the credential rotates: the launcher and destination are unchanged.
     set_oauth_token_resolver_hook(
@@ -439,6 +450,8 @@ async def test_admin_defined_oauth_app_binds_its_resolved_launcher(
     )
     rotated = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert rotated["env"]["CUSTOM_ACCESS_TOKEN"] == "rotated-hook-token"
+    assert rotated["env"]["SESSION"] == "rotated-hook-token"
+    assert rotated[BUILTIN_OAUTH_LAUNCHER_KEY] == launcher
     assert mcp_adapter_connection_fingerprint(rotated) == fingerprint
 
     # A same-ID env_mapping destination edit changes the proof.
@@ -515,12 +528,17 @@ async def test_admin_defined_oauth_app_binds_routing_env_on_the_legacy_path(
     assert isinstance(launcher, str) and len(launcher) == 64
     fingerprint = mcp_adapter_connection_fingerprint(first)
     assert fingerprint == f"builtin:custom-oauth@{launcher}"
+    # The legacy builder records the same credential provenance, so the
+    # non-credential-named ``SESSION`` token is excluded from the proof.
+    assert "SESSION" in first[OAUTH_CREDENTIAL_ENV_KEYS_KEY]
 
     # Rotating the stored credential alone keeps the proof.
     account.access_token = "rotated-legacy-token"
     db.commit()
     rotated = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert rotated["env"]["CUSTOM_ACCESS_TOKEN"] == "rotated-legacy-token"
+    assert rotated["env"]["SESSION"] == "rotated-legacy-token"
+    assert rotated[BUILTIN_OAUTH_LAUNCHER_KEY] == launcher
     assert mcp_adapter_connection_fingerprint(rotated) == fingerprint
 
     # A same-ID stored destination edit changes it.

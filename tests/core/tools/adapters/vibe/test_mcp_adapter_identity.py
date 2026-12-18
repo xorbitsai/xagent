@@ -1132,9 +1132,7 @@ def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> Non
         ("CUSTOM_INSTANCE_URL", "https://tenant-two.example.test"),
         ("CUSTOM_REGION", "us"),
     ):
-        edited = _restamped(
-            {**connection, "env": {**connection["env"], key: value}}
-        )
+        edited = _restamped({**connection, "env": {**connection["env"], key: value}})
         fingerprint = mcp_adapter_connection_fingerprint(edited)
         assert fingerprint is not None
         assert fingerprint != f"builtin:custom-oauth@{launcher}"
@@ -1145,9 +1143,7 @@ def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> Non
         {"CUSTOM_ACCESS_TOKEN": "token-two"},
         {"HTTPS_PROXY": "http://proxy-two.example:3128"},
     ):
-        rotated = _restamped(
-            {**connection, "env": {**connection["env"], **edit}}
-        )
+        rotated = _restamped({**connection, "env": {**connection["env"], **edit}})
         assert (
             mcp_adapter_connection_fingerprint(rotated)
             == f"builtin:custom-oauth@{launcher}"
@@ -1210,11 +1206,7 @@ def test_mutable_oauth_launcher_withholds_without_env_provenance() -> None:
     ):
         assert (
             builtin_oauth_launcher_identity(
-                {
-                    key: value
-                    for key, value in connection.items()
-                    if key != absent
-                }
+                {key: value for key, value in connection.items() if key != absent}
             )
             is None
         )
@@ -1223,8 +1215,7 @@ def test_mutable_oauth_launcher_withholds_without_env_provenance() -> None:
     for key in (OAUTH_CREDENTIAL_ENV_KEYS_KEY, DISPATCHER_ENV_KEYS_KEY):
         for malformed in ("CUSTOM_ACCESS_TOKEN", [1], [""], {"CUSTOM": "one"}):
             assert (
-                builtin_oauth_launcher_identity({**connection, key: malformed})
-                is None
+                builtin_oauth_launcher_identity({**connection, key: malformed}) is None
             )
 
     # A configured env can still be ambiguous on its own: an unclassified bare

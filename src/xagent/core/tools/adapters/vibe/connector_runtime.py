@@ -330,9 +330,7 @@ def record_oauth_credential_env_keys(
     """
 
     names = {key for key in keys if isinstance(key, str) and key}
-    recorded = _recorded_env_key_set(
-        connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY)
-    )
+    recorded = _recorded_env_key_set(connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY))
     merged = set(recorded or ())
     merged.update(names)
     connection[OAUTH_CREDENTIAL_ENV_KEYS_KEY] = sorted(merged)

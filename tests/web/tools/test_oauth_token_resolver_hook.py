@@ -380,9 +380,7 @@ _CUSTOM_OAUTH_LAUNCH_CONFIG = {
 }
 
 
-def _custom_oauth_resolver(
-    *, access_token: str, instance_url: str
-) -> Any:
+def _custom_oauth_resolver(*, access_token: str, instance_url: str) -> Any:
     async def resolver(request: TokenRequest) -> ResolvedToken | None:
         return ResolvedToken(
             access_token=access_token,
@@ -464,9 +462,7 @@ async def test_admin_defined_oauth_app_binds_its_resolved_launcher(
         )
     )
     monkeypatch.setenv("CUSTOM_OAUTH_REGION", "us")
-    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0][
-        "config"
-    ]
+    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert region_edited["env"]["CUSTOM_REGION"] == "us"
     assert region_edited["command"] == first["command"]
     assert region_edited["args"] == first["args"]
@@ -539,9 +535,7 @@ async def test_admin_defined_oauth_app_binds_routing_env_on_the_legacy_path(
     account.instance_url = "https://tenant-one.example.test"
     db.commit()
     monkeypatch.setenv("CUSTOM_OAUTH_REGION", "us")
-    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0][
-        "config"
-    ]
+    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert region_edited["env"]["CUSTOM_REGION"] == "us"
     region_fingerprint = mcp_adapter_connection_fingerprint(region_edited)
     assert region_fingerprint is not None and region_fingerprint != fingerprint

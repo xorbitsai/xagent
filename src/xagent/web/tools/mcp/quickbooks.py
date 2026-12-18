@@ -43,16 +43,18 @@ on, redacted, so the model can correct a request.
 
 import json
 import logging
+import math
 import os
 import re
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 
 from ....config import get_tool_max_output_length
-from ...composio_apps import QUICKBOOKS_TOOLS_VERSION
+from ...composio_apps import QUICKBOOKS_TOOLS_VERSION, quickbooks_company_info_valid
 from . import composio_tools
 from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
@@ -90,6 +92,10 @@ MAX_DISPLAY_NAME_CHARS = 100
 MAX_REQUEST_ID_CHARS = 50
 _MAX_EMAIL_CHARS = 254
 
+# QuickBooks takes a line's amount as currency: two decimal places. A line's
+# quantity and unit price may carry more, and the amount is checked against
+# them in currency (rounded half up), never adjusted silently.
+_CENT = Decimal("0.01")
 # A "name"-shaped value: an id, a display name or a note that a model typed.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Everything but a line break or a tab, which a note may hold.
@@ -140,21 +146,20 @@ SummarizeColumnBy = Literal[
 InvoiceStatus = Literal["Paid", "Unpaid", "Overdue"]
 
 
+# What a failure established: Composio's own refusal proves nothing ran, and
+# everything else leaves the outcome unknown.
+_Outcome = Literal["not_run", "unknown"]
+
+
 class QuickBooksError(Exception):
     """A refusal or failure, worded for the model.
 
     ``outcome`` is what a write's caller needs to know before retrying:
-    ``not_run`` (Composio refused the call, so nothing reached QuickBooks),
-    ``failed`` (the tool ran and answered that it failed) or ``unknown`` (the
-    call was sent and its answer was lost, so it may have been applied).
+    ``not_run`` (Composio refused the call, so nothing reached QuickBooks) or
+    ``unknown`` (the call was sent and no answer proves what it did).
     """
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        outcome: Literal["not_run", "failed", "unknown"] = "failed",
-    ) -> None:
+    def __init__(self, message: str, *, outcome: _Outcome = "unknown") -> None:
         super().__init__(message)
         self.outcome = outcome
 
@@ -163,7 +168,12 @@ class QuickBooksInvoiceLine(BaseModel):
     """One sales line of an invoice, as QuickBooks' API takes it."""
 
     item_id: str = Field(description="Item (product or service) id, from query_items.")
-    amount: float = Field(description="Line total: quantity times unit price.")
+    amount: float = Field(
+        description=(
+            "Line total in currency (at most two decimal places); with a "
+            "quantity and unit price given it must equal their product."
+        )
+    )
     quantity: float | None = Field(default=None, description="Quantity billed.")
     unit_price: float | None = Field(default=None, description="Price per unit.")
     description: str | None = Field(
@@ -175,47 +185,55 @@ def _error(message: str) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-def _outcome_guidance(outcome: str, noun: str) -> str:
-    """What a caller may do after a write failed, by what is known of it."""
+class _Write(NamedTuple):
+    """How a failed write is worded: the record, the effect and where to look."""
+
+    subject: str
+    done: str
+    check: str
+    unknown_action: str
+
+
+_CREATE_CUSTOMER = _Write(
+    "customer",
+    "created",
+    "with quickbooks_query_customers",
+    "and do not retry blindly.",
+)
+_CREATE_INVOICE = _Write(
+    "invoice",
+    "created",
+    "with quickbooks_query_invoices",
+    "and do not retry blindly.",
+)
+_SEND_INVOICE = _Write(
+    "invoice email",
+    "sent",
+    "the invoice's email status with quickbooks_query_invoices",
+    "and do not send it again on your own: ask the user first.",
+)
+
+
+def _write_guidance(outcome: _Outcome, write: _Write) -> str:
+    """What a caller may do after a write failed, by what is known of it.
+
+    Only Composio's own refusal (``not_run``) proves nothing reached
+    QuickBooks. Every other failure -- a lost answer, an unreachable Composio,
+    and a tool that answered with an error after its own upstream call may
+    have run -- leaves the write's outcome unknown, so the caller checks
+    before anything else and never re-sends an email on its own.
+    """
     if outcome == "not_run":
         return (
-            f"The {noun} was not created: Composio refused the call before it "
-            "reached QuickBooks, so it is safe to retry once the cause is fixed."
-        )
-    if outcome == "failed":
-        return (
-            f"QuickBooks did not create the {noun}. Check with the matching "
-            "query tool before retrying, and tell the user what QuickBooks said."
+            f"The {write.subject} was not {write.done}: Composio refused the "
+            "call before it reached QuickBooks, so it is safe to retry once the "
+            "cause is fixed."
         )
     return (
-        f"The {noun} may have been created: the call was sent and its outcome "
-        "is not known. Check for it with the matching query tool before doing "
-        "anything else, and do not retry blindly."
+        f"The {write.subject} may have been {write.done}: the call was sent and "
+        f"its outcome is not known. Check {write.check} first, "
+        f"{write.unknown_action}"
     )
-
-
-def _send_outcome_guidance(outcome: str) -> str:
-    """What a caller may do after a send failed, by what is known of it."""
-    if outcome == "not_run":
-        return (
-            "The email was not sent: Composio refused the call before it "
-            "reached QuickBooks, so it is safe to retry once the cause is fixed."
-        )
-    if outcome == "failed":
-        return (
-            "QuickBooks did not send the email. Confirm the invoice and the "
-            "recipient with the user again before sending it."
-        )
-    return (
-        "The email may have been sent: the call was sent and its outcome is "
-        "not known. Do not send it again on your own: check the invoice's "
-        "email status with quickbooks_query_invoices and ask the user first."
-    )
-
-
-def _composio_error_text(exc: Exception) -> str:
-    """The text of a Composio failure the model may see."""
-    return str(exc)[:MAX_ERROR_TEXT_CHARS]
 
 
 def _requires_composio_grant() -> str | None:
@@ -238,13 +256,35 @@ def _requires_composio_grant() -> str | None:
     )
 
 
-def _execute(tool_slug: str, arguments: Mapping[str, Any]) -> Any:
-    """Run one published QuickBooks tool on this grant; return its ``data``.
+def _fault_message(document: Any) -> str | None:
+    """QuickBooks' own error text from its ``Fault`` document, when it sent one.
 
-    Raises ``QuickBooksError`` with what the failure established: a refused
-    call never ran, a failed answer ran and failed, and a lost answer (a
-    timeout, a 5xx, a redirect, an unreachable Composio) leaves the outcome
-    unknown.
+    A ``Fault`` is never a result, whatever the transport status says.
+    """
+    fault = document.get("Fault") if isinstance(document, dict) else None
+    errors = fault.get("Error") if isinstance(fault, dict) else None
+    if not isinstance(errors, list):
+        return None
+    messages = [
+        ": ".join(
+            str(part) for part in (error.get("Message"), error.get("Detail")) if part
+        )
+        for error in errors
+        if isinstance(error, dict)
+    ]
+    joined = "; ".join(message for message in messages if message)
+    return (joined or "QuickBooks refused the request.")[:MAX_ERROR_TEXT_CHARS]
+
+
+def _execute(tool_slug: str, arguments: Mapping[str, Any]) -> Any:
+    """Run one published QuickBooks tool on this grant; return its document.
+
+    Raises ``QuickBooksError`` with what the failure established: only
+    Composio's own refusal of the call proves it never ran. A lost answer (a
+    timeout, a 5xx, a redirect, an unreachable Composio) and a tool answer
+    that says it failed are both ``unknown``: a tool-level error can arrive
+    after its upstream call ran, so its text is passed on but never read as
+    proof that nothing happened.
     """
     try:
         result = composio_tools.execute_tool(
@@ -269,18 +309,32 @@ def _execute(tool_slug: str, arguments: Mapping[str, Any]) -> Any:
             exc.status if exc.status is not None else "-",
             type(exc).__name__,
         )
-        outcome = _composio_failure_outcome(exc)
-        raise QuickBooksError(_composio_error_text(exc), outcome=outcome) from None
+        raise QuickBooksError(
+            str(exc)[:MAX_ERROR_TEXT_CHARS],
+            outcome=_composio_failure_outcome(exc),
+        ) from None
     if not result.successful:
-        message = result.error or "QuickBooks did not say why."
-        logger.warning("QuickBooks tool %s failed: %s", tool_slug, message)
-        raise QuickBooksError(message, outcome="failed")
-    return _decode(result.data)
+        # The error text can echo the record's own amounts, so only its size
+        # is logged; the caller still gets the text, redacted by composio_tools.
+        logger.warning(
+            "QuickBooks tool %s answered a failure (chars=%d)",
+            tool_slug,
+            len(result.error or ""),
+        )
+        raise QuickBooksError(
+            result.error or "QuickBooks did not say why.", outcome="unknown"
+        )
+    document = _decode(result.data)
+    fault = _fault_message(document)
+    if fault is not None:
+        logger.warning("QuickBooks tool %s answered a Fault", tool_slug)
+        raise QuickBooksError(fault, outcome="unknown")
+    return document
 
 
 def _composio_failure_outcome(
     exc: composio_tools.ComposioToolError,
-) -> Literal["not_run", "unknown"]:
+) -> _Outcome:
     """Whether Composio's own refusal proves the tool never ran.
 
     A 4xx is Composio rejecting the call before execution, apart from a 408,
@@ -291,21 +345,6 @@ def _composio_failure_outcome(
     if status is not None and 400 <= status < 500 and status != 408:
         return "not_run"
     return "unknown"
-
-
-def _company_details(data: Any) -> dict[str, Any] | None:
-    """The company document of a CompanyInfo answer, when it holds one.
-
-    QuickBooks answers ``{"CompanyInfo": {...}}``; a company with no details
-    (an empty mapping, an answer carrying only a clock) is not proof that the
-    connection reaches a company, so it is refused rather than reported.
-    """
-    if not isinstance(data, dict) or not data:
-        return None
-    info = data.get("CompanyInfo", data)
-    if not isinstance(info, dict) or not info:
-        return None
-    return data
 
 
 def _decode(data: Any) -> Any:
@@ -322,16 +361,54 @@ def _decode(data: Any) -> Any:
     return data
 
 
+def _document(
+    document: Any, key: str, *, identified: bool = True
+) -> dict[str, Any] | None:
+    """The record ``key`` of a tool answer, when the answer holds a credible one.
+
+    QuickBooks answers either wrapped (``{"Invoice": {...}}``) or, for some
+    tools, as the record itself (``{"Id": "145", ...}``); both are read, and
+    the clock is dropped. None for everything that is not a record: null, an
+    empty or clock-only document, a JSON string that is not a document, the
+    wrong resource (a ``Customer`` where an invoice belongs) and, for a
+    record that carries an id (``identified``), a wrapper with no record in it.
+    """
+    if not isinstance(document, dict):
+        return None
+    data = {name: value for name, value in document.items() if name != "time"}
+    if not data:
+        return None
+    inner = data.get(key)
+    if isinstance(inner, dict):
+        return inner or None
+    if key in data:
+        return None
+    if identified:
+        identifier = data.get("Id")
+        if isinstance(identifier, bool) or not isinstance(identifier, (str, int)):
+            return None
+    return data
+
+
+def _missing_record(noun: str) -> QuickBooksError:
+    """The failure for an answer that does not carry the record it made."""
+    return QuickBooksError(
+        f"Composio answered without the {noun} QuickBooks returned.",
+        outcome="unknown",
+    )
+
+
 def _run(
     action: str,
     call: Callable[[], str],
     *,
-    write: Literal["none", "create", "send"] = "none",
+    write: _Write | None = None,
 ) -> str:
     """Run one tool body, turning a failure into the error envelope.
 
     A write's failure is worded with what the failure established, so a create
-    or a send is never retried blind.
+    or a send is never retried blind. Nothing an answer carried is logged:
+    only which tool failed and what the failure established.
     """
     not_connected = _requires_composio_grant()
     if not_connected is not None:
@@ -339,17 +416,14 @@ def _run(
     try:
         return call()
     except QuickBooksError as exc:
-        logger.warning("QuickBooks %s failed: %s", action, exc)
-        if write == "none":
+        logger.warning("QuickBooks %s failed (outcome=%s)", action, exc.outcome)
+        if write is None:
             return _error(str(exc))
-        guidance = (
-            _send_outcome_guidance(exc.outcome)
-            if write == "send"
-            else _outcome_guidance(exc.outcome, action)
-        )
-        return _error(f"{exc} {guidance}")
+        return _error(f"{exc} {_write_guidance(exc.outcome, write)}")
     except ValueError as exc:
-        logger.warning("QuickBooks %s refused its arguments: %s", action, exc)
+        # The message names the caller's own argument (and may quote an
+        # amount), so it goes to the caller only.
+        logger.warning("QuickBooks %s refused its arguments", action)
         return _error(str(exc))
 
 
@@ -365,36 +439,85 @@ def _result(data: Any, **fields: Any) -> str:
 
 
 def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
-    """The success envelope with ``rows``, halved until it fits the output
-    limit. ``success_with_capped_dict`` only trims top-level keys, which
-    would empty a query or report answer whole; this keeps the rows that
-    fit and says how many were dropped, with ``hint`` on how to read the
-    rest."""
-    limit = get_tool_max_output_length()
+    """The success envelope with ``rows``, bounded to the output limit.
 
-    def build(kept: list[Any], note: bool) -> str:
+    The rows are the answer, so a field that is bigger than the whole budget
+    (a report's ``Header``, a query's echoed metadata) is dropped first, then
+    the rows are halved down to one, then the remaining fields are dropped, and
+    only a budget that still cannot hold one row loses it. Every
+    answer is valid JSON that says what was left out, and the bound still
+    holds when no row fits at all: the last resort is the bare marker.
+    """
+    limit = get_tool_max_output_length()
+    kept = rows
+    included = dict(fields)
+    omitted: list[str] = []
+
+    def sizes() -> dict[str, int]:
+        return {
+            name: len(json.dumps(value, ensure_ascii=False))
+            for name, value in included.items()
+        }
+
+    def message() -> str:
+        parts = []
+        if len(kept) < len(rows):
+            parts.append(f"Returned {len(kept)} of {len(rows)} rows.")
+        if omitted:
+            parts.append(f"Omitted oversized fields: {', '.join(omitted)}.")
+        if parts:
+            parts.append(hint)
+        return " ".join(parts)
+
+    def build() -> str:
         payload: dict[str, Any] = {
             "status": "success",
-            **fields,
+            **included,
             "rows": kept,
-            "truncated": len(kept) < len(rows),
+            "truncated": bool(omitted) or len(kept) < len(rows),
         }
+        note = message()
         if note:
-            payload["message"] = (
-                f"Returned {len(kept)} of {len(rows)} rows; the rest did not "
-                f"fit the output limit. {hint}"
-            )
+            payload["message"] = note
         return json.dumps(payload, ensure_ascii=False)
 
-    kept = rows
-    response = build(kept, False)
-    while len(response) > limit and kept:
-        kept = kept[: len(kept) // 2]
-        response = build(kept, True)
-    if len(response) > limit:
-        # Only the note itself is still over an operator's tiny limit.
-        response = build(kept, False)
-    return response
+    response = build()
+    initial = sizes()
+    for name in sorted(
+        (name for name, size in initial.items() if size > limit),
+        key=lambda name: initial[name],
+        reverse=True,
+    ):
+        omitted.append(name)
+        del included[name]
+        response = build()
+    # One row survives the halving: the rows are the answer, so a field that
+    # crowds the last one out goes before the row does.
+    while len(response) > limit and len(kept) > 1:
+        kept = kept[: max(1, len(kept) // 2)]
+        response = build()
+    while len(response) > limit and included:
+        name = max(sizes(), key=lambda field: sizes()[field])
+        omitted.append(name)
+        del included[name]
+        response = build()
+    if len(response) > limit and kept:
+        kept = []
+        response = build()
+    if len(response) <= limit:
+        return response
+    # Nothing but the marker fits, so the rows go: still bounded, still valid
+    # JSON, and it still says what happened.
+    payload: dict[str, Any] = {"status": "success", "rows": [], "truncated": True}
+    note = message() or hint
+    while (
+        note
+        and len(json.dumps({**payload, "message": note}, ensure_ascii=False)) > limit
+    ):
+        note = note[: len(note) // 2]
+    if note:
+        payload["message"] = note
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _query_answer(data: Any) -> tuple[str, list[Any], dict[str, Any]] | None:
@@ -491,27 +614,84 @@ def _arguments(**values: Any) -> dict[str, Any]:
     return {name: value for name, value in values.items() if value is not None}
 
 
+def _amount(value: float, name: str) -> Decimal:
+    """A line's amount as currency: finite, positive, at most two decimals."""
+    decimal = _finite(value, name)
+    if decimal <= 0:
+        raise ValueError(f"{name} must be greater than zero")
+    try:
+        currency = decimal.quantize(_CENT)
+    except InvalidOperation:
+        raise ValueError(f"{name} is outside the range QuickBooks accepts") from None
+    if currency != decimal:
+        raise ValueError(
+            f"{name} must be a currency amount with at most two decimal "
+            f"places, got {value}"
+        )
+    return currency
+
+
+def _finite(value: float, name: str) -> Decimal:
+    """A JSON number as an exact decimal; inf and NaN have no meaning here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    return Decimal(str(value))
+
+
 def _invoice_lines(lines: list[QuickBooksInvoiceLine]) -> list[dict[str, Any]]:
-    """The invoice lines as QuickBooks' ``Line`` list."""
+    """The invoice lines as QuickBooks' ``Line`` list.
+
+    A line whose ``amount`` contradicts ``quantity`` x ``unit_price`` is
+    refused before anything is sent: QuickBooks books the amount and keeps the
+    other two, so a wrong total would reach the customer's books. The amount is
+    compared in currency (rounded half up) and never adjusted to match.
+    """
     if not lines:
         raise ValueError("lines must hold at least one invoice line")
     body = []
     for index, line in enumerate(lines, start=1):
         item_id = _identifier(line.item_id, f"lines[{index}].item_id")
-        if line.amount is None or line.amount <= 0:
-            raise ValueError(f"lines[{index}].amount must be greater than zero")
+        amount = _amount(line.amount, f"lines[{index}].amount")
+        quantity = (
+            None
+            if line.quantity is None
+            else _finite(line.quantity, f"lines[{index}].quantity")
+        )
+        if quantity is not None and quantity <= 0:
+            raise ValueError(f"lines[{index}].quantity must be greater than zero")
+        unit_price = (
+            None
+            if line.unit_price is None
+            else _finite(line.unit_price, f"lines[{index}].unit_price")
+        )
+        if unit_price is not None and unit_price < 0:
+            raise ValueError(f"lines[{index}].unit_price must not be negative")
         detail: dict[str, Any] = {"ItemRef": {"value": item_id}}
-        if line.quantity is not None:
-            if line.quantity <= 0:
-                raise ValueError(f"lines[{index}].quantity must be greater than zero")
-            detail["Qty"] = line.quantity
-        if line.unit_price is not None:
-            if line.unit_price < 0:
-                raise ValueError(f"lines[{index}].unit_price must not be negative")
-            detail["UnitPrice"] = line.unit_price
+        if quantity is not None and unit_price is not None:
+            try:
+                expected = (quantity * unit_price).quantize(
+                    _CENT, rounding=ROUND_HALF_UP
+                )
+            except InvalidOperation:
+                raise ValueError(
+                    f"lines[{index}]: quantity x unit_price is outside the range "
+                    "QuickBooks accepts"
+                ) from None
+            if expected != amount:
+                raise ValueError(
+                    f"lines[{index}]: amount {amount:.2f} does not match quantity "
+                    f"{quantity} x unit_price {unit_price} = {expected:.2f}; send "
+                    "the line total in amount, or correct quantity and unit_price"
+                )
+        if quantity is not None:
+            detail["Qty"] = float(quantity)
+        if unit_price is not None:
+            detail["UnitPrice"] = float(unit_price)
         entry: dict[str, Any] = {
             "DetailType": "SalesItemLineDetail",
-            "Amount": line.amount,
+            "Amount": float(amount),
             "SalesItemLineDetail": detail,
         }
         if line.description is not None:
@@ -532,13 +712,16 @@ def quickbooks_get_company_info() -> str:
     """
 
     def call() -> str:
-        data = _company_details(_execute(QUICKBOOKS_TOOLS_SLUGS["company_info"], {}))
-        if data is None:
+        document = _execute(QUICKBOOKS_TOOLS_SLUGS["company_info"], {})
+        company = _document(document, "CompanyInfo", identified=False)
+        # The same proof a connect requires: a company document with a name.
+        if company is None or not quickbooks_company_info_valid(document):
             raise QuickBooksError(
-                "Composio returned an unusable QuickBooks answer for the "
-                "company's details."
+                "Composio returned no usable company details for this QuickBooks "
+                "connection. Reconnect QuickBooks and try again.",
+                outcome="unknown",
             )
-        return _result(data)
+        return _result(company)
 
     return _run("company info", call)
 
@@ -792,9 +975,13 @@ def quickbooks_create_customer(
             ),
             Notes=_optional_multiline(notes, "notes", limit=4000),
         )
-        return _result(_execute(QUICKBOOKS_TOOLS_SLUGS["create_customer"], arguments))
+        document = _execute(QUICKBOOKS_TOOLS_SLUGS["create_customer"], arguments)
+        customer = _document(document, "Customer")
+        if customer is None:
+            raise _missing_record("customer")
+        return _result(customer)
 
-    return _run("customer", call, write="create")
+    return _run("customer", call, write=_CREATE_CUSTOMER)
 
 
 @mcp.tool(annotations=ADDITIVE_WRITE)
@@ -817,6 +1004,10 @@ def quickbooks_create_invoice(
     customer_id: from quickbooks_query_customers.
     lines: one or more lines, each with an item_id from quickbooks_query_items,
       its amount, and optionally quantity, unit_price and a description.
+      amount is the line total in currency (at most two decimal places); when
+      quantity and unit_price are both given, amount must equal their product
+      (rounded to cents), and an inconsistent line is refused before anything
+      is sent.
     txn_date, due_date: YYYY-MM-DD; the due date defaults to the customer's
       payment terms.
     doc_number: the invoice number; QuickBooks numbers it when omitted.
@@ -849,12 +1040,17 @@ def quickbooks_create_invoice(
             requestid=key,
         )
         try:
-            data = _execute(QUICKBOOKS_TOOLS_SLUGS["create_invoice"], arguments)
+            document = _execute(QUICKBOOKS_TOOLS_SLUGS["create_invoice"], arguments)
+            invoice = _document(document, "Invoice")
+            if invoice is None:
+                raise _missing_record("invoice")
         except QuickBooksError as exc:
+            # Whatever went wrong, the key travels with the failure so a
+            # deliberate retry cannot book the same invoice twice.
             raise _with_retry_key(exc, key) from None
-        return _result(data, request_id=key)
+        return _result(invoice, request_id=key)
 
-    return _run("invoice", call, write="create")
+    return _run("invoice", call, write=_CREATE_INVOICE)
 
 
 @mcp.tool(annotations=ADDITIVE_WRITE)
@@ -876,9 +1072,13 @@ def quickbooks_send_invoice(invoice_id: str, send_to: str | None = None) -> str:
             invoice_id=_identifier(invoice_id, "invoice_id"),
             send_to=None if send_to is None else _email_address(send_to, "send_to"),
         )
-        return _result(_execute(QUICKBOOKS_TOOLS_SLUGS["send_invoice"], arguments))
+        document = _execute(QUICKBOOKS_TOOLS_SLUGS["send_invoice"], arguments)
+        invoice = _document(document, "Invoice")
+        if invoice is None:
+            raise _missing_record("invoice")
+        return _result(invoice)
 
-    return _run("invoice email", call, write="send")
+    return _run("invoice email", call, write=_SEND_INVOICE)
 
 
 def _with_retry_key(exc: QuickBooksError, key: str) -> QuickBooksError:

@@ -181,7 +181,7 @@ def test_company_info_runs_the_official_company_info_tool(composio):
 
     assert result == {
         "status": "success",
-        "result": {"CompanyInfo": {"CompanyName": "Acme", "Country": "AU"}},
+        "result": {"CompanyName": "Acme", "Country": "AU"},
         "truncated": False,
     }
     (call,) = composio.calls
@@ -201,7 +201,7 @@ def test_a_json_encoded_tool_answer_is_read(composio):
 
     result = _parsed(quickbooks.quickbooks_get_company_info())
 
-    assert result["result"] == {"CompanyInfo": {"CompanyName": "Acme"}}
+    assert result["result"] == {"CompanyName": "Acme"}
 
 
 def test_query_customers_passes_the_statement_given(composio):
@@ -326,7 +326,8 @@ def test_create_customer_maps_the_typed_fields(composio):
         "PrimaryPhone": {"FreeFormNumber": "+61255501000"},
         "Notes": "Net 30",
     }
-    assert result["result"] == {"Customer": {"Id": "58", "DisplayName": "Acme Pty Ltd"}}
+    # The record itself, unwrapped from the tool's ``{"Customer": ...}``.
+    assert result["result"] == {"Id": "58", "DisplayName": "Acme Pty Ltd"}
 
 
 def test_create_customer_sends_only_the_display_name_when_nothing_else_is_given(
@@ -382,7 +383,7 @@ def test_create_invoice_maps_the_lines_and_dates(composio):
     assert arguments["doc_number"] == "INV-0007"
     assert arguments["private_note"] == "PO 42"
     assert arguments["bill_email"] == {"Address": "ap@acme.example"}
-    assert result["result"] == {"Invoice": {"Id": "145", "SyncToken": "0"}}
+    assert result["result"] == {"Id": "145", "SyncToken": "0"}
 
 
 def test_create_invoice_sends_an_idempotency_key_even_without_one(composio):
@@ -422,7 +423,7 @@ def test_send_invoice_emails_the_record_to_the_given_address(composio):
 
     assert composio.slugs == ["QUICKBOOKS_SEND_INVOICE"]
     assert composio.arguments() == {"invoice_id": "145", "send_to": "ap@acme.example"}
-    assert result["result"]["Invoice"]["EmailStatus"] == "EmailSent"
+    assert result["result"]["EmailStatus"] == "EmailSent"
 
 
 def test_send_invoice_without_an_address_uses_the_invoices_own(composio):
@@ -616,15 +617,6 @@ def test_a_launch_without_composio_ids_is_reported_as_a_broken_connection(
     assert composio.calls == []
 
 
-def test_an_unusable_answer_is_not_reported_as_success(composio):
-    composio.answer({"CompanyInfo": {}})
-
-    result = _parsed(quickbooks.quickbooks_get_company_info())
-
-    assert result["status"] == "error"
-    assert "unusable" in result["message"]
-
-
 # --- Output limits -------------------------------------------------------------
 
 
@@ -676,3 +668,513 @@ def test_a_long_report_keeps_the_rows_that_fit(composio, monkeypatch):
     assert result["Header"] == {"ReportName": "ProfitAndLoss"}
     assert result["truncated"] is True
     assert 0 < len(result["rows"]) < 100
+
+
+# --- A tool-level failure is not proof of non-execution (finding 1) -------------
+
+
+def test_a_tool_level_failure_on_a_customer_create_is_not_called_nonexecution(
+    composio,
+):
+    """Composio answers 200 with ``successful=false`` for a timeout inside its
+    own call, where the customer may already exist."""
+    composio.answer(error="The request timed out while waiting for QuickBooks")
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme Pty Ltd"))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "timed out" in message
+    assert "was not created" not in message
+    assert "safe to retry" not in message
+    assert "outcome is not known" in message
+    assert "quickbooks_query_customers" in message
+
+
+def test_a_tool_level_failure_on_an_invoice_create_keeps_the_request_id(composio):
+    composio.answer(error="upstream request timed out after 30s")
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "upstream request timed out" in message
+    assert "was not created" not in message
+    assert "outcome is not known" in message
+    assert 'request_id="invoice-2026-0007"' in message
+    assert "do not retry" in message
+
+
+def test_a_tool_level_failure_on_a_send_is_never_a_reason_to_resend(composio):
+    composio.answer(error="gateway timed out before the answer arrived")
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145", "ap@acme.example"))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "gateway timed out" in message
+    assert "was not sent" not in message
+    assert "outcome is not known" in message
+    assert "do not send it again" in message
+
+
+def test_a_refused_send_is_proven_unsent(composio):
+    """Composio's own 4xx refusal happened before the tool ran."""
+    composio.refuse(400, "unknown tool")
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145"))
+
+    assert result["status"] == "error"
+    assert "was not sent" in result["message"]
+    assert "safe to retry" in result["message"]
+
+
+def test_a_refused_customer_create_is_proven_not_created(composio):
+    composio.refuse(422, "invalid arguments")
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme"))
+
+    assert result["status"] == "error"
+    assert "was not created" in result["message"]
+    assert "safe to retry" in result["message"]
+
+
+# --- Credible success shapes (finding 2) ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        {},
+        {"time": "2026-12-18T00:00:00Z"},
+        {"Fault": {"Error": [{"Message": "A business validation error occurred"}]}},
+        {"Customer": {"Id": "58"}},
+        "not json",
+        42,
+    ],
+)
+def test_an_invoice_create_without_the_created_invoice_is_unknown(composio, answer):
+    composio.answer(answer)
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+    # The key is still offered, so a deliberate retry cannot book a duplicate.
+    assert 'request_id="invoice-2026-0007"' in result["message"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        {},
+        {"time": "2026-12-18T00:00:00Z"},
+        {"Invoice": {"Id": "145"}},
+        {"Customer": {}},
+        {"foo": "bar"},
+        "not json",
+    ],
+)
+def test_a_customer_create_without_the_created_customer_is_unknown(composio, answer):
+    composio.answer(answer)
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme Pty Ltd"))
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, {}, {"time": "now"}, {"Customer": {"Id": "58"}}, {"Invoice": {}}],
+)
+def test_a_send_without_the_invoice_is_unknown(composio, answer):
+    composio.answer(answer)
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145"))
+
+    assert result["status"] == "error"
+    assert "outcome is not known" in result["message"]
+
+
+def test_an_unwrapped_created_invoice_is_accepted(composio):
+    composio.answer({"Id": "145", "SyncToken": "0", "DocNumber": "1007"})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["result"] == {"Id": "145", "SyncToken": "0", "DocNumber": "1007"}
+
+
+def test_a_json_encoded_created_customer_is_accepted(composio):
+    composio.answer(json.dumps({"Customer": {"Id": "58", "DisplayName": "Acme"}}))
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme"))
+
+    assert result["status"] == "success"
+    assert result["result"] == {"Id": "58", "DisplayName": "Acme"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        {},
+        {"time": "2026-12-18T00:00:00Z"},
+        {"CompanyInfo": {}},
+        {"CompanyInfo": {"Id": "1"}},
+        {"Invoice": {"Id": "145"}},
+        "not json",
+        42,
+    ],
+)
+def test_a_company_info_answer_without_the_company_is_an_error(composio, answer):
+    composio.answer(answer)
+
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+
+    assert result["status"] == "error"
+    assert "company" in result["message"].lower()
+
+
+def test_an_unwrapped_company_info_answer_is_accepted(composio):
+    composio.answer({"CompanyName": "Acme Pty Ltd", "Country": "AU"})
+
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+
+    assert result["status"] == "success"
+    assert result["result"] == {"CompanyName": "Acme Pty Ltd", "Country": "AU"}
+
+
+def test_a_company_info_answer_with_only_a_legal_name_is_accepted(composio):
+    composio.answer({"CompanyInfo": {"Id": "1", "LegalName": "Acme Pty Ltd"}})
+
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+
+    assert result["status"] == "success"
+    assert result["result"] == {"Id": "1", "LegalName": "Acme Pty Ltd"}
+
+
+def test_a_fault_document_is_never_a_read_success(composio):
+    composio.answer(
+        {
+            "Fault": {
+                "Error": [
+                    {"Message": "A business validation error occurred", "code": "6000"}
+                ]
+            }
+        }
+    )
+
+    result = _parsed(quickbooks.quickbooks_query_customers("SELECT * FROM Customer"))
+
+    assert result["status"] == "error"
+    assert "business validation error" in result["message"]
+
+
+def test_an_empty_query_answer_is_still_a_success(composio):
+    composio.answer({"QueryResponse": {"Customer": [], "startPosition": 1}})
+
+    result = _parsed(quickbooks.quickbooks_query_customers("SELECT * FROM Customer"))
+
+    assert result == {
+        "status": "success",
+        "entity": "Customer",
+        "rows": [],
+        "startPosition": 1,
+        "truncated": False,
+    }
+
+
+def test_a_failed_write_never_logs_the_vendors_error_payload(composio, caplog):
+    """A tool's error text can carry amounts; logs keep only what is safe."""
+    composio.answer(
+        error='QuickBooks rejected the invoice: {"TotalAmt": 1500.55, "Balance": 1500.55}'
+    )
+
+    with caplog.at_level("DEBUG"):
+        result = _parsed(
+            quickbooks.quickbooks_create_invoice(
+                "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=1500.55)]
+            )
+        )
+
+    assert result["status"] == "error"
+    assert "1500.55" in result["message"]
+    assert "1500.55" not in caplog.text
+
+
+# --- Invoice line arithmetic (finding 3) ---------------------------------------
+
+
+def test_a_line_whose_amount_contradicts_quantity_and_price_is_refused(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=100.0, quantity=2, unit_price=100.0
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "lines[1]" in message
+    assert "200.00" in message
+    assert composio.calls == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_a_non_finite_line_number_is_refused(composio, value):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=value)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1].amount" in result["message"]
+    assert composio.calls == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_non_finite_unit_price_is_refused(composio, value):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=10.0, unit_price=value
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1].unit_price" in result["message"]
+    assert composio.calls == []
+
+
+def test_an_amount_with_sub_cent_precision_is_refused(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.005)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "two decimal places" in result["message"]
+    assert composio.calls == []
+
+
+def test_an_ordinary_fractional_line_is_sent_as_given(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=199.99, quantity=2, unit_price=99.995
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "success"
+    line = composio.arguments()["lines"][0]
+    assert line["Amount"] == 199.99
+    assert line["SalesItemLineDetail"] == {
+        "ItemRef": {"value": "1"},
+        "Qty": 2,
+        "UnitPrice": 99.995,
+    }
+
+
+def test_a_line_that_rounds_to_its_amount_is_accepted(composio):
+    """3 x 0.005 = 0.015, which is 0.02 in currency (half up)."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=0.02, quantity=3, unit_price=0.005
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert composio.arguments()["lines"][0]["Amount"] == 0.02
+
+
+def test_a_line_that_rounds_away_from_its_amount_is_refused(composio):
+    """3 x 33.333 = 99.999, which is 100.00 in currency, not 99.99."""
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=99.99, quantity=3, unit_price=33.333
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "100.00" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_line_with_only_a_price_is_accepted(composio):
+    """Quantity without a price, or a price without a quantity, cannot be
+    cross-checked, so the amount stays authoritative."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=10.0, unit_price=10.0
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert composio.arguments()["lines"][0]["Amount"] == 10.0
+
+
+# --- Bounded output (finding 4) ------------------------------------------------
+
+
+def test_a_huge_report_header_is_dropped_before_the_rows(composio, monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    rows = [{"ColData": [{"value": "a"}]}, {"ColData": [{"value": "b"}]}]
+    composio.answer(
+        {
+            "Header": {"ReportName": "h" * 1500},
+            "Columns": {"Column": [{"ColTitle": "Amount"}]},
+            "Rows": {"Row": rows},
+        }
+    )
+
+    response = quickbooks.quickbooks_get_profit_and_loss_report()
+
+    assert len(response) <= 500
+    payload = json.loads(response)
+    assert payload["status"] == "success"
+    assert payload["rows"] == rows
+    assert payload["truncated"] is True
+    assert "Header" not in payload
+    assert "Omitted" in payload["message"]
+    assert "Header" in payload["message"]
+
+
+def test_an_answer_with_no_room_for_its_rows_is_still_bounded(composio, monkeypatch):
+    """The rows are the answer, so at least one survives while the fields that
+    crowd it out are dropped."""
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    rows = [{"ColData": [{"value": "x" * 200}]} for _ in range(40)]
+    composio.answer(
+        {
+            "Header": {"ReportName": "y" * 1500},
+            "Columns": {"Column": [{"ColTitle": "z" * 400}]},
+            "Rows": {"Row": rows},
+        }
+    )
+
+    response = quickbooks.quickbooks_get_profit_and_loss_report()
+
+    assert len(response) <= 500
+    payload = json.loads(response)
+    assert payload["status"] == "success"
+    assert payload["rows"] == rows[:1]
+    assert payload["truncated"] is True
+    assert "Returned 1 of 40 rows" in payload["message"]
+
+
+def test_a_query_answer_with_huge_paging_metadata_is_bounded(composio, monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    composio.answer(
+        {
+            "QueryResponse": {
+                "Customer": [{"Id": "58"}],
+                "startPosition": 1,
+                "maxResults": "m" * 1500,
+            }
+        }
+    )
+
+    response = quickbooks.quickbooks_query_customers("SELECT * FROM Customer")
+
+    assert len(response) <= 500
+    payload = json.loads(response)
+    assert payload["rows"] == [{"Id": "58"}]
+    assert "maxResults" not in payload
+
+
+def test_an_answer_within_the_limit_carries_no_truncation_markers(composio):
+    composio.answer({"QueryResponse": {"Customer": [{"Id": "58"}]}})
+
+    result = _parsed(quickbooks.quickbooks_query_customers("SELECT * FROM Customer"))
+
+    assert result == {
+        "status": "success",
+        "entity": "Customer",
+        "rows": [{"Id": "58"}],
+        "truncated": False,
+    }
+
+
+def test_an_amount_beyond_currency_range_is_refused(composio):
+    """A finite float can still be too large to express in cents."""
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=1e30)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1].amount" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_line_product_beyond_currency_range_is_refused(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=0.01, quantity=1e30, unit_price=1e30
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1]" in result["message"]
+    assert composio.calls == []

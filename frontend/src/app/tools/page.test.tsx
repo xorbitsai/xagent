@@ -385,8 +385,8 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
 })
 
 describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
-  // The dialog copies the card's sharing status when it opens, so the status
-  // read (sent after the list renders) must be answered and applied first.
+  // Most tests open the dialog once the status read (sent after the list
+  // renders) has been answered and applied.
   async function renderPageWithStatus() {
     await renderPage()
     await waitFor(() => {
@@ -417,6 +417,37 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // argument is !app.shared). Before this change app.shared was always
     // undefined here, so this button read "Share" even for an
     // already-shared connector -- pinning the correct "Unshare" direction.
+    expect(
+      within(dialog).getByRole("button", { name: "tools.mcp.sharing.unshare" }),
+    ).toBeInTheDocument()
+  })
+
+  it("follows a status that arrives after the dialog was opened", async () => {
+    installApiMock()
+    const fallback = apiRequestMock.getMockImplementation()!
+    let answerStatus: (response: Response) => void = () => {}
+    apiRequestMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/connectors/status")) {
+        return new Promise<Response>((resolve) => { answerStatus = resolve })
+      }
+      return fallback(url, init)
+    })
+    await renderPage()
+    await waitFor(() => {
+      expect(
+        apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/connectors/status")),
+      ).toBe(true)
+    })
+
+    fireEvent.click(screen.getByText("Records MCP"))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryByText("tools.mcp.sharing.shared")).toBeNull()
+
+    await act(async () =>
+      answerStatus(jsonResponse({ "mcp:9": { shared: true, is_owner: true, needs_config: false } })),
+    )
+
+    expect(within(dialog).getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
     expect(
       within(dialog).getByRole("button", { name: "tools.mcp.sharing.unshare" }),
     ).toBeInTheDocument()

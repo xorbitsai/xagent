@@ -264,6 +264,20 @@ describe("ToolsPage team connector the viewer does not own", () => {
     expect(screen.getByText(TEAM_TOOL)).toBeInTheDocument()
   })
 
+  it("keeps a custom API connector's dialog on its own status, not an MCP server's with the same id", async () => {
+    installApiMock([server({ transport: "custom_api" })], {
+      "custom_api:9": adminStatus,
+      "mcp:9": { shared: false, is_owner: true, needs_config: false },
+    })
+    await renderPage()
+    await waitFor(() => expect(screen.getByText(TEAM_TOOL)).toBeInTheDocument())
+
+    fireEvent.click(screen.getByText("Slack"))
+    const dialog = await screen.findByRole("dialog")
+
+    expect(within(dialog).getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+  })
+
   it("lets the owner open the connector as before", async () => {
     installApiMock(
       [server({ user_id: 1 })],

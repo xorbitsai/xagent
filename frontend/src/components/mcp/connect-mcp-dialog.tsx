@@ -197,6 +197,11 @@ export function ConnectMcpDialog({
   const [mcpEditBaseline, setMcpEditBaseline] = useState<McpServerDetail | null>(null)
   const connectorEditRequestRef = React.useRef(0)
   const sharingStatusRequestRef = React.useRef(0)
+  // The team is read after sign-in and again after every access token refresh,
+  // so it can become known while a list read that started without it is still
+  // in flight. That read checks this, not the team it started with.
+  const inTeamRef = React.useRef(inTeam)
+  inTeamRef.current = inTeam
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -359,7 +364,7 @@ export function ConnectMcpDialog({
   const loadSharingStatus = async (list: AppIntegration[]) => {
     // /api/connectors/status is an overlay-only route; standalone has no team
     // sharing, so skip it entirely when the user is not in a team.
-    if (!inTeam) return
+    if (!inTeamRef.current) return
     const refs = list.map(connectorRef).filter((r): r is { type: string; id: number } => r !== null)
     if (refs.length === 0) return
     const request = ++sharingStatusRequestRef.current
@@ -500,6 +505,15 @@ export function ConnectMcpDialog({
       loadApps()
     }
   }, [open, debouncedSearch, activeCategory, activeLocation, activeStatus])
+
+  // The status is read with the list, and is skipped while no team is known.
+  // When the team becomes known with the dialog open, read it for the list
+  // already shown.
+  useEffect(() => {
+    if (open && inTeam) void loadSharingStatus(apps)
+    // Only a change of team: opening the dialog reads the status with the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inTeam])
 
   const openCustomApiEditor = async (serverId: number): Promise<boolean> => {
     const requestId = connectorEditRequestRef.current + 1

@@ -205,6 +205,24 @@ function ToolsPageContent() {
     : Object.fromEntries(
         Object.entries(connectorStatus).filter(([, status]) => status?.shared && status.is_owner !== true),
       )
+  // The settings dialog follows the sharing status the cards show while it is
+  // open: it may have been opened before the status arrived, or the status may
+  // have been read again since. Without an answer for its connector it keeps
+  // the status it was opened with.
+  const editingAppStatus = editingOfficialApp && Number.isInteger(editingOfficialApp.server_id)
+    ? sanitizeConnectorStatusEntry(
+        shownConnectorStatus[`${editingOfficialApp.transport === 'custom_api' ? 'custom_api' : 'mcp'}:${editingOfficialApp.server_id}`],
+      )
+    : null
+  const shownEditingApp: AppIntegration | null = editingOfficialApp && editingAppStatus
+    ? {
+        ...editingOfficialApp,
+        shared: editingAppStatus.shared,
+        is_owner: editingAppStatus.is_owner,
+        needs_config: editingAppStatus.needs_config,
+        can_unshare: editingAppStatus.can_unshare,
+      }
+    : editingOfficialApp
   const { getAppIcon, apps: catalogApps } = useMcpApps()
   const isAdmin = Boolean(user?.is_admin)
 
@@ -620,8 +638,9 @@ function ToolsPageContent() {
       let icon = getAppIcon(server.name) || "";
 
       // Same key derivation the card uses to read shownConnectorStatus, so the
-      // settings dialog shows the same ownership label as the card it was
-      // opened from. Sanitized so the dialog's badge gate (which requires
+      // settings dialog opens with the same ownership label as the card it was
+      // opened from; while it is open, shownEditingApp keeps it current and
+      // this copy is only used when the status has no answer for it. Sanitized so the dialog's badge gate (which requires
       // app.shared to be a real boolean) only ever sees a well-formed answer.
       // This branch only runs for isOfficial servers, which are always
       // transport === 'oauth' (see the isOfficial check above), so the key
@@ -1570,7 +1589,7 @@ function ToolsPageContent() {
           if (!nextOpen) connectorEditRequestRef.current += 1
           setIsOfficialAppDialogOpen(nextOpen)
         }}
-        app={editingOfficialApp}
+        app={shownEditingApp}
         isGloballyConnected={true} // Keeps the Connect button away: this page only opens connectors that are listed for the viewer, including team connectors the viewer never signed in to
         onSuccess={loadMCPServers}
       />

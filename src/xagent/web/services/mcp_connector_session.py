@@ -103,6 +103,7 @@ async def list_connector_tools(
     connector_team_id: int | None = None,
     execution_scope: ExecutionScope | None = None,
     server_config: dict[str, Any] | None = None,
+    include_pending: bool = False,
 ) -> ConnectorToolsResult:
     """Start ``server_id`` for ``user`` as a task would and list its tools.
 
@@ -149,6 +150,11 @@ async def list_connector_tools(
     the Slack grant resolver is the only consumer that receives both, and the
     OAuth token resolver hook receives the scope alone.
 
+    ``include_pending`` lets a caller that holds a provisional server
+    (``MCPServer.pending_connect_until``) list its tools, for example before
+    its owner has chosen which ones to allow. Without it such a server is not
+    found, as in a task.
+
     The sandbox lease is released when this returns, so a caller that goes on
     to call a tool would open a new session on the web host. Such a caller
     passes ``refuse_sandboxed``: an effective connection a task would sandbox
@@ -172,6 +178,7 @@ async def list_connector_tools(
             server_id=server_id,
             connector_team_id=connector_team_id,
             mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
+            **({"include_pending": True} if include_pending else {}),
         )
     if server is None:
         return ConnectorToolsResult(ConnectorToolsOutcome.NOT_FOUND, server_id)
@@ -194,7 +201,9 @@ async def list_connector_tools(
     )
     try:
         if server_config is None:
-            server_config = await tool_config.load_mcp_server_config(server_id)
+            server_config = await tool_config.load_mcp_server_config(
+                server_id, **({"include_pending": True} if include_pending else {})
+            )
     except MCPConfigLoadError:
         return result(
             ConnectorToolsOutcome.FAILED_TO_START, reason="config_load_failed"
@@ -339,6 +348,7 @@ def find_visible_server(
     server_id: int,
     connector_team_id: int | None,
     mcp_runtime_authorization_policy: MCPActorAuthorizationPolicy | None = None,
+    include_pending: bool = False,
 ) -> Any | None:
     """The ``MCPServer`` row ``server_id`` if the task's config would see it.
 
@@ -355,6 +365,7 @@ def find_visible_server(
             user_id=user_id,
             connector_team_id=connector_team_id,
             mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
+            include_pending=include_pending,
         )
         .filter(MCPServer.id == server_id)
         .first()
@@ -367,6 +378,7 @@ def _visible_server_query(
     user_id: int,
     connector_team_id: int | None,
     mcp_runtime_authorization_policy: MCPActorAuthorizationPolicy | None = None,
+    include_pending: bool = False,
 ) -> Any:
     """The config's own ``_visible_mcp_server_query``, run with the team ids
     resolved by the same function ``_load_mcp_server_configs`` uses, and with
@@ -382,7 +394,7 @@ def _visible_server_query(
         request=None,
         user_id=user_id,
         mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
-    )._visible_mcp_server_query(team_selection.mcp_ids)
+    )._visible_mcp_server_query(team_selection.mcp_ids, include_pending=include_pending)
 
 
 def _task_tool_config(

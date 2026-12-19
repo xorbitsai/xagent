@@ -2617,7 +2617,7 @@ class MCPToolAdapter(AbstractBaseTool):
     def adapter_operation_id(self) -> str | None:
         """Raw MCP operation name dispatched on the wire, not the lossy alias."""
 
-        return normalize_adapter_operation_id(getattr(self.mcp_tool, "name", None))
+        return normalize_adapter_operation_id(self.mcp_tool.name)
 
     @property
     def adapter_connection_fingerprint(self) -> str | None:

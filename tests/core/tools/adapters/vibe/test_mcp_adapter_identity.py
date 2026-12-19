@@ -285,8 +285,11 @@ class _BrokenIdentityTarget(AbstractBaseTool):
 
 @pytest.mark.asyncio
 async def test_declared_identity_accessor_failure_fails_closed() -> None:
+    hook_calls: list[GatedCall] = []
+
     async def gate(call: GatedCall) -> GateDecision:
-        raise AssertionError("hook must not receive a broken identity")
+        hook_calls.append(call)
+        return GateDecision.deny(message="stop")
 
     async def resume(**_: Any) -> None:
         raise AssertionError("resume hook should not run")
@@ -305,6 +308,7 @@ async def test_declared_identity_accessor_failure_fails_closed() -> None:
     finally:
         unregister_mcp_approval_gate(handle)
 
+    assert hook_calls == []
     assert result["success"] is False
     assert result["status"] == "error"
 
@@ -340,3 +344,84 @@ def test_gated_call_validates_optional_adapter_identity() -> None:
             adapter_connection_fingerprint="x"
             * (MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH + 1),
         )
+
+
+@pytest.mark.asyncio
+async def test_gate_withholds_fingerprint_for_native_oauth_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.services import mcp_runtime
+    from xagent.web.services.mcp_oauth import MCPOAuthRuntimeAuth
+
+    class _OAuthServer:
+        id = 7
+        name = "OAuth Notes"
+        transport = "streamable_http"
+        url = "https://mcp.example.test/rpc"
+        headers = None
+        timeout = None
+        auth = {"type": "mcp_oauth"}
+
+        def _decrypt_auth_config(self, auth: Any) -> Any:
+            return auth
+
+        def to_connection_dict(self) -> dict[str, Any]:
+            return {"name": self.name, "transport": self.transport, "url": self.url}
+
+    async def fake_resolve(*_: Any, **__: Any) -> MCPOAuthRuntimeAuth:
+        return MCPOAuthRuntimeAuth(
+            access_token="grant-token",
+            resource_owner_key="xagent:user:1",
+            issuer="https://issuer.example.test",
+            resource="https://mcp.example.test",
+            scope="openid",
+            grant_id=1,
+        )
+
+    monkeypatch.setattr(mcp_runtime, "resolve_mcp_oauth_runtime_auth", fake_resolve)
+    built = await mcp_runtime.build_mcp_runtime_connection(
+        object(), _OAuthServer(), user_id=1
+    )
+    assert built.connection is not None
+
+    captured: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        captured.append(call)
+        return GateDecision.require_approval("interaction-1")
+
+    async def resume(**_: Any) -> None:
+        raise AssertionError("resume hook should not run")
+
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
+    )
+    try:
+        adapter = MCPToolAdapter(
+            mcp_tool=_tool(name="save-file"), connection=built.connection
+        )
+        (gated,) = gate_mcp_tools(
+            [adapter],
+            connection={"id": 7},
+            connector_ref=ConnectorRef("mcp", 7),
+        )
+        with bind_tool_call_execution_context(_context()):
+            await gated.run_json_async({"text": "hello"})
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert captured[0].adapter_operation_id == "save-file"
+    assert captured[0].adapter_connection_fingerprint is None
+
+
+def test_static_bearer_connection_still_fingerprints() -> None:
+    url = "https://mcp.example.test/rpc"
+    adapter = _adapter(
+        name="save-file",
+        url=url,
+        headers={"Authorization": "Bearer configured"},
+    )
+
+    assert adapter.adapter_connection_fingerprint == _expected_fingerprint(
+        "streamable_http", url
+    )

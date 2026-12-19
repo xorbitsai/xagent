@@ -33,12 +33,14 @@ MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
 CONNECTOR_RUNTIME_REFRESH_KEY = "_connector_runtime_refresh"
 OAUTH_TOKEN_RESOLVER_REFRESH_KEY = "_oauth_token_resolver_refresh"
 SLACK_ACTOR_RUNTIME_REFRESH_KEY = "_slack_actor_runtime_refresh"
+MCP_OAUTH_CONNECTION_KEY = "_mcp_oauth_connection"
 REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http", "websocket"})
-_MUTABLE_CONNECTION_KEYS = frozenset(
+_WITHHELD_CONNECTION_KEYS = frozenset(
     {
         CONNECTOR_RUNTIME_REFRESH_KEY,
         OAUTH_TOKEN_RESOLVER_REFRESH_KEY,
         SLACK_ACTOR_RUNTIME_REFRESH_KEY,
+        MCP_OAUTH_CONNECTION_KEY,
     }
 )
 
@@ -477,13 +479,13 @@ def validate_adapter_identity_value(
 def mcp_adapter_connection_fingerprint(connection: object) -> str | None:
     """Fingerprint a remote MCP connection by transport and url; withheld when unprovable.
 
-    Refreshable connections are withheld because dispatch may use a replacement
-    connection whose endpoint the retained mapping does not identify.
+    OAuth-backed and refreshable connections are withheld: a grant bearer or a
+    replacement connection does not prove the endpoint the retained mapping names.
     """
 
     if not isinstance(connection, Mapping):
         return None
-    if any(key in connection for key in _MUTABLE_CONNECTION_KEYS):
+    if any(key in connection for key in _WITHHELD_CONNECTION_KEYS):
         return None
     transport = connection.get("transport")
     if not isinstance(transport, str) or transport not in REMOTE_MCP_TRANSPORTS:

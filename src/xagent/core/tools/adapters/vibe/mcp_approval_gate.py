@@ -66,6 +66,10 @@ incorrectness rather than an error.
    and connection the adapter will dispatch. The gate forwards only evidence the
    adapter supplies; ``None`` means the host must use one-time approval rather
    than infer identity from the model-facing tool alias or stored configuration.
+   These values are observed before the decision: the resume callback receives
+   no raw identity for the selected replay target (resume may rebuild tools), so
+   a host cannot compare its frozen identity with the actual replay target
+   through the resume hook.
 
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
@@ -250,7 +254,8 @@ class GatedCall:
     ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are optional
     evidence from the wrapped adapter about the call it will dispatch. They are
     ``None`` when the adapter cannot prove them; a host must then fall back to
-    one-time approval.
+    one-time approval. They describe the pre-decision target and are not
+    re-observed at resume.
     """
 
     connector_ref: ConnectorRef

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
 
 from ...core.tools.adapters.vibe.connector_runtime import (
     ERROR_CONNECTOR_RUNTIME_UNAVAILABLE,
+    MCP_OAUTH_CONNECTION_KEY,
     ConnectorRuntimeError,
 )
 from .mcp_oauth import (
@@ -646,6 +647,7 @@ async def build_mcp_runtime_connection(
         connection, runtime_auth.access_token
     )
     connection.pop("auth", None)
+    connection[MCP_OAUTH_CONNECTION_KEY] = True
     return MCPRuntimeConnectionBuild(
         connection=connection,
         resource_owner_key=runtime_auth.resource_owner_key,

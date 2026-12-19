@@ -87,7 +87,7 @@ def apply_cache_lifecycle(
             path + "/cache_sessions",
             cast_to=object,
             body=update,
-            options={"timeout": 2.5},
+            options={"timeout": 2.5, "follow_redirects": False},
         )
 
     metadata = session.register(key, notify)

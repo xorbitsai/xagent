@@ -654,7 +654,10 @@ async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
+@pytest.mark.parametrize("control_status", [200, 307, 308])
+async def test_platform_cache_session_only_on_capable_trusted_host(
+    monkeypatch, control_status
+):
     from collections import OrderedDict
 
     import httpx
@@ -678,6 +681,8 @@ async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
                 },
             )
         if request.url.path.endswith("cache_sessions"):
+            if control_status in (307, 308):
+                return httpx.Response(control_status, headers={"Location": "/other"})
             return httpx.Response(200, json={"accepted": True})
         return httpx.Response(
             200,
@@ -704,7 +709,9 @@ async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
         AsyncOpenAI(
             api_key="test",
             base_url=host,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(respond), follow_redirects=True
+            ),
         ) as client,
         AsyncAzureOpenAI(
             api_key="test",

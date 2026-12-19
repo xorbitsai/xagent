@@ -168,6 +168,7 @@ async def test_cache_control_uses_guarded_session_and_auth_headers(
             {"Authorization": f"Bearer {api_key}"} if api_key else {}
         )
         assert post.call_args.kwargs["json"] == payload
+        assert post.call_args.kwargs["allow_redirects"] is False
         assert post.call_args.kwargs["timeout"].total == 2.5
         response.raise_for_status.assert_called_once()
     finally:

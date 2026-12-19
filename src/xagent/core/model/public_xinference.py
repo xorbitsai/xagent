@@ -104,6 +104,7 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         async with self.session.post(
             url,
             json=session,
+            allow_redirects=False,
             headers=self._headers,
             # Allow the Cloud upstream budget (1.5 s) plus the client round trip.
             timeout=aiohttp.ClientTimeout(total=2.5),

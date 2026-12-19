@@ -15,9 +15,55 @@ the session metadata through the existing Xinference SDK. The runtime reports
 resumes. Parallel tools keep the waiting state until the last tool finishes.
 Pattern completion, errors, and runner cleanup report `finished`.
 
-### Optional tool wait times
+### Automatic tool wait times
 
-Hosts with reliable tool statistics can supply a snapshot for one execution.
+All web and task worker processes refresh a local snapshot every five minutes.
+This includes shared combined hosts and split web processes running REST
+previews inline. They group successful calls from the last seven days by
+advertised tool name across the deployment. At least 20 samples are required. Durations are
+grouped in 50 ms bins. The P50 bin midpoint estimates the return time. The
+lower edge of the P10 bin and the upper edge of the P95 bin form the optional
+`wait_window_ms` range. The range guides soft retention and timed LMCache
+warmup. The model still receives the tool result as soon as it is ready.
+
+At startup the reader loads the latest closed five-minute interval first.
+It also backfills up to six hours of older records per pass. At steady state
+each refresh reads only the newly closed five-minute interval using the
+finish-time index. The cursor trails wall time
+by at least 30 seconds. Very late commits can miss a slice. Expiry drops whole
+hours, oldest first. The reader keeps at most one million hourly bins and
+limits each read to 100,000 bins. If a historical slice exceeds that limit
+or times out, the reader skips it and continues publishing recent samples.
+PostgreSQL reads have a one-second lock timeout and a five-second statement
+timeout. A failed live read keeps the last good snapshot for up to 15 minutes.
+Missing, stale or out-of-range estimates fall back to ordinary waiting.
+
+### Approving destinations for deployment-wide timings
+
+The allowlist defaults to empty. In every web and worker process, call
+`set_cache_lifecycle_hosts` before accepting traffic. Supply the exact API
+roots the operator approves to receive aggregate timings. For a native
+Xinference server configured as `https://models.example.org`, include its
+`/v1` API path in the allowlist.
+
+```python
+from xagent.core.model.chat.xinference_compat import set_cache_lifecycle_hosts
+
+set_cache_lifecycle_hosts({"https://models.example.org/v1"})
+```
+
+Unlisted native servers still receive ordinary phase updates and explicit
+per-run estimates when they support the protocol. They receive no automatic
+estimate or range. OpenAI-compatible clients check the SDK destination against
+the same allowlist. A cold chat proceeds without hints while the client
+checks model support in the background. Discovery has a 2.5-second timeout.
+The client caches the capability per endpoint, model and credential for five
+minutes and retries failed probes after one minute. Tool dispatch reads only
+process memory.
+
+### Optional overrides
+
+An explicit snapshot takes precedence for one execution, including missing names.
 Use the tool names advertised to the model and integer durations in milliseconds.
 
 ```python
@@ -28,8 +74,8 @@ with xinference_tool_waits({"find_events": 1250}):
 ```
 
 Flash and ReAct use the duration when the tool is the only pending call and
-the runtime is waiting on that tool alone. Only the remaining
-`expected_wait_ms` goes to the cache endpoint. The tool name, arguments and
+the runtime is waiting on that tool alone. An override sends just the remaining
+`expected_wait_ms` to the cache endpoint. The tool name, arguments and
 statistics stay out of the update. Overlapping tools revert to ordinary
 `waiting` with a higher revision. Heartbeats keep the original deadline.
 

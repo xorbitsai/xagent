@@ -766,3 +766,68 @@ async def test_a_timeout_the_model_raises_itself_is_not_relabelled():
             raise TimeoutError("read timed out")
 
     assert type(raised.value) is TimeoutError
+
+
+@pytest.mark.asyncio
+async def test_stalled_cache_discovery_never_costs_the_primary_its_deadline(
+    monkeypatch,
+):
+    from collections import OrderedDict
+
+    import httpx
+    from openai import AsyncOpenAI
+
+    from xagent.core.model.chat import xinference_compat as compat
+    from xagent.core.model.chat.basic.openai import OpenAICompatibleLLM
+    from xagent.core.model.chat.cache_lifecycle import AgentCacheSession
+
+    host = "https://example.test/v1"
+    monkeypatch.setattr(compat, "_hosts", frozenset([host]))
+    monkeypatch.setattr(compat, "_capabilities", OrderedDict())
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+
+    async def respond(request):
+        if request.method == "GET":
+            started.set()
+            await unblock.wait()
+            return httpx.Response(200, json={"supports_agent_cache_lifecycle": True})
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "model": PRIMARY,
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "primary"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url=host,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+        primary = OpenAICompatibleLLM(PRIMARY, host, "test")
+        primary._client = client
+        # Let the SDK initialize its lazy completion resources without a
+        # cache session. Only capability discovery should be cold below.
+        await primary.chat(MESSAGES)
+        assert not started.is_set()
+        fallback = _SlowLLM("fallback")
+        router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+        try:
+            answer = await AgentCacheSession().create_task(router.chat(MESSAGES))
+            await asyncio.wait_for(started.wait(), PROMPT)
+            assert fallback.calls == 0
+            assert answer["content"] == "primary"
+            assert not router._cooling_down(primary)
+        finally:
+            unblock.set()
+            await asyncio.gather(*compat._probes)

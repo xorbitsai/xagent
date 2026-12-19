@@ -2,6 +2,10 @@ from abc import ABC, abstractmethod
 from typing import List, Optional, Union
 
 
+class InvalidEmbeddingResponseError(RuntimeError):
+    """The provider returned unusable embeddings. Do not retry the request."""
+
+
 class BaseEmbedding(ABC):
     """Abstract base class for embedding models."""
 

@@ -66,6 +66,7 @@ vi.mock("@/components/ui/dialog", () => ({
   DialogTrigger: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
 
+import { toast } from "@/components/ui/sonner"
 import ToolsPage from "./page"
 
 const STOP = "tools.mcp.sharing.stop."
@@ -276,6 +277,112 @@ describe("ToolsPage team connector the viewer does not own", () => {
     const dialog = await screen.findByRole("dialog")
 
     expect(within(dialog).getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+  })
+
+  describe("when the status is read again with the dialog open", () => {
+    const unshared = { shared: false, is_owner: false, needs_config: false, can_unshare: false }
+
+    // An access token refresh reports no team for a moment, then the team
+    // again, which reads the status again for the list already shown.
+    function refreshTeam(rerender: (ui: React.ReactElement) => void) {
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      authValue.inTeam = true
+      rerender(<ToolsPage />)
+    }
+
+    function installStatus(servers: Array<Record<string, unknown>>, initial: Record<string, unknown>) {
+      const state = { status: initial }
+      installApiMock(servers, {}, (url) =>
+        url.endsWith("/api/connectors/status") ? jsonResponse(state.status) : undefined,
+      )
+      return state
+    }
+
+    beforeEach(() => {
+      vi.mocked(toast.success).mockClear()
+    })
+
+    it.each(["streamable_http", "custom_api"])(
+      "closes the dialog of a %s team connector whose sharing another admin stopped",
+      async (transport) => {
+        const key = `${transport === "custom_api" ? "custom_api" : "mcp"}:9`
+        const state = installStatus([server({ transport })], { [key]: adminStatus })
+        const view = render(<ToolsPage />)
+        await waitFor(() => expect(screen.getByText(TEAM_TOOL)).toBeInTheDocument())
+        fireEvent.click(screen.getByText("Slack"))
+        await screen.findByRole("dialog")
+
+        state.status = { [key]: unshared }
+        refreshTeam(view.rerender)
+
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+        expect(toast.success).toHaveBeenCalledExactlyOnceWith(`${STOP}alreadyStopped`)
+        expect(requested("/api/connectors/status")).toHaveLength(2)
+      },
+    )
+
+    it("keeps the status the dialog was opened with when the new read has no answer for it", async () => {
+      const state = installStatus([server()], { "mcp:9": adminStatus })
+      const view = render(<ToolsPage />)
+      await waitFor(() => expect(screen.getByText(TEAM_TOOL)).toBeInTheDocument())
+      fireEvent.click(screen.getByText("Slack"))
+      await screen.findByRole("dialog")
+
+      state.status = {}
+      refreshTeam(view.rerender)
+      await waitFor(() => expect(requested("/api/connectors/status")).toHaveLength(2))
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+
+      const dialog = screen.getByRole("dialog")
+      expect(within(dialog).getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+      expect(toast.success).not.toHaveBeenCalled()
+    })
+
+    it("keeps open the dialog of a connector it never showed as a team connector", async () => {
+      const state = installStatus(
+        [server({ transport: "oauth", app_id: "slack", user_id: 1 })],
+        { "mcp:9": unshared },
+      )
+      const view = render(<ToolsPage />)
+      await waitFor(() => expect(screen.getByText("tools.mcp.sharing.private")).toBeInTheDocument())
+      fireEvent.click(screen.getByText("Slack"))
+      await screen.findByRole("dialog")
+
+      state.status = { "mcp:9": { ...unshared } }
+      refreshTeam(view.rerender)
+      await waitFor(() => expect(requested("/api/connectors/status")).toHaveLength(2))
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+
+      expect(screen.getByRole("dialog")).toBeInTheDocument()
+      expect(toast.success).not.toHaveBeenCalled()
+    })
+
+    it("does not announce the stop again after the viewer stopped the sharing in the dialog", async () => {
+      const state = { status: { "mcp:9": adminStatus } as Record<string, unknown> }
+      installApiMock([server()], {}, (url, init) => {
+        if (url.endsWith("/api/connectors/mcp/9/unshare") && init?.method === "POST") {
+          state.status = { "mcp:9": unshared }
+          return new Response(null, { status: 204 })
+        }
+        if (url.endsWith("/api/connectors/status")) return jsonResponse(state.status)
+        return undefined
+      })
+      render(<ToolsPage />)
+      await waitFor(() => expect(screen.getByText(TEAM_TOOL)).toBeInTheDocument())
+      fireEvent.click(screen.getByText("Slack"))
+      const dialog = await screen.findByRole("dialog")
+      fireEvent.click(within(dialog).getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: `${STOP}action` }))
+
+      await waitFor(() => expect(screen.getByText("tools.mcp.sharing.private")).toBeInTheDocument())
+      expect(screen.queryByRole("dialog")).toBeNull()
+      expect(toast.success).toHaveBeenCalledExactlyOnceWith(`${STOP}success`)
+    })
   })
 
   it("lets the owner open the connector as before", async () => {

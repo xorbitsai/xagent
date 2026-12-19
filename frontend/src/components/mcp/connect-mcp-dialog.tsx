@@ -202,6 +202,12 @@ export function ConnectMcpDialog({
   // in flight. That read checks this, not the team it started with.
   const inTeamRef = React.useRef(inTeam)
   inTeamRef.current = inTeam
+  // One object per opening and per closing of the dialog, replaced in the
+  // render that changes `open`. A status read is sent only for the opening its
+  // caller started in, and only while that opening is still the current one:
+  // closing the dialog, or closing and opening it again, drops it.
+  const openingRef = React.useRef<{ readonly open: boolean }>({ open })
+  if (openingRef.current.open !== open) openingRef.current = { open }
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -308,6 +314,7 @@ export function ConnectMcpDialog({
   }, [searchQuery])
 
   const loadApps = async () => {
+    const opening = openingRef.current
     setIsLoadingApps(true)
     try {
       const params = new URLSearchParams()
@@ -320,7 +327,7 @@ export function ConnectMcpDialog({
       if (response.ok) {
         const data = sanitizeAppIntegrations(await response.json())
         setApps(data)
-        void loadSharingStatus(data)
+        void loadSharingStatus(data, opening)
       }
     } catch (error) {
       console.error("Failed to load apps:", error)
@@ -361,7 +368,10 @@ export function ConnectMcpDialog({
 
   // Batch-fetch team-sharing status for connected connectors and merge it into
   // the apps list so cards/settings can show Shared/Private/Needs-config.
-  const loadSharingStatus = async (list: AppIntegration[]) => {
+  // `opening` is the dialog opening the caller started in; nothing is sent once
+  // the dialog has been closed, or closed and opened again, since then.
+  const loadSharingStatus = async (list: AppIntegration[], opening: { readonly open: boolean }) => {
+    if (!opening.open || opening !== openingRef.current) return
     // /api/connectors/status is an overlay-only route; standalone has no team
     // sharing, so skip it entirely when the user is not in a team.
     if (!inTeamRef.current) return
@@ -507,10 +517,10 @@ export function ConnectMcpDialog({
   }, [open, debouncedSearch, activeCategory, activeLocation, activeStatus])
 
   // The status is read with the list, and is skipped while no team is known.
-  // When the team becomes known with the dialog open, read it for the list
-  // already shown.
+  // When the team becomes known, read it for the list already shown;
+  // loadSharingStatus sends nothing while the dialog is closed.
   useEffect(() => {
-    if (open && inTeam) void loadSharingStatus(apps)
+    if (inTeam) void loadSharingStatus(apps, openingRef.current)
     // Only a change of team: opening the dialog reads the status with the list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inTeam])

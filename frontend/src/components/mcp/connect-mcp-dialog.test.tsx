@@ -173,21 +173,15 @@ vi.mock("./official-mcp-settings-dialog", () => ({
     onConfigure,
     onOpenChange,
     onConnectStart,
-    onDisconnect,
   }: {
-    app?: { id?: string; name?: string; can_unshare?: boolean } | null
+    app?: { name?: string; can_unshare?: boolean } | null
     open?: boolean
     isConnecting?: boolean
     onConfigure: (app: object) => void
     onOpenChange: (open: boolean) => void
     onConnectStart: (app: object) => void
-    onDisconnect?: (app: object) => void
   }) => (
     <div>
-      {/* Stands in for the real dialog reporting the open connector as gone. */}
-      <button type="button" onClick={() => app && onDisconnect?.(app)}>
-        report-gone
-      </button>
       {/* Surfaces the real component's isConnecting prop for the cross-app
           clobber regression test — this dialog mock is shared by every app,
           so the value reflects whichever app is currently selectedApp. */}
@@ -2206,21 +2200,6 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
     expect(onConnectSelected).toHaveBeenLastCalledWith([])
   })
 
-  it("drops a connector the settings dialog reports as gone from the selection", async () => {
-    const onConnectSelected = vi.fn()
-    renderSelectModeWith([hookResolvedCustomMcp()], onConnectSelected)
-    await screen.findByText("Records MCP")
-    fireEvent.click(screen.getByText("Records MCP"))
-    expect(screen.getByTestId("connector-card-records")).toHaveAttribute("data-selected", "true")
-
-    fireEvent.click(screen.getByRole("button", { name: "tools.mcp.dialog.configure" }))
-    fireEvent.click(screen.getByRole("button", { name: "report-gone" }))
-
-    expect(screen.getByTestId("connector-card-records")).toHaveAttribute("data-selected", "false")
-    fireEvent.click(screen.getByRole("button", { name: "tools.mcp.dialog.connect" }))
-    expect(onConnectSelected).toHaveBeenLastCalledWith([])
-  })
-
   it("opens the detail modal without toggling the selection when Configure is clicked in select mode", async () => {
     // Configure's onClick carries the same stopPropagation() as Authorize's:
     // without it, a click on the button would bubble to the card and toggle
@@ -2403,6 +2382,9 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
     const dialog = () => (
       <ConnectMcpDialog open onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />
     )
+    const closed = () => (
+      <ConnectMcpDialog open={false} onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />
+    )
 
     it("reads the sharing status for the list already shown", async () => {
       useAuthMock.mockReturnValue({ token: "token", inTeam: false })
@@ -2435,9 +2417,6 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         if (url.endsWith("/api/connectors/status")) return answerStatus()
         throw new Error(`Unexpected request: ${url}`)
       })
-      const closed = () => (
-        <ConnectMcpDialog open={false} onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />
-      )
       const { rerender } = render(dialog())
       await screen.findByText("Records MCP")
       rerender(closed())
@@ -2470,6 +2449,52 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         within(screen.getByTestId("connector-card-records")).getByText("tools.mcp.sharing.teamTool")
       })
       expect(statusRequests()).toHaveLength(1)
+    })
+
+    it("does not read the sharing status for a list that returns after the dialog was closed", async () => {
+      useAuthMock.mockReturnValue({ token: "token", inTeam: false })
+      let answerList: (response: object) => void = () => {}
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerList = resolve })
+        }
+        if (url.endsWith("/api/connectors/status")) return answerStatus()
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender } = render(dialog())
+      await waitFor(() => expect(apiRequestMock).toHaveBeenCalled())
+      rerender(closed())
+
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      rerender(closed())
+      await act(async () => answerList({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await act(async () => {})
+
+      expect(statusRequests()).toHaveLength(0)
+    })
+
+    it("does not read the sharing status for a list from an earlier opening", async () => {
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      const answerLists: Array<(response: object) => void> = []
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerLists.push(resolve) })
+        }
+        if (url.endsWith("/api/connectors/status")) return answerStatus()
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender } = render(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(1))
+      rerender(closed())
+      rerender(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(2))
+
+      await act(async () => answerLists[0]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await act(async () => {})
+      expect(statusRequests()).toHaveLength(0)
+
+      await act(async () => answerLists[1]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await waitFor(() => expect(statusRequests()).toHaveLength(1))
     })
   })
 

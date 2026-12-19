@@ -1341,11 +1341,9 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
         new Response(null, { status: 204 }),
       ])
       const onSuccess = vi.fn()
-      const onDisconnect = vi.fn()
       renderDialog({
         app: teamConnector({ is_owner: true, can_unshare: undefined }),
         onSuccess,
-        onDisconnect,
       })
       fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
       await screen.findByRole("link", { name: "Agent A" })
@@ -1360,8 +1358,6 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
         { detach_agent_ids: [12] },
         { detach_agent_ids: [12], allow_delete: true },
       ])
-      // Deleted, so not even the owner keeps it.
-      expect(onDisconnect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ server_id: 9 }))
     })
   })
 
@@ -1378,12 +1374,10 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       routeRequests(posts)
       const onSuccess = vi.fn()
       const onOpenChange = vi.fn()
-      const onDisconnect = vi.fn()
       renderDialog({
         app: teamConnector({ is_owner: source === "owner" }),
         onSuccess,
         onOpenChange,
-        onDisconnect,
       })
       if (source === "owner") {
         fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
@@ -1398,14 +1392,7 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
           fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
         }
       }
-      return { onSuccess, onOpenChange, onDisconnect }
-    }
-
-    // A connector someone else owns is gone for the viewer once its sharing
-    // has stopped; the owner keeps theirs.
-    const expectGone = (source: Source, onDisconnect: ReturnType<typeof vi.fn>) => {
-      if (source === "owner") expect(onDisconnect).not.toHaveBeenCalled()
-      else expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ server_id: 9 }))
+      return { onSuccess, onOpenChange }
     }
 
     async function stays(source: Source) {
@@ -1430,9 +1417,8 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       source === "owner" ? "tools.mcp.sharing.private" : `${STOP}success`
 
     it.each(sources)("204 from %s closes everything and reports success", async (source) => {
-      const { onSuccess, onOpenChange, onDisconnect } = await start(source, new Response(null, { status: 204 }))
+      const { onSuccess, onOpenChange } = await start(source, new Response(null, { status: 204 }))
       await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
-      expectGone(source, onDisconnect)
       expect(toast.success).toHaveBeenCalledWith(successToast(source))
       expect(bodies()[0]).toEqual({ allow_delete: false })
       expect(onOpenChange).toHaveBeenCalledWith(false)
@@ -1440,9 +1426,8 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
     })
 
     it.each(sources)("404 from %s closes everything and says it is already stopped", async (source) => {
-      const { onSuccess, onOpenChange, onDisconnect } = await start(source, new Response(null, { status: 404 }))
+      const { onSuccess, onOpenChange } = await start(source, new Response(null, { status: 404 }))
       await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
-      expectGone(source, onDisconnect)
       expect(toast.success).toHaveBeenCalledWith(`${STOP}alreadyStopped`)
       expect(onOpenChange).toHaveBeenCalledWith(false)
       await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
@@ -1607,30 +1592,6 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       expect(onOpenChange).not.toHaveBeenCalled()
       expect(within(sub()).getByText(`${STOP}title`)).toBeInTheDocument()
     })
-  })
-
-  it("reports a connector that stopped being shared after the dialog moved on as gone", async () => {
-    let answer!: (response: Response) => void
-    routeRequests([new Promise<Response>((resolve) => { answer = resolve })])
-    const onDisconnect = vi.fn()
-    const show = (target: AppIntegration) => (
-      <OfficialMcpSettingsDialog
-        open
-        onOpenChange={vi.fn()}
-        onDisconnect={onDisconnect}
-        app={target}
-        isGloballyConnected
-      />
-    )
-    const view = render(show(teamConnector()))
-    fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
-    fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
-    await vi.waitFor(() => expect(unshareCalls()).toHaveLength(1))
-    view.rerender(show(teamConnector({ id: "other", name: "Other", server_id: 10 })))
-
-    await act(async () => answer(new Response(null, { status: 204 })))
-
-    expect(onDisconnect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ server_id: 9 }))
   })
 
   describe("a would-be-deleted answer that arrives after the dialog moved on", () => {

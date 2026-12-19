@@ -57,9 +57,6 @@ interface OfficialMcpSettingsDialogProps {
   onOpenChange: (open: boolean) => void
   app: AppIntegration | null
   onSuccess?: () => void
-  // The connector is no longer the viewer's to use: it was disconnected or
-  // deleted, or it is a team connector the viewer does not own that stopped
-  // being shared.
   onDisconnect?: (app: AppIntegration) => void
   isGloballyConnected?: boolean
   // Whether this viewer's Configure route would resolve — a backend fact
@@ -230,8 +227,7 @@ export function OfficialMcpSettingsDialog({
   // sub-dialog unlocks and says the outcome is unknown. A success, or an
   // unshare answered 404, always shows its toast and refreshes the list, but
   // closes this dialog and the sub-dialog only while they are still showing the
-  // connector it was sent for. When the connector is no longer the viewer's
-  // afterwards, onDisconnect is called whether or not the dialog still shows it.
+  // connector it was sent for.
   // The body states allow_delete: false whenever the button was shown on the
   // backend's own can_unshare answer, so a backend that cannot honour the field
   // refuses the request instead of deleting without the confirmation. A button
@@ -278,11 +274,6 @@ export function OfficialMcpSettingsDialog({
               ? t(isOwner ? 'tools.mcp.sharing.private' : 'tools.mcp.sharing.stop.success')
               : t('tools.mcp.sharing.stop.alreadyStopped'),
         )
-        // Stopping the sharing of a connector someone else owns takes it away
-        // from the viewer, and a confirmed delete takes it away from everyone.
-        // Otherwise the owner keeps theirs as a personal connector.
-        const gone = !share && (appToShare.is_owner === false || (allowDelete && response.ok))
-        if (gone && onDisconnect) onDisconnect(appToShare)
         if (onSuccess) onSuccess()
         // A late answer must not close the dialog of another connector.
         if (isShowing()) {

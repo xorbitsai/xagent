@@ -2081,7 +2081,11 @@ class PatternRuntime:
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
-                for key in ("assistant_message_id", "tool_attempt_id")
+                for key in (
+                    "assistant_message_id",
+                    "tool_attempt_id",
+                    "duration_ms",
+                )
                 if key in tool_call
             },
             "result": result,
@@ -2126,7 +2130,11 @@ class PatternRuntime:
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
-                for key in ("assistant_message_id", "tool_attempt_id")
+                for key in (
+                    "assistant_message_id",
+                    "tool_attempt_id",
+                    "duration_ms",
+                )
                 if key in tool_call
             },
         }

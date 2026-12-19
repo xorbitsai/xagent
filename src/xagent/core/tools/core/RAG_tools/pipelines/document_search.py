@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -699,9 +700,10 @@ def _search_documents_impl(
         raise
 
     current_step = "initialize"
-    task_id = f"search_{collection}_{hash(query_text) % 10000:04d}"
-    progress_tracker = ProgressTracker(progress_manager, task_id)
-    progress_manager.create_task(
+    task_id = (
+        f"search_{collection}_{hash(query_text) % 10000:04d}_{uuid.uuid4().hex[:8]}"
+    )
+    task_id = progress_manager.create_task(
         task_type="search",
         task_id=task_id,
         user_id=user_id,
@@ -710,6 +712,7 @@ def _search_documents_impl(
             "query": query_text[:100],
         },
     )
+    progress_tracker = ProgressTracker(progress_manager, task_id)
 
     try:
         # A bare model name resolves only among models this user may use.

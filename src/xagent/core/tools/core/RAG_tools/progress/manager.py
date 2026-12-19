@@ -96,9 +96,23 @@ class ProgressManager:
                 ):
                     logger.info("Task %s exists in terminal state, resetting", task_id)
                     self._active_tasks.pop(task_id, None)
-                else:
+                elif existing_task.user_id == user_id:
                     logger.warning("Task %s already exists, reusing", task_id)
                     return task_id
+                else:
+                    # Do not reuse an active task owned by another caller;
+                    # allocate a distinct id instead so progress stays isolated.
+                    base_task_id = task_id
+                    while task_id in self._active_tasks:
+                        task_id = f"{base_task_id}_{uuid.uuid4().hex[:8]}"
+                    logger.warning(
+                        "Task %s is already active for user %s; "
+                        "allocating %s for user %s",
+                        base_task_id,
+                        existing_task.user_id,
+                        task_id,
+                        user_id,
+                    )
 
             task_progress = TaskProgress(
                 task_id=task_id,

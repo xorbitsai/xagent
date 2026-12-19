@@ -2589,6 +2589,82 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         localStorage.removeItem(AUTH_CACHE_KEY)
       }
     })
+
+    it("keeps a status answer from an earlier opening off the current one when the current list read fails", async () => {
+      useAuthMock.mockReturnValue({ token: "token", inTeam: false })
+      const answerLists: Array<(response: object) => void> = []
+      const answerStatuses: Array<(response: object) => void> = []
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerLists.push(resolve) })
+        }
+        if (url.endsWith("/api/connectors/status")) {
+          return new Promise((resolve) => { answerStatuses.push(resolve) })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender } = render(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(1))
+      await act(async () => answerLists[0]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await screen.findByText("Records MCP")
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      rerender(dialog())
+      await waitFor(() => expect(answerStatuses).toHaveLength(1))
+
+      rerender(closed())
+      rerender(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(2))
+      // The failed read keeps the earlier list on screen and sends no status read.
+      await act(async () => answerLists[1]({ ok: false, status: 500, json: async () => ({}) }))
+      await screen.findByText("Records MCP")
+
+      await act(async () => answerStatuses[0](await answerStatus()))
+      await act(async () => {})
+      expect(
+        within(screen.getByTestId("connector-card-records")).queryByText("tools.mcp.sharing.teamTool"),
+      ).toBeNull()
+      expect(statusRequests()).toHaveLength(1)
+    })
+
+    it("does not read the sharing status for a list that returns after the dialog was unmounted", async () => {
+      useAuthMock.mockReturnValue({ token: "token", inTeam: false })
+      let answerList: (response: object) => void = () => {}
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerList = resolve })
+        }
+        if (url.endsWith("/api/connectors/status")) return answerStatus()
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender, unmount } = render(dialog())
+      await waitFor(() => expect(apiRequestMock).toHaveBeenCalled())
+
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      rerender(dialog())
+      unmount()
+      await act(async () => answerList({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await act(async () => {})
+
+      expect(statusRequests()).toHaveLength(0)
+    })
+
+    it("loads the list and its sharing status when effects are mounted twice", async () => {
+      // Development builds run under StrictMode, which mounts, unmounts and
+      // mounts the effects again without a render in between.
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return Promise.resolve({ ok: true, json: async () => [hookResolvedCustomMcp()] })
+        }
+        if (url.endsWith("/api/connectors/status")) return answerStatus()
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      render(<React.StrictMode>{dialog()}</React.StrictMode>)
+
+      await waitFor(() => {
+        within(screen.getByTestId("connector-card-records")).getByText("tools.mcp.sharing.teamTool")
+      })
+    })
   })
 
   it("withholds the ownership badge when the sharing route does not answer for an entry (#1623)", async () => {

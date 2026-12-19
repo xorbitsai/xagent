@@ -202,15 +202,6 @@ export function ConnectMcpDialog({
   // in flight. That read checks this, not the team it started with.
   const inTeamRef = React.useRef(inTeam)
   inTeamRef.current = inTeam
-  // One object per opening and per closing of the dialog, replaced in the
-  // render that changes `open`. Work started for an opening counts only while
-  // isCurrentOpening holds for it: once the dialog is closed, or closed and
-  // opened again, a list read started in that opening changes nothing here,
-  // and no status request is sent for it, retries and replays included.
-  const openingRef = React.useRef<{ readonly open: boolean }>({ open })
-  if (openingRef.current.open !== open) openingRef.current = { open }
-  const isCurrentOpening = (opening: { readonly open: boolean }) =>
-    opening.open && opening === openingRef.current
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -242,6 +233,16 @@ export function ConnectMcpDialog({
   // generation is stale and bail out before registering a poll nothing will
   // ever clear.
   const mcpOauthPollGenerationRef = React.useRef(0)
+  // One object per opening and per closing of the dialog, replaced in the
+  // render that changes `open`. Work started for an opening counts only while
+  // isCurrentOpening holds for it: once the dialog is closed, closed and
+  // opened again, or unmounted, no list or status answer from that opening
+  // changes anything here, and no status request is sent for it, retries and
+  // replays included.
+  const openingRef = React.useRef<{ readonly open: boolean }>({ open })
+  if (openingRef.current.open !== open) openingRef.current = { open }
+  const isCurrentOpening = (opening: { readonly open: boolean }) =>
+    opening.open && opening === openingRef.current && isMountedRef.current
 
   // Custom MCP Server state
   const [isSavingCustom, setIsSavingCustom] = useState(false)
@@ -373,8 +374,9 @@ export function ConnectMcpDialog({
 
   // Batch-fetch team-sharing status for connected connectors and merge it into
   // the apps list so cards/settings can show Shared/Private/Needs-config.
-  // `opening` is the dialog opening the caller started in; no attempt of the
-  // request, first, retry or replay, is sent once it is no longer current.
+  // `opening` is the dialog opening the caller started in; once it is no
+  // longer current, no attempt of the request, first, retry or replay, is
+  // sent, and an answer that arrives anyway is dropped.
   const loadSharingStatus = async (list: AppIntegration[], opening: { readonly open: boolean }) => {
     if (!isCurrentOpening(opening)) return
     // /api/connectors/status is an overlay-only route; standalone has no team
@@ -392,8 +394,9 @@ export function ConnectMcpDialog({
       // Also the original 401 when the opening no longer wanted a replay.
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
-      // Only the latest read may set the status.
-      if (request !== sharingStatusRequestRef.current) return
+      // Only the latest read may set the status, and only for its own opening:
+      // a newer opening whose list read failed sends no newer read.
+      if (request !== sharingStatusRequestRef.current || !isCurrentOpening(opening)) return
       const withStatus = (app: AppIntegration): AppIntegration => {
         const ref = connectorRef(app)
         const s = ref ? status[`${ref.type}:${ref.id}`] : undefined

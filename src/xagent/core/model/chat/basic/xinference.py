@@ -241,7 +241,7 @@ class XinferenceLLM(BaseLLM):
             if metadata is not None:
                 config["cache_session"] = metadata
 
-    async def _update_cache_session(self, session: dict[str, Any]) -> None:
+    async def _update_cache_session(self, session: dict[str, Any]) -> bool:
         if self._client is not None:
             # Native endpoints may be registered by a user. Only an approved
             # API root may receive deployment-wide timings. Explicit per-run
@@ -255,6 +255,8 @@ class XinferenceLLM(BaseLLM):
                     if k not in ("expected_wait_ms", "wait_window_ms")
                 }
             await self._client.update_cache_session(self._model_uid, session)
+            return "wait_window_ms" in session
+        return False
 
     async def chat(
         self,

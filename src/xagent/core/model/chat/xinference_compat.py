@@ -40,7 +40,12 @@ async def _probe(
 ) -> None:
     try:
         info = await asyncio.wait_for(
-            client.get(path, cast_to=object, options={"timeout": 2.5}), 2.5
+            client.get(
+                path,
+                cast_to=object,
+                options={"timeout": 2.5, "follow_redirects": False},
+            ),
+            2.5,
         )
     except Exception:  # noqa: BLE001 - negative entry expires after a minute
         return

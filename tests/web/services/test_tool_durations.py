@@ -828,6 +828,39 @@ def test_oversize_live_slice_skips_only_its_five_minutes(
     assert history.end == int(NOW.timestamp()) + 300
 
 
+def test_live_timeout_splits_backlog_and_retries_only_unread_slices(
+    factory, monkeypatch
+):
+    from xagent.web.services import tool_waits as waits
+
+    history = waits.ToolWaitHistory(factory)
+    t = NOW.timestamp() + 30
+    history.refresh(t)
+    start = history.end
+    for i in range(3):
+        _add(factory, [100] * 10, finished_at=NOW + timedelta(seconds=300 * i))
+
+    read = waits._read
+    calls = []
+
+    def limited(db, left, right):
+        if left >= start:
+            calls.append((left - start, right - start))
+            if right - left > 300 or (left == start + 300 and len(calls) == 3):
+                raise sa.exc.OperationalError("timeout", {}, OSError())
+        return read(db, left, right)
+
+    monkeypatch.setattr(waits, "_read", limited)
+    with pytest.raises(sa.exc.OperationalError):
+        history.refresh(t + 600)
+    assert history.end == start + 300
+    assert calls == [(0, 600), (0, 300), (300, 600)]
+    assert history.refresh(t + 900) == {waits.tool_key("search"): (100, 125, 150)}
+    assert calls[3:] == [(300, 900), (300, 600), (600, 900)]
+    assert history.end == start + 900
+    assert sum(history.total.values()) == 30
+
+
 def test_failed_live_read_retries_without_advancing_cursor(factory, monkeypatch):
     from xagent.web.services import tool_waits as waits
 

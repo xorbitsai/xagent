@@ -137,7 +137,7 @@ async def test_cache_control_uses_guarded_session_and_auth_headers(
     from unittest.mock import MagicMock
 
     client = PublicAsyncXinferenceClient("https://xinference.example", api_key=api_key)
-    response = MagicMock()
+    response = MagicMock(status=status)
     response.read = AsyncMock(return_value=b'{"accepted": true}')
     if status != 200:
         response.raise_for_status.side_effect = aiohttp.ClientResponseError(
@@ -171,6 +171,55 @@ async def test_cache_control_uses_guarded_session_and_auth_headers(
         assert post.call_args.kwargs["allow_redirects"] is False
         assert post.call_args.kwargs["timeout"].total == 2.5
         response.raise_for_status.assert_called_once()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [307, 308])
+async def test_cache_redirect_triggers_cooldown_without_replaying(
+    monkeypatch, caplog, status
+):
+    from collections import OrderedDict
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_warned_providers", OrderedDict())
+    calls = []
+
+    async def redirect(request):
+        calls.append(request.path)
+        return web.Response(status=status, headers={"Location": "/other"})
+
+    app = web.Application()
+    app.router.add_post("/control", redirect)
+    app.router.add_post("/other", redirect)
+    client = PublicAsyncXinferenceClient("https://xinference.example")
+    try:
+        async with TestServer(app) as server, aiohttp.ClientSession() as transport:
+            # Route the control POST to a real local response with aiohttp's
+            # normal 3xx handling and the client's original redirect policy.
+            def post(url, **kwargs):
+                return transport.post(server.make_url("/control"), **kwargs)
+
+            monkeypatch.setattr(client.session, "post", post)
+            session = hints.AgentCacheSession()
+            key = ("example", "model")
+            session.register(
+                key, lambda body: client.update_cache_session("model", body)
+            )
+            await session.transition("waiting")
+            await session.transition("active")
+            await session._publisher
+            assert key in session._retry_after
+            await session.transition("finished")
+            await session._publisher
+        assert calls == ["/control", "/control"]
+        warnings = [r.getMessage() for r in caplog.records if r.name == hints.__name__]
+        assert len(warnings) == 1 and f"status={status}" in warnings[0]
     finally:
         await client.close()
 

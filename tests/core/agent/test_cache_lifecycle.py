@@ -641,10 +641,14 @@ async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatc
         await runtime.run_tool_call(
             lambda: asyncio.sleep(0), **hints.tool_wait_hint("search")
         )
-        while True:
-            retracted = await asyncio.wait_for(updates.get(), 2)
-            if retracted["revision"] > initial["revision"]:
-                break
+
+        async def next_revision():
+            while True:
+                update = await updates.get()
+                if update["revision"] > initial["revision"]:
+                    return update
+
+        retracted = await asyncio.wait_for(next_revision(), 2)
         assert retracted["phase"] == "waiting"
         assert "wait_window_ms" not in retracted and "expected_wait_ms" not in retracted
     finally:
@@ -673,6 +677,8 @@ async def test_platform_cache_session_only_on_capable_trusted_host(
         import json
 
         requests.append((request.url.path, json.loads(request.content or b"{}")))
+        if request.url.path == "/v1/models/redirect":
+            return httpx.Response(307, headers={"Location": "/other/yes"})
         if request.method == "GET":
             return httpx.Response(
                 200,
@@ -725,6 +731,11 @@ async def test_platform_cache_session_only_on_capable_trusted_host(
             body = {}
             xinference_compat.apply_cache_lifecycle(azure, "yes", body)
             assert not body and not xinference_compat._probes
+            xinference_compat.apply_cache_lifecycle(client, "redirect", body)
+            await asyncio.gather(*xinference_compat._probes)
+            xinference_compat.apply_cache_lifecycle(client, "redirect", body)
+            assert "cache_session" not in body
+            assert not any(path == "/other/yes" for path, _ in requests)
             for _ in range(2):
                 xinference_compat.apply_cache_lifecycle(client, "no", body)
                 assert not body
@@ -742,6 +753,7 @@ async def test_platform_cache_session_only_on_capable_trusted_host(
         await session.create_task(run())
     assert sorted(path for path, _ in requests) == sorted(
         [
+            "/v1/models/redirect",
             "/v1/models/no",
             "/v1/models/yes",
             "/v1/chat/completions",

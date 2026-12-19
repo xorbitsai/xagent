@@ -36,9 +36,10 @@ by at least 30 seconds. Very late commits can miss a slice. Expiry drops whole
 hours, oldest first. The reader keeps at most one million hourly bins and
 limits each read to 100,000 bins. If a historical slice exceeds that limit
 or times out, the reader skips it and continues publishing recent samples.
-An oversized live read is split into five-minute intervals. Only intervals
-that still exceed the limit are skipped. Database errors leave the failed
-interval eligible for retry.
+If a live read spans multiple intervals and exceeds the limit or returns a
+database error, the reader retries in five-minute slices. It skips a slice
+that still exceeds the size limit and stops at the first database error.
+The next refresh resumes at that failed slice.
 PostgreSQL reads have a one-second lock timeout and a five-second statement
 timeout. A failed live read keeps the last good snapshot for up to 15 minutes.
 Missing, stale or out-of-range estimates fall back to ordinary waiting.
@@ -59,12 +60,19 @@ set_cache_lifecycle_hosts({"https://models.example.org/v1"})
 
 Unlisted native servers still receive ordinary phase updates and explicit
 per-run estimates when they support the protocol. They receive no automatic
-estimate or range. OpenAI-compatible clients check the SDK destination against
+estimate, range or extra revision when overlapping tools retract an
+automatic estimate. OpenAI-compatible clients check the SDK destination against
 the same allowlist. A cold chat proceeds without hints while the client
-checks model support in the background. Discovery has a 2.5-second timeout.
+checks model support in the background. The probe times out after 2.5 seconds
+and does not follow redirects.
 The client caches the capability per endpoint, model and credential for five
 minutes and retries failed probes after one minute. Tool dispatch reads only
 process memory.
+
+The OpenAI-compatible client sends cache lifecycle hints only. It does
+not add a session `routing_key`, so successive requests may reach different
+replicas. The native Xinference client also sends the execution's routing
+key when the server advertises session affinity.
 
 ### Optional overrides
 
@@ -101,9 +109,11 @@ Increasing revisions let Xinference ignore delayed updates. While tools wait,
 the sender refreshes `waiting` every 60 seconds using the same revision, before
 the server's 300-second expiry.
 
-A failed provider enters a 30-second cooldown. Failures produce one warning per
-provider/model, including the HTTP status when available, without logging URLs,
-credentials or request payloads. Warning deduplication keeps up to 256 providers.
+A control POST must return a 2xx response. Redirects fail delivery without
+forwarding the update. A failed provider enters a 30-second cooldown.
+Failures produce one warning per provider/model, including the HTTP status
+when available, without logging URLs, credentials or request payloads.
+Warning deduplication keeps up to 256 providers.
 `finished` gets one additional background retry for transient failures, then
 releases the callbacks. Process shutdown or persistent failure can still lose a
 hint; the server's expiry provides cleanup in that case. Hints never retry model

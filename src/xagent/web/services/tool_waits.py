@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 from sqlalchemy import Integer, case, cast, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ...core.model.chat.cache_lifecycle import WaitWindows, install_tool_waits, tool_key
@@ -165,17 +166,20 @@ class ToolWaitHistory:
     def _ingest_live(self, start: int, end: int) -> None:
         try:
             fresh = self._load(start, end)
-        except _BinLimitExceeded:
-            fresh = None  # Release the oversized result before reading smaller slices.
-        if fresh is None:
-            # Split a missed-tick backlog only on overflow. Keep healthy slices
-            # and advance after each one so a later SQL failure can be retried.
+        except (DBAPIError, _BinLimitExceeded) as exc:
             if end - start > REFRESH_SECONDS:
-                for since in range(start, end, REFRESH_SECONDS):
-                    self._ingest_live(since, since + REFRESH_SECONDS)
-                return
-            logger.warning("Skipping oversized five-minute tool wait slice")
-            fresh = {}
+                fresh = None
+            elif isinstance(exc, _BinLimitExceeded):
+                logger.warning("Skipping oversized five-minute tool wait slice")
+                fresh = {}
+            else:
+                raise
+        if fresh is None:
+            # A backlog can time out even when each tick fits. Retry in new
+            # transactions, advancing only past successfully handled slices.
+            for since in range(start, end, REFRESH_SECONDS):
+                self._ingest_live(since, since + REFRESH_SECONDS)
+            return
         if start != self.end:  # Reset after a gap of more than an hour.
             self.hours.clear()
             self.total.clear()

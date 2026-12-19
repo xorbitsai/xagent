@@ -110,6 +110,11 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
             timeout=aiohttp.ClientTimeout(total=2.5),
         ) as response:
             response.raise_for_status()
+            # aiohttp considers unfollowed redirects successful.
+            if not 200 <= response.status < 300:
+                raise aiohttp.ClientResponseError(
+                    response.request_info, response.history, status=response.status
+                )
             await response.read()
 
     async def _guard_model_handle(self, handle: Any) -> Any:

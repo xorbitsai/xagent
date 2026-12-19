@@ -74,16 +74,22 @@ from ...core.mcp.tools import load_mcp_tools, raw_annotations_for
 from .base import AbstractBaseTool, ToolVisibility
 from .config import is_http_status_code
 from .connector_runtime import (
+    CONNECTOR_RUNTIME_REFRESH_KEY,
     CONNECTOR_TYPE_MCP,
     ERROR_DELEGATED_AUTHORIZATION_FAILED,
     MISSING_RUNTIME_VALUE,
+    OAUTH_TOKEN_RESOLVER_REFRESH_KEY,
+    REMOTE_MCP_TRANSPORTS,
     RUNTIME_INPUT_CONTEXT,
+    SLACK_ACTOR_RUNTIME_REFRESH_KEY,
     TARGET_MCP_META,
     TARGET_TOOL_ARGUMENTS,
     ConnectorRef,
     binding_source_value,
     binding_target,
     connector_runtime_from_config,
+    mcp_adapter_connection_fingerprint,
+    normalize_adapter_operation_id,
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
@@ -122,6 +128,10 @@ from .signed_upload import (
     parse_signed_upload_response,
 )
 from .tool_naming_limits import MAX_AGENT_TOOL_NAME_LENGTH
+
+_RUNTIME_CONNECTION_REFRESH_KEY = CONNECTOR_RUNTIME_REFRESH_KEY
+_OAUTH_TOKEN_RESOLVER_REFRESH_KEY = OAUTH_TOKEN_RESOLVER_REFRESH_KEY
+_SLACK_ACTOR_RUNTIME_REFRESH_KEY = SLACK_ACTOR_RUNTIME_REFRESH_KEY
 
 _DESCRIPTION_BOUND_ARGS_MAX_CHARS = 4096
 
@@ -567,9 +577,6 @@ def _build_argument_classes(
 
 
 logger = logging.getLogger(__name__)
-_RUNTIME_CONNECTION_REFRESH_KEY = "_connector_runtime_refresh"
-_OAUTH_TOKEN_RESOLVER_REFRESH_KEY = "_oauth_token_resolver_refresh"
-_SLACK_ACTOR_RUNTIME_REFRESH_KEY = "_slack_actor_runtime_refresh"
 
 # Durable-file materialization and staging are synchronous filesystem/database
 # operations. Keep them off the agent event loop and cap concurrent copies so
@@ -2153,7 +2160,7 @@ def _is_executable_remote_connection(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
     transport = value.get("transport")
-    if transport not in {"sse", "streamable_http", "websocket"}:
+    if transport not in REMOTE_MCP_TRANSPORTS:
         return False
     url = value.get("url")
     return isinstance(url, str) and bool(url)
@@ -2605,6 +2612,18 @@ class MCPToolAdapter(AbstractBaseTool):
             source_server=self.source_server,
             tool_name=self.mcp_tool.name,
         )
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        """Raw MCP operation name dispatched on the wire, not the lossy alias."""
+
+        return normalize_adapter_operation_id(self.mcp_tool.name)
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        """Fingerprint of the retained connection; ``None`` when not provable here."""
+
+        return mcp_adapter_connection_fingerprint(self.connection)
 
     @property
     def name(self) -> str:

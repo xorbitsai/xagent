@@ -31,6 +31,11 @@ from ......sandbox.tool_runtime.bundle import build_runtime_command, sandbox_con
 from .....workspace import TaskWorkspace
 from ....artifacts import build_generated_file_metadata, build_inline_artifact
 from ..base import AbstractBaseTool, ToolMetadata
+from ..connector_runtime import (
+    normalize_adapter_connection_fingerprint,
+    normalize_adapter_operation_id,
+    read_adapter_identity_attribute,
+)
 from ..function import FunctionTool
 from .sandbox_config import (
     extract_bound_method_target,
@@ -355,6 +360,25 @@ class SandboxedToolWrapper(AbstractBaseTool):
     @property
     def metadata(self) -> ToolMetadata:
         return self._target.metadata
+
+    def _adapter_identity_target(self) -> Any:
+        return self._mcp_target if self._mcp_target is not None else self._target
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        return normalize_adapter_operation_id(
+            read_adapter_identity_attribute(
+                self._adapter_identity_target(), "adapter_operation_id"
+            )
+        )
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        return normalize_adapter_connection_fingerprint(
+            read_adapter_identity_attribute(
+                self._adapter_identity_target(), "adapter_connection_fingerprint"
+            )
+        )
 
     def args_type(self) -> Type[BaseModel]:
         return self._target.args_type()

@@ -60,6 +60,17 @@ incorrectness rather than an error.
    ledger froze at approval time, and refuse on mismatch. Until it does, the
    "approved call == executed call" property is *not* enforced anywhere.
 
+3. **Treat missing adapter identity as non-reusable.** When present,
+   :attr:`GatedCall.adapter_operation_id` and
+   :attr:`GatedCall.adapter_connection_fingerprint` identify the raw operation
+   and connection the adapter will dispatch. The gate forwards only evidence the
+   adapter supplies; ``None`` means the host must use one-time approval rather
+   than infer identity from the model-facing tool alias or stored configuration.
+   These values are observed before the decision: the resume callback receives
+   no raw identity for the selected replay target (resume may rebuild tools), so
+   a host cannot compare its frozen identity with the actual replay target
+   through the resume hook.
+
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
 The ``"slack"`` example above is deliberately a *host-stamped* value, not one
@@ -132,7 +143,15 @@ from pydantic import BaseModel
 
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
-from .connector_runtime import ConnectorRef
+from .connector_runtime import (
+    MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+    MAX_ADAPTER_OPERATION_ID_LENGTH,
+    ConnectorRef,
+    normalize_adapter_connection_fingerprint,
+    normalize_adapter_operation_id,
+    read_adapter_identity_attribute,
+    validate_adapter_identity_value,
+)
 
 if TYPE_CHECKING:
     from .mcp_adapter import MCPWriteHint
@@ -231,6 +250,12 @@ class GatedCall:
     freeze it alongside whatever it shows the approver, and to compare it again
     at resume. See "Host contract" in the module docstring - the gate publishes
     both digests but deliberately never compares them itself.
+
+    ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are optional
+    evidence from the wrapped adapter about the call it will dispatch. They are
+    ``None`` when the adapter cannot prove them; a host must then fall back to
+    one-time approval. They describe the pre-decision target and are not
+    re-observed at resume.
     """
 
     connector_ref: ConnectorRef
@@ -240,6 +265,20 @@ class GatedCall:
     execution_context: ToolCallExecutionContext
     # Not covered by ``arguments_sha256``. Anything but READ_ONLY is a write.
     write_hint: MCPWriteHint = field(default_factory=_undeclared_hint)
+    adapter_operation_id: str | None = None
+    adapter_connection_fingerprint: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_adapter_identity_value(
+            self.adapter_operation_id,
+            "adapter_operation_id",
+            MAX_ADAPTER_OPERATION_ID_LENGTH,
+        )
+        validate_adapter_identity_value(
+            self.adapter_connection_fingerprint,
+            "adapter_connection_fingerprint",
+            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+        )
 
     @classmethod
     def from_arguments(
@@ -250,6 +289,8 @@ class GatedCall:
         arguments: Mapping[str, Any],
         execution_context: ToolCallExecutionContext,
         write_hint: MCPWriteHint | None = None,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
     ) -> GatedCall:
         from .mcp_adapter import MCPWriteHint
 
@@ -270,6 +311,8 @@ class GatedCall:
             arguments_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             execution_context=execution_context,
             write_hint=(MCPWriteHint.UNDECLARED if write_hint is None else write_hint),
+            adapter_operation_id=adapter_operation_id,
+            adapter_connection_fingerprint=adapter_connection_fingerprint,
         )
 
     @property
@@ -919,6 +962,20 @@ class MCPApprovalGateTool(AbstractBaseTool):
         return self._target
 
     @property
+    def adapter_operation_id(self) -> str | None:
+        return normalize_adapter_operation_id(
+            read_adapter_identity_attribute(self._target, "adapter_operation_id")
+        )
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        return normalize_adapter_connection_fingerprint(
+            read_adapter_identity_attribute(
+                self._target, "adapter_connection_fingerprint"
+            )
+        )
+
+    @property
     def name(self) -> str:
         return self._target.name
 
@@ -1072,6 +1129,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 arguments=args,
                 execution_context=context,
                 write_hint=_target_write_hint(self._target),
+                adapter_operation_id=self.adapter_operation_id,
+                adapter_connection_fingerprint=self.adapter_connection_fingerprint,
             )
             decision = await _call_async_hook(
                 registration.gate,

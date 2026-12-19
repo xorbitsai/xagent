@@ -51,6 +51,7 @@ from ..types import (
     ChunkType,
     StreamChunk,
 )
+from ..xinference_compat import apply_cache_lifecycle
 from .base import BaseLLM
 from .reasoning_effort import pop_agent_reasoning_effort
 
@@ -918,6 +919,9 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        await apply_cache_lifecycle(
+            self._client, self.base_url, self._model_name, extra_body
+        )
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
@@ -1332,6 +1336,9 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        await apply_cache_lifecycle(
+            self._client, self.base_url, self._model_name, extra_body
+        )
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
@@ -1589,6 +1596,9 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        await apply_cache_lifecycle(
+            self._client, self.base_url, self._model_name, extra_body
+        )
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare completion parameters

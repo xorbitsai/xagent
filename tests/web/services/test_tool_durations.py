@@ -661,3 +661,102 @@ async def test_a_loop_that_raises_sets_its_stop_event(
         await run_tool_duration_prune_loop(None, stop_event=stop)  # type: ignore[arg-type]
 
     assert stop.is_set()
+
+
+def test_wait_history_rolls_forward_without_hot_path_queries(factory, monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.web.services.tool_waits import ToolWaitHistory
+
+    def add(name, when, durations, success=True):
+        with factory() as db:
+            db.add_all(
+                [
+                    ToolCallDuration(
+                        tool_name=name,
+                        finished_at=when,
+                        duration_ms=ms,
+                        success=success,
+                    )
+                    for ms in durations
+                ]
+            )
+            db.commit()
+
+    add("read", NOW - timedelta(minutes=1), range(100, 2100, 100))
+    add("read", NOW - timedelta(minutes=1), [0] * 200, False)
+    add("few", NOW - timedelta(minutes=1), [1] * 19)
+    add("overflow", NOW - timedelta(minutes=1), [300_000] * 20)
+    add("late", NOW, [700] * 20)
+    add("old", NOW - timedelta(days=7), [800] * 20)
+    add("expired", NOW - timedelta(days=7, seconds=1), [800] * 20)
+    history = ToolWaitHistory(factory)
+    t = int(NOW.timestamp()) + 30
+    statements = []
+    engine = factory.kw["bind"]
+
+    def capture(conn, cursor, sql, params, context, many):
+        statements.append(sql)
+
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        first = history.refresh(t)
+        assert first == {hints.tool_key("read"): (200, 1025, 1950)}
+        assert history.refresh(t + 5) == first
+        assert len(statements) == 1
+        second = history.refresh(t + 300)
+        assert second[hints.tool_key("late")] == (700, 725, 750)
+        assert sum(history.total.values()) == 79
+        for i in range(2, 30):
+            history.refresh(t + 300 * i)
+        assert history.windows == second
+        statements.clear()
+        snapshot = history.refresh(t + 9000)
+        assert len(statements) == 1 and "finished_at" in statements[0]
+        hints.install_tool_waits(snapshot, 60)
+        for _ in range(10_000):
+            assert hints.tool_wait_hint("unknown") == {}
+            assert hints.tool_wait_hint("read")["expected_wait_ms"] == 1025
+        assert len(statements) == 1
+        with hints.xinference_tool_waits({"late": 9}):
+            assert hints.tool_wait_hint("late") == {"expected_wait_ms": 9}
+            assert not hints.tool_wait_hint("read")
+        hints.install_tool_waits(snapshot, -1)
+        assert not hints.tool_wait_hint("read")
+        for i in range(3, 170):
+            history.refresh(t + i * 3600)
+        assert not history.windows
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.asyncio
+async def test_refresh_is_off_path_and_survives_failures(monkeypatch):
+    import asyncio
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.web.services import tool_waits as waits
+
+    snapshot = {hints.tool_key("read"): (50, 75, 100)}
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    ticks = 0
+
+    async def coordinate(refresh):
+        nonlocal ticks
+        ticks += 1
+        if ticks == 1:
+            return snapshot, 60
+        if ticks == 2:
+            raise OSError("Redis unavailable")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(waits, "REFRESH_SECONDS", 0)
+    with pytest.raises(asyncio.CancelledError):
+        await waits.run_tool_wait_refresh_loop(
+            lambda: pytest.fail("follower used SQL"), coordinator=coordinate
+        )
+    assert ticks == 3
+    assert hints.tool_wait_hint("read") == {
+        "expected_wait_ms": 75,
+        "wait_window_ms": (50, 100),
+    }

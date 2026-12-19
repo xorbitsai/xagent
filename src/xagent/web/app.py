@@ -1440,6 +1440,25 @@ def start_retention_purge_task(
     return task
 
 
+def start_tool_wait_task(app_instance: FastAPI) -> None:
+    """Each process publishes to its own local reader, including SaaS workers."""
+    from .services.tool_waits import start_tool_wait_refresh
+
+    task = getattr(app_instance.state, "tool_wait_task", None)
+    if task is None or task.done():
+        app_instance.state.tool_wait_task = start_tool_wait_refresh(
+            getattr(app_instance.state, "tool_wait_coordinator", None)
+        )
+
+
+async def stop_tool_wait_task(app_instance: FastAPI) -> None:
+    task = getattr(app_instance.state, "tool_wait_task", None)
+    if task is not None:
+        app_instance.state.tool_wait_task = None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def start_tool_duration_prune_task(
     app_instance: FastAPI,
 ) -> asyncio.Task[Any] | None:
@@ -2495,6 +2514,8 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     start_document_cache_prune_task(app_instance)
     start_retention_purge_task(app_instance)
     start_tool_duration_prune_task(app_instance)
+    if not get_shared_task_execution_enabled():
+        start_tool_wait_task(app_instance)
     start_browser_session_sweep_task(app_instance)
     start_task_cleanup_retry_task(app_instance)
     start_community_telemetry_task(app_instance)
@@ -3184,6 +3205,7 @@ async def _stop_runtime_loops(*, keep_command_dispatcher: bool = False) -> None:
     await stop_composio_reconcile_task(app)
     await stop_composio_missing_account_task(app)
     await stop_retention_purge_task(app)
+    await stop_tool_wait_task(app)
     await stop_tool_duration_prune_task(app)
     await stop_browser_session_sweep_task(app)
     await stop_task_cleanup_retry_task(app)

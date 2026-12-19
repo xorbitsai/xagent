@@ -15,9 +15,33 @@ the session metadata through the existing Xinference SDK. The runtime reports
 resumes. Parallel tools keep the waiting state until the last tool finishes.
 Pattern completion, errors, and runner cleanup report `finished`.
 
-### Optional tool wait times
+### Automatic tool wait times
 
-Hosts with reliable tool statistics can supply a snapshot for one execution.
+The web runtime and task worker refresh a local snapshot every five minutes.
+They use successful calls from the last seven days, grouped by advertised tool
+name across the deployment. At least 20 samples are required. Durations are
+grouped in 50 ms bins. The P50 bin midpoint estimates the return time. The
+lower edge of the P10 bin and the upper edge of the P95 bin form the optional
+`wait_window_ms` range. The range guides soft retention and timed LMCache
+warmup. The model still receives the tool result as soon as it is ready.
+
+At startup the reader loads the newest six hours first and fills older hours
+in bounded batches. At steady state each refresh reads only the newly closed
+five-minute interval using the finish-time index. The cursor trails wall time
+by at least 30 seconds. Very late commits can miss a slice. Expiry drops whole
+hours, oldest first. The reader keeps at most one million hourly bins and
+rejects a refresh above 100,000 bins per read. No new tables or writes are
+required. A failed refresh keeps the last good snapshot for up to 15 minutes.
+Missing, stale or out-of-range estimates fall back to ordinary waiting.
+
+A host can explicitly enable lifecycle discovery for trusted OpenAI-compatible
+base URLs. Only a positive model capability enables updates. Discovery is
+cached per endpoint, model and credential for five minutes and timed out after
+2.5 seconds. Tool dispatch reads only process memory.
+
+### Optional overrides
+
+An explicit snapshot takes precedence for one execution, including missing names.
 Use the tool names advertised to the model and integer durations in milliseconds.
 
 ```python
@@ -28,8 +52,8 @@ with xinference_tool_waits({"find_events": 1250}):
 ```
 
 Flash and ReAct use the duration when the tool is the only pending call and
-the runtime is waiting on that tool alone. Only the remaining
-`expected_wait_ms` goes to the cache endpoint. The tool name, arguments and
+the runtime is waiting on that tool alone. An override sends just the remaining
+`expected_wait_ms` to the cache endpoint. The tool name, arguments and
 statistics stay out of the update. Overlapping tools revert to ordinary
 `waiting` with a higher revision. Heartbeats keep the original deadline.
 

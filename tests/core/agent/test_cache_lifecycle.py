@@ -21,6 +21,13 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
         "xagent.core.model.chat.cache_lifecycle.monotonic_ns", lambda: 0
     )
 
+    from contextlib import nullcontext
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("calculator"): (100, 250, 400)}, 60)
+
     async def run(wait):
         runtime = PatternRuntime()
         events = []
@@ -46,7 +53,11 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
             ]
         )
         tool = Tool()
-        with xinference_tool_waits({"calculator": wait, "other": 30}):
+        with (
+            xinference_tool_waits({"calculator": wait, "other": 30})
+            if wait is not None
+            else nullcontext()
+        ):
             await ReActPattern(max_iterations=2, finalize_after_tool_result=flash).run(
                 context=context, tools=[tool], llm=llm, runtime=runtime
             )
@@ -55,12 +66,16 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
         assert tool.calls == [{"expression": "1+1"}]
         first = events[0]
         assert first["phase"] == "waiting"
-        assert set(first) == {"id", "revision", "phase", "expected_wait_ms"}
-        assert first["expected_wait_ms"] == wait
+        if wait is None:
+            assert first["expected_wait_ms"] == 250
+            assert first["wait_window_ms"] == [100, 400]
+        else:
+            assert set(first) == {"id", "revision", "phase", "expected_wait_ms"}
+            assert first["expected_wait_ms"] == wait
         assert events[-1]["phase"] == "finished"
         assert all("expected_wait_ms" not in item for item in events[1:])
 
-    await asyncio.gather(run(10_000), run(20_000))
+    await asyncio.gather(run(10_000), run(20_000), run(None))
 
 
 def test_only_trusted_tool_waits_are_used():
@@ -594,3 +609,117 @@ async def test_finished_does_not_retry_permanent_http_errors(status) -> None:
         await session._publisher
     notify.assert_awaited_once()
     assert not session._finished_providers
+
+
+@pytest.mark.asyncio
+async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    now = 0
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: now * 1_000_000)
+    monkeypatch.setattr(hints, "_HEARTBEAT_INTERVAL", 0.01)
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("search"): (100, 300, 500)}, 60)
+    runtime = PatternRuntime()
+    updates = asyncio.Queue()
+    release = asyncio.Event()
+    runtime._cache_session.register(("server", "model"), updates.put)
+    first = asyncio.create_task(
+        runtime.run_tool_call(release.wait, **hints.tool_wait_hint("search"))
+    )
+    try:
+        initial = await asyncio.wait_for(updates.get(), 2)
+        assert initial["wait_window_ms"] == [100, 500]
+        now = 350
+        heartbeat = await asyncio.wait_for(updates.get(), 2)
+        assert heartbeat["expected_wait_ms"] == 0
+        assert heartbeat["wait_window_ms"] == [0, 150]
+        assert heartbeat["revision"] == initial["revision"]
+        await runtime.run_tool_call(
+            lambda: asyncio.sleep(0), **hints.tool_wait_hint("search")
+        )
+        while True:
+            retracted = await asyncio.wait_for(updates.get(), 2)
+            if retracted["revision"] > initial["revision"]:
+                break
+        assert retracted["phase"] == "waiting"
+        assert "wait_window_ms" not in retracted and "expected_wait_ms" not in retracted
+    finally:
+        release.set()
+        await first
+        await runtime.finish_cache_session()
+
+
+@pytest.mark.asyncio
+async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from xagent.core.model.chat import xinference_compat
+    from xagent.core.model.chat.basic.openai import OpenAICompatibleLLM
+    from xagent.core.model.chat.cache_lifecycle import AgentCacheSession
+
+    requests = []
+
+    def respond(request):
+        import json
+
+        requests.append((request.url.path, json.loads(request.content or b"{}")))
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "supports_agent_cache_lifecycle": request.url.path.endswith("/yes")
+                },
+            )
+        if request.url.path.endswith("cache_sessions"):
+            return httpx.Response(200, json={"accepted": True})
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "model": "yes",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    host = "https://example.test/v1"
+    monkeypatch.setattr(xinference_compat, "_hosts", frozenset([host]))
+    from collections import OrderedDict
+
+    monkeypatch.setattr(xinference_compat, "_capabilities", OrderedDict())
+    session = AgentCacheSession()
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url=host,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+
+        async def run():
+            body = {}
+            for url, name in [(host + "/other", "yes"), (host, "no"), (host, "no")]:
+                await xinference_compat.apply_cache_lifecycle(client, url, name, body)
+                assert not body
+            llm = OpenAICompatibleLLM("yes", host, "test")
+            llm._client = client
+            await llm.chat(messages=[{"role": "user", "content": "ok"}])
+            await session.transition("finished")
+            await session._publisher
+
+        await session.create_task(run())
+    assert [path for path, _ in requests] == [
+        "/v1/models/no",
+        "/v1/models/yes",
+        "/v1/chat/completions",
+        "/v1/models/yes/cache_sessions",
+    ]
+    assert requests[2][1]["cache_session"] == {"id": session.id, "revision": 0}
+    assert requests[3][1]["phase"] == "finished"

@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from mcp.client.auth import OAuthClientProvider
+from mcp.shared.auth import OAuthClientMetadata
 
+from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
@@ -16,7 +21,11 @@ from xagent.core.tools.adapters.vibe.connector_runtime import (
     normalize_adapter_connection_fingerprint,
     normalize_adapter_operation_id,
 )
-from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
+from xagent.core.tools.adapters.vibe.factory import ToolFactory
+from xagent.core.tools.adapters.vibe.mcp_adapter import (
+    MCPToolAdapter,
+    load_mcp_tools_as_agent_tools,
+)
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     GatedCall,
     GateDecision,
@@ -101,6 +110,16 @@ def test_remote_connection_fingerprint_matches_the_host_formula(transport: str) 
             "transport": "streamable_http",
             "url": "https://mcp.example.test",
             "_slack_actor_runtime_refresh": object(),
+        },
+        {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.test",
+            "auth": object(),
+        },
+        {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.test",
+            "httpx_client_factory": object(),
         },
     ],
 )
@@ -346,6 +365,61 @@ def test_gated_call_validates_optional_adapter_identity() -> None:
         )
 
 
+def _fake_session_factory():
+    class _Session:
+        async def initialize(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def create_session(_connection: Any):
+        yield _Session()
+
+    return create_session
+
+
+def _fake_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_adapter_module, "create_session", _fake_session_factory())
+    monkeypatch.setattr(
+        mcp_adapter_module,
+        "load_mcp_tools",
+        AsyncMock(return_value=[_tool(name="save-file")]),
+    )
+
+
+def _oauth_provider(url: str) -> OAuthClientProvider:
+    class _Storage:
+        async def get_tokens(self) -> None:
+            return None
+
+        async def save_tokens(self, tokens: Any) -> None:
+            return None
+
+        async def get_client_info(self) -> None:
+            return None
+
+        async def save_client_info(self, info: Any) -> None:
+            return None
+
+    async def redirect(_url: str) -> None:
+        return None
+
+    async def callback() -> tuple[str, str]:
+        return ("code", "state")
+
+    return OAuthClientProvider(
+        server_url=url,
+        client_metadata=OAuthClientMetadata(
+            client_name="test",
+            redirect_uris=["http://localhost/callback"],
+            grant_types=["authorization_code"],
+            response_types=["code"],
+        ),
+        storage=_Storage(),
+        redirect_handler=redirect,
+        callback_handler=callback,
+    )
+
+
 @pytest.mark.asyncio
 async def test_gate_withholds_fingerprint_for_native_oauth_connection(
     monkeypatch: pytest.MonkeyPatch,
@@ -393,20 +467,21 @@ async def test_gate_withholds_fingerprint_for_native_oauth_connection(
     async def resume(**_: Any) -> None:
         raise AssertionError("resume hook should not run")
 
+    _fake_discovery(monkeypatch)
     handle = register_mcp_approval_gate(
         task_source="identity-test", gate=gate, resume=resume
     )
     try:
-        adapter = MCPToolAdapter(
-            mcp_tool=_tool(name="save-file"), connection=built.connection
-        )
-        (gated,) = gate_mcp_tools(
-            [adapter],
-            connection={"id": 7},
-            connector_ref=ConnectorRef("mcp", 7),
-        )
+        server_config = {
+            "id": 7,
+            "name": "OAuth Notes",
+            "transport": built.connection["transport"],
+            "config": mcp_runtime.connection_to_transport_config(built.connection),
+        }
+        tools = await ToolFactory._create_mcp_tools_from_configs([server_config])
+        assert len(tools) == 1
         with bind_tool_call_execution_context(_context()):
-            await gated.run_json_async({"text": "hello"})
+            await tools[0].run_json_async({})
     finally:
         unregister_mcp_approval_gate(handle)
 
@@ -414,14 +489,39 @@ async def test_gate_withholds_fingerprint_for_native_oauth_connection(
     assert captured[0].adapter_connection_fingerprint is None
 
 
-def test_static_bearer_connection_still_fingerprints() -> None:
+@pytest.mark.asyncio
+async def test_loader_withholds_fingerprint_for_sdk_oauth_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     url = "https://mcp.example.test/rpc"
-    adapter = _adapter(
-        name="save-file",
-        url=url,
-        headers={"Authorization": "Bearer configured"},
-    )
+    connection = {
+        "transport": "streamable_http",
+        "url": url,
+        "auth": _oauth_provider(url),
+    }
+    captured: list[GatedCall] = []
 
-    assert adapter.adapter_connection_fingerprint == _expected_fingerprint(
-        "streamable_http", url
+    async def gate(call: GatedCall) -> GateDecision:
+        captured.append(call)
+        return GateDecision.require_approval("interaction-1")
+
+    async def resume(**_: Any) -> None:
+        raise AssertionError("resume hook should not run")
+
+    _fake_discovery(monkeypatch)
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
     )
+    try:
+        result = await load_mcp_tools_as_agent_tools(
+            {"oauth": connection},
+            connector_refs={"oauth": ConnectorRef("mcp", 7)},
+        )
+        assert len(result.tools) == 1
+        with bind_tool_call_execution_context(_context()):
+            await result.tools[0].run_json_async({"text": "hello"})
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert captured[0].adapter_operation_id == "save-file"
+    assert captured[0].adapter_connection_fingerprint is None

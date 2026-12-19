@@ -479,13 +479,18 @@ def validate_adapter_identity_value(
 def mcp_adapter_connection_fingerprint(connection: object) -> str | None:
     """Fingerprint a remote MCP connection by transport and url; withheld when unprovable.
 
-    OAuth-backed and refreshable connections are withheld: a grant bearer or a
-    replacement connection does not prove the endpoint the retained mapping names.
+    OAuth-backed, transport-authenticated, and refreshable connections are
+    withheld: their auth may refresh or redirect independently of the URL.
+    Header-only static bearer connections remain eligible.
     """
 
     if not isinstance(connection, Mapping):
         return None
     if any(key in connection for key in _WITHHELD_CONNECTION_KEYS):
+        return None
+    if connection.get("auth") is not None:
+        return None
+    if connection.get("httpx_client_factory") is not None:
         return None
     transport = connection.get("transport")
     if not isinstance(transport, str) or transport not in REMOTE_MCP_TRANSPORTS:

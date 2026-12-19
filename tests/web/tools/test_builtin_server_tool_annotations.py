@@ -175,11 +175,9 @@ _WRITES = {
         "powerpoint_set_shape_text": OVERWRITING_WRITE,
     },
     "quickbooks": {
-        "quickbooks_create_entity": ADDITIVE_WRITE,
-        "quickbooks_delete_entity": OVERWRITING_WRITE,
-        "quickbooks_send_entity": ADDITIVE_WRITE,
-        "quickbooks_update_entity": OVERWRITING_WRITE,
-        "quickbooks_void_entity": OVERWRITING_WRITE,
+        "quickbooks_create_customer": ADDITIVE_WRITE,
+        "quickbooks_create_invoice": ADDITIVE_WRITE,
+        "quickbooks_send_invoice": ADDITIVE_WRITE,
     },
     "salesforce": {
         "salesforce_create_record": ADDITIVE_WRITE,

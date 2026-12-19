@@ -162,7 +162,13 @@ def _upload_url(answer: Mapping[str, Any]) -> str | None:
 
 
 def execute_tool(
-    tool_slug: str, arguments: Mapping[str, Any], *, toolkit: str
+    tool_slug: str,
+    arguments: Mapping[str, Any],
+    *,
+    toolkit: str,
+    connected_account_id: str | None = None,
+    user_id: str | None = None,
+    version: str | None = None,
 ) -> ToolResult:
     """Run ``tool_slug`` for the launched grant with ``arguments``.
 
@@ -170,13 +176,22 @@ def execute_tool(
     launched with, the same ones every proxied call uses. Passing both keeps
     the tool off a project-wide default account. ``toolkit`` names the
     toolkit in an error a caller reads ("Google Drive").
+
+    ``connected_account_id`` and ``user_id`` override the launched grant, for
+    a caller outside a connector subprocess that has just verified those two
+    ids itself (a connect verifying the account it activated). ``version``
+    pins the tool version Composio executes, for a caller written against a
+    documented one; omitting it runs the project's ``latest``.
     """
-    payload = {
-        "connected_account_id": _required_env(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV),
+    payload: dict[str, Any] = {
+        "connected_account_id": connected_account_id
+        or _required_env(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV),
         # Required: the Composio project enforces 2FA on private connections.
-        "user_id": _required_env(COMPOSIO_USER_ID_ENV),
+        "user_id": user_id or _required_env(COMPOSIO_USER_ID_ENV),
         "arguments": dict(arguments),
     }
+    if version is not None:
+        payload["version"] = version
     status, answer = _call(f"/tools/execute/{tool_slug}", payload)
     if not 200 <= status < 300:
         raise _api_error(f"Composio could not run the {toolkit} tool", status, answer)

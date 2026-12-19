@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from sqlalchemy import Integer, case, cast, func, select
+from sqlalchemy import Integer, case, cast, func, select, text
 from sqlalchemy.orm import Session
 
 from ...core.model.chat.cache_lifecycle import WaitWindows, install_tool_waits, tool_key
@@ -103,6 +104,7 @@ class ToolWaitHistory:
 
     def __init__(self, sessions: Callable[[], Session]) -> None:
         self.sessions = sessions
+        self.stopped = threading.Event()
         self.hours: dict[int, Histogram] = {}
         self.total: Histogram = Counter()
         # Share the same (tool digest, bin) tuple across every hourly counter.
@@ -110,34 +112,67 @@ class ToolWaitHistory:
         self.start = self.end = 0
         self.windows: WaitWindows = {}
 
+    def _load(self, start: int, end: int) -> dict[int, Histogram]:
+        # A cancelled to_thread waiter cannot interrupt an in-flight query.
+        # Bound each transaction and check cancellation again before the scan.
+        if self.stopped.is_set():
+            return {}
+        with self.sessions() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(
+                    text(
+                        "SELECT set_config('lock_timeout', '1s', true), "
+                        "set_config('statement_timeout', '5s', true)"
+                    )
+                )
+            if self.stopped.is_set():
+                return {}
+            return _read(session, start, end)
+
     def refresh(self, now: float) -> WaitWindows:
         # Allow finishing trace transactions to commit before closing a slice.
         end = int(now - 30) // REFRESH_SECONDS * REFRESH_SECONDS
-        if end <= self.end:
+        if end <= self.end or self.stopped.is_set():
             return self.windows
-        # Expire whole hours conservatively. Backfill at most six hours per
-        # pass, newest first, even after a cold start or a leadership change.
         floor = (end - _HORIZON + _HOUR - 1) // _HOUR * _HOUR
         reset = end - self.end > _HOUR
-        previous = end if reset else self.start
-        start = max(floor, previous - 6 * _HOUR)
-        additions: dict[int, Histogram] = defaultdict(Counter)
-        with self.sessions() as session:
-            for a, b in ((start, previous), (end if reset else self.end, end)):
-                if a < b:
-                    for hour, counts in _read(session, a, b).items():
-                        additions[hour].update(counts)
-        # Commit the cursor and histogram together only after both reads succeed.
+        since = end - REFRESH_SECONDS if reset else self.end
+        # Advance the live cursor independently. A dense historical slice or
+        # failed backfill transaction must never strand recent measurements.
+        fresh = self._load(since, end)
         if reset:
             self.hours.clear()
             self.total.clear()
             self._keys.clear()
+            self.start = since
+        self._add(fresh)
+        self.end = end
+
+        if self.start > floor and not self.stopped.is_set():
+            start = max(floor, self.start - 6 * _HOUR)
+            try:
+                historical = self._load(start, self.start)
+            except Exception as exc:  # noqa: BLE001 - skip this optional slice
+                logger.warning(
+                    "Skipping tool wait history slice (%s)", type(exc).__name__
+                )
+            else:
+                self._add(historical)
+            self.start = start
+
+        self._expire(floor)
+        self.windows = _windows(self.total)
+        return self.windows
+
+    def _add(self, additions: dict[int, Histogram]) -> None:
         for hour, counts in additions.items():
             history = self.hours.setdefault(hour, Counter())
             for key, count in counts.items():
                 canonical = self._keys.setdefault(key, key)
                 history[canonical] += count
                 self.total[canonical] += count
+
+    def _expire(self, floor: int) -> None:
         size = sum(map(len, self.hours.values()))
         for hour in sorted(self.hours):
             if hour >= floor and size <= _MAX_HISTORY_BINS:
@@ -148,9 +183,6 @@ class ToolWaitHistory:
             for key in oldest:
                 if key not in self.total:
                     del self._keys[key]
-        self.start, self.end = start, end
-        self.windows = _windows(self.total)
-        return self.windows
 
 
 def start_tool_wait_refresh(
@@ -175,7 +207,11 @@ async def run_tool_wait_refresh_loop(
     history = ToolWaitHistory(sessions)
 
     async def refresh() -> WaitWindows:
-        return await asyncio.to_thread(history.refresh, time.time())
+        try:
+            return await asyncio.to_thread(history.refresh, time.time())
+        except asyncio.CancelledError:
+            history.stopped.set()
+            raise
 
     while True:
         if not await tick_allowed("tool-waits"):

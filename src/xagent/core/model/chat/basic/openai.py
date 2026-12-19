@@ -919,9 +919,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
-        await apply_cache_lifecycle(
-            self._client, self.base_url, self._model_name, extra_body
-        )
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
@@ -1336,9 +1334,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
-        await apply_cache_lifecycle(
-            self._client, self.base_url, self._model_name, extra_body
-        )
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
@@ -1596,9 +1592,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
-        await apply_cache_lifecycle(
-            self._client, self.base_url, self._model_name, extra_body
-        )
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
         thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare completion parameters

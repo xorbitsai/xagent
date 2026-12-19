@@ -909,10 +909,7 @@ class PatternRuntime:
         self._active_tool_tasks.add(task)
         wait_cancelled = False
         try:
-            if wait_window_ms is None:
-                await self._sync_cache_phase(expected_wait_ms)
-            else:
-                await self._sync_cache_phase(expected_wait_ms, wait_window_ms)
+            await self._sync_cache_phase(expected_wait_ms, wait_window_ms)
             result = await task
             if sample:
                 sample.finish(result)

@@ -18,7 +18,7 @@ _HINT_TIMEOUT = 3.0
 _HINT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 60.0  # Refresh well before Xinference's 300-second expiry.
 _FINISH_RETRY_DELAY = 0.1
-_ProviderKey = tuple[str, str]
+_ProviderKey = tuple[str, str] | tuple[str, str, bytes]
 _Notify = Callable[[dict[str, Any]], Awaitable[None]]
 _background_hints: set[asyncio.Task[None]] = set()
 _warned_providers: OrderedDict[_ProviderKey, None] = OrderedDict()
@@ -135,9 +135,13 @@ class AgentCacheSession:
             if (
                 type(start) is int
                 and type(end) is int
+                and start < end
                 and 0 <= start <= self._wait_deadline_ms - now <= end <= 300_000
             ):
                 self._wait_window = (now + start, now + end)
+            else:
+                # A malformed automatic hint must never become a manual estimate.
+                self._wait_deadline_ms = None
         self.phase = phase
         self.revision += 1
         if phase == "finished":
@@ -166,7 +170,11 @@ class AgentCacheSession:
             await asyncio.wait_for(callback(payload), _HINT_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - hints must not fail execution
             self._retry_after[key] = now + _HINT_COOLDOWN
-            status = getattr(exc, "status", None)
+            status = (
+                getattr(exc, "status_code", None)
+                or getattr(getattr(exc, "response", None), "status_code", None)
+                or getattr(exc, "status", None)
+            )
             if key not in _warned_providers:
                 _warned_providers[key] = None
                 if len(_warned_providers) > 256:
@@ -196,11 +204,11 @@ class AgentCacheSession:
                 if self._wait_deadline_ms is not None:
                     now = monotonic_ns() // 1_000_000
                     remaining = self._wait_deadline_ms - now
-                    if self._wait_window is not None and now <= self._wait_window[1]:
+                    if self._wait_window is not None and now < self._wait_window[1]:
                         start, end = self._wait_window
                         payload["expected_wait_ms"] = max(0, remaining)
                         payload["wait_window_ms"] = [max(0, start - now), end - now]
-                    elif remaining >= 0:
+                    elif self._wait_window is None and remaining >= 0:
                         payload["expected_wait_ms"] = remaining
                 finished = self.phase == "finished"
                 callbacks = (

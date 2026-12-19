@@ -474,13 +474,13 @@ async def test_repeated_cancellation_still_removes_work_from_runtime(
     original_sync = runtime._sync_cache_phase
     first = True
 
-    async def sync(expected_wait_ms=None):
+    async def sync(expected_wait_ms=None, wait_window_ms=None):
         nonlocal first
         if first:
             first = False
             blocking_sync.set()
             await asyncio.Event().wait()
-        await original_sync(expected_wait_ms)
+        await original_sync(expected_wait_ms, wait_window_ms)
 
     async def work(**kwargs):
         try:
@@ -635,6 +635,9 @@ async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatc
         assert heartbeat["expected_wait_ms"] == 0
         assert heartbeat["wait_window_ms"] == [0, 150]
         assert heartbeat["revision"] == initial["revision"]
+        now = 500
+        expired = await asyncio.wait_for(updates.get(), 2)
+        assert "wait_window_ms" not in expired and "expected_wait_ms" not in expired
         await runtime.run_tool_call(
             lambda: asyncio.sleep(0), **hints.tool_wait_hint("search")
         )
@@ -652,8 +655,10 @@ async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatc
 
 @pytest.mark.asyncio
 async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
+    from collections import OrderedDict
+
     import httpx
-    from openai import AsyncOpenAI
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from xagent.core.model.chat import xinference_compat
     from xagent.core.model.chat.basic.openai import OpenAICompatibleLLM
@@ -693,33 +698,105 @@ async def test_platform_cache_session_only_on_capable_trusted_host(monkeypatch):
 
     host = "https://example.test/v1"
     monkeypatch.setattr(xinference_compat, "_hosts", frozenset([host]))
-    from collections import OrderedDict
-
     monkeypatch.setattr(xinference_compat, "_capabilities", OrderedDict())
     session = AgentCacheSession()
-    async with AsyncOpenAI(
-        api_key="test",
-        base_url=host,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    ) as client:
+    async with (
+        AsyncOpenAI(
+            api_key="test",
+            base_url=host,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        ) as client,
+        AsyncAzureOpenAI(
+            api_key="test",
+            azure_endpoint="https://example.openai.azure.com",
+            api_version="2024-10-21",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        ) as azure,
+    ):
 
         async def run():
             body = {}
-            for url, name in [(host + "/other", "yes"), (host, "no"), (host, "no")]:
-                await xinference_compat.apply_cache_lifecycle(client, url, name, body)
+            xinference_compat.apply_cache_lifecycle(azure, "yes", body)
+            assert not body and not xinference_compat._probes
+            for _ in range(2):
+                xinference_compat.apply_cache_lifecycle(client, "no", body)
                 assert not body
+            await asyncio.gather(*xinference_compat._probes)
+            xinference_compat.apply_cache_lifecycle(client, "no", body)
+            assert not body
             llm = OpenAICompatibleLLM("yes", host, "test")
             llm._client = client
-            await llm.chat(messages=[{"role": "user", "content": "ok"}])
+            await llm.chat(messages=[{"role": "user", "content": "cold"}])
+            await asyncio.gather(*xinference_compat._probes)
+            await llm.chat(messages=[{"role": "user", "content": "warm"}])
             await session.transition("finished")
             await session._publisher
 
         await session.create_task(run())
-    assert [path for path, _ in requests] == [
-        "/v1/models/no",
-        "/v1/models/yes",
-        "/v1/chat/completions",
-        "/v1/models/yes/cache_sessions",
-    ]
-    assert requests[2][1]["cache_session"] == {"id": session.id, "revision": 0}
-    assert requests[3][1]["phase"] == "finished"
+    assert sorted(path for path, _ in requests) == sorted(
+        [
+            "/v1/models/no",
+            "/v1/models/yes",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            "/v1/models/yes/cache_sessions",
+        ]
+    )
+    first, second = [body for path, body in requests if path.endswith("/completions")]
+    assert "cache_session" not in first
+    assert second["cache_session"] == {"id": session.id, "revision": 0}
+    assert requests[-1][1]["phase"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_controls_keep_credentials_distinct_and_retry_only_transient_sdk_errors(
+    monkeypatch,
+):
+    from collections import Counter, OrderedDict
+
+    import httpx
+    from openai import AsyncOpenAI
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.core.model.chat import xinference_compat as compat
+
+    host = "https://example.test/v1"
+    monkeypatch.setattr(compat, "_hosts", frozenset([host]))
+    monkeypatch.setattr(compat, "_capabilities", OrderedDict())
+    monkeypatch.setattr(hints, "_FINISH_RETRY_DELAY", 0)
+    monkeypatch.setattr(hints, "_warned_providers", OrderedDict())
+    session = hints.AgentCacheSession()
+    calls = Counter()
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"supports_agent_cache_lifecycle": True})
+        auth = request.headers["authorization"]
+        calls[auth] += 1
+        return httpx.Response(
+            401 if auth == "Bearer a" else 503, json={"error": "failed"}
+        )
+
+    def client(key):
+        return AsyncOpenAI(
+            api_key=key,
+            base_url=host,
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+
+    async with client("a") as first, client("b") as second:
+
+        async def run():
+            for sdk in (first, second):
+                compat.apply_cache_lifecycle(sdk, "model", {})
+            await asyncio.gather(*compat._probes)
+            for sdk in (first, second):
+                body = {}
+                compat.apply_cache_lifecycle(sdk, "model", body)
+                assert "cache_session" in body
+            await session.transition("finished")
+            await session._publisher
+
+        await session.create_task(run())
+    assert calls == {"Bearer a": 1, "Bearer b": 2}

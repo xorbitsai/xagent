@@ -695,7 +695,8 @@ def test_wait_history_rolls_forward_without_hot_path_queries(factory, monkeypatc
     engine = factory.kw["bind"]
 
     def capture(conn, cursor, sql, params, context, many):
-        statements.append(sql)
+        if sql.lstrip().upper().startswith("SELECT") and "tool_call_durations" in sql:
+            statements.append(sql)
 
     monkeypatch.setattr(hints, "_snapshot", (0, {}))
     sa.event.listen(engine, "before_cursor_execute", capture)
@@ -703,16 +704,24 @@ def test_wait_history_rolls_forward_without_hot_path_queries(factory, monkeypatc
         first = history.refresh(t)
         assert first == {hints.tool_key("read"): (200, 1025, 1950)}
         assert history.refresh(t + 5) == first
-        assert len(statements) == 1
+        assert len(statements) == 2  # Latest five minutes, then bounded history.
         second = history.refresh(t + 300)
         assert second[hints.tool_key("late")] == (700, 725, 750)
         assert sum(history.total.values()) == 79
         for i in range(2, 30):
             history.refresh(t + 300 * i)
         assert history.windows == second
+        # One late commit in the already consumed slice and one right at
+        # the next lower bound distinguish an incremental read from a rebuild.
+        cursor = datetime.fromtimestamp(history.end, timezone.utc)
+        add("already_read", cursor - timedelta(seconds=1), [500] * 20)
+        add("new", cursor, [100] * 20)
         statements.clear()
         snapshot = history.refresh(t + 9000)
-        assert len(statements) == 1 and "finished_at" in statements[0]
+        assert hints.tool_key("already_read") not in snapshot
+        assert snapshot[hints.tool_key("new")] == (100, 125, 150)
+        assert history.end == int(cursor.timestamp()) + 300
+        assert len(statements) == 1
         hints.install_tool_waits(snapshot, 60)
         for _ in range(10_000):
             assert hints.tool_wait_hint("unknown") == {}
@@ -723,7 +732,7 @@ def test_wait_history_rolls_forward_without_hot_path_queries(factory, monkeypatc
             assert not hints.tool_wait_hint("read")
         hints.install_tool_waits(snapshot, -1)
         assert not hints.tool_wait_hint("read")
-        for i in range(3, 170):
+        for i in range(3, 172):
             history.refresh(t + i * 3600)
         assert not history.windows
     finally:
@@ -760,3 +769,97 @@ async def test_refresh_is_off_path_and_survives_failures(monkeypatch):
         "expected_wait_ms": 75,
         "wait_window_ms": (50, 100),
     }
+
+
+def test_oversize_backfill_does_not_stall_new_intervals(factory, monkeypatch):
+    from xagent.core.model.chat.cache_lifecycle import tool_key
+    from xagent.web.services import tool_waits as waits
+
+    monkeypatch.setattr(waits, "_MAX_BINS_PER_READ", 1)
+    with factory() as db:
+        for name, seconds, duration, count in [
+            ("current", -60, 100, 20),
+            ("old", -3600, 200, 1),
+            ("old", -3600, 500, 1),
+            ("next", 60, 700, 20),
+        ]:
+            db.add_all(
+                [
+                    ToolCallDuration(
+                        tool_name=name,
+                        finished_at=NOW + timedelta(seconds=seconds),
+                        duration_ms=duration,
+                        success=True,
+                    )
+                    for _ in range(count)
+                ]
+            )
+        db.commit()
+    history = waits.ToolWaitHistory(factory)
+    t = NOW.timestamp() + 30
+    assert history.refresh(t) == {tool_key("current"): (100, 125, 150)}
+    start = history.start
+    assert history.refresh(t + 300)[tool_key("next")] == (700, 725, 750)
+    assert history.start < start
+    assert history.end == int(NOW.timestamp()) + 300
+    assert sum(history.total.values()) == 40
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_never_starts_a_second_read(factory, monkeypatch):
+    from xagent.web.services import tool_waits as waits
+
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    original = waits.ToolWaitHistory.refresh
+
+    def read(session, start, end):
+        calls.append((start, end))
+        entered.set()
+        release.wait(5)
+        return {}
+
+    def refresh(history, now):
+        try:
+            return original(history, now)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(waits, "_read", read)
+    monkeypatch.setattr(waits.ToolWaitHistory, "refresh", refresh)
+    task = asyncio.create_task(waits.run_tool_wait_refresh_loop(factory))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        assert await asyncio.to_thread(exited.wait, 3)
+    assert len(calls) == 1
+
+
+def test_postgres_refresh_limits_are_transaction_local(factory, monkeypatch):
+    from xagent.web.services import tool_waits as waits
+
+    if factory.kw["bind"].dialect.name != "postgresql":
+        return
+
+    def timeouts(db):
+        return db.execute(
+            sa.text(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')"
+            )
+        ).one()
+
+    with factory() as db:
+        before = timeouts(db)
+
+    def read(db, start, end):
+        assert timeouts(db) == ("1s", "5s")
+        return {}
+
+    monkeypatch.setattr(waits, "_read", read)
+    waits.ToolWaitHistory(factory).refresh(NOW.timestamp())
+    with factory() as db:
+        assert timeouts(db) == before

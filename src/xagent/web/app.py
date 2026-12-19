@@ -2514,8 +2514,8 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     start_document_cache_prune_task(app_instance)
     start_retention_purge_task(app_instance)
     start_tool_duration_prune_task(app_instance)
-    if not get_shared_task_execution_enabled():
-        start_tool_wait_task(app_instance)
+    # Combined hosts can claim work, and split web serves inline previews.
+    start_tool_wait_task(app_instance)
     start_browser_session_sweep_task(app_instance)
     start_task_cleanup_retry_task(app_instance)
     start_community_telemetry_task(app_instance)

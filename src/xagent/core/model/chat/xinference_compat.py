@@ -27,6 +27,10 @@ def set_cache_lifecycle_hosts(hosts: set[str]) -> None:
     _capabilities.clear()
 
 
+def cache_lifecycle_hosts_configured() -> bool:
+    return bool(_hosts)
+
+
 def cache_lifecycle_host_allowed(api_root: str) -> bool:
     return api_root.rstrip("/") in _hosts
 

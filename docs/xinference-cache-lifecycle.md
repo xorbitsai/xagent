@@ -17,7 +17,9 @@ Pattern completion, errors, and runner cleanup report `finished`.
 
 ### Automatic tool wait times
 
-All web and task worker processes refresh a local snapshot every five minutes.
+Web and task worker processes check every five minutes for approved API
+roots. With no approved root they skip local aggregation. A configured
+coordinator still controls shared refreshes.
 This includes shared combined hosts and split web processes running REST
 previews inline. They group successful calls from the last seven days by
 advertised tool name across the deployment. At least 20 samples are required. Durations are
@@ -26,7 +28,7 @@ lower edge of the P10 bin and the upper edge of the P95 bin form the optional
 `wait_window_ms` range. The range guides soft retention and timed LMCache
 warmup. The model still receives the tool result as soon as it is ready.
 
-At startup the reader loads the latest closed five-minute interval first.
+On its first refresh the reader loads the latest closed five-minute interval first.
 It also backfills up to six hours of older records per pass. At steady state
 each refresh reads only the newly closed five-minute interval using the
 finish-time index. The cursor trails wall time
@@ -34,6 +36,9 @@ by at least 30 seconds. Very late commits can miss a slice. Expiry drops whole
 hours, oldest first. The reader keeps at most one million hourly bins and
 limits each read to 100,000 bins. If a historical slice exceeds that limit
 or times out, the reader skips it and continues publishing recent samples.
+An oversized live read is split into five-minute intervals. Only intervals
+that still exceed the limit are skipped. Database errors leave the failed
+interval eligible for retry.
 PostgreSQL reads have a one-second lock timeout and a five-second statement
 timeout. A failed live read keeps the last good snapshot for up to 15 minutes.
 Missing, stale or out-of-range estimates fall back to ordinary waiting.

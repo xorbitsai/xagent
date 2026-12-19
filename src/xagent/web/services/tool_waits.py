@@ -15,6 +15,7 @@ from sqlalchemy import Integer, case, cast, func, select, text
 from sqlalchemy.orm import Session
 
 from ...core.model.chat.cache_lifecycle import WaitWindows, install_tool_waits, tool_key
+from ...core.model.chat.xinference_compat import cache_lifecycle_hosts_configured
 from ..models.tool_call_duration import ToolCallDuration
 from .generation import tick_allowed, wait_tick
 
@@ -32,6 +33,10 @@ _MAX_HISTORY_BINS = 1_000_000
 Histogram = Counter[tuple[str, int]]
 Refresh = Callable[[], Awaitable[WaitWindows]]
 Coordinator = Callable[[Refresh], Awaitable[tuple[WaitWindows, float] | None]]
+
+
+class _BinLimitExceeded(ValueError):
+    """A complete histogram cannot fit in a single read."""
 
 
 def _read(session: Session, start: int, end: int) -> dict[int, Histogram]:
@@ -63,7 +68,7 @@ def _read(session: Session, start: int, end: int) -> dict[int, Histogram]:
     keys: dict[str, str] = {}
     for i, (h, name, duration, count) in enumerate(session.execute(stmt)):
         if i >= _MAX_BINS_PER_READ:
-            raise ValueError("Tool wait summary exceeds its size limit")
+            raise _BinLimitExceeded("Tool wait summary exceeds its size limit")
         if name not in keys:
             keys[name] = tool_key(name)
         hours[int(h) * _HOUR][keys[name], duration] += count
@@ -139,14 +144,7 @@ class ToolWaitHistory:
         since = end - REFRESH_SECONDS if reset else self.end
         # Advance the live cursor independently. A dense historical slice or
         # failed backfill transaction must never strand recent measurements.
-        fresh = self._load(since, end)
-        if reset:
-            self.hours.clear()
-            self.total.clear()
-            self._keys.clear()
-            self.start = since
-        self._add(fresh)
-        self.end = end
+        self._ingest_live(since, end)
 
         if self.start > floor and not self.stopped.is_set():
             start = max(floor, self.start - 6 * _HOUR)
@@ -163,6 +161,28 @@ class ToolWaitHistory:
         self._expire(floor)
         self.windows = _windows(self.total)
         return self.windows
+
+    def _ingest_live(self, start: int, end: int) -> None:
+        try:
+            fresh = self._load(start, end)
+        except _BinLimitExceeded:
+            fresh = None  # Release the oversized result before reading smaller slices.
+        if fresh is None:
+            # Split a missed-tick backlog only on overflow. Keep healthy slices
+            # and advance after each one so a later SQL failure can be retried.
+            if end - start > REFRESH_SECONDS:
+                for since in range(start, end, REFRESH_SECONDS):
+                    self._ingest_live(since, since + REFRESH_SECONDS)
+                return
+            logger.warning("Skipping oversized five-minute tool wait slice")
+            fresh = {}
+        if start != self.end:  # Reset after a gap of more than an hour.
+            self.hours.clear()
+            self.total.clear()
+            self._keys.clear()
+            self.start = start
+        self._add(fresh)
+        self.end = end
 
     def _add(self, additions: dict[int, Histogram]) -> None:
         for hour, counts in additions.items():
@@ -214,6 +234,9 @@ async def run_tool_wait_refresh_loop(
             raise
 
     while True:
+        if coordinator is None and not cache_lifecycle_hosts_configured():
+            await asyncio.sleep(REFRESH_SECONDS)
+            continue
         if not await tick_allowed("tool-waits"):
             await wait_tick("tool-waits", REFRESH_SECONDS)
             continue

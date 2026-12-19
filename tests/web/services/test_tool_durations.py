@@ -805,10 +805,81 @@ def test_oversize_backfill_does_not_stall_new_intervals(factory, monkeypatch):
     assert sum(history.total.values()) == 40
 
 
-@pytest.mark.asyncio
-async def test_cancelled_refresh_never_starts_a_second_read(factory, monkeypatch):
+@pytest.mark.parametrize("catch_up", [False, True])
+def test_oversize_live_slice_skips_only_its_five_minutes(
+    factory, monkeypatch, catch_up
+):
+    from xagent.core.model.chat.cache_lifecycle import tool_key
     from xagent.web.services import tool_waits as waits
 
+    monkeypatch.setattr(waits, "_MAX_BINS_PER_READ", 1)
+    _add(factory, [100, 200], finished_at=NOW - timedelta(minutes=1))
+    _add(factory, [500] * 20, finished_at=NOW)
+    history = waits.ToolWaitHistory(factory)
+    t = NOW.timestamp() + 30
+    if catch_up:
+        history.refresh(t - 300)
+    else:
+        assert history.refresh(t) == {}
+        assert history.end == int(NOW.timestamp())
+
+    assert history.refresh(t + 300) == {tool_key("search"): (500, 525, 550)}
+    assert sum(history.total.values()) == 20
+    assert history.end == int(NOW.timestamp()) + 300
+
+
+def test_failed_live_read_retries_without_advancing_cursor(factory, monkeypatch):
+    from xagent.web.services import tool_waits as waits
+
+    history = waits.ToolWaitHistory(factory)
+    t = NOW.timestamp() + 30
+    history.refresh(t)
+    _add(factory, [100] * 20, finished_at=NOW)
+
+    def unavailable(*args):
+        raise sa.exc.OperationalError("read", {}, OSError())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(waits, "_read", unavailable)
+        with pytest.raises(sa.exc.OperationalError):
+            history.refresh(t + 300)
+    assert history.end == int(NOW.timestamp())
+    assert history.refresh(t + 300) == {waits.tool_key("search"): (100, 125, 150)}
+
+
+@pytest.mark.asyncio
+async def test_local_refresh_checks_approved_hosts_each_tick(monkeypatch):
+    from xagent.core.model.chat import xinference_compat as compat
+    from xagent.web.services import tool_waits as waits
+
+    monkeypatch.setattr(compat, "_hosts", frozenset())
+    ticks = 0
+    reads = []
+
+    async def sleep(seconds):
+        nonlocal ticks
+        ticks += 1
+        if ticks == 3:
+            raise asyncio.CancelledError
+        hosts = {"https://example.test/v1"} if ticks == 1 else set()
+        monkeypatch.setattr(compat, "_hosts", frozenset(hosts))
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(waits, "install_tool_waits", lambda *_: None)
+    monkeypatch.setattr(
+        waits.ToolWaitHistory, "refresh", lambda *_: reads.append(ticks)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await waits.run_tool_wait_refresh_loop(lambda: pytest.fail("unexpected SQL"))
+    assert reads == [1]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_never_starts_a_second_read(factory, monkeypatch):
+    from xagent.core.model.chat import xinference_compat as compat
+    from xagent.web.services import tool_waits as waits
+
+    monkeypatch.setattr(compat, "_hosts", frozenset({"https://example.test/v1"}))
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     calls = []
     original = waits.ToolWaitHistory.refresh

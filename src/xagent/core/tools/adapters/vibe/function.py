@@ -78,6 +78,16 @@ class FunctionTool(AbstractBaseTool):
     def is_async(self) -> bool:
         return self._is_async
 
+    def _validate_parsed_args(self, parsed_args: BaseModel) -> None:
+        """Validate Pydantic-parsed arguments in the caller's context.
+
+        ``run_json_async`` runs a synchronous callable in a fresh, empty
+        context, so a ContextVar-based check inside the callable cannot see
+        the caller's setting. Subclasses that need one hook here instead: this
+        runs after Pydantic coercion (bytes/bytearray become ``str``) and
+        before that context is dropped.
+        """
+
     def return_value_as_string(self, value: Any) -> str:
         try:
             if isinstance(value, BaseModel):
@@ -155,6 +165,7 @@ class FunctionTool(AbstractBaseTool):
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         parsed_args = self._args_type(**args)
+        self._validate_parsed_args(parsed_args)
         if not self._is_async:
             import contextvars
             import functools
@@ -189,6 +200,7 @@ class FunctionTool(AbstractBaseTool):
         if self._is_async:
             raise RuntimeError("This tool is async only; please use run_json_async()")
         parsed_args = self._args_type(**args)
+        self._validate_parsed_args(parsed_args)
         return_value = self.func(**parsed_args.model_dump())
 
         if isinstance(return_value, BaseModel):

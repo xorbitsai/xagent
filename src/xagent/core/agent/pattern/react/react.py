@@ -4495,6 +4495,10 @@ class ReActPattern(AgentPattern):
         messages[matching_indexes[0]] = replacement
 
     def _normalize_llm_response(self, response: Any) -> dict[str, Any]:
+        from ....tools.adapters.vibe.python_executor import (
+            RAW_PYTHON_CONTROLS_REJECTED_KEY,
+        )
+
         if isinstance(response, str):
             content = unwrap_final_answer_content(response)
             return {
@@ -4508,7 +4512,17 @@ class ReActPattern(AgentPattern):
             text = unwrap_final_answer_content(str(response))
             return {"content": text, "tool_calls": [], "done": True, "raw": response}
 
-        tool_calls = self._normalize_tool_calls(response.get("tool_calls", []))
+        raw_tool_calls = response.get("tool_calls", [])
+        tool_calls = self._normalize_tool_calls(raw_tool_calls)
+        if any(
+            call.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is True for call in tool_calls
+        ):
+            # A rejected call must not persist either the original or the
+            # NUL-stripped source in the provider-response snapshot that a
+            # checkpoint stores. Keep every other call untouched.
+            raw_tool_calls = self._redact_rejected_python_tool_calls(raw_tool_calls)
+            response = {**response, "tool_calls": raw_tool_calls}
+            self.last_response = response
         content_value: Any = response.get("content")
         if content_value is None:
             content_value = (
@@ -4526,10 +4540,39 @@ class ReActPattern(AgentPattern):
         return {
             "content": content_value,
             "tool_calls": tool_calls,
-            "raw_tool_calls": response.get("tool_calls", []),
+            "raw_tool_calls": raw_tool_calls,
             "done": bool(done),
             "raw": response,
         }
+
+    def _redact_rejected_python_tool_calls(self, tool_calls: list[Any]) -> list[Any]:
+        """Replace rejected Python calls with a source-free snapshot entry."""
+        from ....tools.adapters.vibe.python_executor import (
+            rejection_marker_for_python_tool_call,
+        )
+
+        redacted: list[Any] = []
+        for index, tool_call in enumerate(tool_calls):
+            parts = tool_call_parts(tool_call)
+            if parts is None:
+                redacted.append(tool_call)
+                continue
+            call_id, name, arguments = parts
+            marker = rejection_marker_for_python_tool_call(
+                name,
+                self._coerce_arguments(arguments, tool_name=name),
+            )
+            if marker is None:
+                redacted.append(tool_call)
+                continue
+            redacted.append(
+                {
+                    "id": call_id or f"tool_call_{index}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(marker)},
+                }
+            )
+        return redacted
 
     def _provider_state_for_context(
         self, normalized_response: dict[str, Any]
@@ -4547,6 +4590,10 @@ class ReActPattern(AgentPattern):
         return {}
 
     def _normalize_tool_calls(self, tool_calls: list[Any]) -> list[dict[str, Any]]:
+        from ....tools.adapters.vibe.python_executor import (
+            rejection_marker_for_python_tool_call,
+        )
+
         normalized: list[dict[str, Any]] = []
         issued_at = datetime.now(timezone.utc).timestamp()
         for index, tool_call in enumerate(tool_calls):
@@ -4554,19 +4601,24 @@ class ReActPattern(AgentPattern):
             if parts is None:
                 continue
             call_id, name, arguments = parts
-
-            normalized.append(
-                {
-                    "id": call_id or f"tool_call_{index}",
-                    "invocation_id": uuid.uuid4().hex,
-                    "issued_at": issued_at,
-                    "name": name,
-                    "args": strip_nul_from_tool_arguments(
-                        self._coerce_arguments(arguments, tool_name=name),
-                        tool_name=name,
-                    ),
-                }
-            )
+            coerced_args = self._coerce_arguments(arguments, tool_name=name)
+            # Decide before NUL stripping: stripping hides the evidence and
+            # could hand the executor a control-free rewrite of the source.
+            marker = rejection_marker_for_python_tool_call(name, coerced_args)
+            entry: dict[str, Any] = {
+                "id": call_id or f"tool_call_{index}",
+                "invocation_id": uuid.uuid4().hex,
+                "issued_at": issued_at,
+                "name": name,
+                "args": (
+                    {}
+                    if marker is not None
+                    else strip_nul_from_tool_arguments(coerced_args, tool_name=name)
+                ),
+            }
+            if marker is not None:
+                entry.update(marker)
+            normalized.append(entry)
 
         return [call for call in normalized if call.get("name")]
 
@@ -8124,6 +8176,13 @@ class ReActPattern(AgentPattern):
         context: Any,
         timing: _ToolTiming,
     ) -> Any:
+        from ....tools.adapters.vibe.python_executor import (
+            raise_if_python_tool_call_rejected,
+        )
+
+        # A call rejected before NUL stripping carries no usable source; fail
+        # it here, before matching or invoking any tool.
+        raise_if_python_tool_call_rejected(tool_call)
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
             raise ValueError(

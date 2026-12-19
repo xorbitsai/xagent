@@ -7549,6 +7549,7 @@ class ReActPattern(AgentPattern):
                             tool_call, tools, context=context, timing=timing
                         ),
                         tool_call=tool_call,
+                        stamp_tool_call=timing.stamp,
                         **hint,
                     )
             except ToolCallInterrupted as exc:

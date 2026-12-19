@@ -124,6 +124,10 @@ def without_connector_categories(categories: Any) -> list[str] | None:
 class _DelegatedAgentDatabaseTraceHandler:
     """Persist child-agent traces in the parent task history."""
 
+    # Stores the event through the task's database handler; see
+    # ``TraceHandler.is_durable_trace_store``.
+    is_durable_trace_store = True
+
     def __init__(
         self,
         *,

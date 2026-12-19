@@ -538,7 +538,7 @@ async def _stop_and_cancel_running_turn(
     an unknown outcome for a call cut while it ran, the real one for a call
     that had already finished. ``cancel_task`` waits for that as it waits for
     the rest of the run's cleanup: storing the event takes as long as it
-    takes, and each trace handler gets at most
+    takes, and each trace handler that delivers it gets at most
     ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` with it (see ``turn_stop``), so
     a client that stops reading does not hold the stop. Until the cancel
     reaches a part of the run, that part goes on as it would without the
@@ -549,9 +549,7 @@ async def _stop_and_cancel_running_turn(
 
     The log line counts the end events the stop attempted and those whose
     write raised. The default trace store logs a failed write instead of
-    raising, so the attempts are not a count of stored events; an insert
-    that outlasts the handler limit and then fails is logged only as the
-    handler's cancellation.
+    raising, so the attempts are not a count of stored events.
     """
     started = time.monotonic()
     signal = manager.stop_signal(task_id)

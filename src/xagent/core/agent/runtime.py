@@ -655,12 +655,12 @@ class PatternRuntime:
 
         The write runs as its own task, so a further cancellation of this one
         does not cut it short. Storing the event has no time limit, and each
-        trace handler gets at most ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS``
-        with it (see ``turn_stop``), so a client that stops reading does not
-        hold the stop. A write that raises is counted, and the cancellation
-        goes on as it would have. A failed commit of the event store is left
-        to the store's own report; any other failure is logged here by its
-        type only, without its text.
+        trace handler that delivers it gets at most
+        ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` with it (see ``turn_stop``),
+        so a client that stops reading does not hold the stop. A write that
+        raises is counted, and the cancellation goes on as it would have. A
+        failed commit of the event store is left to the store's own report;
+        any other failure is logged here by its type only, without its text.
         """
         signal = active_turn_stop_signal.get()
         if (
@@ -861,6 +861,7 @@ class PatternRuntime:
         invoke: Callable[[], Any],
         *,
         tool_call: dict[str, Any] | None = None,
+        stamp_tool_call: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         expected_wait_ms: int | None = None,
     ) -> Any:
         """Run a tool call as a cancellable subtask owned by this runtime.
@@ -870,6 +871,13 @@ class PatternRuntime:
         cancellation then goes on (see ``_record_stopped_tool_call``). A tool
         that swallows the cancellation and returns hands its result back as
         usual, and the pattern records it.
+
+        ``stamp_tool_call`` returns ``tool_call`` with what the pattern adds
+        to the end event of a call that is not stopped, such as ReAct's
+        measured duration. It is applied once the tool task has settled and
+        before that end event is written, so a call that had already returned
+        or raised gets the same payload as when nothing is stopped. The end
+        event of a cut call does not copy those fields. It must not raise.
         """
 
         if await self._before_work_call():
@@ -917,6 +925,8 @@ class PatternRuntime:
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
                 if wait_cancelled:
+                    if stamp_tool_call is not None and tool_call is not None:
+                        tool_call = stamp_tool_call(tool_call)
                     await self._record_stopped_tool_call(tool_call, task)
 
     async def stream_final_answer(

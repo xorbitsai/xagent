@@ -251,6 +251,10 @@ def _convert_float_to_datetime(timestamp: Any) -> datetime:
 class DatabaseTraceHandler(BaseTraceHandler):
     """Enhanced trace handler that saves events to database with clear scope handling."""
 
+    # With no event writer, this handler is where the event is stored, so the
+    # stop record's handler limit does not cut it short (see ``Tracer``).
+    is_durable_trace_store = True
+
     def __init__(self, task_id: int, build_id: Optional[str] = None):
         super().__init__()
         self.task_id = task_id

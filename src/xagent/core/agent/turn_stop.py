@@ -25,11 +25,12 @@ besides the records:
   cancel finds the task changed and is rejected as stale, as it is without
   a stop; if it ends cancelled, the cancel takes that settlement as its own.
 
-Each trace handler gets at most ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS``
-with the end event a stop writes, so a client that stops reading cannot hold
-the stop. Storing the event has no time limit: an event writer stores it
-before any handler runs, and without one the default trace store, itself a
-handler, finishes its insert before it lets the cancellation through.
+Each trace handler that delivers the end event a stop writes gets at most
+``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` with it, so a client that stops
+reading cannot hold the stop. Storing the event has no time limit: an event
+writer stores it before any handler runs, and without one the default trace
+store, itself a handler, is marked as the store and is not limited, so it
+counts and logs the outcome of its own insert.
 
 A stop is not a pause: ``PatternRuntime.request_interrupt`` unwinds the run to
 a resumable result, a stop never does.
@@ -67,8 +68,7 @@ class TurnStopSignal:
     whose write raised. The default trace store logs a failed write and does
     not raise, so an attempt is not proof that the event was stored. A trace
     handler cancelled at ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` is not a
-    failed write either; a default-store insert that outlasts that limit
-    and then fails is logged only as that cancellation.
+    failed write either.
     Event-loop thread only.
     """
 

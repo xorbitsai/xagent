@@ -20,12 +20,33 @@ from tests.core.agent.turn_stop_harness import (
     build_pattern,
     run_pattern,
     start_turn,
+    stop,
     stop_when_the_tool_settles,
     wait_for,
 )
+from tests.web.services.test_task_execution_event_writer import (
+    canonical as canonical_fixture,
+)
+from tests.web.services.test_task_execution_event_writer import engine as engine_fixture
+from tests.web.services.test_task_execution_event_writer import (
+    facts,
+)
+from tests.web.services.test_task_execution_event_writer import (
+    task_id as task_id_fixture,
+)
+from tests.web.services.test_v2_tool_interaction_settlement import _new_run
 from xagent.core.agent import PatternRuntime
 from xagent.core.agent import runtime as agent_runtime
-from xagent.core.agent.trace import TraceHandler, Tracer
+from xagent.core.agent.checkpoint import TraceCheckpointStore
+from xagent.core.agent.trace import (
+    TraceAction,
+    TraceCategory,
+    TraceEventType,
+    TraceHandler,
+    Tracer,
+    TraceScope,
+    trace_handler_timeout,
+)
 from xagent.core.agent.turn_stop import (
     STOP_CUT_UNKNOWN_MESSAGE,
     TurnStopSignal,
@@ -36,14 +57,17 @@ from xagent.web.models.task import TaskStatus, TraceEvent
 from xagent.web.services import external_task_cancel
 from xagent.web.services import task_command_execution as command_execution_service
 from xagent.web.services import task_execution as task_execution_service
-from xagent.web.services import task_orchestrator
+from xagent.web.services import task_orchestrator, trace_handlers
 from xagent.web.services.task_command_transport import (
     ClaimedTaskCommand,
     TaskCommandKind,
 )
+from xagent.web.services.task_event_display import load_event_display_snapshot
 from xagent.web.services.task_execution import BackgroundTaskManager
+from xagent.web.services.task_lease_service import bind_task_lease_context
 from xagent.web.services.task_orchestrator import TaskTurnPayload
 from xagent.web.services.trace_handlers import DatabaseTraceHandler
+from xagent.web.tracing import ExecutionEventTraceAdapter, create_task_tracer
 
 from .conftest import _direct_db_session
 from .test_external_task_cancel import (
@@ -56,6 +80,9 @@ from .test_external_task_cancel import (
 )
 
 manager = task_execution_service.background_task_manager
+canonical = canonical_fixture
+engine = engine_fixture
+task_id = task_id_fixture
 
 
 class _Turn:
@@ -468,6 +495,124 @@ async def test_a_held_live_handler_does_not_hold_the_stop(
     [end] = [data for data in stored if "outcome_unknown" in data]
     assert end["outcome_unknown"] is True
     assert (signal.end_event_attempts, signal.end_event_failures) == (1, 0)
+
+
+@pytest.mark.parametrize("insert", ["succeeds", "fails"])
+async def test_the_default_store_keeps_its_late_outcome(
+    insert: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The default trace store is not cut at the stop record's handler limit.
+
+    An insert that outlasts the limit is counted and logged by the store as
+    it ends, as without a limit, and the tracer reports no handler failure.
+    """
+    writes: list[str] = []
+
+    def count(name: str, attributes: dict[str, Any] | None = None) -> None:
+        if name == "xagent.trace.database.writes":
+            writes.append((attributes or {})["outcome"])
+
+    class SlowInsert:
+        async def run(self, *_writers: Any, **_kwargs: Any) -> None:
+            await asyncio.sleep(0.2)
+            if insert == "fails":
+                raise RuntimeError("insert failed")
+
+    monkeypatch.setattr(trace_handlers, "increment_performance_counter", count)
+    monkeypatch.setattr(trace_handlers, "get_trace_database_runtime", SlowInsert)
+    tracer = Tracer()
+    tracer.add_handler(DatabaseTraceHandler(1))
+
+    async def emit() -> None:
+        trace_handler_timeout.set(0.05)
+        await tracer.trace_event(
+            TraceEventType(TraceScope.ACTION, TraceAction.END, TraceCategory.TOOL),
+            task_id="1",
+            step_id="s",
+            data={"tool_name": "book"},
+        )
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(asyncio.create_task(emit()), timeout=10)
+
+    assert writes == (["succeeded"] if insert == "succeeds" else ["failed"])
+    assert "was cancelled after" not in caplog.text
+    assert ("Failed to save trace event to database for task 1" in caplog.text) is (
+        insert == "fails"
+    )
+
+
+async def test_a_stop_on_a_v2_task_commits_the_cut_call_before_the_run_ends(
+    canonical: Any,
+) -> None:
+    """With the conversation event store, under the run's lease.
+
+    The END is committed by the time the run has unwound, before anything
+    waiting on the run, such as settlement, resumes. It shares the START's
+    run and tool attempt, and the public tool step is failed with the
+    uncertainty message.
+    """
+    factory, v2_task_id = canonical
+    lease = _new_run(factory, v2_task_id)
+    tool = FakeTool("book", gate=asyncio.Event())
+    signal = TurnStopSignal()
+    with bind_task_lease_context(lease):
+        tracer = create_task_tracer(v2_task_id)
+        # Only the store: the live handlers are covered elsewhere.
+        tracer.handlers = [
+            h for h in tracer.handlers if isinstance(h, ExecutionEventTraceAdapter)
+        ]
+        runtime = PatternRuntime(
+            execution_id=str(v2_task_id), tracer=TraceCheckpointStore(tracer)
+        )
+
+        async def run() -> dict[str, Any]:
+            active_turn_stop_signal.set(signal)
+            return await run_pattern(
+                build_pattern("react", ["book"]),
+                tools=[tool],
+                llm=ToolCallingLLM(("book", "call-1")),
+                runtime=runtime,
+            )
+
+        task = asyncio.create_task(run())
+    kinds_when_the_run_ended: list[str] = []
+
+    def read_when_the_run_ends(_task: Any) -> None:
+        with factory() as db:
+            kinds_when_the_run_ended.extend(
+                row.kind
+                for row in facts(db, v2_task_id)
+                if row.kind.startswith("tool_execution_")
+            )
+
+    task.add_done_callback(read_when_the_run_ends)
+    await wait_for(lambda: bool(tool.calls))
+    stop(signal, task)
+    await asyncio.wait([task], timeout=10)
+
+    assert task.cancelled()
+    assert kinds_when_the_run_ended == ["tool_execution_start", "tool_execution_end"]
+    assert (signal.end_event_attempts, signal.end_event_failures) == (1, 0)
+    with factory() as db:
+        start, end = [
+            row
+            for row in facts(db, v2_task_id)
+            if row.kind.startswith("tool_execution_")
+        ]
+        assert start.run_id == end.run_id == lease.run_id
+        assert start.tool_attempt_id is not None
+        assert start.tool_attempt_id == end.tool_attempt_id
+        assert end.payload["data"]["outcome_unknown"] is True
+        [step] = [
+            step
+            for step in map_trace_events_to_public_steps(
+                list(load_event_display_snapshot(db, v2_task_id).events)
+            )
+            if step["type"] == "tool_call"
+        ]
+    assert step["status"] == "failed"
+    assert step["data"]["error"] == STOP_CUT_UNKNOWN_MESSAGE
 
 
 @pytest.mark.usefixtures("_test_db")

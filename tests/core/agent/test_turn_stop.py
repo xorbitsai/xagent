@@ -58,6 +58,8 @@ def assert_cut(end: dict[str, Any]) -> None:
     assert end["interrupted"] is True
     assert end["outcome_unknown"] is True
     assert end["error"] == end["interrupt_reason"] == STOP_CUT_UNKNOWN_MESSAGE
+    # A cut call ran for an unknown part of its time, so it has no duration.
+    assert "duration_ms" not in end
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -155,7 +157,9 @@ def tool_outcome_events(tracer: RecordingTracer) -> list[Any]:
     for _, data in events:
         assert data["invocation_id"] == start["invocation_id"]
         assert data["event_step_id"] == start["event_step_id"]
-    per_run = {"invocation_id", "event_step_id"}
+        # Measured, so present on both sides but not equal by construction.
+        assert isinstance(data["duration_ms"], int)
+    per_run = {"invocation_id", "event_step_id", "duration_ms"}
     return [
         (kind, {k: v for k, v in data.items() if k not in per_run})
         for kind, data in events
@@ -266,6 +270,67 @@ async def test_a_tool_that_ended_without_an_ordinary_outcome_is_cut(
     [end] = tracer.of(TOOL_END)
     assert_cut(end)
     assert tracer.of(TOOL_ERROR) == []
+
+
+@pytest.mark.parametrize(
+    ("ending", "event_type"),
+    [
+        ("returned", TOOL_END),
+        ("raised", TOOL_ERROR),
+        ("running", TOOL_END),
+        ("interrupted", TOOL_END),
+    ],
+)
+async def test_the_stamp_reaches_only_a_settled_call(
+    ending: str, event_type: str
+) -> None:
+    """``stamp_tool_call`` is applied before the stop's record is written.
+
+    A call that had already returned or raised keeps what the stamp adds,
+    as its end event does when nothing is stopped. The record of a cut call
+    copies none of it.
+    """
+    signal = TurnStopSignal()
+    tracer = RecordingTracer()
+    runtime = PatternRuntime(execution_id="direct", tracer=tracer)
+    tool_call = make_tool_call("book")
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    task: asyncio.Task[Any]
+
+    async def tool() -> Any:
+        if ending == "running":
+            started.set()
+            await asyncio.Event().wait()
+        # Queued before the tool task wakes its waiter, so the cancel
+        # reaches a waiter whose tool has already settled.
+        loop.call_soon(stop, signal, task)
+        if ending == "raised":
+            raise RuntimeError("provider timed out")
+        if ending == "interrupted":
+            raise ToolCallInterrupted("paused")
+        return {"success": True}
+
+    async def call() -> Any:
+        active_turn_stop_signal.set(signal)
+        return await runtime.run_tool_call(
+            tool,
+            tool_call=tool_call,
+            stamp_tool_call=lambda call: {**call, "duration_ms": 7},
+        )
+
+    task = asyncio.create_task(call())
+    if ending == "running":
+        await asyncio.wait_for(started.wait(), timeout=10)
+        stop(signal, task)
+    await ended(task)
+
+    [record] = tracer.of(event_type)
+    if ending in ("returned", "raised"):
+        assert record["duration_ms"] == 7
+        assert "outcome_unknown" not in record
+    else:
+        assert_cut(record)
 
 
 async def test_a_call_without_an_id_is_not_recorded() -> None:
@@ -579,12 +644,20 @@ async def test_pattern_runtime_adapters_forward_the_call(adapter: type) -> None:
         else _AutoChildRuntime(Parent(), AutoPattern(), root)
     )
     tool_call = make_tool_call("book")
+
+    def stamp(call: dict[str, Any]) -> dict[str, Any]:
+        return call
+
     await runtime.run_tool_call(
-        lambda: None, tool_call=tool_call, expected_wait_ms=1000
+        lambda: None,
+        tool_call=tool_call,
+        stamp_tool_call=stamp,
+        expected_wait_ms=1000,
     )
 
     [run] = calls
     assert run["expected_wait_ms"] == 1000
+    assert run["stamp_tool_call"] is stamp
     assert run["tool_call"]["invocation_id"] == tool_call["invocation_id"]
     if adapter is _DAGStepRuntime:
         assert run["tool_call"]["step_id"] == "step-1"
@@ -682,12 +755,10 @@ async def test_a_handler_past_the_limit_does_not_hold_the_next(
     the event's data.
     """
     delivered: list[str] = []
-    release = asyncio.Event()
 
     class SlowHandler(TraceHandler):
         async def handle_event(self, event: Any) -> None:
-            asyncio.get_running_loop().call_later(0.2, release.set)
-            await release.wait()
+            await asyncio.sleep(0.2)
             delivered.append("slow")
 
     class NextHandler(TraceHandler):

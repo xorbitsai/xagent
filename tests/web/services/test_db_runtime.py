@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.orm import Session
 
 from xagent.web.services.db_runtime import (
     await_task_settlement,
     drain_async_task_cancellation_safe,
     is_database_pool_timeout,
     propagate_deferred_cancellation,
+    regain_db_connection,
     run_db_io_cancellation_safe,
 )
 
@@ -108,6 +114,25 @@ async def test_run_db_io_offloads_operation_from_event_loop() -> None:
     assert result == "done"
     assert len(operation_thread_ids) == 1
     assert operation_thread_ids[0] != loop_thread_id
+
+
+_CALLER_VALUE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "caller_value", default="unset"
+)
+
+
+@pytest.mark.asyncio
+async def test_run_db_io_on_a_given_executor_sees_the_callers_context() -> None:
+    """As on the default executor, the work sees the caller's context variables."""
+    _CALLER_VALUE.set("caller")
+    with ThreadPoolExecutor(1, thread_name_prefix="given") as executor:
+        seen = await run_db_io_cancellation_safe(
+            lambda: (threading.current_thread().name, _CALLER_VALUE.get()),
+            executor=executor,
+        )
+
+    assert seen[0].startswith("given")
+    assert seen[1] == "caller"
 
 
 @pytest.mark.asyncio
@@ -299,6 +324,48 @@ async def test_drain_async_task_drains_after_repeated_cancellation() -> None:
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(waiter, timeout=1)
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_regain_cancelled_while_its_thread_waits_ends_after_the_thread(
+    tmp_path: Path,
+) -> None:
+    """A cancelled regain does not leave its thread waiting for a connection."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'regain.db'}",
+        connect_args={"check_same_thread": False},
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    holder = Session(engine)
+    waiting = Session(engine)
+    try:
+        holder.connection()
+        waiting_for_pool = threading.Event()
+        checkout = waiting.connection
+
+        def announce_then_check_out() -> object:
+            waiting_for_pool.set()
+            return checkout()
+
+        waiting.connection = announce_then_check_out  # type: ignore[method-assign]
+        regain = asyncio.create_task(regain_db_connection(waiting))
+        await _wait_for_thread_event(waiting_for_pool)
+        regain.cancel()
+        done, _ = await asyncio.wait({regain}, timeout=0.3)
+        assert done == set()
+        holder.close()
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError):
+                await regain
+        assert engine.pool.checkedout() == 1
+        waiting.close()
+        assert engine.pool.checkedout() == 0
+    finally:
+        holder.close()
+        waiting.close()
+        engine.dispose()
 
 
 def test_pool_timeout_classifier_walks_exception_chain() -> None:

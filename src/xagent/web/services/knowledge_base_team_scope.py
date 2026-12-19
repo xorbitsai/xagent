@@ -352,7 +352,12 @@ def resolve_knowledge_base_access(
 def notify_knowledge_base_renamed(
     db: Session | None, user_id: int, old_name: str, new_name: str
 ) -> None:
-    """Notify the app; hooks must open a session when ``db`` is None."""
+    """Notify the app; hooks must open a session when ``db`` is None.
+
+    The rename route calls this in a worker thread, on a session opened for
+    this call and committed right after it, so a hook may wait for row locks
+    but must not depend on the event loop or on thread-local state.
+    """
     if _renamed_hook is not None and old_name != new_name:
         _renamed_hook(db, int(user_id), old_name, new_name)
 

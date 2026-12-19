@@ -51,6 +51,7 @@ from ..types import (
     ChunkType,
     StreamChunk,
 )
+from ..xinference_compat import apply_cache_lifecycle
 from .base import BaseLLM
 
 logger = logging.getLogger(__name__)
@@ -857,6 +858,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
 
         # Prepare the completion parameters
         completion_params = {
@@ -1270,6 +1272,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
 
         # Prepare the completion parameters
         completion_params = {
@@ -1526,6 +1529,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        apply_cache_lifecycle(self._client, self._model_name, extra_body)
 
         # Prepare completion parameters
         completion_params = {

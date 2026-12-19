@@ -47,6 +47,7 @@ def test_shutdown_loop_inventory_is_classified() -> None:
         "stop_task_lease_recovery_task",
     }
     per_process = {
+        "stop_tool_wait_task",
         "stop_browser_session_sweep_task",
         "stop_community_telemetry_task",  # Reports are coordinated in the database.
     }

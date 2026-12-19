@@ -12,6 +12,7 @@ from ..routing_context import xinference_interactive, xinference_routing_key
 from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
+from ..xinference_compat import cache_lifecycle_host_allowed
 from .base import BaseLLM
 
 logger = logging.getLogger(__name__)
@@ -236,9 +237,22 @@ class XinferenceLLM(BaseLLM):
             if metadata is not None:
                 config["cache_session"] = metadata
 
-    async def _update_cache_session(self, session: dict[str, Any]) -> None:
+    async def _update_cache_session(self, session: dict[str, Any]) -> bool:
         if self._client is not None:
+            # Native endpoints may be registered by a user. Only an approved
+            # API root may receive deployment-wide timings. Explicit per-run
+            # overrides carry an estimate alone and remain available.
+            if "wait_window_ms" in session and not cache_lifecycle_host_allowed(
+                self._client.base_url.rstrip("/") + "/v1"
+            ):
+                session = {
+                    k: v
+                    for k, v in session.items()
+                    if k not in ("expected_wait_ms", "wait_window_ms")
+                }
             await self._client.update_cache_session(self._model_uid, session)
+            return "wait_window_ms" in session
+        return False
 
     async def chat(
         self,

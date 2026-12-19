@@ -21,6 +21,13 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
         "xagent.core.model.chat.cache_lifecycle.monotonic_ns", lambda: 0
     )
 
+    from contextlib import nullcontext
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("calculator"): (100, 250, 400)}, 60)
+
     async def run(wait):
         runtime = PatternRuntime()
         events = []
@@ -46,7 +53,11 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
             ]
         )
         tool = Tool()
-        with xinference_tool_waits({"calculator": wait, "other": 30}):
+        with (
+            xinference_tool_waits({"calculator": wait, "other": 30})
+            if wait is not None
+            else nullcontext()
+        ):
             await ReActPattern(max_iterations=2, finalize_after_tool_result=flash).run(
                 context=context, tools=[tool], llm=llm, runtime=runtime
             )
@@ -55,12 +66,16 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
         assert tool.calls == [{"expression": "1+1"}]
         first = events[0]
         assert first["phase"] == "waiting"
-        assert set(first) == {"id", "revision", "phase", "expected_wait_ms"}
-        assert first["expected_wait_ms"] == wait
+        if wait is None:
+            assert first["expected_wait_ms"] == 250
+            assert first["wait_window_ms"] == [100, 400]
+        else:
+            assert set(first) == {"id", "revision", "phase", "expected_wait_ms"}
+            assert first["expected_wait_ms"] == wait
         assert events[-1]["phase"] == "finished"
         assert all("expected_wait_ms" not in item for item in events[1:])
 
-    await asyncio.gather(run(10_000), run(20_000))
+    await asyncio.gather(run(10_000), run(20_000), run(None))
 
 
 def test_only_trusted_tool_waits_are_used():
@@ -459,13 +474,13 @@ async def test_repeated_cancellation_still_removes_work_from_runtime(
     original_sync = runtime._sync_cache_phase
     first = True
 
-    async def sync(expected_wait_ms=None):
+    async def sync(expected_wait_ms=None, wait_window_ms=None):
         nonlocal first
         if first:
             first = False
             blocking_sync.set()
             await asyncio.Event().wait()
-        await original_sync(expected_wait_ms)
+        await original_sync(expected_wait_ms, wait_window_ms)
 
     async def work(**kwargs):
         try:
@@ -594,3 +609,272 @@ async def test_finished_does_not_retry_permanent_http_errors(status) -> None:
         await session._publisher
     notify.assert_awaited_once()
     assert not session._finished_providers
+
+
+@pytest.mark.asyncio
+async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    now = 0
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: now * 1_000_000)
+    monkeypatch.setattr(hints, "_HEARTBEAT_INTERVAL", 0.01)
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("search"): (100, 300, 500)}, 60)
+    runtime = PatternRuntime()
+    updates = asyncio.Queue()
+    release = asyncio.Event()
+    runtime._cache_session.register(("server", "model"), updates.put)
+    first = asyncio.create_task(
+        runtime.run_tool_call(release.wait, **hints.tool_wait_hint("search"))
+    )
+    try:
+        initial = await asyncio.wait_for(updates.get(), 2)
+        assert initial["wait_window_ms"] == [100, 500]
+        now = 350
+        heartbeat = await asyncio.wait_for(updates.get(), 2)
+        assert heartbeat["expected_wait_ms"] == 0
+        assert heartbeat["wait_window_ms"] == [0, 150]
+        assert heartbeat["revision"] == initial["revision"]
+        now = 500
+        expired = await asyncio.wait_for(updates.get(), 2)
+        assert "wait_window_ms" not in expired and "expected_wait_ms" not in expired
+        await runtime.run_tool_call(
+            lambda: asyncio.sleep(0), **hints.tool_wait_hint("search")
+        )
+
+        async def next_revision():
+            while True:
+                update = await updates.get()
+                if update["revision"] > initial["revision"]:
+                    return update
+
+        retracted = await asyncio.wait_for(next_revision(), 2)
+        assert retracted["phase"] == "waiting"
+        assert "wait_window_ms" not in retracted and "expected_wait_ms" not in retracted
+    finally:
+        release.set()
+        await first
+        await runtime.finish_cache_session()
+
+
+@pytest.mark.asyncio
+async def test_wait_window_retraction_survives_heartbeat_cooldown(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(hints, "_HEARTBEAT_INTERVAL", 0.01)
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+    key = ("server", "model")
+    attempts = []
+    failed = asyncio.Event()
+    recovered = asyncio.Event()
+    phase_only = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def notify(payload):
+        attempts.append(payload)
+        if len(attempts) == 2:
+            failed.set()
+            raise TimeoutError
+        if len(attempts) == 3:
+            recovered.set()
+
+    async def filtered(payload):
+        if "wait_window_ms" not in payload:
+            phase_only.put_nowait(payload)
+        return False
+
+    session.register(key, notify)
+    session.register(("filtered", "model"), filtered)
+    first = asyncio.create_task(
+        runtime.run_tool_call(
+            release.wait, expected_wait_ms=300, wait_window_ms=(100, 500)
+        )
+    )
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        assert attempts[0]["wait_window_ms"] == [100, 500]
+        assert attempts[1] == attempts[0]
+        await runtime.run_tool_call(lambda: asyncio.sleep(0))
+        # The next heartbeat proves the retraction wake has been consumed.
+        heartbeat = await asyncio.wait_for(phase_only.get(), 2)
+        assert heartbeat["revision"] == attempts[0]["revision"]
+        assert len(attempts) == 2
+        session._retry_after.pop(key)
+        await asyncio.wait_for(recovered.wait(), 2)
+        assert attempts[2] == {
+            "id": session.id,
+            "phase": "waiting",
+            "revision": attempts[0]["revision"] + 1,
+        }
+    finally:
+        release.set()
+        await first
+        await runtime.finish_cache_session()
+        if session._publisher is not None:
+            await session._publisher
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control_status", [200, 307, 308])
+async def test_platform_cache_session_only_on_capable_trusted_host(
+    monkeypatch, control_status
+):
+    from collections import OrderedDict
+
+    import httpx
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
+
+    from xagent.core.model.chat import xinference_compat
+    from xagent.core.model.chat.basic.openai import OpenAICompatibleLLM
+    from xagent.core.model.chat.cache_lifecycle import AgentCacheSession
+
+    requests = []
+
+    def respond(request):
+        import json
+
+        requests.append((request.url.path, json.loads(request.content or b"{}")))
+        if request.url.path == "/v1/models/redirect":
+            return httpx.Response(307, headers={"Location": "/other/yes"})
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "supports_agent_cache_lifecycle": request.url.path.endswith("/yes")
+                },
+            )
+        if request.url.path.endswith("cache_sessions"):
+            if control_status in (307, 308):
+                return httpx.Response(control_status, headers={"Location": "/other"})
+            return httpx.Response(200, json={"accepted": True})
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "model": "yes",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    host = "https://example.test/v1"
+    monkeypatch.setattr(xinference_compat, "_hosts", frozenset([host]))
+    monkeypatch.setattr(xinference_compat, "_capabilities", OrderedDict())
+    session = AgentCacheSession()
+    async with (
+        AsyncOpenAI(
+            api_key="test",
+            base_url=host,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(respond), follow_redirects=True
+            ),
+        ) as client,
+        AsyncAzureOpenAI(
+            api_key="test",
+            azure_endpoint="https://example.openai.azure.com",
+            api_version="2024-10-21",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        ) as azure,
+    ):
+
+        async def run():
+            body = {}
+            xinference_compat.apply_cache_lifecycle(azure, "yes", body)
+            assert not body and not xinference_compat._probes
+            xinference_compat.apply_cache_lifecycle(client, "redirect", body)
+            await asyncio.gather(*xinference_compat._probes)
+            xinference_compat.apply_cache_lifecycle(client, "redirect", body)
+            assert "cache_session" not in body
+            assert not any(path == "/other/yes" for path, _ in requests)
+            for _ in range(2):
+                xinference_compat.apply_cache_lifecycle(client, "no", body)
+                assert not body
+            await asyncio.gather(*xinference_compat._probes)
+            xinference_compat.apply_cache_lifecycle(client, "no", body)
+            assert not body
+            llm = OpenAICompatibleLLM("yes", host, "test")
+            llm._client = client
+            await llm.chat(messages=[{"role": "user", "content": "cold"}])
+            await asyncio.gather(*xinference_compat._probes)
+            await llm.chat(messages=[{"role": "user", "content": "warm"}])
+            await session.transition("finished")
+            await session._publisher
+
+        await session.create_task(run())
+    assert sorted(path for path, _ in requests) == sorted(
+        [
+            "/v1/models/redirect",
+            "/v1/models/no",
+            "/v1/models/yes",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            "/v1/models/yes/cache_sessions",
+        ]
+    )
+    first, second = [body for path, body in requests if path.endswith("/completions")]
+    assert "cache_session" not in first
+    assert second["cache_session"] == {"id": session.id, "revision": 0}
+    assert requests[-1][1]["phase"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_controls_keep_credentials_distinct_and_retry_only_transient_sdk_errors(
+    monkeypatch,
+):
+    from collections import Counter, OrderedDict
+
+    import httpx
+    from openai import AsyncOpenAI
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.core.model.chat import xinference_compat as compat
+
+    host = "https://example.test/v1"
+    monkeypatch.setattr(compat, "_hosts", frozenset([host]))
+    monkeypatch.setattr(compat, "_capabilities", OrderedDict())
+    monkeypatch.setattr(hints, "_FINISH_RETRY_DELAY", 0)
+    monkeypatch.setattr(hints, "_warned_providers", OrderedDict())
+    session = hints.AgentCacheSession()
+    calls = Counter()
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"supports_agent_cache_lifecycle": True})
+        auth = request.headers["authorization"]
+        calls[auth] += 1
+        return httpx.Response(
+            401 if auth == "Bearer a" else 503, json={"error": "failed"}
+        )
+
+    def client(key):
+        return AsyncOpenAI(
+            api_key=key,
+            base_url=host,
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+
+    async with client("a") as first, client("b") as second:
+
+        async def run():
+            for sdk in (first, second):
+                compat.apply_cache_lifecycle(sdk, "model", {})
+            await asyncio.gather(*compat._probes)
+            for sdk in (first, second):
+                body = {}
+                compat.apply_cache_lifecycle(sdk, "model", body)
+                assert "cache_session" in body
+            await session.transition("finished")
+            await session._publisher
+
+        await session.create_task(run())
+    assert calls == {"Bearer a": 1, "Bearer b": 2}

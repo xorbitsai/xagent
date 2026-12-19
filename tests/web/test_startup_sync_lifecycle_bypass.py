@@ -331,8 +331,12 @@ async def test_clean_standby_activation_never_gates_requests(monkeypatch):
     ):
         monkeypatch.setattr(app_module, name, Mock())
 
+    # Shared execution still runs previews on the web process.
+    start_waits = Mock()
+    monkeypatch.setattr(app_module, "start_tool_wait_task", start_waits)
     await app_module._start_local_runtime_loops(test_app)
     try:
+        start_waits.assert_called_once_with(test_app)
         assert test_app.state.file_storage_startup_sync_gating is False
         # Sync still running, yet the wait returns at once and /ready is not 503.
         await asyncio.wait_for(

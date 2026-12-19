@@ -7,8 +7,9 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from time import monotonic_ns
-from typing import Any, Awaitable, Callable
+from hashlib import sha256
+from time import monotonic, monotonic_ns
+from typing import Any, Awaitable, Callable, TypedDict
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -17,8 +18,9 @@ _HINT_TIMEOUT = 3.0
 _HINT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 60.0  # Refresh well before Xinference's 300-second expiry.
 _FINISH_RETRY_DELAY = 0.1
-_ProviderKey = tuple[str, str]
-_Notify = Callable[[dict[str, Any]], Awaitable[None]]
+_ProviderKey = tuple[str, str] | tuple[str, str, bytes]
+# Providers that filter automatic windows return False when they omit one.
+_Notify = Callable[[dict[str, Any]], Awaitable[bool | None]]
 _background_hints: set[asyncio.Task[None]] = set()
 _warned_providers: OrderedDict[_ProviderKey, None] = OrderedDict()
 _tool_waits: ContextVar[dict[str, int] | None] = ContextVar(
@@ -44,11 +46,37 @@ def xinference_tool_waits(waits_ms: Mapping[str, int]) -> Iterator[None]:
         _tool_waits.reset(token)
 
 
-def tool_wait_hint(name: str) -> dict[str, int]:
+class ToolWaitHint(TypedDict, total=False):
+    expected_wait_ms: int
+    wait_window_ms: tuple[int, int]
+
+
+# One immutable-by-convention snapshot per process. No provider, Redis or DB
+# work (including on misses) on the tool call path.
+WaitWindows = dict[str, tuple[int, int, int]]
+_snapshot: tuple[float, WaitWindows] = (0, {})
+
+
+def tool_key(name: str) -> str:
+    return sha256(name.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def install_tool_waits(windows: WaitWindows, ttl: float) -> None:
+    global _snapshot
+    _snapshot = (monotonic() + ttl, dict(windows))
+
+
+def tool_wait_hint(name: str) -> ToolWaitHint:
     waits = _tool_waits.get()
-    if waits is None or name not in waits:
-        return {}
-    return {"expected_wait_ms": waits[name]}
+    if waits is not None:
+        return {"expected_wait_ms": waits[name]} if name in waits else {}
+    expires, windows = _snapshot
+    if monotonic() < expires and isinstance(name, str):
+        window = windows.get(tool_key(name))
+        if window is not None:
+            start, expected, end = window
+            return {"expected_wait_ms": expected, "wait_window_ms": (start, end)}
+    return {}
 
 
 @dataclass
@@ -57,12 +85,19 @@ class AgentCacheSession:
     revision: int = 0
     phase: str = "active"
     _wait_deadline_ms: int | None = field(default=None, init=False, repr=False)
+    _wait_window: tuple[int, int] | None = field(default=None, init=False, repr=False)
     _providers: dict[_ProviderKey, _Notify] = field(default_factory=dict, repr=False)
     _finished_providers: tuple[tuple[_ProviderKey, _Notify], ...] = field(
         default=(), init=False, repr=False
     )
     _publisher: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _window_revisions: dict[_ProviderKey, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _retractions: dict[_ProviderKey, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _retry_after: dict[_ProviderKey, float] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -71,7 +106,10 @@ class AgentCacheSession:
         if self.phase == "finished":
             return None
         self._providers[key] = notify
-        return {"id": self.id, "revision": self.revision}
+        return {
+            "id": self.id,
+            "revision": self.revision + self._retractions.get(key, 0),
+        }
 
     def create_task(self, call: Awaitable[Any]) -> asyncio.Future[Any]:
         token = agent_cache_session.set(self)
@@ -81,7 +119,11 @@ class AgentCacheSession:
             agent_cache_session.reset(token)
 
     async def transition(
-        self, phase: str, *, expected_wait_ms: int | None = None
+        self,
+        phase: str,
+        *,
+        expected_wait_ms: int | None = None,
+        wait_window_ms: tuple[int, int] | None = None,
     ) -> None:
         """Update local state immediately; never await HTTP on the work path."""
         # A second tool makes a previously published single-tool wait unreliable.
@@ -89,15 +131,32 @@ class AgentCacheSession:
         retract_wait = self._wait_deadline_ms is not None and expected_wait_ms is None
         if self.phase == "finished" or (self.phase == phase and not retract_wait):
             return
+        # Phase changes and manual overrides are shared. Only the recipients
+        # of an automatic window advance their revision on its retraction.
+        if self.phase != phase or self._wait_window is None:
+            self.revision += 1
+        now = monotonic_ns() // 1_000_000
         self._wait_deadline_ms = (
-            monotonic_ns() // 1_000_000 + expected_wait_ms
+            now + expected_wait_ms
             if phase == "waiting"
             and type(expected_wait_ms) is int
             and 0 <= expected_wait_ms <= _MAX_WAIT_MS
             else None
         )
+        self._wait_window = None
+        if self._wait_deadline_ms is not None and wait_window_ms is not None:
+            start, end = wait_window_ms
+            if (
+                type(start) is int
+                and type(end) is int
+                and start < end
+                and 0 <= start <= self._wait_deadline_ms - now <= end <= 300_000
+            ):
+                self._wait_window = (now + start, now + end)
+            else:
+                # A malformed automatic hint must never become a manual estimate.
+                self._wait_deadline_ms = None
         self.phase = phase
-        self.revision += 1
         if phase == "finished":
             self._finished_providers = tuple(self._providers.items())
             self._providers.clear()
@@ -114,17 +173,34 @@ class AgentCacheSession:
         callback: _Notify,
         payload: dict[str, Any],
         *,
+        retract_window: bool = False,
         force: bool = False,
     ) -> bool:
         """Return whether a transient failure is eligible for a terminal retry."""
+        if retract_window:
+            if self._window_revisions.get(key) != payload["revision"]:
+                return False
+            # The wake is consumed even in cooldown. Carry the retraction
+            # forward so the next heartbeat can clear the old window.
+            self._retractions[key] = self._retractions.get(key, 0) + 1
         now = asyncio.get_running_loop().time()
         if not force and self._retry_after.get(key, 0) > now:
             return False
+        update = dict(
+            payload, revision=payload["revision"] + self._retractions.get(key, 0)
+        )
         try:
-            await asyncio.wait_for(callback(payload), _HINT_TIMEOUT)
+            delivered = await asyncio.wait_for(callback(update), _HINT_TIMEOUT)
+            # Keep the original recipient across heartbeats after the window expires.
+            if "wait_window_ms" in update and delivered is not False:
+                self._window_revisions[key] = payload["revision"]
         except Exception as exc:  # noqa: BLE001 - hints must not fail execution
             self._retry_after[key] = now + _HINT_COOLDOWN
-            status = getattr(exc, "status", None)
+            status = (
+                getattr(exc, "status_code", None)
+                or getattr(getattr(exc, "response", None), "status_code", None)
+                or getattr(exc, "status", None)
+            )
             if key not in _warned_providers:
                 _warned_providers[key] = None
                 if len(_warned_providers) > 256:
@@ -142,8 +218,13 @@ class AgentCacheSession:
 
     async def _publish(self) -> None:
         """Coalesce transitions into one sender and refresh long tool waits."""
+        published = None
         try:
             while True:
+                # A wake with the same shared revision retracts a published
+                # window. A heartbeat or a coalesced first wait goes to all.
+                retract_window = self._wake.is_set() and published == self.revision
+                published = self.revision
                 self._wake.clear()
                 payload = {
                     "id": self.id,
@@ -152,8 +233,13 @@ class AgentCacheSession:
                 }
                 # Account for time queued behind a prior notification or heartbeat.
                 if self._wait_deadline_ms is not None:
-                    remaining = self._wait_deadline_ms - monotonic_ns() // 1_000_000
-                    if remaining >= 0:
+                    now = monotonic_ns() // 1_000_000
+                    remaining = self._wait_deadline_ms - now
+                    if self._wait_window is not None and now < self._wait_window[1]:
+                        start, end = self._wait_window
+                        payload["expected_wait_ms"] = max(0, remaining)
+                        payload["wait_window_ms"] = [max(0, start - now), end - now]
+                    elif self._wait_window is None and remaining >= 0:
                         payload["expected_wait_ms"] = remaining
                 finished = self.phase == "finished"
                 callbacks = (
@@ -163,7 +249,13 @@ class AgentCacheSession:
                 )
                 retries = await asyncio.gather(
                     *(
-                        self._notify(key, callback, payload, force=finished)
+                        self._notify(
+                            key,
+                            callback,
+                            payload,
+                            retract_window=retract_window,
+                            force=finished,
+                        )
                         for key, callback in callbacks
                     )
                 )
@@ -193,6 +285,8 @@ class AgentCacheSession:
             if self.phase == "finished":
                 self._finished_providers = ()
                 self._retry_after.clear()
+                self._window_revisions.clear()
+                self._retractions.clear()
 
 
 agent_cache_session: ContextVar[AgentCacheSession | None] = ContextVar(

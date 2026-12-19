@@ -11,7 +11,10 @@ const toastWarningMock = vi.hoisted(() => vi.fn())
 const useAuthMock = vi.hoisted(() => vi.fn(() => ({ token: "token", inTeam: false })))
 const translateMock = vi.hoisted(() => vi.fn((key: string) => key))
 
-vi.mock("@/lib/api-wrapper", () => ({ apiRequest: apiRequestMock }))
+vi.mock("@/lib/api-wrapper", async (importOriginal) => ({
+  apiRequest: apiRequestMock,
+  RequestNotSentError: (await importOriginal<typeof import("@/lib/api-wrapper")>()).RequestNotSentError,
+}))
 vi.mock("@/lib/oauth-launch", async () => ({
   openOAuthAuthorizationPopup: (await import("@/test/oauth-popup-double")).openOAuthPopupDouble,
   isOAuthSuccessMessage: (await import("@/test/oauth-popup-double")).isOAuthSuccessMessageDouble,
@@ -2496,6 +2499,96 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
       await act(async () => answerLists[1]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
       await waitFor(() => expect(statusRequests()).toHaveLength(1))
     })
+
+    it("keeps the current opening's badges when a list from an earlier opening answers last", async () => {
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      const answerLists: Array<(response: object) => void> = []
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerLists.push(resolve) })
+        }
+        if (url.endsWith("/api/connectors/status")) return answerStatus()
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender } = render(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(1))
+      rerender(closed())
+      rerender(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(2))
+      const card = () => within(screen.getByTestId("connector-card-records"))
+
+      await act(async () => answerLists[1]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await waitFor(() => card().getByText("tools.mcp.sharing.teamTool"))
+
+      await act(async () => answerLists[0]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await act(async () => {})
+      card().getByText("tools.mcp.sharing.teamTool")
+      expect(statusRequests()).toHaveLength(1)
+    })
+
+    it("keeps loading when a list from an earlier opening answers before the current one", async () => {
+      const answerLists: Array<(response: object) => void> = []
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return new Promise((resolve) => { answerLists.push(resolve) })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      const { rerender } = render(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(1))
+      rerender(closed())
+      rerender(dialog())
+      await waitFor(() => expect(answerLists).toHaveLength(2))
+
+      await act(async () => answerLists[0]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await act(async () => {})
+      expect(screen.queryByText("tools.mcp.dialog.serversFound")).toBeNull()
+      expect(screen.queryByText("Records MCP")).toBeNull()
+
+      await act(async () => answerLists[1]({ ok: true, json: async () => [hookResolvedCustomMcp()] }))
+      await screen.findByText("Records MCP")
+      screen.getByText("tools.mcp.dialog.serversFound")
+    })
+
+    it("sends no retry of a status read once the dialog is closed", async () => {
+      // The transport is the real one, so its own retry is what is under test.
+      const { apiRequest } = await vi.importActual<typeof import("@/lib/api-wrapper")>("@/lib/api-wrapper")
+      const { AUTH_CACHE_KEY } = await import("@/lib/auth-cache")
+      const now = Date.now()
+      localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify({
+        schemaVersion: 2, sessionId: "dialog-retry", credentialRevision: 0, profileRevision: 0,
+        user: { id: "1", username: "alice", email: null, is_admin: false },
+        token: "access", refreshToken: "refresh",
+        timestamp: now, expiresAt: now + 120_000, refreshExpiresAt: now + 240_000,
+      }))
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"))
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined)
+      useAuthMock.mockReturnValue({ token: "token", inTeam: true })
+      apiRequestMock.mockImplementation((url: string, init?: RequestInit, _session?: undefined, hooks?: Parameters<typeof apiRequest>[3]) => {
+        if (url.includes("/api/mcp/apps?")) {
+          return Promise.resolve({ ok: true, json: async () => [hookResolvedCustomMcp()] })
+        }
+        if (url.endsWith("/api/connectors/status")) return apiRequest(url, init, undefined, hooks)
+        throw new Error(`Unexpected request: ${url}`)
+      })
+      try {
+        const { rerender } = render(dialog())
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+        rerender(closed())
+        // Past both retry delays of the transport (100 ms and 200 ms).
+        await act(() => new Promise((resolve) => setTimeout(resolve, 400)))
+
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(consoleError).not.toHaveBeenCalledWith(
+          "Failed to load connector sharing status:",
+          expect.anything(),
+        )
+      } finally {
+        fetchMock.mockRestore()
+        consoleError.mockRestore()
+        localStorage.removeItem(AUTH_CACHE_KEY)
+      }
+    })
   })
 
   it("withholds the ownership badge when the sharing route does not answer for an entry (#1623)", async () => {
@@ -2521,6 +2614,8 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
       expect(apiRequestMock).toHaveBeenCalledWith(
         "http://api.local/api/connectors/status",
         expect.objectContaining({ method: "POST" }),
+        undefined,
+        { shouldSend: expect.any(Function) },
       )
     })
 
@@ -2559,6 +2654,8 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
       expect(apiRequestMock).toHaveBeenCalledWith(
         "http://api.local/api/connectors/status",
         expect.objectContaining({ method: "POST" }),
+        undefined,
+        { shouldSend: expect.any(Function) },
       )
     })
 

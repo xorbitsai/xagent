@@ -32,7 +32,7 @@ import {
 import { useI18n } from "@/contexts/i18n-context"
 import { useAuth } from "@/contexts/auth-context"
 import { useMcpApps } from "@/contexts/mcp-apps-context"
-import { apiRequest } from "@/lib/api-wrapper"
+import { apiRequest, RequestNotSentError } from "@/lib/api-wrapper"
 import { isOAuthSuccessMessage, openOAuthAuthorizationPopup } from "@/lib/oauth-launch"
 import { toast } from "@/components/ui/sonner"
 import { Input } from "@/components/ui/input"
@@ -203,11 +203,14 @@ export function ConnectMcpDialog({
   const inTeamRef = React.useRef(inTeam)
   inTeamRef.current = inTeam
   // One object per opening and per closing of the dialog, replaced in the
-  // render that changes `open`. A status read is sent only for the opening its
-  // caller started in, and only while that opening is still the current one:
-  // closing the dialog, or closing and opening it again, drops it.
+  // render that changes `open`. Work started for an opening counts only while
+  // isCurrentOpening holds for it: once the dialog is closed, or closed and
+  // opened again, a list read started in that opening changes nothing here,
+  // and no status request is sent for it, retries and replays included.
   const openingRef = React.useRef<{ readonly open: boolean }>({ open })
   if (openingRef.current.open !== open) openingRef.current = { open }
+  const isCurrentOpening = (opening: { readonly open: boolean }) =>
+    opening.open && opening === openingRef.current
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -326,13 +329,15 @@ export function ConnectMcpDialog({
       const response = await apiRequest(`${getApiUrl()}/api/mcp/apps?${params.toString()}`)
       if (response.ok) {
         const data = sanitizeAppIntegrations(await response.json())
+        if (!isCurrentOpening(opening)) return
         setApps(data)
         void loadSharingStatus(data, opening)
       }
     } catch (error) {
       console.error("Failed to load apps:", error)
     } finally {
-      setIsLoadingApps(false)
+      // Every opening starts its own list read, which clears this when it settles.
+      if (isCurrentOpening(opening)) setIsLoadingApps(false)
     }
   }
 
@@ -368,10 +373,10 @@ export function ConnectMcpDialog({
 
   // Batch-fetch team-sharing status for connected connectors and merge it into
   // the apps list so cards/settings can show Shared/Private/Needs-config.
-  // `opening` is the dialog opening the caller started in; nothing is sent once
-  // the dialog has been closed, or closed and opened again, since then.
+  // `opening` is the dialog opening the caller started in; no attempt of the
+  // request, first, retry or replay, is sent once it is no longer current.
   const loadSharingStatus = async (list: AppIntegration[], opening: { readonly open: boolean }) => {
-    if (!opening.open || opening !== openingRef.current) return
+    if (!isCurrentOpening(opening)) return
     // /api/connectors/status is an overlay-only route; standalone has no team
     // sharing, so skip it entirely when the user is not in a team.
     if (!inTeamRef.current) return
@@ -383,7 +388,8 @@ export function ConnectMcpDialog({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refs }),
-      })
+      }, undefined, { shouldSend: () => isCurrentOpening(opening) })
+      // Also the original 401 when the opening no longer wanted a replay.
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
       // Only the latest read may set the status.
@@ -405,6 +411,8 @@ export function ConnectMcpDialog({
       // The settings dialog may have been opened before this answer arrived.
       setSelectedApp((prev) => prev && withStatus(prev))
     } catch (error) {
+      // A retry the opening no longer wanted: nothing was sent, nothing to report.
+      if (error instanceof RequestNotSentError) return
       console.error("Failed to load connector sharing status:", error)
     }
   }

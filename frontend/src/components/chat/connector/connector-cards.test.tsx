@@ -6,8 +6,8 @@ import { resolveTranslation } from "@/i18n/translations"
 import type { ConnectorConnectResult } from "@/lib/page-extension-contracts"
 import { cosmosConnector, cosmosResultCard, customMcpConnector, googleConnector, zendeskConnector } from "./fixtures"
 
-const api = vi.hoisted(() => ({ saveConnector: vi.fn(), skipConnector: vi.fn(), getConnectorState: vi.fn(), resumeConnector: vi.fn(), completeConnector: vi.fn(), testCustomMcpServer: vi.fn(), saveCustomMcpServer: vi.fn() }))
-const popup = vi.hoisted(() => ({ openBuiltinOAuthPopup: vi.fn() }))
+const api = vi.hoisted(() => ({ saveConnector: vi.fn(), skipConnector: vi.fn(), getConnectorState: vi.fn(), resumeConnector: vi.fn(), completeConnector: vi.fn(), testCustomMcpServer: vi.fn(), saveCustomMcpServer: vi.fn(), startCustomMcpOAuth: vi.fn(), listCustomMcpOAuthTools: vi.fn(), saveCustomMcpOAuth: vi.fn() }))
+const popup = vi.hoisted(() => ({ openBuiltinOAuthPopup: vi.fn(), openMcpServerOAuthPopup: vi.fn() }))
 vi.mock("@/lib/oauth-connect", () => popup)
 vi.mock("@/lib/connector-connect", () => api)
 vi.mock("@/contexts/i18n-context", () => ({
@@ -637,6 +637,144 @@ describe("ConnectorConnectCard custom MCP", () => {
     expect(await screen.findByText("I couldn't reach the service. Check the address.")).toBeInTheDocument()
     expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "failed")
     expect(screen.getByLabelText("MCP server address")).toHaveValue("https://mcp.acme.test/mcp")
+  })
+
+  describe("OAuth sign-in", () => {
+    const ok = { state: "ok", errorCode: null, tools }
+    // Runs the card's `prepare` the way the popup helper does, then reports a closed popup.
+    const openPopup = (over: Record<string, unknown> = {}) =>
+      popup.openMcpServerOAuthPopup.mockImplementation(async ({ prepare }: { prepare: () => Promise<{ serverId: number } | { rejected: unknown }> }) => {
+        const prepared = await prepare()
+        return "rejected" in prepared ? { started: false, rejected: prepared.rejected } : { started: true, serverId: prepared.serverId, ...over }
+      })
+    const pickOAuth = () => fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "oauth" } })
+    const signIn = () => fireEvent.click(screen.getByRole("button", { name: "Sign in and list tools" }))
+
+    beforeEach(() => { popup.openMcpServerOAuthPopup.mockReset() })
+
+    it("has no credential field, and asks the host to sign in with only the typed address", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "ok", errorCode: null, serverId: 7 })
+      api.listCustomMcpOAuthTools.mockResolvedValue(ok)
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      expect(screen.queryByLabelText("API key")).toBeNull()
+      expect(screen.queryByLabelText("Header value")).toBeNull()
+      signIn()
+      await screen.findByText(/Tools this server offers/)
+      expect(api.startCustomMcpOAuth).toHaveBeenCalledWith(customMcpConnector.interaction_id, { url: "https://mcp.acme.test/mcp" })
+      expect(api.listCustomMcpOAuthTools).toHaveBeenCalledWith(customMcpConnector.interaction_id, { serverId: 7 })
+      expect(api.testCustomMcpServer).not.toHaveBeenCalled()
+      expect(screen.getByLabelText(/list_items/)).toBeChecked()
+      expect(screen.getByLabelText(/delete_item/)).not.toBeChecked()
+    })
+
+    it("saves only the ticked tool names, with no address or credential", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "ok", errorCode: null, serverId: 7 })
+      api.listCustomMcpOAuthTools.mockResolvedValue(ok)
+      api.saveCustomMcpOAuth.mockResolvedValue(result({ secretMasked: null }))
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      await screen.findByText(/Tools this server offers/)
+      fireEvent.click(screen.getByLabelText(/get_item/))
+      fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
+      await waitFor(() => expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "connected"))
+      expect(api.saveCustomMcpOAuth).toHaveBeenCalledWith(customMcpConnector.interaction_id, { serverId: 7, allowedTools: ["list_items"] })
+      expect(api.saveCustomMcpServer).not.toHaveBeenCalled()
+    })
+
+    it("rejects an unusable address without opening a popup or calling the host", () => {
+      renderCard()
+      typeUrl("http://mcp.acme.test/mcp")
+      pickOAuth()
+      signIn()
+      expect(screen.getByRole("alert")).toHaveTextContent("full address")
+      expect(popup.openMcpServerOAuthPopup).not.toHaveBeenCalled()
+      expect(api.startCustomMcpOAuth).not.toHaveBeenCalled()
+    })
+
+    it("says so when the server offers no sign-in, and keeps saving off", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "failed", errorCode: "oauth_unsupported", serverId: null })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText("This server doesn't offer a sign-in I can use here.")).toBeInTheDocument()
+      expect(api.listCustomMcpOAuthTools).not.toHaveBeenCalled()
+      expect(screen.getByRole("button", { name: "Save securely" })).toBeDisabled()
+    })
+
+    it("says so when the popup is blocked", async () => {
+      popup.openMcpServerOAuthPopup.mockResolvedValue({ started: false, popupBlocked: true })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText(/Popup blocked/)).toBeInTheDocument()
+      expect(api.listCustomMcpOAuthTools).not.toHaveBeenCalled()
+    })
+
+    it("shows the backend's own reason when the connect POST fails", async () => {
+      popup.openMcpServerOAuthPopup.mockResolvedValue({ started: false, message: "Slow down" })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText("Slow down")).toBeInTheDocument()
+      expect(api.listCustomMcpOAuthTools).not.toHaveBeenCalled()
+    })
+
+    it("locks the address, the auth type and Skip while a sign-in is running", async () => {
+      popup.openMcpServerOAuthPopup.mockReturnValue(new Promise(() => {}))
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      await waitFor(() => expect(screen.getByLabelText("MCP server address")).toBeDisabled())
+      expect(screen.getByLabelText("Authentication")).toBeDisabled()
+      expect(screen.getByRole("button", { name: "Not now" })).toBeDisabled()
+    })
+
+    it("says so when the popup closed without a sign-in the host can use", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "ok", errorCode: null, serverId: 7 })
+      api.listCustomMcpOAuthTools.mockResolvedValue({ state: "failed", errorCode: "oauth_incomplete", tools: [] })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText(/sign-in didn't finish/)).toBeInTheDocument()
+      expect(screen.queryByRole("checkbox")).toBeNull()
+    })
+
+    it("says so when the host has no service for it", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "unavailable", errorCode: null, serverId: null })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText(/isn't available here/)).toBeInTheDocument()
+      expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "unavailable")
+    })
+
+    it("drops a listed tool set when the address changes", async () => {
+      openPopup()
+      api.startCustomMcpOAuth.mockResolvedValue({ state: "ok", errorCode: null, serverId: 7 })
+      api.listCustomMcpOAuthTools.mockResolvedValue(ok)
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      await screen.findByText(/Tools this server offers/)
+      typeUrl("https://other.test/mcp")
+      expect(screen.queryByRole("checkbox")).toBeNull()
+    })
   })
 
   it("says so when the host has no service for it", async () => {

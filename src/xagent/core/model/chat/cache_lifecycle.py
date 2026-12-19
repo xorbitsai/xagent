@@ -177,13 +177,15 @@ class AgentCacheSession:
         force: bool = False,
     ) -> bool:
         """Return whether a transient failure is eligible for a terminal retry."""
-        now = asyncio.get_running_loop().time()
-        if not force and self._retry_after.get(key, 0) > now:
-            return False
         if retract_window:
             if self._window_revisions.get(key) != payload["revision"]:
                 return False
+            # The wake is consumed even in cooldown. Carry the retraction
+            # forward so the next heartbeat can clear the old window.
             self._retractions[key] = self._retractions.get(key, 0) + 1
+        now = asyncio.get_running_loop().time()
+        if not force and self._retry_after.get(key, 0) > now:
+            return False
         update = dict(
             payload, revision=payload["revision"] + self._retractions.get(key, 0)
         )

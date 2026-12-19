@@ -658,6 +658,65 @@ async def test_dynamic_wait_window_ages_and_retracts_on_parallel_call(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_wait_window_retraction_survives_heartbeat_cooldown(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(hints, "_HEARTBEAT_INTERVAL", 0.01)
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+    key = ("server", "model")
+    attempts = []
+    failed = asyncio.Event()
+    recovered = asyncio.Event()
+    phase_only = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def notify(payload):
+        attempts.append(payload)
+        if len(attempts) == 2:
+            failed.set()
+            raise TimeoutError
+        if len(attempts) == 3:
+            recovered.set()
+
+    async def filtered(payload):
+        if "wait_window_ms" not in payload:
+            phase_only.put_nowait(payload)
+        return False
+
+    session.register(key, notify)
+    session.register(("filtered", "model"), filtered)
+    first = asyncio.create_task(
+        runtime.run_tool_call(
+            release.wait, expected_wait_ms=300, wait_window_ms=(100, 500)
+        )
+    )
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        assert attempts[0]["wait_window_ms"] == [100, 500]
+        assert attempts[1] == attempts[0]
+        await runtime.run_tool_call(lambda: asyncio.sleep(0))
+        # The next heartbeat proves the retraction wake has been consumed.
+        heartbeat = await asyncio.wait_for(phase_only.get(), 2)
+        assert heartbeat["revision"] == attempts[0]["revision"]
+        assert len(attempts) == 2
+        session._retry_after.pop(key)
+        await asyncio.wait_for(recovered.wait(), 2)
+        assert attempts[2] == {
+            "id": session.id,
+            "phase": "waiting",
+            "revision": attempts[0]["revision"] + 1,
+        }
+    finally:
+        release.set()
+        await first
+        await runtime.finish_cache_session()
+        if session._publisher is not None:
+            await session._publisher
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("control_status", [200, 307, 308])
 async def test_platform_cache_session_only_on_capable_trusted_host(
     monkeypatch, control_status

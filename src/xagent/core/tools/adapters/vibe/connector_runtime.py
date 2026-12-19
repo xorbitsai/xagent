@@ -6,6 +6,8 @@ web runtime services can use the same connector identity and error shape.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import re
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Mapping
@@ -25,6 +27,20 @@ TARGET_TRANSPORT_HEADERS = "transport_headers"
 TARGET_TOOL_ARGUMENTS = "tool_arguments"
 TARGET_HEADERS = "headers"
 TARGET_BODY_FIELD = "body_field"
+
+MAX_ADAPTER_OPERATION_ID_LENGTH = 255
+MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
+CONNECTOR_RUNTIME_REFRESH_KEY = "_connector_runtime_refresh"
+OAUTH_TOKEN_RESOLVER_REFRESH_KEY = "_oauth_token_resolver_refresh"
+SLACK_ACTOR_RUNTIME_REFRESH_KEY = "_slack_actor_runtime_refresh"
+REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http", "websocket"})
+_MUTABLE_CONNECTION_KEYS = frozenset(
+    {
+        CONNECTOR_RUNTIME_REFRESH_KEY,
+        OAUTH_TOKEN_RESOLVER_REFRESH_KEY,
+        SLACK_ACTOR_RUNTIME_REFRESH_KEY,
+    }
+)
 
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
@@ -410,3 +426,73 @@ def _validate_runtime_source_target(
             raise ValueError(
                 f"runtime binding conflicts with static header {target_key!r}"
             )
+
+
+_ADAPTER_IDENTITY_ATTRIBUTE_MISSING = object()
+
+
+def read_adapter_identity_attribute(target: object, attribute: str) -> Any:
+    """Read a declared identity capability; absent capability is None, accessor faults surface."""
+
+    missing = _ADAPTER_IDENTITY_ATTRIBUTE_MISSING
+    try:
+        declared = inspect.getattr_static(target, attribute, missing)
+    except (AttributeError, TypeError):
+        declared = missing
+    if declared is missing:
+        return None
+    return getattr(target, attribute)
+
+
+def normalize_adapter_identity_value(value: object, max_length: int) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if len(value) > max_length:
+        return None
+    return value
+
+
+def normalize_adapter_operation_id(value: object) -> str | None:
+    return normalize_adapter_identity_value(value, MAX_ADAPTER_OPERATION_ID_LENGTH)
+
+
+def normalize_adapter_connection_fingerprint(value: object) -> str | None:
+    return normalize_adapter_identity_value(
+        value, MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH
+    )
+
+
+def validate_adapter_identity_value(
+    value: object, field_name: str, max_length: int
+) -> None:
+    if (
+        value is not None
+        and normalize_adapter_identity_value(value, max_length) is None
+    ):
+        raise ValueError(
+            f"{field_name} must be a non-empty string of at most {max_length} characters"
+        )
+
+
+def mcp_adapter_connection_fingerprint(connection: object) -> str | None:
+    """Fingerprint a remote MCP connection by transport and url; withheld when unprovable.
+
+    Refreshable connections are withheld because dispatch may use a replacement
+    connection whose endpoint the retained mapping does not identify.
+    """
+
+    if not isinstance(connection, Mapping):
+        return None
+    if any(key in connection for key in _MUTABLE_CONNECTION_KEYS):
+        return None
+    transport = connection.get("transport")
+    if not isinstance(transport, str) or transport not in REMOTE_MCP_TRANSPORTS:
+        return None
+    url = connection.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        digest_bytes = f"{transport}\n{url}".encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return hashlib.sha256(digest_bytes).hexdigest()

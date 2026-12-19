@@ -22,6 +22,7 @@ from xagent.core.tools.adapters.vibe.agent_tool import (
     UpdateAgentTool,
     _assignable_tool_categories,
     _coerce_db_task_id,
+    _DelegatedAgentDatabaseTraceHandler,
     _DelegatedAgentTaskEventTraceHandler,
     build_published_agent_tools_from_records,
     gen_agent_tool_name,
@@ -167,6 +168,62 @@ def test_agent_tool_child_tracer_persists_and_broadcasts(legacy_task_selection) 
     assert all(
         handler.metadata["worker_task_id"] == "agent_17_run" for handler in handlers
     )
+
+
+async def test_delegated_store_is_not_cut_by_the_handler_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A delegated run's store finishes a write that outlasts the limit.
+
+    It stores the event for the parent task, so like the task's own store it
+    is not cancelled at ``trace_handler_timeout``.
+    """
+    import asyncio
+    import logging
+
+    from xagent.core.agent.trace import (
+        TraceAction,
+        TraceCategory,
+        TraceEventType,
+        Tracer,
+        TraceScope,
+        trace_handler_timeout,
+    )
+
+    stored: list[dict[str, Any]] = []
+
+    class SlowStore:
+        authoritative = False
+
+        async def handle_event(self, event: Any) -> None:
+            await asyncio.sleep(0.2)
+            stored.append(dict(event.data))
+
+    monkeypatch.setattr(
+        "xagent.web.tracing.task_database_handler",
+        lambda _task_id, build_id=None: SlowStore(),
+    )
+    tracer = Tracer()
+    tracer.add_handler(
+        _DelegatedAgentDatabaseTraceHandler(
+            task_id=77, build_id="child-run", metadata={"worker_task_id": "child-run"}
+        )
+    )
+
+    async def emit() -> None:
+        trace_handler_timeout.set(0.05)
+        await tracer.trace_event(
+            TraceEventType(TraceScope.ACTION, TraceAction.END, TraceCategory.TOOL),
+            task_id="child-run",
+            step_id="s",
+            data={"tool_name": "book"},
+        )
+
+    with caplog.at_level(logging.WARNING, logger="xagent.core.agent.trace"):
+        await asyncio.wait_for(asyncio.create_task(emit()), timeout=10)
+
+    assert stored == [{"tool_name": "book", "worker_task_id": "child-run"}]
+    assert caplog.messages == []
 
 
 def test_delegation_trace_data_caps_error_text() -> None:

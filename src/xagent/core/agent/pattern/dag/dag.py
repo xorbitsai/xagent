@@ -164,8 +164,18 @@ class _DAGStepRuntime:
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
 
-    async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
-        return await self.parent.run_tool_call(invoke, **kwargs)
+    async def run_tool_call(
+        self,
+        invoke: Any,
+        *,
+        tool_call: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # The parent records the end of a call whose wait a stop cancels, so
+        # it needs the step.
+        if tool_call is not None:
+            tool_call = self._with_step(tool_call)
+        return await self.parent.run_tool_call(invoke, tool_call=tool_call, **kwargs)
 
     async def run_streaming_llm_call(
         self,

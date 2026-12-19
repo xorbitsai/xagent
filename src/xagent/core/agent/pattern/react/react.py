@@ -44,7 +44,10 @@ flag never changes observable results, only latency:
   cancelled call may still have committed externally before cancellation was
   observed, so ``concurrency_safe`` is an explicit idempotency contract as well
   as a concurrency contract. A crash before backfill leaves the whole segment
-  pending for resume under the same contract.
+  pending for resume under the same contract. A stop of the turn (see
+  ``turn_stop.py``) is a cancel, not an interrupt: each call whose wait it
+  cancels records its own end event, and nothing is backfilled or left to
+  resume.
 - I6 (trace pairing): tool trace spans pair START with END/ERROR by
   ``tool_call_id`` rather than tool name, so concurrent same-name calls do not
   cross-attribute (see ``tracing/langfuse/handler.py``).
@@ -7545,6 +7548,8 @@ class ReActPattern(AgentPattern):
                         lambda: self._execute_tool(
                             tool_call, tools, context=context, timing=timing
                         ),
+                        tool_call=tool_call,
+                        stamp_tool_call=timing.stamp,
                         **hint,
                     )
             except ToolCallInterrupted as exc:

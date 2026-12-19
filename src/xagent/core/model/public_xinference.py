@@ -104,11 +104,17 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         async with self.session.post(
             url,
             json=session,
+            allow_redirects=False,
             headers=self._headers,
             # Allow the Cloud upstream budget (1.5 s) plus the client round trip.
             timeout=aiohttp.ClientTimeout(total=2.5),
         ) as response:
             response.raise_for_status()
+            # aiohttp considers unfollowed redirects successful.
+            if not 200 <= response.status < 300:
+                raise aiohttp.ClientResponseError(
+                    response.request_info, response.history, status=response.status
+                )
             await response.read()
 
     async def _guard_model_handle(self, handle: Any) -> Any:

@@ -217,6 +217,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
         "The bounded executor for task-runtime hooks of running executions "
         "(shutdown_task_runtime_hook_executor joins it at shutdown): " + EXEC,
     ),
+    "web/services/tool_waits.py": (1, READ),
     "web/services/trace_database.py": (
         3,
         "Trace-event persistence of running executions, awaited through "

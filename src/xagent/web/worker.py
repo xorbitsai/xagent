@@ -118,6 +118,7 @@ async def run_worker(
     validate_interaction_rollout_at_startup()
     validate_conversation_storage_rollout_at_startup()
     await asyncio.to_thread(lock_deployment_kb_engine)
+    tool_wait_task = None
     recovery = None
     auto_resume = None
     sandbox = None
@@ -158,6 +159,9 @@ async def run_worker(
         # Before this worker claims a task; see ToolRegistry.preload_tool_modules.
         ToolRegistry.preload_tool_modules()
         await start_task_event_bridge()
+        from .services.tool_waits import start_tool_wait_refresh
+
+        tool_wait_task = start_tool_wait_refresh()
         background_task_manager.start_accepting()
         recovery = asyncio.create_task(
             run_task_lease_recovery_loop(
@@ -181,6 +185,9 @@ async def run_worker(
             # Stop every claim path first. Finalizers retain the bridge and
             # runtime resources until execution and its heartbeats have drained.
             await stop_task_command_dispatcher()
+            if tool_wait_task is not None:
+                tool_wait_task.cancel()
+                await asyncio.gather(tool_wait_task, return_exceptions=True)
             if auto_resume is not None:
                 auto_resume.cancel()
                 await asyncio.gather(auto_resume, return_exceptions=True)

@@ -89,6 +89,7 @@ from typing import (
     Callable,
     List,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
 )
@@ -222,6 +223,20 @@ def _logged_error(error: BaseException) -> str:
 def _logged_task_id() -> str:
     """The task the current model call is made for, or ``-`` outside a run."""
     return model_call_task_id.get() or "-"
+
+
+def _raise_keeping_context(error: BaseException) -> NoReturn:
+    """Raise ``error`` with the context it already has, not the active exception."""
+    context = error.__context__
+    cause = error.__cause__
+    suppress = error.__suppress_context__
+    try:
+        raise error
+    except BaseException as raised:
+        raised.__context__ = context
+        raised.__cause__ = cause
+        raised.__suppress_context__ = suppress
+        raise
 
 
 def is_auto_failover_failure(error: BaseException) -> bool:
@@ -1378,11 +1393,10 @@ class _ResolvedRouterLLM(BaseLLM):
         window can wait on the shared executor. A call out of time before
         another model can start ends with a timeout, or with the model's own
         when it was the deadline that cut it. That timeout is returned rather
-        than raised: the caller raises it after its ``except`` block, so it
-        does not carry ``error`` in its chain (a refusal there would make the
-        task terminal), and re-raises ``error`` inside the block, so ``error``
-        keeps the context it was raised with. Check for the timeout first:
-        it is truthy.
+        than raised, so the caller can raise it detached from ``error`` (a
+        refusal there would make the task terminal), while the caller re-raises
+        ``error`` inside its ``except`` block so ``error`` keeps the context it
+        was raised with. Check for the timeout first: it is truthy.
         """
         # Described here, while the failed candidate is still the bound one.
         failure = self._describe_failure(error)
@@ -1596,14 +1610,11 @@ class _ResolvedRouterLLM(BaseLLM):
             except Exception as exc:
                 outcome = await self._fail_over(exc, deadline)
                 if isinstance(outcome, AutoCallDeadlineExceeded):
-                    ran_out = outcome
-                elif outcome:
+                    _raise_keeping_context(outcome)
+                if outcome:
                     continue
-                else:
-                    self._add_exhaustion_note(exc)
-                    raise
-            # Raised outside the ``except`` block: see ``_fail_over``.
-            raise ran_out
+                self._add_exhaustion_note(exc)
+                raise
 
     async def chat(
         self,
@@ -1688,9 +1699,24 @@ class _ResolvedRouterLLM(BaseLLM):
                 **self._kwargs_for_downstream(call_kwargs),
             )
             failed_over = False
-            ran_out: AutoCallDeadlineExceeded | None = None
             started = False
             failure: BaseException | None = None
+            stream_closed = False
+
+            async def close_stream() -> None:
+                nonlocal stream_closed
+                if stream_closed:
+                    return
+                stream_closed = True
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:  # noqa: BLE001 - must not replace the outcome
+                        logger.warning(
+                            "Could not close the Auto candidate stream", exc_info=True
+                        )
+
             try:
                 chunks = aiter(stream)
                 while True:
@@ -1704,8 +1730,29 @@ class _ResolvedRouterLLM(BaseLLM):
                             except StopAsyncIteration:
                                 break
                     except Exception as exc:
-                        failure = exc
-                        break
+                        await close_stream()
+                        if not started:
+                            outcome = await self._fail_over(exc, deadline)
+                            if isinstance(outcome, AutoCallDeadlineExceeded):
+                                _raise_keeping_context(outcome)
+                            if outcome:
+                                failed_over = True
+                                break
+                            self._add_exhaustion_note(exc)
+                            raise
+                        hook = current_discard_stream_hook()
+                        if hook is not None and hook.can_discard():
+                            outcome = await self._fail_over(exc, deadline)
+                            if isinstance(outcome, AutoCallDeadlineExceeded):
+                                _raise_keeping_context(outcome)
+                            if outcome:
+                                hook.on_discard()
+                                failed_over = True
+                                break
+                            self._add_exhaustion_note(exc)
+                            raise
+                        await self._record_failure(exc)
+                        raise
                     raw = getattr(chunk, "raw", None)
                     if getattr(chunk, "type", None) == ChunkType.ERROR and isinstance(
                         raw, BaseException
@@ -1718,41 +1765,31 @@ class _ResolvedRouterLLM(BaseLLM):
                     started = True
                     yield chunk
             finally:
-                aclose = getattr(stream, "aclose", None)
-                if aclose is not None:
-                    try:
-                        await aclose()
-                    except Exception:  # noqa: BLE001 - must not replace the outcome
-                        logger.warning(
-                            "Could not close the Auto candidate stream", exc_info=True
-                        )
+                await close_stream()
             if failure is not None:
                 if not started:
                     outcome = await self._fail_over(failure, deadline)
                     if isinstance(outcome, AutoCallDeadlineExceeded):
-                        ran_out = outcome
-                    elif outcome:
+                        _raise_keeping_context(outcome)
+                    if outcome:
                         failed_over = True
                     else:
                         self._add_exhaustion_note(failure)
-                        raise failure
+                        _raise_keeping_context(failure)
                 else:
                     hook = current_discard_stream_hook()
                     if hook is not None and hook.can_discard():
                         outcome = await self._fail_over(failure, deadline)
                         if isinstance(outcome, AutoCallDeadlineExceeded):
-                            ran_out = outcome
-                        elif outcome:
+                            _raise_keeping_context(outcome)
+                        if outcome:
                             hook.on_discard()
                             failed_over = True
                         else:
                             self._add_exhaustion_note(failure)
-                            raise failure
+                            _raise_keeping_context(failure)
                     else:
                         await self._record_failure(failure)
-                        raise failure
-            if ran_out is not None:
-                # Raised outside the ``except`` block: see ``_fail_over``.
-                raise ran_out
+                        _raise_keeping_context(failure)
             if not failed_over:
                 return

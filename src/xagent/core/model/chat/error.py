@@ -138,6 +138,17 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
+def _stream_retry_vetoed(error: BaseException) -> bool:
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, _RETRY_VETOED_ATTR, False):
+            return True
+        current = current.__cause__
+    return False
+
+
 def is_retryable_stream_error_frame(error: BaseException) -> bool:
     """Whether ``error`` is a retryable Xinference gateway SSE error frame."""
     if isinstance(error, openai.APIStatusError) or _provider_vetoed_retry(error):
@@ -147,6 +158,8 @@ def is_retryable_stream_error_frame(error: BaseException) -> bool:
 
 
 def retry_on(e: Exception) -> bool:
+    if _stream_retry_vetoed(e):
+        return False
     if is_model_network_policy_error(e):
         return False
     if is_context_length_error(e):

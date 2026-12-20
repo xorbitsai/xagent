@@ -1926,8 +1926,9 @@ class OpenAICompatibleLLM(BaseLLM):
                             f"Extracted usage from last chunk: {input_tokens} + {output_tokens} tokens"
                         )
 
-        except LLMTimeoutError:
+        except LLMTimeoutError as e:
             # Re-raise timeout errors for retry
+            self._stream_retryable(e, vetoed=stream_retry_vetoed)
             raise
 
         except openai.APITimeoutError as e:
@@ -1985,6 +1986,9 @@ class OpenAICompatibleLLM(BaseLLM):
         except Exception as e:
             logger.error("OpenAI stream chat failed: %s", redact_sensitive_text(str(e)))
             if _is_retryable_stream_transport_error(e):
+                if stream_retry_vetoed:
+                    mark_provider_retry_vetoed(e)
+                    raise RuntimeError(f"LLM stream chat failed: {str(e)}") from e
                 raise LLMRetryableError(
                     f"OpenAI stream connection failed: {str(e)}"
                 ) from e

@@ -276,6 +276,53 @@ async def test_create_retry_wrapper_does_not_retry_async_generator_after_item():
     assert impl.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("yield_first", "retryable", "expected_calls"),
+    [
+        (False, False, 1),
+        (False, True, 2),
+        (True, True, 1),
+    ],
+    ids=["not-retryable", "retries-exhausted", "after-item"],
+)
+async def test_async_generator_failure_keeps_its_own_context(
+    yield_first: bool, retryable: bool, expected_calls: int
+) -> None:
+    class OwnContextStreamImpl:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        async def stream(self) -> AsyncIterator[str]:
+            self.call_count += 1
+            if yield_first:
+                yield "chunk"
+            try:
+                raise KeyError("the provider's own cause")
+            except KeyError:
+                raise ValueError("bad request")  # noqa: B904 - context is the point
+
+    impl = OwnContextStreamImpl()
+    wrapper = create_retry_wrapper(
+        impl,
+        StreamProtocol,
+        retry_methods={"stream"},
+        strategy=FixedDelay(delay_ms=0),
+        max_retries=2,
+        retry_on=lambda e: retryable and isinstance(e, ValueError),
+    )
+
+    try:
+        raise RuntimeError("the caller's own error")
+    except RuntimeError:
+        with pytest.raises(ValueError) as raised:
+            async for _chunk in wrapper.stream():
+                pass
+
+    assert isinstance(raised.value.__context__, KeyError)
+    assert impl.call_count == expected_calls
+
+
 def test_create_retry_wrapper_no_retry_methods():
     impl = ConcreteImpl()
     wrapper = create_retry_wrapper(

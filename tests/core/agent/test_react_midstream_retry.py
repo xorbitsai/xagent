@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from pydantic import BaseModel
 
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
+from xagent.core.agent.pattern.final_answer_stream import ReActFinalAnswerStreamer
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.error import retry_on
 from xagent.core.model.chat.types import ChunkType, StreamChunk
@@ -72,6 +74,19 @@ class _AckTimeoutOnStart:
         self.events.append(payload)
         if payload.get("type") == "final_answer_start":
             raise httpx.ReadTimeout("acknowledgement timed out")
+
+
+class _StartPendingOutbound:
+    """Holds the START acknowledgement open until released."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self, payload: dict[str, Any]) -> None:
+        if payload.get("type") == "final_answer_start":
+            self.entered.set()
+            await self.release.wait()
 
 
 class _ScriptedStreamLLM(BaseLLM):
@@ -364,6 +379,101 @@ async def test_discarded_partial_tool_arguments_are_not_concatenated() -> None:
     assert result["response"] == "Recovered."
     assert len(llm.stream_calls) == 3
     assert tool.calls == [{"expression": "7*6"}]
+
+
+@pytest.mark.asyncio
+async def test_discarded_partial_final_answer_arguments_are_not_concatenated() -> None:
+    llm = _ScriptedStreamLLM(
+        [
+            [
+                _tool_call_chunk(
+                    call_id="call_final", name="final_answer", arguments='{"ans'
+                ),
+                _upstream_error(),
+            ],
+            [_final_answer_chunk("Recovered."), StreamChunk(type=ChunkType.END)],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _OutboundCollector()
+    context, runtime = _react_runtime(outbound)
+
+    result = await pattern.run(
+        context=context,
+        tools=[tool],
+        llm=_wrapped(llm, max_retries=2),
+        runtime=runtime,
+    )
+
+    assert result["success"] is True
+    assert result["response"] == "Recovered."
+    assert len(llm.stream_calls) == 2
+    assert [event["type"] for event in outbound.events] == [
+        "final_answer_start",
+        "final_answer_delta",
+        "final_answer_end",
+    ]
+    deltas = "".join(
+        event["delta"]
+        for event in outbound.events
+        if event["type"] == "final_answer_delta"
+    )
+    assert deltas == "Recovered."
+
+
+@pytest.mark.asyncio
+async def test_start_attempted_is_set_before_the_start_call_finishes() -> None:
+    outbound = _StartPendingOutbound()
+    _context, runtime = _react_runtime(outbound)
+    streamer = ReActFinalAnswerStreamer(runtime)
+
+    pending = asyncio.create_task(
+        streamer.handle_chunk(_final_answer_chunk("Partial answer."))
+    )
+    await asyncio.wait_for(outbound.entered.wait(), 1.0)
+    assert streamer.emitter.start_attempted is True
+    assert streamer.can_discard_stream() is False
+
+    outbound.release.set()
+    await pending
+    assert streamer.emitter.start_attempted is True
+    assert streamer.can_discard_stream() is False
+
+
+@pytest.mark.asyncio
+async def test_start_timeout_still_marks_start_attempted() -> None:
+    _context, runtime = _react_runtime(_AckTimeoutOnStart())
+    streamer = ReActFinalAnswerStreamer(runtime)
+
+    with pytest.raises(httpx.ReadTimeout):
+        await streamer.handle_chunk(_final_answer_chunk("Partial answer."))
+
+    assert streamer.emitter.start_attempted is True
+    assert streamer.can_discard_stream() is False
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_after_start_attempt_is_not_replayed() -> None:
+    llm = _ScriptedStreamLLM(
+        [
+            [_final_answer_chunk("Partial answer."), _upstream_error()],
+            [_final_answer_chunk("Second answer."), StreamChunk(type=ChunkType.END)],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    context, runtime = _react_runtime(None)
+
+    with pytest.raises(openai.APIError):
+        await pattern.run(
+            context=context,
+            tools=[tool],
+            llm=_wrapped(llm, max_retries=2),
+            runtime=runtime,
+        )
+
+    assert len(llm.stream_calls) == 1
 
 
 @pytest.mark.asyncio

@@ -27,10 +27,12 @@ from xagent.core.model.chat.basic.call_boundary import (
 from xagent.core.model.chat.basic.openai import OpenAILLM, _model_provider_error
 from xagent.core.model.chat.error import (
     is_retryable_stream_error_frame,
+    mark_provider_retry_vetoed,
     retry_on,
     xinference_stream_frame_status,
 )
 from xagent.core.model.chat.exceptions import (
+    LLMRetryableError,
     ModelProviderError,
     ModelProviderRetryableError,
 )
@@ -265,6 +267,100 @@ async def test_live_stream_retry_veto_prevents_replay_without_masking_the_frame(
     assert len(requests) == 1
     assert retry_on(caught.value) is False
     assert classify_provider_failure(caught.value) == PROVIDER_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        openai.APIConnectionError(request=_REQUEST),
+        openai.APITimeoutError(request=_REQUEST),
+        openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, request=_REQUEST),
+            body=None,
+        ),
+        LLMRetryableError("retryable"),
+    ],
+    ids=["connection", "timeout", "rate-limit", "llm-retryable"],
+)
+def test_retry_on_rejects_a_marked_live_stream_veto_for_every_error_type(
+    error: Exception,
+) -> None:
+    mark_provider_retry_vetoed(error)
+
+    assert retry_on(error) is False
+    wrapped = RuntimeError("wrapped")
+    wrapped.__cause__ = error
+    assert retry_on(wrapped) is False
+
+
+class _DisconnectingSSEStream(httpx.AsyncByteStream):
+    """Sends part of an SSE frame, then drops the connection."""
+
+    async def __aiter__(self):
+        yield (
+            b'data: {"id":"c1","object":"chat.completion.chunk",'
+            b'"choices":[{"index":0,"delta":{"content":"Rec'
+        )
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)"
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_live_stream_retry_veto_blocks_midstream_transport_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[str] = []
+
+    async def handle_async_request(
+        _self: Any, request: httpx.Request
+    ) -> httpx.Response:
+        await request.aread()
+        requests.append(str(request.url))
+        response = httpx.Response(
+            200,
+            headers={
+                "content-type": "text/event-stream",
+                "x-should-retry": "false",
+            },
+            stream=_DisconnectingSSEStream(),
+        )
+        response.request = request
+        return response
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
+    )
+    monkeypatch.setattr(
+        "xagent.core.model.network_policy.socket.getaddrinfo",
+        lambda *args: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+
+    model = attach_chat_retry_wrapper(
+        OpenAILLM(
+            "gpt-4o-mini",
+            base_url="https://api.example.test/v1",
+            api_key="k",
+        ),
+        max_retries=3,
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        async for _ in model.stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert not isinstance(caught.value, LLMRetryableError)
 
 
 @pytest.mark.asyncio

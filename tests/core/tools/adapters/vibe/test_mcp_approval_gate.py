@@ -2219,3 +2219,73 @@ async def test_restored_dag_step_projects_post_resume_root_run_id(
     assert direct["status"] == "denied"
     assert target.calls == []
     assert refusal == "nested_delegation_not_approvable"
+
+
+@pytest.mark.asyncio
+async def test_top_level_react_fallback_after_dag_ignores_stale_runtime_execution_id(
+    registrations: list[Any],
+) -> None:
+    from types import SimpleNamespace
+
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.agent.runtime import PatternRuntime
+    from xagent.core.tools.adapters.vibe.agent_tool import (
+        _nested_mcp_refusal_reason,
+    )
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import TaskScopeContext
+
+    root_context = ExecutionContext(
+        execution_id="root-task-fallback",
+        metadata={"task_source": "slack", "run_id": "run-1"},
+    )
+    child_context = root_context.create_child_context(
+        metadata={"dag_step_id": "dag-step-1"},
+    )
+    assert child_context.execution_id != root_context.execution_id
+
+    # Multi-pattern fallback reuses an initially unbound caller-supplied PatternRuntime;
+    # a prior DAG step backfills its execution_id with the synthetic child ID.
+    shared_runtime = PatternRuntime()
+    step_runtime = _DAGStepRuntime(
+        parent=shared_runtime,
+        dag_pattern=SimpleNamespace(),  # type: ignore[arg-type]
+        root_context=root_context,
+        step_id="dag-step-1",
+    )
+    step_runtime.execution_id = child_context.execution_id
+    assert shared_runtime.execution_id == child_context.execution_id
+
+    # Fallback top-level ReAct runs directly against root_context and shared_runtime.
+    ctx = ReActPattern._mcp_gate_execution_context(
+        {"id": "call-fallback-1", "turn_id": "turn-1", "step_id": "react-step-1"},
+        root_context,
+        shared_runtime,
+    )
+    assert ctx.pattern == "react"
+    assert ctx.task_id == "root-task-fallback"
+    scope = TaskScopeContext.from_execution_context(ctx)
+    assert scope is not None and scope.task_id == "root-task-fallback"
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("fallback-interaction-1")
+
+    _register(
+        registrations,
+        gate,
+        _unused_resume,
+        context_applies_to=lambda s: (
+            s is not None and s.task_id == "root-task-fallback"
+        ),
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(ctx):
+        paused = await tool.run_json_async({"text": "x"})
+        refusal = _nested_mcp_refusal_reason()
+
+    assert paused["status"] == "waiting_for_user"
+    assert target.calls == []
+    assert refusal == "nested_delegation_not_approvable"

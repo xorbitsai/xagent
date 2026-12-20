@@ -9,9 +9,10 @@ Scoping contract
 **An unregistered or absent ``task_source`` is not gated.** A call whose source
 has no registration dispatches to the wrapped tool exactly as it did before the
 wrapper existed, and :attr:`MCPApprovalGateTool.metadata` reports the wrapped
-tool's own metadata. Fail-closed behavior applies only to a call whose source
-*is* registered: such a call must present a complete execution identity and a
-connector ref, or it is refused before dispatch.
+tool's own metadata (except ``concurrency_safe=False``, which applies process-wide
+whenever any registration is installed; see below). Fail-closed behavior applies
+only to a call whose source *is* registered: such a call must present a complete
+execution identity and a connector ref, or it is refused before dispatch.
 
 Hosts that need gating must therefore bind ``task_source`` at their own entry
 point. A host that registers a gate for ``"slack"`` but forgets to bind

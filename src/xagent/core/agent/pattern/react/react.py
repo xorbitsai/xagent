@@ -7729,8 +7729,8 @@ class ReActPattern(AgentPattern):
             or None,
             root_task_id=str(
                 getattr(root_context, "execution_id", None)
-                or getattr(runtime, "execution_id", None)
                 or getattr(context, "execution_id", None)
+                or getattr(runtime, "execution_id", None)
                 or ""
             )
             or None,

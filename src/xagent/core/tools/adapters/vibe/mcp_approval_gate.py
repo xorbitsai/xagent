@@ -111,12 +111,15 @@ A host that wants to gate one tenant or one channel flow can either **stamp a
 distinct ``Task.source`` on the tasks it creates** and register that value, or
 (when a source such as ``"external"`` is shared across tenants) supply a
 run/turn-stable :data:`ContextScopeHook` via ``context_applies_to`` on
-:func:`register_mcp_approval_gate`. When ``context_applies_to`` is absent, or
-when no execution context is bound, the registration fails closed and treats
-the source as in scope. Neither ``context_applies_to`` nor ``applies_to`` is
-consulted by :meth:`MCPApprovalGateTool.resume_user_interaction`: once a call
-was paused under a gating source, its pending interaction stays resumable even
-after a scope or feature-flag rollback.
+:func:`register_mcp_approval_gate`. An explicit lookup of a known registered
+source without an execution context (``has_approval_gate_for_source(source)``)
+is conservative and returns ``True``; dispatch and delegation with no bound
+execution context have no ``task_source`` to look up and match no registration.
+Neither ``context_applies_to`` nor ``applies_to`` is consulted by
+:meth:`MCPApprovalGateTool.resume_user_interaction`: once a call was paused
+under a gating source, its pending interaction stays resumable after a scope or
+feature-flag rollback as long as the matching source registration remains
+installed.
 
 **A nested sub-agent run is not covered by the parent's registration.** An
 ``AgentTool`` delegation builds a fresh execution context with no inherited
@@ -128,9 +131,9 @@ approval scope, ``AgentTool`` refuses to materialize MCP tools for a child
 whose parent is subject to a registration, and reports them to the model as
 unavailable. When the parent's source uses ``context_applies_to``, nested
 delegation evaluates only that run/turn-stable :class:`TaskScopeContext`
-predicate (never call-level ``applies_to``), failing closed whenever no parent
-context is bound or the predicate raises. A parent whose source is unregistered
-or excluded by ``context_applies_to`` is unaffected.
+predicate (never call-level ``applies_to``), failing closed whenever the
+predicate raises. A parent with no bound execution context, an unregistered
+source, or a source excluded by ``context_applies_to`` is unaffected.
 """
 
 from __future__ import annotations
@@ -227,6 +230,7 @@ class ToolCallExecutionContext:
     pattern: ExecutionPattern
     react_step_id: str | None = None
     dag_step_id: str | None = None
+    root_task_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_call_id:
@@ -287,7 +291,7 @@ class TaskScopeContext:
             return None
         return cls(
             task_source=context.task_source,
-            task_id=context.task_id,
+            task_id=context.root_task_id or context.task_id,
             run_id=context.run_id,
             turn_id=context.turn_id,
         )

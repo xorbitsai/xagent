@@ -7723,6 +7723,12 @@ class ReActPattern(AgentPattern):
                 or ""
             )
             or None,
+            root_task_id=str(
+                getattr(runtime, "execution_id", None)
+                or getattr(context, "execution_id", None)
+                or ""
+            )
+            or None,
             run_id=str(run_id) if run_id else None,
             turn_id=str(tool_call.get("turn_id")) if tool_call.get("turn_id") else None,
             tool_call_id=str(tool_call.get("id") or ""),

@@ -778,6 +778,100 @@ async def test_web_tool_config_withholds_fingerprint_for_non_fixed_or_custom_oau
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grant_token_type", "instance_url", "provider_user_id"),
+    [
+        ("Bearer", None, None),
+        ("composio", "composio-user-1", "ig-acct-1"),
+    ],
+    ids=["native_facebook_graph", "composio_instagram_graph"],
+)
+async def test_web_tool_config_withholds_fingerprint_for_instagram_grant_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    grant_token_type: str,
+    instance_url: str | None,
+    provider_user_id: str | None,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "test-composio-key")
+    db, server = _seed_builtin_oauth_db(app_id="instagram")
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(
+                return_value=_LegacyOAuthTokenResolution(
+                    access_token="tok-1",
+                    instance_url=instance_url,
+                    token_type=grant_token_type,
+                    provider_user_id=provider_user_id,
+                )
+            ),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_web_tool_config_word_isolates_persisted_provenance_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.mcp_apps import get_builtin_execution_fields_and_optional_scopes
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    execution_fields, _ = get_builtin_execution_fields_and_optional_scopes("word")
+    assert execution_fields is not None
+    canonical_launch = dict(execution_fields["launch_config"])
+    assert "builtin_provenance" in canonical_launch
+    launch_without_provenance = {
+        k: v for k, v in canonical_launch.items() if k != "builtin_provenance"
+    }
+
+    db_missing, server_missing = _seed_builtin_oauth_db(
+        app_id="word",
+        custom_launch_config=launch_without_provenance,
+    )
+    db_valid, server_valid = _seed_builtin_oauth_db(app_id="word")
+    try:
+        for db, server, expected in (
+            (db_missing, server_missing, None),
+            (db_valid, server_valid, "builtin:word"),
+        ):
+            cfg = WebToolConfig(db=db, request=None, user_id=1)
+            monkeypatch.setattr(
+                cfg,
+                "_resolve_legacy_oauth_access_token",
+                AsyncMock(
+                    return_value=_LegacyOAuthTokenResolution(access_token="tok-1")
+                ),
+            )
+            server_config = await cfg._build_mcp_server_config(
+                server=server,
+                user_env_by_id={},
+                shared_env_by_id={},
+                env_source_by_id={},
+            )
+            call = await _run_built_config_through_gate(monkeypatch, server_config)
+            assert call.adapter_operation_id == "save-file"
+            assert call.adapter_connection_fingerprint == expected
+    finally:
+        db_missing.close()
+        db_valid.close()
+
+
+@pytest.mark.asyncio
 async def test_web_tool_config_withholds_fingerprint_for_resolver_hook_builtin_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

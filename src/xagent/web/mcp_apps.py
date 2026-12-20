@@ -1178,6 +1178,10 @@ def get_app_for_mcp_server(db: Session, server: Any) -> Dict[str, Any] | None:
 
 
 _BUILTIN_OAUTH_EXECUTION_KEYS = ("command", "args", "env_mapping", "static_env")
+# Builtin OAuth apps whose runtime routes native vs Composio grants to distinct
+# provider API hosts (Instagram uses graph.facebook.com vs graph.instagram.com),
+# so an app-ID-only fingerprint cannot identify one fixed endpoint.
+_MULTI_ENDPOINT_BUILTIN_OAUTH_APP_IDS = frozenset({"instagram"})
 
 
 def canonical_fixed_endpoint_builtin_oauth_app_id(
@@ -1190,8 +1194,8 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
     Only code-owned builtin OAuth catalog apps whose launch config routes to a
     fixed provider endpoint (no ``instance_url`` or tenant-host mapping) and
     whose persisted ``PublicMCPApp`` row matches the builtin provenance marker
-    qualify. Internally managed Docker rows, custom catalog apps, and
-    per-instance-URL builtin apps return ``None``.
+    qualify. Internally managed Docker rows, custom catalog apps, multi-endpoint
+    apps, and per-instance-URL builtin apps return ``None``.
     """
     if db is None:
         return None
@@ -1203,6 +1207,8 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
         return None
     app_id = app_info.get("id")
     if not isinstance(app_id, str) or not app_id:
+        return None
+    if app_id in _MULTI_ENDPOINT_BUILTIN_OAUTH_APP_IDS:
         return None
     execution_fields, _ = get_builtin_execution_fields_and_optional_scopes(app_id)
     if execution_fields is None:

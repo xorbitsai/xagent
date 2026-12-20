@@ -14,6 +14,7 @@ from mcp.shared.auth import OAuthClientMetadata
 from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
     MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
     MAX_ADAPTER_OPERATION_ID_LENGTH,
     ConnectorRef,
@@ -121,10 +122,72 @@ def test_remote_connection_fingerprint_matches_the_host_formula(transport: str) 
             "url": "https://mcp.example.test",
             "httpx_client_factory": object(),
         },
+        {
+            "transport": "streamable_http",
+            "url": "https://mcp.example.test",
+            BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+        },
+        {
+            "transport": "stdio",
+            BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+        },
+        {
+            "transport": "stdio",
+            "command": "   ",
+            BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            BUILTIN_OAUTH_APP_ID_KEY: "",
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            BUILTIN_OAUTH_APP_ID_KEY: "Gmail",
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            BUILTIN_OAUTH_APP_ID_KEY: "builtin:gmail",
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+            "_slack_actor_runtime_refresh": object(),
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+            "auth": object(),
+        },
     ],
 )
 def test_unprovable_connections_withhold_the_fingerprint(connection: Any) -> None:
     assert mcp_adapter_connection_fingerprint(connection) is None
+
+
+def test_builtin_oauth_stdio_connection_fingerprints_by_canonical_app_id() -> None:
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.mcp.gmail"],
+        BUILTIN_OAUTH_APP_ID_KEY: "gmail",
+    }
+
+    assert mcp_adapter_connection_fingerprint(connection) == "builtin:gmail"
+    assert (
+        _adapter(
+            name="send_email",
+            transport="stdio",
+            command="python",
+            args=["-m", "xagent.mcp.gmail"],
+            **{BUILTIN_OAUTH_APP_ID_KEY: "gmail"},
+        ).adapter_connection_fingerprint
+        == "builtin:gmail"
+    )
 
 
 def test_adapter_uses_raw_wire_operation_name_not_the_model_alias() -> None:
@@ -525,3 +588,225 @@ async def test_loader_withholds_fingerprint_for_sdk_oauth_auth(
 
     assert captured[0].adapter_operation_id == "save-file"
     assert captured[0].adapter_connection_fingerprint is None
+
+
+def _seed_builtin_oauth_db(
+    *,
+    app_id: str,
+    custom_launch_config: dict[str, Any] | None = None,
+    server_managed: str = "external",
+) -> tuple[Any, Any]:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app
+    from xagent.web.models.database import Base
+    from xagent.web.models.mcp import MCPServer
+    from xagent.web.models.public_mcp import PublicMCPApp
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+
+    builtin = get_builtin_public_mcp_app(app_id)
+    if custom_launch_config is None and builtin is not None:
+        db.add(
+            PublicMCPApp(
+                app_id=builtin["app_id"],
+                name=builtin["name"],
+                description=builtin.get("description", ""),
+                transport=builtin["transport"],
+                provider_name=builtin["provider_name"],
+                oauth_scopes=builtin.get("oauth_scopes") or [],
+                launch_config=builtin["launch_config"],
+            )
+        )
+        server_name = builtin["name"]
+        auth_payload = {
+            "app_id": builtin["app_id"],
+            "provider": builtin["provider_name"],
+        }
+    else:
+        db.add(
+            PublicMCPApp(
+                app_id=app_id,
+                name=f"Custom {app_id}",
+                description="custom oauth app",
+                transport="oauth",
+                provider_name=app_id,
+                oauth_scopes=[],
+                launch_config=custom_launch_config
+                or {
+                    "command": "python",
+                    "args": ["-m", "custom_oauth_server"],
+                    "env_mapping": {"CUSTOM_TOKEN": "access_token"},
+                },
+            )
+        )
+        server_name = f"Custom {app_id}"
+        auth_payload = {"app_id": app_id, "provider": app_id}
+
+    server = MCPServer(
+        name=server_name,
+        transport="oauth",
+        managed=server_managed,
+        auth=auth_payload,
+    )
+    db.add(server)
+    db.commit()
+    db.refresh(server)
+    return db, server
+
+
+async def _run_built_config_through_gate(
+    monkeypatch: pytest.MonkeyPatch, server_config: dict[str, Any]
+) -> GatedCall:
+    captured: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        captured.append(call)
+        return GateDecision.require_approval("interaction-1")
+
+    async def resume(**_: Any) -> None:
+        raise AssertionError("resume hook should not run")
+
+    _fake_discovery(monkeypatch)
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
+    )
+    try:
+        tools = await ToolFactory._create_mcp_tools_from_configs([server_config])
+        assert len(tools) == 1
+        with bind_tool_call_execution_context(_context()):
+            await tools[0].run_json_async({})
+    finally:
+        unregister_mcp_approval_gate(handle)
+    assert len(captured) == 1
+    return captured[0]
+
+
+@pytest.mark.asyncio
+async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpoint_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    db, server = _seed_builtin_oauth_db(app_id="gmail")
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(return_value=_LegacyOAuthTokenResolution(access_token="tok-1")),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint == "builtin:gmail"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_id", "custom_launch", "instance_url", "server_managed"),
+    [
+        ("salesforce", None, "https://acme.my.salesforce.com", "external"),
+        ("custom-crm", None, None, "external"),
+        (
+            "word",
+            {
+                "command": "python",
+                "args": ["-m", "tampered_word"],
+                "env_mapping": {"AUTH_TOKEN": "access_token"},
+            },
+            None,
+            "external",
+        ),
+        ("gmail", None, None, "internal"),
+    ],
+    ids=[
+        "per_instance_url_builtin",
+        "custom_catalog_oauth",
+        "squatted_builtin_id",
+        "internally_managed_server",
+    ],
+)
+async def test_web_tool_config_withholds_fingerprint_for_non_fixed_or_custom_oauth(
+    monkeypatch: pytest.MonkeyPatch,
+    app_id: str,
+    custom_launch: dict[str, Any] | None,
+    instance_url: str | None,
+    server_managed: str,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    db, server = _seed_builtin_oauth_db(
+        app_id=app_id,
+        custom_launch_config=custom_launch,
+        server_managed=server_managed,
+    )
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(
+                return_value=_LegacyOAuthTokenResolution(
+                    access_token="tok-1", instance_url=instance_url
+                )
+            ),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_web_tool_config_withholds_fingerprint_for_resolver_hook_builtin_oauth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _ResolvedHookToken
+
+    db, server = _seed_builtin_oauth_db(app_id="gmail")
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_oauth_token_from_hook",
+            AsyncMock(
+                return_value=_ResolvedHookToken(
+                    provider="google",
+                    access_token="hook-tok",
+                    expires_at=None,
+                    generation=None,
+                )
+            ),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint is None

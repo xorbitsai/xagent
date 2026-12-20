@@ -34,6 +34,8 @@ CONNECTOR_RUNTIME_REFRESH_KEY = "_connector_runtime_refresh"
 OAUTH_TOKEN_RESOLVER_REFRESH_KEY = "_oauth_token_resolver_refresh"
 SLACK_ACTOR_RUNTIME_REFRESH_KEY = "_slack_actor_runtime_refresh"
 MCP_OAUTH_CONNECTION_KEY = "_mcp_oauth_connection"
+BUILTIN_OAUTH_APP_ID_KEY = "_builtin_oauth_app_id"
+_BUILTIN_OAUTH_APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http", "websocket"})
 _WITHHELD_CONNECTION_KEYS = frozenset(
     {
@@ -477,11 +479,15 @@ def validate_adapter_identity_value(
 
 
 def mcp_adapter_connection_fingerprint(connection: object) -> str | None:
-    """Fingerprint a remote MCP connection by transport and url; withheld when unprovable.
+    """Fingerprint a provable MCP connection; withheld when unprovable.
 
-    OAuth-backed, transport-authenticated, and refreshable connections are
-    withheld: their auth may refresh or redirect independently of the URL.
-    Header-only static bearer connections remain eligible.
+    Static remote connections fingerprint by ``sha256(transport + "\\n" + url)``
+    (header-only static bearer connections remain eligible). Canonical
+    fixed-endpoint builtin OAuth stdio connections stamped with
+    ``BUILTIN_OAUTH_APP_ID_KEY`` fingerprint as ``builtin:<app_id>``.
+
+    Native MCP OAuth, transport-authenticated, custom HTTP client factory,
+    refreshable, arbitrary stdio, and malformed connections are withheld.
     """
 
     if not isinstance(connection, Mapping):
@@ -493,6 +499,18 @@ def mcp_adapter_connection_fingerprint(connection: object) -> str | None:
     if connection.get("httpx_client_factory") is not None:
         return None
     transport = connection.get("transport")
+    if BUILTIN_OAUTH_APP_ID_KEY in connection:
+        if transport != "stdio":
+            return None
+        command = connection.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        app_id = connection.get(BUILTIN_OAUTH_APP_ID_KEY)
+        if not isinstance(app_id, str) or not _BUILTIN_OAUTH_APP_ID_RE.fullmatch(
+            app_id
+        ):
+            return None
+        return f"builtin:{app_id}"
     if not isinstance(transport, str) or transport not in REMOTE_MCP_TRANSPORTS:
         return None
     url = connection.get("url")

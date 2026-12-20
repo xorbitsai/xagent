@@ -1177,6 +1177,61 @@ def get_app_for_mcp_server(db: Session, server: Any) -> Dict[str, Any] | None:
     return _get_app_for_server_name(db, name)
 
 
+_BUILTIN_OAUTH_EXECUTION_KEYS = ("command", "args", "env_mapping", "static_env")
+
+
+def canonical_fixed_endpoint_builtin_oauth_app_id(
+    db: Session,
+    server: Any,
+    app_info: Mapping[str, Any] | None,
+) -> str | None:
+    """Return ``app_id`` when ``server`` launches a canonical fixed-endpoint builtin OAuth app.
+
+    Only code-owned builtin OAuth catalog apps whose launch config routes to a
+    fixed provider endpoint (no ``instance_url`` or tenant-host mapping) and
+    whose persisted ``PublicMCPApp`` row matches the builtin provenance marker
+    qualify. Internally managed Docker rows, custom catalog apps, and
+    per-instance-URL builtin apps return ``None``.
+    """
+    if db is None:
+        return None
+    if str(getattr(server, "transport", "") or "").lower() != "oauth":
+        return None
+    if getattr(server, "managed", None) != "external":
+        return None
+    if not isinstance(app_info, Mapping):
+        return None
+    app_id = app_info.get("id")
+    if not isinstance(app_id, str) or not app_id:
+        return None
+    execution_fields, _ = get_builtin_execution_fields_and_optional_scopes(app_id)
+    if execution_fields is None:
+        return None
+    if str(execution_fields.get("transport") or "").lower() != "oauth":
+        return None
+    canonical_launch = execution_fields.get("launch_config")
+    if not isinstance(canonical_launch, Mapping) or not canonical_launch:
+        return None
+    env_mapping = canonical_launch.get("env_mapping")
+    if env_mapping is not None and (
+        not isinstance(env_mapping, Mapping)
+        or any(value != "access_token" for value in env_mapping.values())
+    ):
+        return None
+    app_launch = app_info.get("launch_config")
+    if not isinstance(app_launch, Mapping):
+        return None
+    for key in _BUILTIN_OAUTH_EXECUTION_KEYS:
+        if app_launch.get(key) != canonical_launch.get(key):
+            return None
+    db_app = db.query(PublicMCPApp).filter(PublicMCPApp.app_id == app_id).first()
+    if db_app is None or not _persisted_builtin_provenance_matches(
+        db_app.app_id, db_app.launch_config
+    ):
+        return None
+    return app_id
+
+
 def classify_actor_remote_oauth_server(
     db: Session,
     server: Any,

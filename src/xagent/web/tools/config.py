@@ -5988,6 +5988,23 @@ class WebToolConfig(BaseToolConfig):
                         composio_accounts=legacy_token.composio_accounts,
                         provider_user_id=legacy_token.provider_user_id,
                     )
+                    if slack_runtime_refresh_args is None:
+                        from ...core.tools.adapters.vibe.connector_runtime import (
+                            BUILTIN_OAUTH_APP_ID_KEY,
+                        )
+                        from ...web.mcp_apps import (
+                            canonical_fixed_endpoint_builtin_oauth_app_id,
+                        )
+
+                        canonical_builtin_app_id = (
+                            canonical_fixed_endpoint_builtin_oauth_app_id(
+                                self.db, server, app_info
+                            )
+                        )
+                        if canonical_builtin_app_id is not None:
+                            transport_config[BUILTIN_OAUTH_APP_ID_KEY] = (
+                                canonical_builtin_app_id
+                            )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[
                             SLACK_CHANNEL_ACCESS_POLICY_ENV

@@ -480,6 +480,7 @@ class RouterLLM(BaseLLM):
             if self._candidate_models is not None
             else None
         )
+        self._candidate_windows: tuple[int, ...] | None = None
 
     # ---- BaseLLM interface --------------------------------------------------
     @property
@@ -772,6 +773,27 @@ class RouterLLM(BaseLLM):
                 self._profile_context_window, self._profile_id(model_id)
             )
         return context_window if isinstance(context_window, int) else None
+
+    def candidate_context_windows(self) -> tuple[int, ...]:
+        """Positive windows of the configured candidates; ``()`` for legacy Auto.
+
+        A saved candidate's explicit window wins over catalog data, and a
+        candidate that does not build contributes no bound.
+        """
+        if self._candidate_windows is None:
+            windows: list[int] = []
+            for model_id in self._candidate_models or ():
+                try:
+                    downstream = self._resolve_downstream(model_id)
+                except Exception:  # noqa: BLE001 - an unbindable candidate adds no bound
+                    continue
+                window = getattr(downstream, "context_window", None)
+                if not window:
+                    window = self._profile_context_window(self._profile_id(model_id))
+                if isinstance(window, int) and window > 0:
+                    windows.append(window)
+            self._candidate_windows = tuple(windows)
+        return self._candidate_windows
 
     async def _resolve_route(
         self,

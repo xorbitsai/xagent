@@ -976,6 +976,141 @@ async def test_recovery_guidance_stays_within_a_small_model_window(
     assert estimate_provider_prompt_tokens(messages, llm.calls[0].get("tools")) <= 8_192
 
 
+@pytest.mark.asyncio
+async def test_recovery_omits_token_dense_cjk_guidance_on_a_small_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.agent.context.execution import count_request_tokens
+    from xagent.core.agent.service import AgentService
+    from xagent.skills.library import SkillScopeContext
+
+    # 4,000 CJK chars stay under the 32,000-char cap but exceed 4,096 tokens,
+    # so a 4-chars-per-token estimate would wrongly admit them.
+    dense_body = (
+        "技能指引：在处理任务前，先确认上下文窗口与恢复预算，避免超出模型限制。" * 200
+    )[:4_000]
+    assert count_request_tokens(dense_body) > 4_096
+    available = {
+        "dense": dense_body,
+        "small": "Use the small skill.",
+    }
+
+    class FakeSkillManager:
+        async def list_skills(self):
+            return [
+                {"name": name, "description": name, "when_to_use": ""}
+                for name in available
+            ]
+
+        async def get_skill(self, name):
+            return {"name": name, "content": available[name]}
+
+    monkeypatch.setattr(
+        "xagent.skills.utils.create_skill_manager",
+        lambda **kwargs: FakeSkillManager(),
+    )
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", lambda **kwargs: FakeSkillManager()
+    )
+
+    llm = _FollowUpLLM(["Chinese-window answer."], context_window=4_096)
+    service = AgentService(
+        name="cjk-window",
+        id="cjk-window",
+        pattern="react",
+        llm=llm,
+        tools=[],
+        enable_default_tools=False,
+        enable_workspace=False,
+        memory_enabled=False,
+        skills_enabled=True,
+        user_interaction_enabled=False,
+        react_max_iterations=1,
+        system_prompt="Base prompt.",
+    )
+    service.allowed_skills = ["dense", "small"]
+    service.skill_scope_context = SkillScopeContext(user_id=7)
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("dense", "small"),
+        skill_scope_user_id=7,
+    )
+    state = await context_service.materialize_task_execution_recovery_once(
+        service, snapshot
+    )
+
+    assert state["loaded_skill_names"] == ["small"]
+    assert state["durable_loaded_skill_names"] == ["dense", "small"]
+    assert dense_body[:200] not in state["skill_context"]
+
+    context_service.apply_task_execution_recovery_state(service, state)
+    result = await service.execute_task("Continue", task_id="cjk-window")
+
+    assert result["success"] is True
+    messages = llm.calls[0]["messages"]
+    system_content = "\n".join(
+        str(message["content"]) for message in messages if message["role"] == "system"
+    )
+    assert "Use the small skill." in system_content
+    assert dense_body[:200] not in system_content
+    assert "- dense:" in system_content
+    rendered = json.dumps(
+        {"messages": messages, "tools": llm.calls[0].get("tools")},
+        ensure_ascii=False,
+    )
+    assert count_request_tokens(rendered) <= 4_096
+
+
+@pytest.mark.asyncio
+async def test_recovery_budget_reads_the_smallest_auto_candidate_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.agent.context.execution import count_request_tokens
+    from xagent.core.model.chat.basic.router import RouterLLM
+
+    class _CandidateLLM:
+        def __init__(self, context_window: int) -> None:
+            self.context_window = context_window
+
+    candidates = {
+        "large": _CandidateLLM(128_000),
+        "small": _CandidateLLM(8_192),
+    }
+    router = RouterLLM(
+        candidate_models=["large", "small"],
+        downstream_resolver=lambda model_id: candidates[model_id],
+        use_environment_fallback=False,
+    )
+    assert router.context_window is None
+    assert (
+        context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
+        == 2_048
+    )
+
+    dense_body = "dense skill guidance stays token dense. " * 400
+    assert count_request_tokens(dense_body) > 2_048
+    available = {"dense": dense_body, "small": "Use the small skill."}
+
+    class FakeSkillManager:
+        async def get_skill(self, name):
+            return {"name": name, "content": available[name]}
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", lambda **kwargs: FakeSkillManager()
+    )
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("dense", "small"),
+        skill_scope_user_id=7,
+    )
+    state = await context_service.materialize_task_execution_recovery_once(
+        SimpleNamespace(llm=router), snapshot
+    )
+
+    assert state["loaded_skill_names"] == ["small"]
+    assert dense_body not in state["skill_context"]
+
+
 def test_recovery_snapshot_separates_database_read_from_skill_loading() -> None:
     """The worker-side read returns primitives and never awaits skill I/O."""
     db_session = _create_db_session()

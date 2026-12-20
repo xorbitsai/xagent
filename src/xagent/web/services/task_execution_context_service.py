@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ...core.agent.context.enrichment import build_skill_context
+from ...core.agent.context.execution import count_request_tokens
 from ...core.agent.context.skill_tool import (
     LOAD_SKILL_TOOL_NAME,
     normalize_loaded_skill_names,
@@ -43,8 +44,12 @@ RECOVERED_SKILL_GUIDANCE_WINDOW_SHARE = 0.25
 
 
 def _recovered_guidance_tokens(text: str) -> int:
-    # Same conservative estimate as ``estimate_provider_prompt_tokens``.
-    return max(1, len(text) // 4)
+    try:
+        return max(1, count_request_tokens(text))
+    except Exception:  # noqa: BLE001 - a missing encoding must not drop guidance
+        # Over-count CJK rather than fall back to a 4-chars-per-token guess.
+        ascii_chars = sum(1 for char in text if char.isascii())
+        return max(1, ascii_chars // 3 + (len(text) - ascii_chars) * 2)
 
 
 def recovered_skill_guidance_token_budget(context_window: Any) -> int | None:
@@ -53,10 +58,26 @@ def recovered_skill_guidance_token_budget(context_window: Any) -> int | None:
     return None
 
 
+def _minimum_router_candidate_window(llm: Any) -> int | None:
+    from ...core.model.chat.basic.router import RouterLLM
+
+    if not isinstance(llm, RouterLLM):
+        return None
+    windows = llm.candidate_context_windows()
+    return min(windows) if windows else None
+
+
 def recovered_guidance_token_budget(agent_service: Any) -> int | None:
-    """Token ceiling from the agent's already-resolved model window."""
+    """Token ceiling from the agent's resolved model window.
+
+    A virtual Auto router has no window of its own; its smallest candidate
+    window bounds every call it can make.
+    """
     llm = getattr(agent_service, "llm", None)
-    return recovered_skill_guidance_token_budget(getattr(llm, "context_window", None))
+    window = getattr(llm, "context_window", None)
+    if not (isinstance(window, int) and window > 0):
+        window = _minimum_router_candidate_window(llm)
+    return recovered_skill_guidance_token_budget(window)
 
 
 @dataclass(frozen=True)
@@ -267,7 +288,6 @@ async def materialize_task_execution_recovery_state(
     skill_scope_context: SkillScopeContext | None = None,
     allowed_skills: Sequence[str] | None = None,
     max_tokens: int | None = None,
-    skill_manager: Any | None = None,
 ) -> Dict[str, Any]:
     """Finish async skill loading after the DB snapshot has been detached."""
     scope = skill_scope_context
@@ -300,7 +320,6 @@ async def materialize_task_execution_recovery_state(
                 skill_scope_context=scope,
                 allowed_skills=effective_allowed,
                 max_tokens=max_tokens,
-                skill_manager=skill_manager,
             )
     except Exception:
         logger.warning(
@@ -323,10 +342,6 @@ _MATERIALIZED_RECOVERY_ATTR = "_materialized_execution_recovery"
 async def materialize_task_execution_recovery_once(
     agent_service: Any,
     snapshot: TaskExecutionRecoverySnapshot,
-    *,
-    skill_scope_context: SkillScopeContext | None = None,
-    allowed_skills: Sequence[str] | None = None,
-    skill_manager: Any | None = None,
 ) -> Dict[str, Any]:
     """Materialize one turn's snapshot at most once across cold and warm paths.
 
@@ -339,10 +354,7 @@ async def materialize_task_execution_recovery_once(
         return cast(Dict[str, Any], cached[2])
     state = await materialize_task_execution_recovery_state(
         snapshot,
-        skill_scope_context=skill_scope_context,
-        allowed_skills=allowed_skills,
         max_tokens=max_tokens,
-        skill_manager=skill_manager,
     )
     setattr(agent_service, _MATERIALIZED_RECOVERY_ATTR, (snapshot, max_tokens, state))
     return state
@@ -370,7 +382,6 @@ async def load_task_execution_recovery_state(
     *,
     max_tool_events: int = 8,
     max_tokens: int | None = None,
-    skill_manager: Any | None = None,
 ) -> Dict[str, Any]:
     """Load reusable execution recovery state for a task.
 
@@ -384,7 +395,7 @@ async def load_task_execution_recovery_state(
         max_tool_events=max_tool_events,
     )
     return await materialize_task_execution_recovery_state(
-        snapshot, max_tokens=max_tokens, skill_manager=skill_manager
+        snapshot, max_tokens=max_tokens
     )
 
 

@@ -275,6 +275,11 @@ def _count_compact_request_tokens(content: str) -> int:
     )
 
 
+def count_request_tokens(content: str) -> int:
+    """Token count for prompt text, with compaction's cl100k_base encoding."""
+    return _count_compact_request_tokens(content)
+
+
 # load_skill retrieves guidance, not evidence, and re-running it restores
 # nothing a dropped observation held.
 NON_EVIDENCE_TOOL_NAMES = CONTROL_TOOL_NAMES | {LOAD_SKILL_TOOL_NAME}

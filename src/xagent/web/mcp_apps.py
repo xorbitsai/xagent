@@ -1222,9 +1222,10 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
 
     Only explicitly allowlisted builtin OAuth catalog apps whose launch config
     matches the canonical builtin execution fields and carries the verified
-    persisted builtin provenance from the catalog lookup qualify. Internally
-    managed Docker rows, custom catalog apps, non-allowlisted apps, and
-    unprovenanced rows return ``None``.
+    persisted builtin provenance from the catalog lookup qualify. Callers only
+    stamp native direct-token launches (Composio-backed launches withhold the
+    fingerprint). Internally managed Docker rows, custom catalog apps,
+    non-allowlisted apps, and unprovenanced rows return ``None``.
     """
     if str(getattr(server, "transport", "") or "").lower() != "oauth":
         return None

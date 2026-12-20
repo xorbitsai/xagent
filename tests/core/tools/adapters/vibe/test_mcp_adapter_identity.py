@@ -687,25 +687,21 @@ async def _run_built_config_through_gate(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("grant_token_type", "instance_url", "provider_user_id", "expect_composio"),
+    ("app_id", "expected_fingerprint"),
     [
-        ("Bearer", None, None, False),
-        ("composio", "composio-user-1", "alice@example.com", True),
+        ("gmail", "builtin:gmail"),
+        ("google-drive", "builtin:google-drive"),
     ],
-    ids=["native_gmail", "composio_gmail"],
+    ids=["native_gmail", "native_google_drive"],
 )
 async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpoint_app(
     monkeypatch: pytest.MonkeyPatch,
-    grant_token_type: str,
-    instance_url: str | None,
-    provider_user_id: str | None,
-    expect_composio: bool,
+    app_id: str,
+    expected_fingerprint: str,
 ) -> None:
     from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
 
-    if expect_composio:
-        monkeypatch.setenv("COMPOSIO_API_KEY", "test-composio-key")
-    db, server = _seed_builtin_oauth_db(app_id="gmail")
+    db, server = _seed_builtin_oauth_db(app_id=app_id)
     try:
         cfg = WebToolConfig(db=db, request=None, user_id=1)
         monkeypatch.setattr(
@@ -714,9 +710,7 @@ async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpo
             AsyncMock(
                 return_value=_LegacyOAuthTokenResolution(
                     access_token="tok-1",
-                    instance_url=instance_url,
-                    token_type=grant_token_type,
-                    provider_user_id=provider_user_id,
+                    token_type="Bearer",
                 )
             ),
         )
@@ -730,9 +724,85 @@ async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpo
     finally:
         db.close()
 
-    assert bool(server_config["config"].get("composio")) is expect_composio
+    assert not server_config["config"].get("composio")
     assert call.adapter_operation_id == "save-file"
-    assert call.adapter_connection_fingerprint == "builtin:gmail"
+    assert call.adapter_connection_fingerprint == expected_fingerprint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_id", "multi_account"),
+    [
+        ("google-drive", False),
+        ("gmail", False),
+        ("gmail", True),
+    ],
+    ids=[
+        "composio_google_drive_hosted_route",
+        "composio_gmail_single_account",
+        "composio_gmail_multi_account_default_fallback",
+    ],
+)
+async def test_web_tool_config_withholds_fingerprint_for_composio_builtin_oauth_grants(
+    monkeypatch: pytest.MonkeyPatch,
+    app_id: str,
+    multi_account: bool,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+    from xagent.web.tools.mcp.composio_proxy import ConnectedAccount
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "test-composio-key")
+    accounts = (
+        (
+            ConnectedAccount(
+                id="ca-2",
+                ref=2,
+                email="backup@example.com",
+                label=None,
+                default=False,
+            ),
+            ConnectedAccount(
+                id="ca-3",
+                ref=3,
+                email="other@example.com",
+                label=None,
+                default=False,
+            ),
+        )
+        if multi_account
+        else ()
+    )
+    db, server = _seed_builtin_oauth_db(app_id=app_id)
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(
+                return_value=_LegacyOAuthTokenResolution(
+                    access_token="ca-2" if multi_account else "ca-1",
+                    instance_url="composio-user-1",
+                    token_type="composio",
+                    provider_user_id="backup@example.com"
+                    if multi_account
+                    else "alice@example.com",
+                    composio_accounts=accounts,
+                )
+            ),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert server_config["config"].get("composio") is True
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint is None
 
 
 @pytest.mark.asyncio

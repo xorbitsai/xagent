@@ -156,8 +156,17 @@ _UNAVAILABLE_ERROR_NAMES = frozenset(
         "ServiceUnavailableError",
     }
 )
-# Structured quota codes (an SDK's ``code``/``type`` attribute).
-_QUOTA_CODES = frozenset({"insufficient_quota", "insufficient_balance"})
+# Structured quota codes (lowercase; checked against an SDK error's
+# ``code``/``type``/``provider_code`` attributes and OpenAI-style error body).
+# Includes Xinference Model API's ``API_KEY_TOKEN_BUDGET_EXCEEDED`` (distinct
+# from ``API_KEY_RATE_LIMIT_EXCEEDED``, which stays ``rate_limited``).
+_QUOTA_CODES = frozenset(
+    {
+        "insufficient_quota",
+        "insufficient_balance",
+        "api_key_token_budget_exceeded",
+    }
+)
 _QUOTA_MARKERS = (
     "insufficient_quota",
     "insufficient quota",
@@ -292,10 +301,21 @@ def _xinference_stream_frame_status(exc: BaseException) -> int | None:
 
 
 def _has_quota_code(exc: BaseException) -> bool:
-    for name in ("code", "type"):
+    for name in ("code", "type", "provider_code"):
         value = getattr(exc, name, None)
         if isinstance(value, str) and value.lower() in _QUOTA_CODES:
             return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        payloads: list[dict[str, Any]] = [body]
+        nested = body.get("error")
+        if isinstance(nested, dict):
+            payloads.append(nested)
+        for payload in payloads:
+            for name in ("code", "type"):
+                value = payload.get(name)
+                if isinstance(value, str) and value.lower() in _QUOTA_CODES:
+                    return True
     return False
 
 

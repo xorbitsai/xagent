@@ -298,6 +298,23 @@ def _adapter_error(frame_error: dict[str, Any]) -> ModelProviderError:
     return wrapped
 
 
+def _rate_limit_error(body: dict[str, Any]) -> openai.RateLimitError:
+    """An HTTP 429 ``openai.RateLimitError`` carrying ``body``."""
+    return openai.RateLimitError(
+        "Rate limit exceeded",
+        response=httpx.Response(429, request=_GATEWAY_REQUEST),
+        body=body,
+    )
+
+
+def _adapter_rate_limit_error(body: dict[str, Any]) -> ModelProviderError:
+    """What the OpenAI adapter raises for an HTTP 429 ``RateLimitError``."""
+    cause = _rate_limit_error(body)
+    wrapped = _model_provider_error("OpenAI rate limit exceeded", cause)
+    wrapped.__cause__ = cause
+    return wrapped
+
+
 def _assert_safe(exc: BaseException) -> None:
     assert SECRET not in str(exc)
     assert SECRET not in repr(exc)
@@ -370,6 +387,154 @@ class TestClassification:
         ],
     )
     def test_codes(self, error, code):
+        assert classify_provider_failure(error) == code
+
+    @pytest.mark.parametrize(
+        ("error", "code"),
+        [
+            # Xinference Model API spent token budget (HTTP 429): uppercase,
+            # lowercase, nested wire-format body, and adapter-wrapped shapes.
+            (
+                _rate_limit_error(
+                    {
+                        "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                        "type": "rate_limit_error",
+                        "message": "Token budget exceeded",
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "code": "api_key_token_budget_exceeded",
+                        "type": "rate_limit_error",
+                        "message": "Token budget exceeded",
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                            "type": "rate_limit_error",
+                            "param": None,
+                            "message": "Token budget exceeded",
+                        }
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "code": "api_key_token_budget_exceeded",
+                            "type": "rate_limit_error",
+                            "param": None,
+                            "message": "Token budget exceeded",
+                        }
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _adapter_rate_limit_error(
+                    {
+                        "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                        "type": "rate_limit_error",
+                        "message": "Token budget exceeded",
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                ModelProviderError(
+                    prefix="OpenAI rate limit exceeded",
+                    kind="rate_limited",
+                    status_code=429,
+                    provider_code="API_KEY_TOKEN_BUDGET_EXCEEDED",
+                    provider_message="Token budget exceeded",
+                    sdk_message="Token budget exceeded",
+                    details=[],
+                ),
+                PROVIDER_QUOTA,
+            ),
+            # Xinference Model API ordinary key rate limit must stay rate_limited.
+            (
+                _rate_limit_error(
+                    {
+                        "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                        "type": "rate_limit_error",
+                        "message": "Rate limit exceeded",
+                    }
+                ),
+                RATE_LIMITED,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                            "type": "rate_limit_error",
+                            "param": None,
+                            "message": "Rate limit exceeded",
+                        }
+                    }
+                ),
+                RATE_LIMITED,
+            ),
+            (
+                _adapter_rate_limit_error(
+                    {
+                        "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                        "type": "rate_limit_error",
+                        "message": "Rate limit exceeded",
+                    }
+                ),
+                RATE_LIMITED,
+            ),
+            # Existing structured quota codes stay provider_quota on 429.
+            (
+                _rate_limit_error(
+                    {
+                        "code": "insufficient_quota",
+                        "type": "insufficient_quota",
+                        "message": "Quota exhausted",
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "code": "insufficient_balance",
+                            "type": "insufficient_balance",
+                            "message": "Balance exhausted",
+                        }
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+        ],
+        ids=[
+            "token-budget-uppercase",
+            "token-budget-lowercase",
+            "token-budget-nested-uppercase",
+            "token-budget-nested-lowercase",
+            "token-budget-adapter-wrapped",
+            "token-budget-provider-code-only",
+            "rate-limit-uppercase",
+            "rate-limit-nested-uppercase",
+            "rate-limit-adapter-wrapped",
+            "insufficient-quota-429",
+            "insufficient-balance-nested-429",
+        ],
+    )
+    def test_xinference_token_budget_and_quota_codes(self, error, code):
         assert classify_provider_failure(error) == code
 
     def test_a_cyclic_chain_is_read_once(self):
@@ -1482,6 +1647,8 @@ class TestRealOpenAIPath:
                     headers={"content-type": "text/event-stream"},
                     content=body.encode(),
                 )
+            elif state["mode"] == "429-json":
+                response = httpx.Response(429, json=state["payload"])
             else:  # pragma: no cover - test bug
                 raise AssertionError(state["mode"])
             response.request = request
@@ -1510,6 +1677,36 @@ class TestRealOpenAIPath:
                 max_retries=1,
             )
         )
+
+    @pytest.mark.parametrize(
+        ("provider_code", "expected"),
+        [
+            ("API_KEY_TOKEN_BUDGET_EXCEEDED", PROVIDER_QUOTA),
+            ("API_KEY_RATE_LIMIT_EXCEEDED", RATE_LIMITED),
+        ],
+        ids=["token-budget-exceeded", "rate-limit-exceeded"],
+    )
+    async def test_a_429_with_xinference_code_is_classified_through_the_sdk(
+        self, echo_provider, provider_code, expected
+    ):
+        echo_provider["mode"] = "429-json"
+        echo_provider["payload"] = {
+            "error": {
+                "message": f"Key limit reached ({provider_code})",
+                "type": "rate_limit_error",
+                "param": None,
+                "code": provider_code,
+            }
+        }
+        with pytest.raises(ModelProviderError) as raised:
+            await self._caller_llm().chat(MESSAGES)
+        assert classify_provider_failure(raised.value) == expected
+
+        guarded = guard_llm_calls(self._caller_llm(), call_scope=ScopeProbe())
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        _assert_safe(caught.value)
+        assert caught.value.code == expected
 
     async def test_an_echoed_key_never_leaves_a_chat_failure(
         self, echo_provider, recorder

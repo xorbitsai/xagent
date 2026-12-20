@@ -318,6 +318,125 @@ def test_native_summary_suffix_retains_late_application_and_tool_result(canonica
     }
 
 
+def test_native_summary_keeps_skills_loaded_before_floor(canonical):
+    from xagent.web.services import task_event_context_service
+
+    factory, task_id = canonical
+    with factory() as db:
+        accept(db, task_id, "old", "earlier")
+        apply(db, task_id, "old")
+        fact(
+            db,
+            task_id,
+            "tool_execution_start",
+            "call-alpha:start",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-alpha",
+                    "tool_params": {"skill_name": "alpha"},
+                }
+            },
+            tool_attempt_id="call-alpha",
+            assistant_message_id="batch-skill",
+        )
+        anchor = fact(
+            db,
+            task_id,
+            "tool_execution_end",
+            "call-alpha:end",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-alpha",
+                    "success": True,
+                    "result": {"success": True},
+                }
+            },
+            tool_attempt_id="call-alpha",
+            assistant_message_id="batch-skill",
+        )
+        fact(
+            db,
+            task_id,
+            "action_end_compact",
+            "summary",
+            {
+                "data": {
+                    "summary": "saved summary",
+                    MODEL_CONTEXT_WATERMARK_METADATA_KEY: {
+                        "scope_id": "root",
+                        "event_id": anchor.event_id,
+                        "sequence": int(anchor.sequence),
+                    },
+                }
+            },
+        )
+        fact(
+            db,
+            task_id,
+            "tool_execution_start",
+            "call-beta:start",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-beta",
+                    "tool_params": {"skill_name": "beta"},
+                }
+            },
+            tool_attempt_id="call-beta",
+            assistant_message_id="batch-after",
+        )
+        fact(
+            db,
+            task_id,
+            "tool_execution_end",
+            "call-beta:end",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-beta",
+                    "success": True,
+                    "result": {"success": True},
+                }
+            },
+            tool_attempt_id="call-beta",
+            assistant_message_id="batch-after",
+        )
+        fact(
+            db,
+            task_id,
+            "assistant_message",
+            "tail",
+            {"content": "tail", "message_type": "assistant_response"},
+        )
+        purge_legacy(db, task_id)
+        context = load_task_event_context(db, task_id)
+        horizon = db.get(Task, task_id).conversation_event_sequence
+        full = task_event_context_service._project(
+            db,
+            task_id,
+            horizon,
+            task_event_context_service._root_events(
+                db,
+                task_id,
+                after=0,
+                through=horizon,
+                kinds=task_event_context_service._MODEL_KINDS,
+            ),
+        )
+    assert context.loaded_skill_names == ("alpha", "beta")
+    assert full.loaded_skill_names == context.loaded_skill_names
+    assert full.messages == context.messages
+    assert context.messages[0] == {"role": "system", "content": "saved summary"}
+    rendered_calls = [
+        call["id"]
+        for message in context.messages
+        for call in message.get("tool_calls") or []
+    ]
+    assert rendered_calls == ["call-beta"]
+
+
 def test_legacy_summary_covers_transcript_only_and_historical_cutoff(canonical):
     factory, task_id = canonical
     with factory() as db:

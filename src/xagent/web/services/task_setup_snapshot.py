@@ -45,6 +45,7 @@ from ..models.user import User
 from .llm_utils import AgentRuntimeFields
 from .task_execution_context_service import (
     TaskExecutionRecoverySnapshot,
+    allowed_skills_from_agent_config,
     load_task_execution_recovery_snapshot_sync,
 )
 
@@ -642,11 +643,7 @@ def load_task_setup_snapshot_sync(
 
         from .chat_history_service import load_task_transcript_window
 
-        allowed_skills: Optional[tuple[str, ...]] = None
-        if isinstance(core.agent_config, dict):
-            raw_skills = core.agent_config.get("skills")
-            if isinstance(raw_skills, list):
-                allowed_skills = tuple(str(name) for name in raw_skills)
+        allowed_skills = allowed_skills_from_agent_config(core.agent_config)
 
         event_watermark = None
         if task_fields.conversation_storage_version == 2:

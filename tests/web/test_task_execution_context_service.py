@@ -569,13 +569,20 @@ async def test_load_task_execution_recovery_state_recovers_skill_context(monkeyp
         )
         db_session.commit()
 
-        async def fake_load_skill_context_by_name(skill_name: str):
-            assert skill_name == "translator"
-            return "## Available Skill: translator\n\nUse translation workflow."
+        captured: dict[str, Any] = {}
+
+        class FakeSkillManager:
+            def __init__(self, context):
+                captured["context"] = context
+
+            async def get_skill(self, skill_name: str):
+                assert skill_name == "translator"
+                return {"name": "translator", "content": "Use translation workflow."}
 
         monkeypatch.setattr(
-            "xagent.web.services.task_execution_context_service._load_skill_context_by_name",
-            fake_load_skill_context_by_name,
+            context_service,
+            "create_skill_manager",
+            lambda **kwargs: FakeSkillManager(kwargs.get("context")),
         )
 
         recovery_state = await load_task_execution_recovery_state(
@@ -586,6 +593,7 @@ async def test_load_task_execution_recovery_state_recovers_skill_context(monkeyp
             "## Available Skill: translator\n\nUse translation workflow."
         )
         assert recovery_state["messages"] == []
+        assert captured["context"].user_id == int(task.user_id)
     finally:
         db_session.close()
 
@@ -839,6 +847,163 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
         "loaded_skill_names": ["translator"],
     }
+
+
+def test_loaded_skill_names_pair_retries_by_invocation_id() -> None:
+    from xagent.web.services.task_execution_context_service import (
+        loaded_skill_names_from_tool_events,
+    )
+
+    events = [
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "shared",
+                "invocation_id": "attempt-1",
+                "tool_params": {"skill_name": "alpha"},
+            },
+        ),
+        (
+            "tool_execution_failed",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "shared",
+                "invocation_id": "attempt-1",
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "shared",
+                "invocation_id": "attempt-2",
+                "tool_params": {"skill_name": "beta"},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "shared",
+                "invocation_id": "attempt-2",
+                "success": True,
+            },
+        ),
+    ]
+
+    assert loaded_skill_names_from_tool_events(events) == ["beta"]
+
+
+@pytest.mark.asyncio
+async def test_materialize_recovery_fails_closed_without_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.skills.library import SkillScopeContext
+
+    calls: list[tuple[str, int | None]] = []
+
+    class FakeSkillManager:
+        def __init__(self, context):
+            self._context = context
+
+        async def get_skill(self, name: str):
+            calls.append((name, getattr(self._context, "user_id", None)))
+            return {"name": name, "content": f"Use {name}."}
+
+    monkeypatch.setattr(
+        context_service,
+        "create_skill_manager",
+        lambda **kwargs: FakeSkillManager(kwargs.get("context")),
+    )
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("alpha",),
+    )
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+    assert state["loaded_skill_names"] == []
+    assert state["skill_context"] is None
+    assert calls == []
+
+    state = await context_service.materialize_task_execution_recovery_state(
+        snapshot,
+        skill_scope_context=SkillScopeContext(user_id=3),
+    )
+    assert state["loaded_skill_names"] == ["alpha"]
+    assert calls == [("alpha", 3)]
+
+
+@pytest.mark.asyncio
+async def test_load_task_execution_recovery_state_respects_task_scope_and_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        task.agent_config = {"skills": ["alpha", "beta"]}
+        for index, (call_id, skill_name) in enumerate(
+            [("call-1", "alpha"), ("call-2", "beta"), ("call-3", "secret")]
+        ):
+            timestamp = datetime(2026, 1, 1, 12, index, tzinfo=timezone.utc)
+            db_session.add_all(
+                [
+                    TraceEvent(
+                        task_id=int(task.id),
+                        build_id=None,
+                        event_id=f"scope-start-{index}",
+                        event_type="tool_execution_start",
+                        timestamp=timestamp,
+                        step_id=None,
+                        parent_event_id=None,
+                        data={
+                            "tool_name": "load_skill",
+                            "tool_call_id": call_id,
+                            "tool_params": {"skill_name": skill_name},
+                        },
+                    ),
+                    TraceEvent(
+                        task_id=int(task.id),
+                        build_id=None,
+                        event_id=f"scope-end-{index}",
+                        event_type="tool_execution_end",
+                        timestamp=timestamp,
+                        step_id=None,
+                        parent_event_id=None,
+                        data={
+                            "tool_name": "load_skill",
+                            "tool_call_id": call_id,
+                            "success": True,
+                        },
+                    ),
+                ]
+            )
+        db_session.commit()
+
+        calls: list[tuple[str, int | None]] = []
+
+        class FakeSkillManager:
+            def __init__(self, context):
+                self._context = context
+
+            async def get_skill(self, name: str):
+                calls.append((name, getattr(self._context, "user_id", None)))
+                return {"name": name, "content": f"Use {name}."}
+
+        monkeypatch.setattr(
+            context_service,
+            "create_skill_manager",
+            lambda **kwargs: FakeSkillManager(kwargs.get("context")),
+        )
+
+        state = await load_task_execution_recovery_state(db_session, int(task.id))
+
+        assert state["loaded_skill_names"] == ["alpha", "beta"]
+        assert calls == [
+            ("alpha", int(task.user_id)),
+            ("beta", int(task.user_id)),
+        ]
+    finally:
+        db_session.close()
 
 
 def test_loaded_skill_names_skip_already_loaded_results() -> None:
@@ -1196,9 +1361,12 @@ class _FollowUpLLM:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("storage_version", [1, 2])
+@pytest.mark.parametrize(
+    ("storage_version", "compacted"),
+    [(1, False), (2, False), (2, True)],
+)
 async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
-    monkeypatch: pytest.MonkeyPatch, storage_version: int
+    monkeypatch: pytest.MonkeyPatch, storage_version: int, compacted: bool
 ) -> None:
     from sqlalchemy.pool import StaticPool
 
@@ -1234,7 +1402,7 @@ async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
         db_session.refresh(task)
 
         if storage_version == 2:
-            task.conversation_event_sequence = 3
+            task.conversation_event_sequence = 4 if compacted else 3
             v2_events = [
                 (
                     "tool_execution_start",
@@ -1262,6 +1430,24 @@ async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
                     },
                 ),
             ]
+            if compacted:
+                from xagent.core.agent.context.execution import (
+                    MODEL_CONTEXT_WATERMARK_METADATA_KEY,
+                )
+
+                v2_events.append(
+                    (
+                        "action_end_compact",
+                        {
+                            "summary": "earlier work",
+                            MODEL_CONTEXT_WATERMARK_METADATA_KEY: {
+                                "scope_id": "root",
+                                "event_id": "followup-v2-2",
+                                "sequence": 2,
+                            },
+                        },
+                    )
+                )
             for sequence, (kind, data) in enumerate(v2_events, start=1):
                 db_session.add(
                     TaskExecutionEvent(
@@ -1272,7 +1458,13 @@ async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
                         idempotency_key=f"followup-v2-{sequence}",
                         kind=kind,
                         payload_version=1,
-                        tool_attempt_id=("call-alpha" if sequence < 3 else "call-beta"),
+                        tool_attempt_id=(
+                            "call-alpha"
+                            if sequence < 3
+                            else "call-beta"
+                            if sequence == 3
+                            else None
+                        ),
                         assistant_message_id="batch-1",
                         payload={"data": data},
                         occurred_at=datetime.now(timezone.utc),
@@ -1360,7 +1552,7 @@ async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
         llm = _FollowUpLLM(["Follow-up answer."])
         service = AgentService(
             name="follow-up-service",
-            id=f"follow-up-{storage_version}",
+            id=f"follow-up-{storage_version}-{compacted}",
             pattern="react",
             llm=llm,
             tools=[],

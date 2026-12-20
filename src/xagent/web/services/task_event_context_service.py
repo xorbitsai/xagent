@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import ARRAY, Text, case, func, literal, select, type_coerce
+from sqlalchemy import ARRAY, Text, and_, case, func, literal, or_, select, type_coerce
 from sqlalchemy.orm import Session
 
 from ...core.agent.attachments import build_image_context_references
@@ -18,6 +18,7 @@ from ...core.agent.context.execution import (
     COMPACT_CONTEXT_REFS_METADATA_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
 )
+from ...core.agent.context.skill_tool import LOAD_SKILL_TOOL_NAME
 from ...core.agent.result import CONTROL_TOOL_NAMES
 from ...core.agent.transcript import build_assistant_transcript_content
 from ...core.context_ref import (
@@ -247,24 +248,35 @@ def load_task_event_loaded_skill_names(
             before_message_id=before_message_id,
             before_turn_id=before_turn_id,
         )
+    return list(_load_loaded_skill_names_through(db, task_id, horizon))
+
+
+def _load_loaded_skill_names_through(
+    db: Session, task_id: int, horizon: Any
+) -> tuple[str, ...]:
+    data_tool_name = TaskExecutionEvent.payload["data"]["tool_name"].as_string()
+    flat_tool_name = TaskExecutionEvent.payload["tool_name"].as_string()
     events = db.scalars(
         select(TaskExecutionEvent)
         .where(
             TaskExecutionEvent.task_id == task_id,
             TaskExecutionEvent.scope_id == "root",
-            TaskExecutionEvent.kind.in_(
-                (
-                    "tool_execution_start",
-                    "tool_execution_end",
-                    "tool_execution_failed",
-                )
-            ),
+            TaskExecutionEvent.kind.in_(_TOOL_KINDS),
             TaskExecutionEvent.sequence <= horizon,
+            or_(
+                data_tool_name == LOAD_SKILL_TOOL_NAME,
+                and_(
+                    data_tool_name.is_(None),
+                    flat_tool_name == LOAD_SKILL_TOOL_NAME,
+                ),
+            ),
         )
         .order_by(TaskExecutionEvent.sequence)
     ).all()
-    return loaded_skill_names_from_tool_events(
-        (str(event.kind), _data(event)) for event in events
+    return tuple(
+        loaded_skill_names_from_tool_events(
+            (str(event.kind), _data(event)) for event in events
+        )
     )
 
 
@@ -879,13 +891,16 @@ def _project(
                 f"Tool result has no matching start (task_id={task_id}, event_id={end.event_id})"
             )
 
-    loaded_skill_names = tuple(
-        loaded_skill_names_from_tool_events(
-            (str(event.kind), _data(event))
-            for event in events
-            if event.kind in _TOOL_KINDS
+    if model_floor:
+        loaded_skill_names = _load_loaded_skill_names_through(db, task_id, horizon)
+    else:
+        loaded_skill_names = tuple(
+            loaded_skill_names_from_tool_events(
+                (str(event.kind), _data(event))
+                for event in events
+                if event.kind in _TOOL_KINDS
+            )
         )
-    )
     messages = [
         message
         for _, group in sorted(entries, key=lambda entry: entry[0])

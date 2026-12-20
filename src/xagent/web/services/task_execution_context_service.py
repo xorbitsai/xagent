@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...core.agent.context.enrichment import build_skill_context
@@ -20,7 +21,7 @@ from ...core.file_ref import build_file_id_ref
 from ...core.utils.security import is_credential_key
 from ...skills.library import SkillScopeContext
 from ...skills.utils import create_skill_manager
-from ..models.task import TraceEvent
+from ..models.task import Task, TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
 from .client_error_messages import mask_provider_secrets
 from .trace_event_types import (
@@ -53,29 +54,40 @@ def _load_skill_result_already_loaded(data: Dict[str, Any]) -> bool:
     return isinstance(result, dict) and result.get("already_loaded") is True
 
 
+_TOOL_EVENT_PAIRING_FIELDS = ("invocation_id", "tool_attempt_id", "tool_call_id")
+
+
+def _tool_event_pairing_key(data: Dict[str, Any]) -> Optional[tuple[str, str]]:
+    for field in _TOOL_EVENT_PAIRING_FIELDS:
+        value = str(data.get(field) or "").strip()
+        if value:
+            return field, value
+    return None
+
+
 def loaded_skill_names_from_tool_events(
     events: Iterable[tuple[str, Dict[str, Any]]],
 ) -> List[str]:
     """Skill names newly loaded by successful ``load_skill`` calls."""
     ordered = list(events)
-    successful_calls: set[str] = set()
-    failed_calls: set[str] = set()
+    successful_calls: set[tuple[str, str]] = set()
+    failed_calls: set[tuple[str, str]] = set()
     for kind, data in ordered:
         if kind == "tool_execution_start":
             continue
         if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
             continue
-        call_id = str(data.get("tool_call_id") or "").strip()
-        if not call_id:
+        pairing_key = _tool_event_pairing_key(data)
+        if pairing_key is None:
             continue
         if kind == "tool_execution_failed":
-            failed_calls.add(call_id)
+            failed_calls.add(pairing_key)
         elif (
             not _load_skill_result_already_loaded(data)
             and data.get("success") is not False
             and data.get("is_error") is not True
         ):
-            successful_calls.add(call_id)
+            successful_calls.add(pairing_key)
     successful_calls -= failed_calls
     names: List[str] = []
     seen: set[str] = set()
@@ -84,7 +96,7 @@ def loaded_skill_names_from_tool_events(
             continue
         if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
             continue
-        if str(data.get("tool_call_id") or "").strip() not in successful_calls:
+        if _tool_event_pairing_key(data) not in successful_calls:
             continue
         params = data.get("tool_params")
         if not isinstance(params, dict):
@@ -96,6 +108,35 @@ def loaded_skill_names_from_tool_events(
     return names
 
 
+def allowed_skills_from_agent_config(agent_config: Any) -> Optional[tuple[str, ...]]:
+    if not isinstance(agent_config, dict):
+        return None
+    raw_skills = agent_config.get("skills")
+    if not isinstance(raw_skills, list):
+        return None
+    return tuple(str(name) for name in raw_skills)
+
+
+def _load_task_recovery_scope(
+    db: Session, task_id: int
+) -> tuple[bool, Optional[int], Optional[tuple[str, ...]]]:
+    row = db.execute(
+        select(
+            Task.conversation_storage_version,
+            Task.user_id,
+            Task.agent_config,
+        ).where(Task.id == task_id)
+    ).first()
+    if row is None:
+        return False, None, None
+    version, user_id, agent_config = row
+    return (
+        version == 2,
+        int(user_id) if user_id is not None else None,
+        allowed_skills_from_agent_config(agent_config),
+    )
+
+
 def load_task_execution_recovery_snapshot_sync(
     db: Session,
     task_id: int,
@@ -105,9 +146,10 @@ def load_task_execution_recovery_snapshot_sync(
     before_turn_id: Optional[str] = None,
 ) -> TaskExecutionRecoverySnapshot:
     """Read the database-backed recovery inputs into detached primitives."""
-    from .task_execution_event_writer import uses_execution_events
-
-    if uses_execution_events(db, task_id):
+    uses_v2, skill_scope_user_id, allowed_skills = _load_task_recovery_scope(
+        db, task_id
+    )
+    if uses_v2:
         from .task_event_context_service import (
             load_task_event_loaded_skill_names,
             load_task_event_skill_name,
@@ -128,6 +170,8 @@ def load_task_execution_recovery_snapshot_sync(
                     before_turn_id=before_turn_id,
                 )
             ),
+            skill_scope_user_id=skill_scope_user_id,
+            allowed_skills=allowed_skills,
         )
     return TaskExecutionRecoverySnapshot(
         messages=tuple(
@@ -143,6 +187,8 @@ def load_task_execution_recovery_snapshot_sync(
                 db, task_id, before_message_id=before_message_id
             )
         ),
+        skill_scope_user_id=skill_scope_user_id,
+        allowed_skills=allowed_skills,
     )
 
 
@@ -185,6 +231,9 @@ async def materialize_task_execution_recovery_state(
         for name in normalize_loaded_skill_names(snapshot.loaded_skill_names)
         if name not in loaded_names
     ]
+    # Detached snapshots must not load user skills without a scope.
+    if scope is None:
+        candidates = []
     if candidates:
         loaded_context, materialized_names = await _materialize_loaded_skill_contexts(
             candidates,

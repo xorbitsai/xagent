@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import socket
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -193,6 +194,32 @@ def test_an_http_status_error_keeps_its_own_status_over_a_stream_frame_body() ->
     assert retry_on(error) is False
 
 
+@pytest.mark.asyncio
+async def test_an_ordinary_vetoed_http_409_stays_terminal() -> None:
+    error = openai.ConflictError(
+        "conflict",
+        response=httpx.Response(
+            409, request=_REQUEST, headers={"x-should-retry": "false"}
+        ),
+        body=None,
+    )
+
+    assert retry_on(error) is False
+    assert retry_on(error, honor_stream_veto=False) is False
+    assert classify_run_failure(error) is None
+
+    llm = guard_llm_calls(
+        _FrameRaisingLLM(error), call_scope=lambda: contextlib.nullcontext()
+    )
+
+    with pytest.raises(ProviderCallError) as caught:
+        await llm.chat(MESSAGES)
+
+    assert caught.value.code == INVALID_REQUEST
+    assert caught.value.transient is False
+    assert classify_run_failure(caught.value) is None
+
+
 @pytest.mark.parametrize(
     ("frame", "status"),
     [
@@ -237,11 +264,9 @@ _REASONING_THEN_FAILURE = _sse_chunk(
 ) + _sse_error(_gateway_frame("upstream_error"))
 
 
-def _install_sse_transport(
+def _install_transport(
     monkeypatch: pytest.MonkeyPatch,
-    bodies: list[str],
-    *,
-    headers: dict[str, str] | None = None,
+    respond: Callable[[httpx.Request, int], httpx.Response],
 ) -> list[str]:
     requests: list[str] = []
 
@@ -249,13 +274,9 @@ def _install_sse_transport(
         _self: Any, request: httpx.Request
     ) -> httpx.Response:
         await request.aread()
+        index = len(requests)
         requests.append(str(request.url))
-        index = min(len(requests) - 1, len(bodies) - 1)
-        response = httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream", **(headers or {})},
-            content=bodies[index].encode(),
-        )
+        response = respond(request, index)
         response.request = request
         return response
 
@@ -271,6 +292,23 @@ def _install_sse_transport(
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
     return requests
+
+
+def _install_sse_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: list[str],
+    *,
+    headers: dict[str, str] | None = None,
+) -> list[str]:
+    def respond(_request: httpx.Request, index: int) -> httpx.Response:
+        body = bodies[min(index, len(bodies) - 1)]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", **(headers or {})},
+            content=body.encode(),
+        )
+
+    return _install_transport(monkeypatch, respond)
 
 
 def _model(max_retries: int = 2) -> BaseLLM:
@@ -405,33 +443,14 @@ class _DisconnectingSSEStream(httpx.AsyncByteStream):
 def _install_broken_stream(
     monkeypatch: pytest.MonkeyPatch, stream: httpx.AsyncByteStream
 ) -> list[str]:
-    requests: list[str] = []
-
-    async def handle_async_request(
-        _self: Any, request: httpx.Request
-    ) -> httpx.Response:
-        await request.aread()
-        requests.append(str(request.url))
-        response = httpx.Response(
+    def respond(_request: httpx.Request, _index: int) -> httpx.Response:
+        return httpx.Response(
             200,
             headers={"content-type": "text/event-stream", "x-should-retry": "false"},
             stream=stream,
         )
-        response.request = request
-        return response
 
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
-    )
-    monkeypatch.setattr(
-        "xagent.core.model.network_policy.socket.getaddrinfo",
-        lambda *args: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
-        ],
-    )
-    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
-        monkeypatch.delenv(name, raising=False)
-    return requests
+    return _install_transport(monkeypatch, respond)
 
 
 @pytest.mark.asyncio

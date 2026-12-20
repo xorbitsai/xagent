@@ -1,3 +1,5 @@
+from typing import Any
+
 import httpx
 import openai
 
@@ -139,20 +141,32 @@ def is_stream_retry_vetoed(error: BaseException) -> bool:
     return False
 
 
-def _provider_vetoed_retry(error: BaseException) -> bool:
-    """Whether the provider told us not to replay this response.
+def response_header_retry_vetoed(subject: Any) -> bool:
+    """Whether ``subject``'s response headers ask us not to replay it.
 
-    ``x-should-retry: false`` is an explicit veto that the SDK honoured ahead
-    of its own status classification. Disabling the SDK's retries took that
-    precedence with it, so this layer has to apply it.
+    ``x-should-retry: false`` is an explicit veto the SDK honoured ahead of its
+    own status classification; disabling the SDK's retries took that
+    precedence with it. Also reads a live stream, whose SSE ``APIError``
+    carries no response of its own.
     """
-    if is_stream_retry_vetoed(error):
-        return True
-    response = getattr(error, "response", None)
-    getter = getattr(getattr(response, "headers", None), "get", None)
+    headers = getattr(getattr(subject, "response", None), "headers", None)
+    getter = getattr(headers, "get", None)
     if not callable(getter):
         return False
     return str(getter("x-should-retry") or "").strip().lower() == "false"
+
+
+def _provider_vetoed_retry(error: BaseException) -> bool:
+    """Whether the provider told us not to replay this response."""
+    return response_header_retry_vetoed(error) or is_stream_retry_vetoed(error)
+
+
+def _status_retry_vetoed(error: BaseException, *, honor_stream_veto: bool) -> bool:
+    # A status response's own header veto applies in both modes; recovery
+    # classification only bypasses the live-stream marker.
+    if response_header_retry_vetoed(error):
+        return True
+    return honor_stream_veto and is_stream_retry_vetoed(error)
 
 
 def is_transient_stream_error_frame(error: BaseException) -> bool:
@@ -231,10 +245,10 @@ def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
         # rather than raising out of the predicate, which would turn a
         # retryable provider error into an unrelated crash.
         #
-        # A vetoed status error skips this branch, as before. A vetoed 429 still
-        # reaches the tuple test below: narrowing that is a separate change.
-        if isinstance(exc, openai.APIStatusError) and not (
-            honor_stream_veto and _provider_vetoed_retry(exc)
+        # A vetoed status error skips this branch in both modes. A vetoed 429
+        # still reaches the tuple test below: narrowing that is a separate change.
+        if isinstance(exc, openai.APIStatusError) and not _status_retry_vetoed(
+            exc, honor_stream_veto=honor_stream_veto
         ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):
@@ -248,7 +262,7 @@ def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
         if (
             ZaiAPIStatusError is not None
             and isinstance(exc, ZaiAPIStatusError)
-            and not (honor_stream_veto and _provider_vetoed_retry(exc))
+            and not _status_retry_vetoed(exc, honor_stream_veto=honor_stream_veto)
         ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):

@@ -22,6 +22,7 @@ from openai import AsyncOpenAI
 from ....runtime_performance import run_in_thread_with_telemetry
 from ....utils.security import redact_sensitive_text
 from ...public_http import create_owned_async_sdk_client
+from ..error import is_retryable_stream_error_frame
 from ..exceptions import (
     LLMEmptyContentError,
     LLMRetryableError,
@@ -1254,7 +1255,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error("OpenAI API error", e) from e
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+            ) from e
 
         except Exception as e:
             # Handle any other unexpected errors
@@ -1548,7 +1551,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error("OpenAI API error", e) from e
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+            ) from e
 
         except Exception as e:
             # Handle any other unexpected errors
@@ -1935,7 +1940,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
-            raise _model_provider_error("OpenAI API error", e) from e
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+            ) from e
 
         except TimeoutError:
             raise

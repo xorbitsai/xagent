@@ -85,7 +85,8 @@ from ....guardrails.output import ProtectedInteractionError
 from ....model.chat.basic.base import compatible_tool_choice_for_llm
 from ....model.chat.basic.reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 from ....model.chat.cache_lifecycle import tool_wait_hint
-from ....model.chat.exceptions import LLMToolProtocolError
+from ....model.chat.error import retry_on
+from ....model.chat.exceptions import LLMContextLengthError, LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
 from ....tools.adapters.vibe.base import ToolCategory
 from ....tools.adapters.vibe.interaction_types import (
@@ -371,6 +372,23 @@ _SETTLED_SETTLEMENT_STATUSES = frozenset({"succeeded"}) | _GUARDED_SETTLEMENT_ST
 # Ledger ``status`` values that mean the row already reached a terminal
 # outcome, so re-delivering a response for it is an idempotent replay.
 _SETTLED_ROW_STATUSES = frozenset({"completed", "failed"})
+# One bounded retry when a stream drops after non-visible chunks, which the
+# shared retry layer cannot replay once it has yielded anything.
+_MIDSTREAM_RETRY_DELAY_SECONDS = 1.0
+
+
+def _is_retryable_midstream_stream_error(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            LLMCallPreempted,
+            LLMCallInterrupted,
+            LLMToolProtocolError,
+            LLMContextLengthError,
+        ),
+    ):
+        return False
+    return retry_on(exc)
 
 
 @dataclass
@@ -1531,12 +1549,40 @@ class ReActPattern(AgentPattern):
                 if may_preempt:
                     llm_kwargs["preemptible"] = True
                 if tool_schemas:
-                    answer_streamer = ReActFinalAnswerStreamer(runtime)
-                    response = await runtime.run_streaming_llm_call(
-                        call_llm,
-                        on_chunk=answer_streamer.handle_chunk,
-                        **llm_kwargs,
-                    )
+                    midstream_retry_used = False
+                    while True:
+                        streamer = ReActFinalAnswerStreamer(runtime)
+                        answer_streamer = streamer
+                        stream_chunk_count = 0
+
+                        async def on_stream_chunk(chunk: Any) -> None:
+                            nonlocal stream_chunk_count
+                            stream_chunk_count += 1
+                            await streamer.handle_chunk(chunk)
+
+                        try:
+                            response = await runtime.run_streaming_llm_call(
+                                call_llm,
+                                on_chunk=on_stream_chunk,
+                                **llm_kwargs,
+                            )
+                            break
+                        except Exception as exc:
+                            if (
+                                midstream_retry_used
+                                or stream_chunk_count == 0
+                                or streamer.started
+                                or not _is_retryable_midstream_stream_error(exc)
+                            ):
+                                raise
+                            midstream_retry_used = True
+                            logger.warning(
+                                "LLM stream failed after %d chunk(s) before any "
+                                "user-visible output (%s); retrying once",
+                                stream_chunk_count,
+                                type(exc).__name__,
+                            )
+                            await asyncio.sleep(_MIDSTREAM_RETRY_DELAY_SECONDS)
                 else:
                     response = await runtime.stream_final_answer(call_llm, **llm_kwargs)
                 # Read before anything else can call the model again.

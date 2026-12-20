@@ -1,0 +1,304 @@
+"""Automatic retry for Xinference/gateway SSE stream failures."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import socket
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import openai
+import pytest
+
+from xagent.core.model import ChatModelConfig
+from xagent.core.model.chat.basic.adapter import create_base_llm
+from xagent.core.model.chat.basic.base import BaseLLM
+from xagent.core.model.chat.basic.call_boundary import (
+    PROVIDER_UNAVAILABLE,
+    ProviderCallError,
+    guard_llm_calls,
+)
+from xagent.core.model.chat.basic.openai import OpenAILLM, _model_provider_error
+from xagent.core.model.chat.error import (
+    is_retryable_stream_error_frame,
+    retry_on,
+    xinference_stream_frame_status,
+)
+from xagent.core.model.chat.exceptions import (
+    ModelProviderError,
+    ModelProviderRetryableError,
+)
+
+_REQUEST = httpx.Request("POST", "https://gateway.example/v1/chat/completions")
+MESSAGES = [{"role": "user", "content": "hi"}]
+
+
+def _gateway_frame(code: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "message": "The upstream model stream failed.",
+        "type": "upstream_error",
+        "code": code,
+        "param": None,
+        **extra,
+    }
+
+
+def _api_error_from_frame(
+    frame: dict[str, Any], *, headers: dict[str, str] | None = None
+) -> openai.APIError:
+    body = _gateway_frame("upstream_error")
+    body.update(frame)
+    error = openai.APIError(body["message"], _REQUEST, body=body)
+    if headers is not None:
+        error.response = httpx.Response(200, request=_REQUEST, headers=headers)  # type: ignore[attr-defined]
+    return error
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"code": "upstream_error"},
+        {"code": "upstream_rate_limited"},
+        {"code": "upstream_rejected", "status": 409},
+    ],
+)
+def test_retry_on_accepts_transient_gateway_stream_frames(
+    frame: dict[str, Any],
+) -> None:
+    error = _api_error_from_frame(frame)
+
+    assert retry_on(error) is True
+    retryable = _model_provider_error("OpenAI API error", error, retryable=True)
+    assert isinstance(retryable, ModelProviderRetryableError)
+    assert retry_on(retryable) is True
+    wrapped = _model_provider_error("OpenAI API error", error)
+    wrapped.__cause__ = error
+    assert retry_on(wrapped) is True
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"code": "upstream_rejected", "status": 400},
+        {"code": "upstream_rejected", "status": 404},
+        {"code": "upstream_rejected", "status": 413},
+        {"code": "upstream_rejected", "status": 415},
+        {"code": "upstream_rejected", "status": 422},
+        {"code": "upstream_rejected"},
+        {"code": "upstream_error", "type": "api_error"},
+    ],
+)
+def test_retry_on_rejects_permanent_or_non_gateway_frames(
+    frame: dict[str, Any],
+) -> None:
+    error = _api_error_from_frame(frame)
+
+    assert retry_on(error) is False
+    assert is_retryable_stream_error_frame(error) is False
+    wrapped = _model_provider_error("OpenAI API error", error)
+    wrapped.__cause__ = error
+    assert retry_on(wrapped) is False
+
+
+def test_retry_on_honours_the_provider_veto_on_gateway_stream_frames() -> None:
+    error = _api_error_from_frame(
+        {"code": "upstream_error"}, headers={"x-should-retry": "false"}
+    )
+
+    assert retry_on(error) is False
+    assert is_retryable_stream_error_frame(error) is False
+
+
+def test_an_http_status_error_keeps_its_own_status_over_a_stream_frame_body() -> None:
+    error = openai.BadRequestError(
+        "rejected",
+        response=httpx.Response(400, request=_REQUEST),
+        body=_gateway_frame("upstream_error"),
+    )
+
+    assert retry_on(error) is False
+    assert is_retryable_stream_error_frame(error) is False
+
+
+@pytest.mark.parametrize(
+    ("frame", "status"),
+    [
+        ({"code": "upstream_error"}, 502),
+        ({"code": "upstream_rate_limited"}, 429),
+        ({"code": "upstream_rejected", "status": 409}, 409),
+        ({"code": "upstream_rejected", "status": 400}, 400),
+        ({"code": "upstream_rejected", "status": 503}, None),
+        ({"code": "unknown"}, None),
+        ({"code": "upstream_error", "type": "api_error"}, None),
+    ],
+)
+def test_shared_stream_frame_status_contract(
+    frame: dict[str, Any], status: int | None
+) -> None:
+    assert xinference_stream_frame_status(_api_error_from_frame(frame)) == status
+
+
+def _sse_chunk(delta: dict[str, Any], *, finish_reason: str | None = None) -> str:
+    payload = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _sse_error(frame: dict[str, Any]) -> str:
+    return f"event: error\ndata: {json.dumps({'error': frame})}\n\n"
+
+
+_SUCCESS_BODY = (
+    _sse_chunk({"role": "assistant", "content": "recovered"})
+    + _sse_chunk({}, finish_reason="stop")
+    + "data: [DONE]\n\n"
+)
+_REASONING_THEN_FAILURE = _sse_chunk(
+    {"role": "assistant", "reasoning_content": "thinking..."}
+) + _sse_error(_gateway_frame("upstream_error"))
+
+
+def _install_sse_transport(
+    monkeypatch: pytest.MonkeyPatch, bodies: list[str]
+) -> list[str]:
+    requests: list[str] = []
+
+    async def handle_async_request(
+        _self: Any, request: httpx.Request
+    ) -> httpx.Response:
+        await request.aread()
+        requests.append(str(request.url))
+        index = min(len(requests) - 1, len(bodies) - 1)
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[index].encode(),
+        )
+        response.request = request
+        return response
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
+    )
+    monkeypatch.setattr(
+        "xagent.core.model.network_policy.socket.getaddrinfo",
+        lambda *args: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    return requests
+
+
+def _model(max_retries: int = 2) -> BaseLLM:
+    return create_base_llm(
+        ChatModelConfig(
+            id="gpt-4o-mini",
+            model_provider="openai",
+            model_name="gpt-4o-mini",
+            api_key="sk-stream-test",
+            max_retries=max_retries,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_body",
+    [
+        _REASONING_THEN_FAILURE,
+        _sse_error(_gateway_frame("upstream_rate_limited", status=429)),
+    ],
+    ids=["upstream_error-after-reasoning", "upstream_rate_limited"],
+)
+async def test_gateway_stream_failure_retries_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, failure_body: str
+) -> None:
+    requests = _install_sse_transport(monkeypatch, [failure_body, _SUCCESS_BODY])
+
+    chunks = [chunk async for chunk in _model().stream_chat(messages=MESSAGES)]
+
+    assert len(requests) == 2
+    assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
+        "recovered"
+    )
+
+
+@pytest.mark.asyncio
+async def test_permanent_gateway_rejection_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = _gateway_frame("upstream_rejected", status=400)
+    requests = _install_sse_transport(monkeypatch, [_sse_error(frame)])
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert not isinstance(caught.value, ModelProviderRetryableError)
+    assert caught.value.status_code is None
+    assert caught.value.provider_code == "upstream_rejected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat", "vision_chat"])
+async def test_non_streaming_adapter_marks_transient_gateway_frame_retryable(
+    method: str,
+) -> None:
+    llm = OpenAILLM(
+        "gpt-4o-mini",
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        abilities=["chat", "vision"],
+    )
+    client = AsyncMock()
+    client.chat.completions.create.side_effect = _api_error_from_frame(
+        {"code": "upstream_error"}
+    )
+    llm._client = client
+
+    with pytest.raises(ModelProviderRetryableError) as caught:
+        await getattr(llm, method)(MESSAGES)
+
+    assert caught.value.status_code is None
+    assert caught.value.provider_code == "upstream_error"
+    assert retry_on(caught.value) is True
+
+
+class _FrameRaisingLLM(BaseLLM):
+    @property
+    def abilities(self) -> list[str]:
+        return ["chat"]
+
+    @property
+    def model_name(self) -> str:
+        return "frame-raising"
+
+    @property
+    def supports_thinking_mode(self) -> bool:
+        return False
+
+    async def chat(self, *args: Any, **kwargs: Any) -> str | dict[str, Any]:
+        raise _api_error_from_frame({"code": "upstream_error"})
+
+
+@pytest.mark.asyncio
+async def test_guarded_gateway_stream_frame_is_transient() -> None:
+    llm = guard_llm_calls(
+        _FrameRaisingLLM(), call_scope=lambda: contextlib.nullcontext()
+    )
+
+    with pytest.raises(ProviderCallError) as caught:
+        await llm.chat(MESSAGES)
+
+    assert caught.value.code == PROVIDER_UNAVAILABLE
+    assert caught.value.transient is True

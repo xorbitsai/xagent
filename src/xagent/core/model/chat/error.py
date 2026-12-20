@@ -65,6 +65,50 @@ def is_retryable_http_status(status: int) -> bool:
     return status in _TRANSIENT_HTTP_STATUSES or 500 <= status < 600
 
 
+# The Xinference Model API opens the upstream connection after it has sent the
+# SSE headers, so an upstream failure arrives as an ``error`` event on an HTTP
+# 200 stream, and the openai SDK raises an ``APIError`` with no status for it.
+# The frame's ``type`` is always ``upstream_error`` and its ``code`` says what
+# failed (xinference-saas docs/inference-api-errors.md, "Streaming
+# responses"). Each code stands for the status the gateway answers the same
+# failure with when its headers are not out yet: ``upstream_error`` is a
+# backend 5xx, a transport failure or a backend status it does not pass on,
+# which it answers with a 502; ``upstream_rate_limited`` is the backend's 429;
+# ``upstream_rejected`` carries in ``status`` a backend 4xx the gateway passes
+# on, one of the statuses below.
+_XINFERENCE_STREAM_FRAME_STATUSES = {
+    "upstream_error": 502,
+    "upstream_rate_limited": 429,
+}
+# The backend statuses the gateway passes on as a rejection: its
+# ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
+# backend/app/api/inference_errors.py) without 429, which has its own code. It
+# turns any other backend status, 401, 402 and 403 included, into
+# ``upstream_error``, so a rejection naming one says nothing about the caller's
+# credential or quota.
+_XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
+
+
+def xinference_stream_frame_status(exc: BaseException) -> int | None:
+    """The status a Xinference stream error frame stands for, if ``exc`` is one."""
+    if getattr(exc, "type", None) != "upstream_error":
+        return None
+    code = getattr(exc, "code", None)
+    if code == "upstream_rejected":
+        body = getattr(exc, "body", None)
+        status = body.get("status") if isinstance(body, dict) else None
+        if (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and status in _XINFERENCE_STREAM_REJECTION_STATUSES
+        ):
+            return status
+        return None
+    if not isinstance(code, str):
+        return None
+    return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
+
+
 def _status_code_of(error: BaseException) -> int | None:
     """Read a provider status error's HTTP status, or ``None`` if unusable."""
     status = getattr(error, "status_code", None)
@@ -83,6 +127,14 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     if not callable(getter):
         return False
     return str(getter("x-should-retry") or "").strip().lower() == "false"
+
+
+def is_retryable_stream_error_frame(error: BaseException) -> bool:
+    """Whether ``error`` is a retryable Xinference gateway SSE error frame."""
+    if isinstance(error, openai.APIStatusError) or _provider_vetoed_retry(error):
+        return False
+    status = xinference_stream_frame_status(error)
+    return status is not None and is_retryable_http_status(status)
 
 
 def retry_on(e: Exception) -> bool:
@@ -143,6 +195,10 @@ def retry_on(e: Exception) -> bool:
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):
                 return True
+
+        # Gateway stream error frames arrive as a status-less ``APIError``.
+        if isinstance(exc, openai.APIError) and is_retryable_stream_error_frame(exc):
+            return True
 
         # Handle Zai/Zhipu SDK errors
         if (

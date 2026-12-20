@@ -412,6 +412,37 @@ async def test_sequential_stream_moves_past_a_real_gateway_stream_failure(
 
 
 @pytest.mark.asyncio
+async def test_sequential_stream_fails_over_after_the_candidate_retry_budget(
+    monkeypatch, failing_gateway_stream
+):
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("xagent.core.retry.wrapper.asyncio.sleep", no_sleep)
+    primary = create_base_llm(
+        ChatModelConfig(
+            id="saved-primary",
+            model_provider="openai",
+            model_name=PRIMARY,
+            api_key="sk-router-test",
+            max_retries=2,
+        )
+    )
+    fallback = _FakeLLM("saved-fallback")
+    router = _router(
+        monkeypatch,
+        {PRIMARY: primary, FALLBACK: fallback},  # type: ignore[dict-item]
+        mode="sequential_failover",
+    )
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await _collect(prepared.stream_chat(MESSAGES)) == ["saved-fallback"]
+    assert len(failing_gateway_stream) == 2
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_sequential_stream_keeps_a_gateway_rejection(monkeypatch):
     error = _gateway_stream_error(code="upstream_rejected", status=400)
     models = {

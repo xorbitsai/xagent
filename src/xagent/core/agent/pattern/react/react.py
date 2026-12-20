@@ -7570,9 +7570,14 @@ class ReActPattern(AgentPattern):
             # evidence when the model reuses the prior call's id. The scan and
             # the envelope record are synchronous, preserving the
             # distinct-fallback-id invariant for concurrent batch members.
-            suppressed = self._suppressed_duplicate_write_result(
-                tool_call, tools, effective_args=effective_args
-            )
+            # Only artifact expansion needs the keyword; ordinary calls keep the
+            # original 2-arg signature for existing subclasses and stubs.
+            if effective_args is not None:
+                suppressed = self._suppressed_duplicate_write_result(
+                    tool_call, tools, effective_args=effective_args
+                )
+            else:
+                suppressed = self._suppressed_duplicate_write_result(tool_call, tools)
             if suppressed is not None:
                 # Every surfaced invocation gets its exact row, but on
                 # provider id reuse the envelope must not take over the id in

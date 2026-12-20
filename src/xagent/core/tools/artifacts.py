@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Iterable
@@ -86,6 +87,14 @@ _OBSERVATION_EXCLUDED_KEYS = {
 # Without artifact lines the URLs and filenames are the model's only handle on the
 # result, so the failure path only sheds the unbounded provider payload.
 _UNBOUNDED_PAYLOAD_KEYS = {"raw_response"}
+_TEXT_ARTIFACT_SUMMARY_KEYS = (
+    "artifact_ref",
+    "file_id",
+    "filename",
+    "mime_type",
+    "size",
+)
+_TEXT_ARTIFACT_SUMMARY_MAX_ENTRIES = 8
 
 GeneratedArtifactSnapshot = dict[Path, tuple[int, int]]
 GENERATED_TEXT_FILE_EXTENSIONS = frozenset(
@@ -162,7 +171,7 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
     if not artifact_lines:
         # A failed download still reports through this path, so it has to be
         # redacted too — it carries the same signed URLs and provider payloads.
-        return str(_observation_metadata(sanitized, _UNBOUNDED_PAYLOAD_KEYS))
+        return str(_bounded_observation_metadata(sanitized))
 
     metadata = _observation_metadata(sanitized, _OBSERVATION_EXCLUDED_KEYS)
     return (
@@ -173,6 +182,30 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
         + "through the file preview service instead of local filesystem paths."
         + (f" Sanitized result metadata: {metadata}" if metadata else "")
     )
+
+
+def _bounded_observation_metadata(sanitized: dict[str, Any]) -> dict[str, Any]:
+    """The fallback metadata, with a text-only result summarized instead of
+    repeating its whole ``text_file_refs`` list."""
+
+    text_refs = sanitized.get("text_file_refs")
+    metadata = _observation_metadata(
+        {key: value for key, value in sanitized.items() if key != "text_file_refs"},
+        _UNBOUNDED_PAYLOAD_KEYS,
+    )
+    if isinstance(text_refs, (list, tuple)):
+        entries = [
+            {key: ref[key] for key in _TEXT_ARTIFACT_SUMMARY_KEYS if key in ref}
+            for ref in text_refs
+            if isinstance(ref, dict)
+        ]
+        summary = entries[:_TEXT_ARTIFACT_SUMMARY_MAX_ENTRIES]
+        if summary:
+            metadata["text_artifacts"] = summary
+            omitted = len(entries) - len(summary)
+            if omitted > 0:
+                metadata["text_artifacts_omitted"] = omitted
+    return metadata
 
 
 def _observation_metadata(
@@ -450,7 +483,15 @@ def build_generated_text_file_refs(
     *,
     workspace: Any,
     file_paths: Iterable[str | Path],
+    file_ids: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Build refs for generated text files, reusing ids already registered.
+
+    ``file_ids`` is keyed by resolved path; a caller that has just registered
+    the files passes the returned ids so no per-path lookup repeats.
+    """
+
+    known_ids = file_ids or {}
     text_file_refs: list[dict[str, Any]] = []
     for file_path in sorted({Path(path).resolve() for path in file_paths}):
         if not file_path.exists() or not file_path.is_file():
@@ -459,7 +500,10 @@ def build_generated_text_file_refs(
             continue
         try:
             file_ref = build_workspace_file_ref(
-                workspace=workspace, file_path=file_path, validate=False
+                workspace=workspace,
+                file_path=file_path,
+                file_id=known_ids.get(str(file_path)),
+                validate=False,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(

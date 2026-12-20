@@ -1716,6 +1716,27 @@ class TaskWorkspace:
             return normalized[5:].strip()
         return normalized
 
+    def require_file_operation_authority(self, unavailable_message: str) -> None:
+        """Fail closed before a marked workspace reads or writes files.
+
+        Unmarked workspaces return without a database query. A marked one
+        raises ``ValueError(unavailable_message)`` when its persisted task,
+        owner, or policy no longer validates, so callers can keep their public
+        failure shape without leaking the policy detail.
+        """
+
+        try:
+            self.requires_exact_file_operation_scope()
+        except Exception as exc:
+            logger.warning(
+                "File Operation workspace authority validation failed for "
+                "workspace %s and task %s",
+                self.id,
+                self.db_task_id,
+                exc_info=True,
+            )
+            raise ValueError(unavailable_message) from exc
+
     def requires_exact_file_operation_scope(self) -> bool:
         """Return whether File Operation must use exact owner/task authority.
 

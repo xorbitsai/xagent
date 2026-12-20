@@ -749,6 +749,45 @@ def test_sandbox_outputs_keep_original_text_refs_when_host_registration_fails(
         )
 
 
+def test_sandbox_outputs_cap_host_text_reregistration(tmp_path, monkeypatch) -> None:
+    from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+        sandboxed_tool_wrapper as wrapper_module,
+    )
+
+    workspace = _workspace(tmp_path, "sandbox_text_cap")
+    cap = wrapper_module.MAX_SANDBOX_TEXT_FILE_REFS
+    guest_refs: list[dict[str, Any]] = []
+    for index in range(cap + 3):
+        name = f"notes-{index}.md"
+        path = _write_file(workspace, name, name)
+        guest_refs.append(_guest_text_ref(workspace, path, name))
+    result: dict[str, Any] = {
+        "success": True,
+        "file_refs": [],
+        "text_file_refs": guest_refs,
+        "artifacts": [],
+    }
+
+    registered: list[str] = []
+    original_register = TaskWorkspace.register_file
+
+    def counting_register(self: Any, file_path: str, *args: Any, **kwargs: Any) -> str:
+        registered.append(file_path)
+        return original_register(self, file_path, *args, **kwargs)
+
+    monkeypatch.setattr(TaskWorkspace, "register_file", counting_register)
+
+    updated = asyncio.run(_sandbox_wrapper(workspace)._register_sandbox_outputs(result))
+
+    assert len(registered) == cap
+    assert len(updated["text_file_refs"]) == cap + 3
+    assert updated["text_file_refs"][-1]["file_id"] == guest_refs[-1]["file_id"]
+    assert (
+        f"{len(guest_refs) - cap} text output(s) were not re-registered"
+        in (updated["registration_note"])
+    )
+
+
 def test_format_artifact_ref_observation_hint_sources_and_filters(tmp_path) -> None:
     workspace = _workspace(tmp_path, "hint_sources")
     file_ref = build_workspace_file_ref(
@@ -910,6 +949,30 @@ def test_format_tool_result_renders_hints_for_write_python_and_spill(tmp_path) -
     assert "xagent-artifact://" not in _format_hint_for(
         {"success": True, "output": "ok"}
     )
+
+
+def test_text_only_result_fallback_bounds_text_file_refs() -> None:
+    refs = [
+        {
+            "file_id": f"file-{index}",
+            "filename": f"notes-{index}.md",
+            "mime_type": "text/markdown",
+            "size": 10,
+            "artifact_ref": build_artifact_content_ref(f"file-{index}"),
+            "file_path": f"/tmp/secret-{index}.md",
+        }
+        for index in range(20)
+    ]
+
+    content = _format_hint_for(
+        {"success": True, "output": "", "artifacts": [], "text_file_refs": refs}
+    )
+
+    assert "file-7" in content
+    assert "file-8" not in content
+    assert "secret-0" not in content
+    assert "text_file_refs" not in content
+    assert "'text_artifacts_omitted': 12" in content
 
 
 def test_factory_resolves_artifact_workspace_only_for_real_task_workspace(
@@ -1094,6 +1157,66 @@ def test_marked_public_task_enforces_exact_file_scope(
         db.commit()
         with pytest.raises(ArtifactRefResolutionError):
             expand_artifact_content_refs({"value": own_uri}, workspace=workspace)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("source", "auth_mode"),
+    [("shared_link", "share"), ("widget", "widget")],
+)
+def test_spill_expansion_enforces_marked_workspace_authority(
+    tmp_path, monkeypatch, source, auth_mode
+) -> None:
+    engine, _session_local, db, owner, _other = _artifact_policy_db(monkeypatch)
+    try:
+        marked = Task(
+            id=921,
+            user_id=int(owner.id),
+            title="Marked spill task",
+            source=source,
+            agent_config={
+                "auth_mode": auth_mode,
+                "__xagent_file_operation_access_version": 1,
+            },
+        )
+        db.add(marked)
+        db.commit()
+        workspace = TaskWorkspace(
+            id="marked_spill_workspace",
+            base_dir=str(tmp_path / "workspaces"),
+            db_task_id=int(marked.id),
+        )
+        workspace.owner_user_id = int(owner.id)
+        workspace.file_operation_access_version = 1
+        workspace.output_dir.mkdir(parents=True, exist_ok=True)
+        payload = "stored body " * 20
+        _relative_path, uri = _make_spill(workspace, payload)
+        spill_dir = spill_dir_for_workspace(workspace.workspace_dir)
+
+        assert expand_artifact_content_refs({"value": uri}, workspace=workspace) == {
+            "value": payload
+        }
+
+        workspace.owner_user_id = None
+        for kwargs in (
+            {"workspace": workspace},
+            {"workspace": workspace, "spill_dir": spill_dir},
+        ):
+            with pytest.raises(ArtifactRefResolutionError):
+                expand_artifact_content_refs({"value": uri}, **kwargs)
+
+        workspace.owner_user_id = int(owner.id)
+        marked.agent_config = {
+            "auth_mode": "widget" if source == "shared_link" else "share",
+            "__xagent_file_operation_access_version": 1,
+        }
+        db.commit()
+        with pytest.raises(ArtifactRefResolutionError):
+            expand_artifact_content_refs(
+                {"value": uri}, workspace=workspace, spill_dir=spill_dir
+            )
     finally:
         db.close()
         engine.dispose()
@@ -1462,6 +1585,65 @@ async def test_react_guard_expands_artifact_refs_once_before_dispatch(
         assert recorded["body"] == uri
 
 
+class _MutatingDispatchWrapper(OutputFilteredToolWrapper):
+    def __init__(self, *, mutate: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._mutate = mutate
+        self.mutated = False
+
+    async def run_json_async_resolved(self, args: Any) -> Any:
+        if not self.mutated:
+            self.mutated = True
+            self._mutate()
+        return await super().run_json_async_resolved(args)
+
+
+@pytest.mark.asyncio
+async def test_react_dispatches_prepared_snapshot_after_between_step_mutation(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path, "react_prepared_snapshot")
+    path, uri = _register_text(workspace, "body.md", "first version")
+    tool = _ArtifactWriteTool()
+    from xagent.core.agent import ReActPattern
+
+    wrapped = _MutatingDispatchWrapper(
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+        mutate=lambda: path.write_text("second version", encoding="utf-8"),
+    )
+    pattern = ReActPattern(
+        max_iterations=8,
+        repeated_tool_decision_after_consecutive_tool_calls=None,
+        repeated_tool_decision_after_consecutive_work_tool_calls=None,
+    )
+    context = ExecutionContext()
+    context.add_user_message("Write once", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert result["success"] is True
+    assert path.read_text(encoding="utf-8") == "second version"
+    assert tool.calls == [{"title": "invoice", "body": "first version"}]
+    [record] = list(pattern.tool_ledger.values())
+    assert record.args["body"] == uri
+    assert record.args_hash == pattern._args_hash(
+        {"title": "invoice", "body": "first version"}
+    )
+    assert record.args_hash != pattern._args_hash(
+        {"title": "invoice", "body": "second version"}
+    )
+
+
 @pytest.mark.asyncio
 async def test_react_guard_still_suppresses_identical_expanded_content(
     tmp_path: Path,
@@ -1552,6 +1734,65 @@ async def test_react_large_artifact_keeps_compact_uri_in_history_and_ledger(
     [record] = list(pattern.tool_ledger.values())
     assert record.args["body"] == uri
     assert record.args_hash == pattern._args_hash({"title": "invoice", "body": body})
+
+
+class _ArtifactEchoErrorTool(_ArtifactWriteTool):
+    async def run_json_async(self, args: dict[str, Any]) -> Any:
+        self.calls.append(dict(args))
+        raise ValueError(f"bad arg: {args['body']}")
+
+
+@pytest.mark.asyncio
+async def test_react_bounds_errors_that_echo_expanded_artifact_content(
+    tmp_path: Path,
+) -> None:
+    from tests.core.agent.test_react import TraceEventRecorder
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.agent.runtime import PatternRuntime
+    from xagent.core.tools.adapters.vibe.output_filter import (
+        DEFAULT_TRUNCATION_MESSAGE,
+    )
+
+    workspace = _workspace(tmp_path, "react_bounded_error")
+    body = "line\n" * 12_000
+    assert len(body.encode("utf-8")) > 50_000
+    _, uri = _register_text(workspace, "large.md", body)
+    tool = _ArtifactEchoErrorTool()
+    max_chars = 4_096
+    wrapped = OutputFilteredToolWrapper(
+        target_tool=tool,
+        max_chars=max_chars,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    pattern = ReActPattern()
+    tracer = TraceEventRecorder()
+    runtime = PatternRuntime(tracer=tracer)
+    call = {
+        "id": "call-1",
+        "name": "create_artifact_record",
+        "args": {"title": "invoice", "body": uri},
+        "turn_id": "turn-1",
+    }
+
+    result = await pattern._execute_tool_safely(call, [wrapped], runtime)
+
+    bounded = max_chars + len(DEFAULT_TRUNCATION_MESSAGE)
+    assert result["success"] is False
+    assert body not in result["error"]
+    assert len(result["error"]) <= bounded
+    [record] = list(pattern.tool_ledger.values())
+    assert record.status == "failed"
+    assert record.error == result["error"]
+    assert record.result["error"] == result["error"]
+    assert record.args_hash == pattern._args_hash({"title": "invoice", "body": body})
+    [event] = [
+        event for event in tracer.events if event["event_type"] == "action_error_tool"
+    ]
+    assert event["data"]["error"] == result["error"]
+    assert event["data"]["error_message"] == result["error"]
+    assert event["data"]["result"]["error"] == result["error"]
 
 
 @pytest.mark.asyncio

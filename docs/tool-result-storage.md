@@ -71,6 +71,34 @@ does not cut it, and advancing `offset` by the number in the tool description
 continues exactly where the previous reply ended. The other fields of a reply
 can still be cut; see Known limitations.
 
+## Passing text content to another tool
+
+A FileRef or a stored result also names text the model can send to another
+tool without retyping or copying a preview. The model passes an exact URI as
+the value of a string parameter:
+
+- `xagent-artifact://<file_id>` expands a registered text file.
+- `xagent-artifact://spill/<name>` expands one stored result; `<name>` is the
+  filename under `tool-results/` that the notice and `read_tool_result` use,
+  without the directory prefix.
+
+Expansion applies only to runtime-provided standard tools: the tools the
+runtime builds and wraps with the output filter. It excludes the control
+actions `final_answer`, `send_message` and `ask_user_question`, tools the
+caller supplies directly as `AgentService(tools=...)`, any custom tool the
+runtime did not register, and user-visible Markdown links. The runtime
+resolves each URI once, before duplicate-write protection, approval and
+dispatch, and keeps the short URI in the conversation, the trace and the
+ledger `args`.
+
+Expanded content must be UTF-8 text; binary content and invalid UTF-8 fail
+closed. One reference expands at most 2 MiB and one call at most 4 MiB. For
+larger content, read the stored result in pages with `read_tool_result` and
+pass the pages instead of referencing the whole result. A text-only result's
+sanitized observation summarizes up to 8 of its text artifacts as
+`text_artifacts` with an omitted count, rather than repeating the whole
+`text_file_refs` list.
+
 ## Settings and limits
 
 - `XAGENT_TOOL_MAX_OUTPUT_LENGTH` (environment, see `example.env`): the

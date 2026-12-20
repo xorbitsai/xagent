@@ -177,6 +177,16 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         result = await self._target.run_json_async(args)
         return await self._filter_result_async(result)
 
+    def bounded_error_text(self, error: BaseException) -> str:
+        """Project a raised error through the same string bound as a result.
+
+        A target that echoes an expanded artifact argument in its exception
+        would otherwise put that content in the observation and trace.
+        """
+
+        projected = self._filter.filter(str(error), self.name)
+        return projected if isinstance(projected, str) else str(error)
+
     async def resolve_effective_args_async(
         self, args: Mapping[str, Any]
     ) -> Mapping[str, Any]:

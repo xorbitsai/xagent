@@ -397,6 +397,10 @@ class _ToolTiming:
         return {**tool_call, "duration_ms": self.duration_ms}
 
 
+class _ProjectedToolError(RuntimeError):
+    """A tool error whose message is bounded for observation, ledger and trace."""
+
+
 @dataclass
 class ToolCallRecord:
     """Serializable ledger entry for a tool call."""
@@ -7284,6 +7288,7 @@ class ReActPattern(AgentPattern):
         tools: list[Any],
         *,
         effective_args: dict[str, Any] | None = None,
+        effective_args_hash: str | None = None,
     ) -> dict[str, Any] | None:
         """Return the suppression envelope when this call repeats a completed write.
 
@@ -7332,10 +7337,14 @@ class ReActPattern(AgentPattern):
             return None
 
         tool_name = str(tool_call["name"])
-        args_hash = self._args_hash(
-            effective_args
-            if effective_args is not None
-            else self._tool_call_args_dict(tool_call)
+        args_hash = (
+            effective_args_hash
+            if effective_args_hash is not None
+            else self._args_hash(
+                effective_args
+                if effective_args is not None
+                else self._tool_call_args_dict(tool_call)
+            )
         )
         # The caller runs this scan before recording anything for the current
         # call, so every ledger entry — including one under this call's own
@@ -7575,7 +7584,7 @@ class ReActPattern(AgentPattern):
             # original 2-arg signature for existing subclasses and stubs.
             if effective_args is not None:
                 suppressed = self._suppressed_duplicate_write_result(
-                    tool_call, tools, effective_args=effective_args
+                    tool_call, tools, effective_args_hash=effective_args_hash
                 )
             else:
                 suppressed = self._suppressed_duplicate_write_result(tool_call, tools)
@@ -7671,19 +7680,38 @@ class ReActPattern(AgentPattern):
             except ExecutionEventPersistenceError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                error_text = str(exc)
+                projected = exc
+                if effective_args is not None:
+                    tool = self._match_tool(str(tool_call["name"]), tools)
+                    projector = getattr(tool, "bounded_error_text", None)
+                    if callable(projector):
+                        try:
+                            projected_text = projector(exc)
+                        except Exception:
+                            logger.debug("tool error projection failed", exc_info=True)
+                        else:
+                            if (
+                                isinstance(projected_text, str)
+                                and projected_text != error_text
+                            ):
+                                error_text = projected_text
+                                projected = _ProjectedToolError(projected_text)
                 error_result = {
                     "success": False,
-                    "error": str(exc),
+                    "error": error_text,
                     "tool_name": tool_call["name"],
                 }
                 await runtime.on_tool_error(
-                    tool_call=timing.stamp(tool_call), error=exc, result=error_result
+                    tool_call=timing.stamp(tool_call),
+                    error=projected,
+                    result=error_result,
                 )
                 self._record_tool_call(
                     tool_call,
                     status="failed",
                     result=error_result,
-                    error=str(exc),
+                    error=error_text,
                     args_hash_override=effective_args_hash,
                 )
                 recorded_terminal = True

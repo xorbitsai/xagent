@@ -53,6 +53,10 @@ logger = logging.getLogger(__name__)
 # the negative signal return code. Both representations can occur without BoxLite.
 _SIGKILL_EXIT_CODES = (137, -9)
 
+# Each guest text ref costs a lock-held registration and metadata commit on the
+# host after the sandbox lease, so one call re-registers only this many.
+MAX_SANDBOX_TEXT_FILE_REFS = 32
+
 SANDBOX_BASE_DEPENDENCIES = [
     "pydantic>=2.0.0",
     "pydantic-settings>=2.16.0",
@@ -621,19 +625,25 @@ class SandboxedToolWrapper(AbstractBaseTool):
         workspace: Any, paths: list[str]
     ) -> list[dict[str, Any]]:
         registered: list[str] = []
+        file_ids: dict[str, str] = {}
         for path in paths:
             try:
-                workspace.register_file(path)
+                file_id = workspace.register_file(path)
             except Exception:
                 logger.warning(
                     "Host-side re-registration failed for %s", path, exc_info=True
                 )
                 continue
             registered.append(path)
+            if isinstance(file_id, str) and file_id:
+                try:
+                    file_ids[str(Path(path).resolve())] = file_id
+                except (OSError, RuntimeError):
+                    continue
         if not registered:
             return []
         return build_generated_text_file_refs(
-            workspace=workspace, file_paths=registered
+            workspace=workspace, file_paths=registered, file_ids=file_ids
         )
 
     async def _register_sandbox_outputs(self, result: Any) -> Any:
@@ -693,8 +703,9 @@ class SandboxedToolWrapper(AbstractBaseTool):
                     ]
 
         if original_text_refs:
+            capped_text_refs = original_text_refs[:MAX_SANDBOX_TEXT_FILE_REFS]
             text_keys = [
-                self._host_output_key(workspace, ref) for ref in original_text_refs
+                self._host_output_key(workspace, ref) for ref in capped_text_refs
             ]
             text_paths = [key for key in text_keys if key]
             if text_paths:
@@ -711,8 +722,20 @@ class SandboxedToolWrapper(AbstractBaseTool):
                 if rebuilt_text_by_path:
                     result["text_file_refs"] = [
                         rebuilt_text_by_path.get(key or "", ref)
-                        for key, ref in zip(text_keys, original_text_refs)
-                    ]
+                        for key, ref in zip(text_keys, capped_text_refs)
+                    ] + original_text_refs[len(capped_text_refs) :]
+            omitted = len(original_text_refs) - len(capped_text_refs)
+            if omitted > 0:
+                note = (
+                    f"{omitted} text output(s) were not re-registered: at most "
+                    f"{MAX_SANDBOX_TEXT_FILE_REFS} are registered per call."
+                )
+                existing_note = result.get("registration_note")
+                result["registration_note"] = " ".join(
+                    part
+                    for part in (existing_note, note)
+                    if isinstance(part, str) and part
+                )
 
         return result
 

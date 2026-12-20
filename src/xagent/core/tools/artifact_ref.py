@@ -232,6 +232,22 @@ def resolve_artifact_content_text(
             spill_dir_for_workspace,
         )
 
+        if workspace is not None:
+            if not isinstance(workspace, TaskWorkspace):
+                raise ArtifactRefResolutionError(
+                    "Stored artifact reference requires a task workspace."
+                )
+            # A supplied spill_dir is not authority: a marked workspace must
+            # still validate before stored content expands into another call.
+            try:
+                workspace.require_file_operation_authority(
+                    "Stored artifact is not accessible in this workspace."
+                )
+            except ValueError as exc:
+                raise ArtifactRefResolutionError(
+                    "Stored artifact is not accessible in this workspace."
+                ) from exc
+
         effective_spill_dir = spill_dir
         if not effective_spill_dir and isinstance(workspace, TaskWorkspace):
             try:

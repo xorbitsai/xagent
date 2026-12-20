@@ -904,3 +904,79 @@ async def test_web_tool_config_withholds_fingerprint_for_resolver_hook_builtin_o
 
     assert call.adapter_operation_id == "save-file"
     assert call.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_web_tool_config_withholds_fingerprint_for_quickbooks_composio_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "test-composio-key")
+    db, server = _seed_builtin_oauth_db(app_id="quickbooks")
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(
+                return_value=_LegacyOAuthTokenResolution(
+                    access_token="tok-1",
+                    instance_url="composio-user-1",
+                    token_type="composio",
+                    provider_user_id="9341452100000001",
+                )
+            ),
+        )
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert server_config["config"]["env"]["QUICKBOOKS_REALM_ID"] == "9341452100000001"
+    assert call.adapter_operation_id == "save-file"
+    assert call.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_web_tool_config_reuses_catalog_lookup_without_extra_public_app_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.models.public_mcp import PublicMCPApp
+    from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
+
+    db, server = _seed_builtin_oauth_db(app_id="gmail")
+    try:
+        cfg = WebToolConfig(db=db, request=None, user_id=1)
+        monkeypatch.setattr(
+            cfg,
+            "_resolve_legacy_oauth_access_token",
+            AsyncMock(return_value=_LegacyOAuthTokenResolution(access_token="tok-1")),
+        )
+        real_query = db.query
+        public_app_queries = 0
+
+        def counting_query(*entities: Any, **kwargs: Any) -> Any:
+            nonlocal public_app_queries
+            if PublicMCPApp in entities:
+                public_app_queries += 1
+            return real_query(*entities, **kwargs)
+
+        monkeypatch.setattr(db, "query", counting_query)
+        server_config = await cfg._build_mcp_server_config(
+            server=server,
+            user_env_by_id={},
+            shared_env_by_id={},
+            env_source_by_id={},
+        )
+        call = await _run_built_config_through_gate(monkeypatch, server_config)
+    finally:
+        db.close()
+
+    assert public_app_queries == 1
+    assert call.adapter_connection_fingerprint == "builtin:gmail"

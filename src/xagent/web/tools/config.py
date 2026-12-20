@@ -5998,7 +5998,7 @@ class WebToolConfig(BaseToolConfig):
 
                         canonical_builtin_app_id = (
                             canonical_fixed_endpoint_builtin_oauth_app_id(
-                                self.db, server, app_info
+                                server, app_info
                             )
                         )
                         if canonical_builtin_app_id is not None:

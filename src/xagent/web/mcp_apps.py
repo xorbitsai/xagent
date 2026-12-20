@@ -1178,27 +1178,58 @@ def get_app_for_mcp_server(db: Session, server: Any) -> Dict[str, Any] | None:
 
 
 _BUILTIN_OAUTH_EXECUTION_KEYS = ("command", "args", "env_mapping", "static_env")
-# Builtin OAuth apps whose runtime routes native vs Composio grants to distinct
-# provider API hosts (Instagram uses graph.facebook.com vs graph.instagram.com),
-# so an app-ID-only fingerprint cannot identify one fixed endpoint.
-_MULTI_ENDPOINT_BUILTIN_OAUTH_APP_IDS = frozenset({"instagram"})
+# Explicit allowlist of builtin OAuth apps whose runtime routes to a single fixed
+# provider API host using only the access token. Apps with per-instance/realm/region
+# host routing (deputy, myob, quickbooks, salesforce, shopify, zendesk, zoho-desk)
+# or multi-host grant modes (instagram) are intentionally omitted so new catalog
+# entries default to withheld (one-time approval) until audited.
+_FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS = frozenset(
+    {
+        "employment-hero",
+        "excel",
+        "facebook",
+        "github",
+        "gmail",
+        "google-ads",
+        "google-analytics",
+        "google-calendar",
+        "google-docs",
+        "google-drive",
+        "google-search-console",
+        "google-sheets",
+        "google-slides",
+        "intercom",
+        "jira",
+        "linear",
+        "linkedin",
+        "meta-ads",
+        "onedrive",
+        "outlook",
+        "planner",
+        "powerpoint",
+        "sharepoint",
+        "slack",
+        "teams",
+        "whatsapp",
+        "word",
+        "xero",
+        "zoom",
+    }
+)
 
 
 def canonical_fixed_endpoint_builtin_oauth_app_id(
-    db: Session,
     server: Any,
     app_info: Mapping[str, Any] | None,
 ) -> str | None:
     """Return ``app_id`` when ``server`` launches a canonical fixed-endpoint builtin OAuth app.
 
-    Only code-owned builtin OAuth catalog apps whose launch config routes to a
-    fixed provider endpoint (no ``instance_url`` or tenant-host mapping) and
-    whose persisted ``PublicMCPApp`` row matches the builtin provenance marker
-    qualify. Internally managed Docker rows, custom catalog apps, multi-endpoint
-    apps, and per-instance-URL builtin apps return ``None``.
+    Only explicitly allowlisted builtin OAuth catalog apps whose launch config
+    matches the canonical builtin execution fields and carries the verified
+    persisted builtin provenance from the catalog lookup qualify. Internally
+    managed Docker rows, custom catalog apps, non-allowlisted apps, and
+    unprovenanced rows return ``None``.
     """
-    if db is None:
-        return None
     if str(getattr(server, "transport", "") or "").lower() != "oauth":
         return None
     if getattr(server, "managed", None) != "external":
@@ -1206,9 +1237,7 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
     if not isinstance(app_info, Mapping):
         return None
     app_id = app_info.get("id")
-    if not isinstance(app_id, str) or not app_id:
-        return None
-    if app_id in _MULTI_ENDPOINT_BUILTIN_OAUTH_APP_IDS:
+    if not isinstance(app_id, str) or app_id not in _FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS:
         return None
     execution_fields, _ = get_builtin_execution_fields_and_optional_scopes(app_id)
     if execution_fields is None:
@@ -1219,9 +1248,8 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
     if not isinstance(canonical_launch, Mapping) or not canonical_launch:
         return None
     env_mapping = canonical_launch.get("env_mapping")
-    if env_mapping is not None and (
-        not isinstance(env_mapping, Mapping)
-        or any(value != "access_token" for value in env_mapping.values())
+    if not isinstance(env_mapping, Mapping) or any(
+        value != "access_token" for value in env_mapping.values()
     ):
         return None
     app_launch = app_info.get("launch_config")
@@ -1230,10 +1258,7 @@ def canonical_fixed_endpoint_builtin_oauth_app_id(
     for key in _BUILTIN_OAUTH_EXECUTION_KEYS:
         if app_launch.get(key) != canonical_launch.get(key):
             return None
-    db_app = db.query(PublicMCPApp).filter(PublicMCPApp.app_id == app_id).first()
-    if db_app is None or not _persisted_builtin_provenance_matches(
-        db_app.app_id, db_app.launch_config
-    ):
+    if not _persisted_builtin_provenance_matches(app_id, app_launch):
         return None
     return app_id
 

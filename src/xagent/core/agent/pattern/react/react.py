@@ -7495,6 +7495,59 @@ class ReActPattern(AgentPattern):
             raise ValueError("Tool effective arguments must be a mapping.")
         return dict(resolved)
 
+    def _deferred_tool_unloaded_failure(
+        self,
+        tool_call: dict[str, Any],
+        tools: list[Any],
+        context: Any,
+    ) -> str | None:
+        """Return the admission message for an unloaded deferred call.
+
+        Checked before artifact preparation so a call that will not run never
+        reads or decodes the referenced content.
+        """
+        if context is None:
+            return None
+        tool = self._match_tool(str(tool_call["name"]), tools)
+        if tool is None or not self._deferred_tool_unloaded(
+            self._tool_name(tool), context
+        ):
+            return None
+        return self._deferred_tool_unloaded_message(tool_call["name"], context)
+
+    async def _record_pre_dispatch_failure(
+        self,
+        tool_call: dict[str, Any],
+        runtime: PatternRuntime,
+        connector: Any,
+        error_text: str,
+        *,
+        error: Exception | None = None,
+    ) -> dict[str, Any]:
+        """Record a failure before dispatch without publishing a start fact.
+
+        A start with no terminal makes V2 recovery treat a call that never
+        reached its tool as an unknown effect, so only the terminal is written.
+        """
+        error_result = {
+            "success": False,
+            "error": error_text,
+            "tool_name": tool_call["name"],
+        }
+        await runtime.on_tool_error(
+            tool_call=tool_call,
+            error=error if error is not None else ValueError(error_text),
+            result=error_result,
+        )
+        self._record_tool_call(
+            tool_call,
+            status="failed",
+            result=error_result,
+            error=error_text,
+            connector=connector,
+        )
+        return error_result
+
     async def _execute_tool_safely(
         self,
         tool_call: dict[str, Any],
@@ -7535,6 +7588,13 @@ class ReActPattern(AgentPattern):
                     args_hash_override=committed.get("args_hash"),
                 )
                 return result
+            unloaded_message = self._deferred_tool_unloaded_failure(
+                tool_call, tools, context
+            )
+            if unloaded_message is not None:
+                return await self._record_pre_dispatch_failure(
+                    tool_call, runtime, connector, unloaded_message
+                )
             try:
                 effective_args = await self._resolve_effective_tool_args(
                     tool_call, tools, runtime
@@ -7542,32 +7602,9 @@ class ReActPattern(AgentPattern):
             except ToolCallInterrupted:
                 raise
             except Exception as exc:  # noqa: BLE001
-                error_result = {
-                    "success": False,
-                    "error": str(exc),
-                    "tool_name": tool_call["name"],
-                }
-                self._record_tool_call(tool_call, status="running", connector=connector)
-                try:
-                    await runtime.on_tool_start(tool_call=tool_call)
-                except Exception:
-                    self._record_tool_call(
-                        tool_call,
-                        status="failed",
-                        result=error_result,
-                        error=str(exc),
-                    )
-                    raise
-                await runtime.on_tool_error(
-                    tool_call=tool_call, error=exc, result=error_result
+                return await self._record_pre_dispatch_failure(
+                    tool_call, runtime, connector, str(exc), error=exc
                 )
-                self._record_tool_call(
-                    tool_call,
-                    status="failed",
-                    result=error_result,
-                    error=str(exc),
-                )
-                return error_result
             effective_args_hash = (
                 self._args_hash(effective_args) if effective_args is not None else None
             )

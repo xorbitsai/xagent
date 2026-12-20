@@ -16,8 +16,7 @@ from ...artifacts import (
     build_generated_file_metadata,
     build_generated_text_file_refs,
     changed_generated_artifact_files,
-    snapshot_generated_artifact_files,
-    snapshot_generated_text_files,
+    snapshot_generated_outputs,
 )
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 from .function import FunctionTool
@@ -48,6 +47,7 @@ class JavaScriptExecutorResult(BaseModel):
     file_refs: list[dict[str, Any]] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     text_file_refs: list[dict[str, Any]] = Field(default_factory=list)
+    registration_note: Optional[str] = None
 
 
 class JavaScriptExecutorTool(AbstractBaseTool):
@@ -100,12 +100,15 @@ class JavaScriptExecutorTool(AbstractBaseTool):
 
         # Execute code within auto_register context
         if self._workspace and working_directory:
-            files_before = snapshot_generated_artifact_files(working_directory)
-            text_files_before = snapshot_generated_text_files(working_directory)
+            files_before, text_files_before = snapshot_generated_outputs(
+                working_directory
+            )
             with self._workspace.auto_register_files():
                 result = executor.execute_code(exec_args.code, packages=pkg_list)
             if result.get("success"):
-                files_after = snapshot_generated_artifact_files(working_directory)
+                files_after, text_files_after = snapshot_generated_outputs(
+                    working_directory
+                )
                 metadata = build_generated_file_metadata(
                     workspace=self._workspace,
                     file_paths=changed_generated_artifact_files(
@@ -113,7 +116,6 @@ class JavaScriptExecutorTool(AbstractBaseTool):
                     ),
                 )
                 result.update(metadata)
-                text_files_after = snapshot_generated_text_files(working_directory)
                 result["text_file_refs"] = build_generated_text_file_refs(
                     workspace=self._workspace,
                     file_paths=changed_generated_artifact_files(

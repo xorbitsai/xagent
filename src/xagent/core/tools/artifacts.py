@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -428,36 +427,50 @@ def scan_generated_artifact_files(root: str | Path) -> set[Path]:
     return set(snapshot_generated_artifact_files(root))
 
 
-def _snapshot_generated_files(
+def snapshot_generated_outputs(
     root: str | Path,
-    extensions: AbstractSet[str],
-    excluded_dir_names: AbstractSet[str] = frozenset(),
-) -> GeneratedArtifactSnapshot:
+) -> tuple[GeneratedArtifactSnapshot, GeneratedArtifactSnapshot]:
+    """Classify generated artifacts and text files in one traversal.
+
+    Text-only directory exclusions apply to text entries alone: artifact
+    extensions are legitimate inside dependency and cache directories. Text
+    symlinks are skipped so a link to an untouched file is not reported as
+    this call's output.
+    """
     root_path = Path(root)
     if not root_path.exists():
-        return {}
+        return {}, {}
 
-    snapshot: GeneratedArtifactSnapshot = {}
+    artifacts: GeneratedArtifactSnapshot = {}
+    text_files: GeneratedArtifactSnapshot = {}
     for file_path in root_path.rglob("*"):
         try:
-            relative_path = file_path.relative_to(root_path)
-            if (
-                not file_path.is_file()
-                or any(part.startswith(".") for part in relative_path.parts)
-                or any(part in excluded_dir_names for part in relative_path.parts)
-                or file_path.suffix.lower() not in extensions
-            ):
+            relative_parts = file_path.relative_to(root_path).parts
+            if any(part.startswith(".") for part in relative_parts):
+                continue
+            suffix = file_path.suffix.lower()
+            is_artifact = suffix in GENERATED_ARTIFACT_EXTENSIONS
+            is_text = suffix in GENERATED_TEXT_FILE_EXTENSIONS and not any(
+                part in GENERATED_TEXT_EXCLUDED_DIR_NAMES for part in relative_parts
+            )
+            if not is_artifact and not is_text:
+                continue
+            if not file_path.is_file() or (is_text and file_path.is_symlink()):
                 continue
             file_stat = file_path.stat()
         except FileNotFoundError:
             continue
-        snapshot[file_path] = (file_stat.st_mtime_ns, file_stat.st_size)
+        snapshot = (file_stat.st_mtime_ns, file_stat.st_size)
+        if is_artifact:
+            artifacts[file_path] = snapshot
+        if is_text:
+            text_files[file_path] = snapshot
 
-    return snapshot
+    return artifacts, text_files
 
 
 def snapshot_generated_artifact_files(root: str | Path) -> GeneratedArtifactSnapshot:
-    return _snapshot_generated_files(root, GENERATED_ARTIFACT_EXTENSIONS)
+    return snapshot_generated_outputs(root)[0]
 
 
 def changed_generated_artifact_files(
@@ -472,11 +485,7 @@ def changed_generated_artifact_files(
 
 
 def snapshot_generated_text_files(root: str | Path) -> GeneratedArtifactSnapshot:
-    return _snapshot_generated_files(
-        root,
-        GENERATED_TEXT_FILE_EXTENSIONS,
-        GENERATED_TEXT_EXCLUDED_DIR_NAMES,
-    )
+    return snapshot_generated_outputs(root)[1]
 
 
 def build_generated_text_file_refs(

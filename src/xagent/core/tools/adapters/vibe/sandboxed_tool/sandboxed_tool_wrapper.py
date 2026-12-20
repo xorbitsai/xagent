@@ -30,6 +30,7 @@ from ......sandbox.base import Sandbox
 from ......sandbox.tool_runtime.bundle import build_runtime_command, sandbox_connection
 from .....workspace import TaskWorkspace
 from ....artifacts import (
+    ARTIFACT_REF_MAX_BYTES,
     build_generated_file_metadata,
     build_generated_text_file_refs,
     build_inline_artifact,
@@ -621,6 +622,38 @@ class SandboxedToolWrapper(AbstractBaseTool):
         return build_generated_file_metadata(workspace=workspace, file_paths=registered)
 
     @staticmethod
+    def _select_text_ref_slots(
+        candidates: list[tuple[int, str]],
+    ) -> list[tuple[int, str]]:
+        """Spend the registration slots on size-eligible refs first.
+
+        Guest emission order alone can fill every slot with files that cannot
+        carry an artifact_ref, hiding a small usable deliverable.
+        """
+        eligible: list[tuple[int, str]] = []
+        oversized: list[tuple[int, str]] = []
+        for index, key in candidates:
+            try:
+                size = os.stat(key).st_size
+            except OSError:
+                oversized.append((index, key))
+                continue
+            if size <= ARTIFACT_REF_MAX_BYTES:
+                eligible.append((index, key))
+            else:
+                oversized.append((index, key))
+        return (eligible + oversized)[:MAX_SANDBOX_TEXT_FILE_REFS]
+
+    @staticmethod
+    def _without_unregistered_ids(ref: Mapping[str, Any]) -> dict[str, Any]:
+        """Drop guest ids that name no host record once a ref exceeds the cap."""
+        return {
+            key: value
+            for key, value in ref.items()
+            if key not in {"artifact_ref", "file_id"}
+        }
+
+    @staticmethod
     def _reregister_text_on_host(
         workspace: Any, paths: list[str]
     ) -> list[dict[str, Any]]:
@@ -703,11 +736,15 @@ class SandboxedToolWrapper(AbstractBaseTool):
                     ]
 
         if original_text_refs:
-            capped_text_refs = original_text_refs[:MAX_SANDBOX_TEXT_FILE_REFS]
             text_keys = [
-                self._host_output_key(workspace, ref) for ref in capped_text_refs
+                self._host_output_key(workspace, ref) for ref in original_text_refs
             ]
-            text_paths = [key for key in text_keys if key]
+            candidates = [
+                (index, key) for index, key in enumerate(text_keys) if key is not None
+            ]
+            selected = self._select_text_ref_slots(candidates)
+            selected_indexes = {index for index, _ in selected}
+            text_paths = [key for _, key in selected]
             if text_paths:
                 rebuilt_text = await asyncio.to_thread(
                     self._reregister_text_on_host,
@@ -719,12 +756,23 @@ class SandboxedToolWrapper(AbstractBaseTool):
                     for ref in rebuilt_text
                     if (key := self._resolved_ref_key(ref))
                 }
-                if rebuilt_text_by_path:
-                    result["text_file_refs"] = [
-                        rebuilt_text_by_path.get(key or "", ref)
-                        for key, ref in zip(text_keys, capped_text_refs)
-                    ] + original_text_refs[len(capped_text_refs) :]
-            omitted = len(original_text_refs) - len(capped_text_refs)
+                result["text_file_refs"] = [
+                    rebuilt_text_by_path.get(key)
+                    if key is not None and key in rebuilt_text_by_path
+                    else (
+                        ref
+                        if index in selected_indexes
+                        else self._without_unregistered_ids(ref)
+                    )
+                    for index, (key, ref) in enumerate(
+                        zip(text_keys, original_text_refs)
+                    )
+                ]
+            elif len(original_text_refs) > len(selected):
+                result["text_file_refs"] = [
+                    self._without_unregistered_ids(ref) for ref in original_text_refs
+                ]
+            omitted = len(candidates) - len(selected)
             if omitted > 0:
                 note = (
                     f"{omitted} text output(s) were not re-registered: at most "

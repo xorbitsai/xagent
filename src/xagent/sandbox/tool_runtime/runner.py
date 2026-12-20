@@ -25,31 +25,37 @@ from .artifact_types import (
 )
 
 
-def _snapshot(
+def _snapshot_outputs(
     root: str | None,
-    extensions: frozenset[str],
-    excluded_dir_names: frozenset[str] = frozenset(),
-) -> dict[Path, tuple[int, int]]:
-    files: dict[Path, tuple[int, int]] = {}
+) -> tuple[dict[Path, tuple[int, int]], dict[Path, tuple[int, int]]]:
+    artifacts: dict[Path, tuple[int, int]] = {}
+    text_files: dict[Path, tuple[int, int]] = {}
     if root is None:
-        return files
+        return artifacts, text_files
     directory = Path(root)
     for path in directory.rglob("*"):
         try:
             relative_parts = path.relative_to(directory).parts
-            if (
-                path.is_symlink()
-                or not path.is_file()
-                or any(part.startswith(".") for part in relative_parts)
-                or any(part in excluded_dir_names for part in relative_parts)
-                or path.suffix.lower() not in extensions
-            ):
+            if any(part.startswith(".") for part in relative_parts):
+                continue
+            suffix = path.suffix.lower()
+            is_artifact = suffix in GENERATED_ARTIFACT_EXTENSIONS
+            is_text = suffix in GENERATED_TEXT_FILE_EXTENSIONS and not any(
+                part in GENERATED_TEXT_EXCLUDED_DIR_NAMES for part in relative_parts
+            )
+            if not is_artifact and not is_text:
+                continue
+            if path.is_symlink() or not path.is_file():
                 continue
             stat = path.stat()
-            files[path] = (stat.st_mtime_ns, stat.st_size)
         except FileNotFoundError:
             continue
-    return files
+        snapshot = (stat.st_mtime_ns, stat.st_size)
+        if is_artifact:
+            artifacts[path] = snapshot
+        if is_text:
+            text_files[path] = snapshot
+    return artifacts, text_files
 
 
 def _file_ref(path: Path) -> dict[str, Any]:
@@ -103,19 +109,8 @@ def execute(request: dict[str, Any]) -> Any:
     working_directory = request.get("working_directory")
     args = request["arguments"]
     watches_output = kind in {"python", "javascript"}
-    before = (
-        _snapshot(working_directory, GENERATED_ARTIFACT_EXTENSIONS)
-        if watches_output
-        else {}
-    )
-    text_before = (
-        _snapshot(
-            working_directory,
-            GENERATED_TEXT_FILE_EXTENSIONS,
-            GENERATED_TEXT_EXCLUDED_DIR_NAMES,
-        )
-        if watches_output
-        else {}
+    before, text_before = (
+        _snapshot_outputs(working_directory) if watches_output else ({}, {})
     )
     if kind == "command":
         from .command_executor import CommandExecutorCore
@@ -151,17 +146,9 @@ def execute(request: dict[str, Any]) -> Any:
     # Registration and authoritative file IDs remain on the host. Guest paths
     # are untrusted and are checked again against the host's output directory.
     if result.get("success"):
-        paths = _changed_paths(
-            before, _snapshot(working_directory, GENERATED_ARTIFACT_EXTENSIONS)
-        )
-        text_paths = _changed_paths(
-            text_before,
-            _snapshot(
-                working_directory,
-                GENERATED_TEXT_FILE_EXTENSIONS,
-                GENERATED_TEXT_EXCLUDED_DIR_NAMES,
-            ),
-        )
+        artifacts_after, text_after = _snapshot_outputs(working_directory)
+        paths = _changed_paths(before, artifacts_after)
+        text_paths = _changed_paths(text_before, text_after)
     else:
         paths = []
         text_paths = []

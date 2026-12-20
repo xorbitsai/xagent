@@ -615,6 +615,7 @@ async def test_executor_result_contract_is_normalized_on_host(kind):
         "file_refs": [],
         "artifacts": [],
         "text_file_refs": [],
+        "registration_note": None,
     }
 
 

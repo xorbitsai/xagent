@@ -169,13 +169,51 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
+        if not contains_artifact_content_ref(args):
+            return await self._run_resolved(args)
         args = await self._expand_args_async(args)
-        return await self.run_json_async_resolved(args)
+        return await self._run_resolved(args, bounded=True)
 
     async def run_json_async_resolved(self, args: Mapping[str, Any]) -> Any:
-        """Run args already resolved by resolve_effective_args_async."""
-        result = await self._target.run_json_async(args)
+        """Run args already resolved by resolve_effective_args_async.
+
+        ReAct dispatches prepared artifact arguments through this entry, so a
+        failure here is bounded before it leaves the tool's own coroutine. A
+        turn stop then records the projected text instead of expanded content.
+        """
+        return await self._run_resolved(args, bounded=True)
+
+    async def _run_resolved(
+        self, args: Mapping[str, Any], *, bounded: bool = False
+    ) -> Any:
+        if not bounded:
+            return await self._filter_result_async(
+                await self._target.run_json_async(args)
+            )
+        try:
+            result = await self._target.run_json_async(args)
+        except Exception as exc:
+            error = self._bounded_dispatch_error(exc)
+            if error is exc:
+                raise
+            raise error from None
         return await self._filter_result_async(result)
+
+    def _bounded_dispatch_error(self, error: Exception) -> Exception:
+        """Bound an expanded-argument failure at the source, before tracing."""
+        from ....agent.checkpoint import ExecutionEventPersistenceError
+        from ....agent.runtime import ToolCallInterrupted
+
+        if isinstance(error, (ToolCallInterrupted, ExecutionEventPersistenceError)):
+            return error
+        try:
+            projected = self.bounded_error_text(error)
+        except Exception:
+            logger.debug("tool error projection failed", exc_info=True)
+            return error
+        if not isinstance(projected, str) or projected == str(error):
+            return error
+        return RuntimeError(projected)
 
     def bounded_error_text(self, error: BaseException) -> str:
         """Project a raised error through the same string bound as a result.

@@ -52,6 +52,7 @@ from xagent.core.tools.artifact_ref import (
 from xagent.core.tools.artifacts import (
     build_generated_text_file_refs,
     changed_generated_artifact_files,
+    snapshot_generated_outputs,
     snapshot_generated_text_files,
 )
 from xagent.core.tools.tool_result_spill import (
@@ -781,11 +782,129 @@ def test_sandbox_outputs_cap_host_text_reregistration(tmp_path, monkeypatch) -> 
 
     assert len(registered) == cap
     assert len(updated["text_file_refs"]) == cap + 3
-    assert updated["text_file_refs"][-1]["file_id"] == guest_refs[-1]["file_id"]
+    for ref in updated["text_file_refs"][-3:]:
+        assert "file_id" not in ref
+        assert "artifact_ref" not in ref
     assert (
         f"{len(guest_refs) - cap} text output(s) were not re-registered"
         in (updated["registration_note"])
     )
+
+
+def test_sandbox_cap_registers_size_eligible_text_refs_first(
+    tmp_path, monkeypatch
+) -> None:
+    from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+        sandboxed_tool_wrapper as wrapper_module,
+    )
+
+    workspace = _workspace(tmp_path, "sandbox_text_eligible_first")
+    cap = wrapper_module.MAX_SANDBOX_TEXT_FILE_REFS
+    guest_refs: list[dict[str, Any]] = []
+    oversized: list[str] = []
+    for index in range(cap + 1):
+        name = f"big-{index}.md"
+        path = workspace.output_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as handle:
+            handle.truncate(ARTIFACT_REF_MAX_BYTES + 1)
+        oversized.append(name)
+        guest_refs.append(_guest_text_ref(workspace, path, name))
+    eligible = ["small-a.md", "small-b.md"]
+    for name in eligible:
+        path = _write_file(workspace, name, "small")
+        guest_refs.append(_guest_text_ref(workspace, path, name))
+    result: dict[str, Any] = {
+        "success": True,
+        "file_refs": [],
+        "text_file_refs": guest_refs,
+        "artifacts": [],
+    }
+
+    registered: list[str] = []
+
+    def fake_register(self: Any, file_path: str, *args: Any, **kwargs: Any) -> str:
+        registered.append(Path(file_path).name)
+        return f"host-{Path(file_path).name}"
+
+    monkeypatch.setattr(TaskWorkspace, "register_file", fake_register)
+
+    updated = asyncio.run(_sandbox_wrapper(workspace)._register_sandbox_outputs(result))
+
+    assert len(registered) == cap
+    assert set(eligible) <= set(registered)
+    by_name = {ref["filename"]: ref for ref in updated["text_file_refs"]}
+    for name in eligible:
+        ref = by_name[name]
+        assert not is_sandbox_local_file_id(ref["file_id"])
+        assert ref["artifact_ref"] == build_artifact_content_ref(ref["file_id"])
+
+
+def test_run_json_async_preserves_registration_note(tmp_path, monkeypatch) -> None:
+    from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+        sandboxed_tool_wrapper as wrapper_module,
+    )
+
+    workspace = _workspace(tmp_path, "sandbox_text_note")
+    cap = wrapper_module.MAX_SANDBOX_TEXT_FILE_REFS
+    guest_refs: list[dict[str, Any]] = []
+    for index in range(cap + 3):
+        name = f"notes-{index}.md"
+        path = _write_file(workspace, name, name)
+        guest_refs.append(_guest_text_ref(workspace, path, name))
+    wrapper = _sandbox_wrapper(workspace)
+
+    async def fake_run(args: Any) -> dict[str, Any]:
+        return {
+            "success": True,
+            "output": "",
+            "file_refs": [],
+            "text_file_refs": [dict(ref) for ref in guest_refs],
+            "artifacts": [],
+        }
+
+    monkeypatch.setattr(wrapper, "_run_json_in_sandbox", fake_run)
+
+    normalized = asyncio.run(wrapper.run_json_async({"code": ""}))
+
+    assert (
+        f"{len(guest_refs) - cap} text output(s) were not re-registered"
+        in normalized["registration_note"]
+    )
+    for ref in normalized["text_file_refs"][-3:]:
+        assert "file_id" not in ref
+        assert "artifact_ref" not in ref
+
+
+def test_snapshot_generated_text_files_skips_symlinks(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "text_symlink")
+    target = _write_file(workspace, "existing.md", "existing")
+    before = snapshot_generated_text_files(workspace.output_dir)
+    link = workspace.output_dir / "link.md"
+    link.symlink_to(target)
+
+    changed = changed_generated_artifact_files(
+        before, snapshot_generated_text_files(workspace.output_dir)
+    )
+
+    assert link not in changed
+    assert target not in changed
+
+
+def test_snapshot_generated_outputs_classifies_both_sets_in_one_pass(
+    tmp_path,
+) -> None:
+    workspace = _workspace(tmp_path, "combined_snapshot")
+    output = workspace.output_dir
+    (output / "node_modules").mkdir(parents=True, exist_ok=True)
+    (output / "node_modules" / "keep.png").write_bytes(b"png")
+    (output / "node_modules" / "skip.txt").write_text("skip", encoding="utf-8")
+    (output / "notes.md").write_text("notes", encoding="utf-8")
+
+    artifacts, text_files = snapshot_generated_outputs(output)
+
+    assert [path.name for path in artifacts] == ["keep.png"]
+    assert [path.name for path in text_files] == ["notes.md"]
 
 
 def test_format_artifact_ref_observation_hint_sources_and_filters(tmp_path) -> None:
@@ -1585,17 +1704,24 @@ async def test_react_guard_expands_artifact_refs_once_before_dispatch(
         assert recorded["body"] == uri
 
 
-class _MutatingDispatchWrapper(OutputFilteredToolWrapper):
+class _MutatingResolveWrapper(OutputFilteredToolWrapper):
+    """Mutate after the prepared snapshot is taken, before dispatch.
+
+    A dispatch-time re-read through either async entry sees the second
+    version, so the call assertion below fails on any such regression.
+    """
+
     def __init__(self, *, mutate: Any, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._mutate = mutate
         self.mutated = False
 
-    async def run_json_async_resolved(self, args: Any) -> Any:
+    async def resolve_effective_args_async(self, args: Any) -> Any:
+        resolved = await super().resolve_effective_args_async(args)
         if not self.mutated:
             self.mutated = True
             self._mutate()
-        return await super().run_json_async_resolved(args)
+        return resolved
 
 
 @pytest.mark.asyncio
@@ -1607,7 +1733,7 @@ async def test_react_dispatches_prepared_snapshot_after_between_step_mutation(
     tool = _ArtifactWriteTool()
     from xagent.core.agent import ReActPattern
 
-    wrapped = _MutatingDispatchWrapper(
+    wrapped = _MutatingResolveWrapper(
         target_tool=tool,
         max_chars=1_000_000,
         max_fields=100,
@@ -1796,6 +1922,58 @@ async def test_react_bounds_errors_that_echo_expanded_artifact_content(
 
 
 @pytest.mark.asyncio
+async def test_stopped_expanded_artifact_failure_records_bounded_error(
+    tmp_path: Path,
+) -> None:
+    """A stop that cancels the waiter after the tool raised still bounds it."""
+    from tests.core.agent.concurrency_harness import make_tool_call
+    from tests.core.agent.turn_stop_harness import (
+        RecordingTracer,
+        TurnStopSignal,
+        active_turn_stop_signal,
+        stop_when_the_tool_settles,
+    )
+    from xagent.core.agent.runtime import PatternRuntime
+    from xagent.core.tools.adapters.vibe.output_filter import (
+        DEFAULT_TRUNCATION_MESSAGE,
+    )
+
+    workspace = _workspace(tmp_path, "react_stopped_bounded_error")
+    body = "line\n" * 12_000
+    assert len(body.encode("utf-8")) > 50_000
+    max_chars = 4_096
+    wrapped = OutputFilteredToolWrapper(
+        target_tool=_ArtifactEchoErrorTool(),
+        max_chars=max_chars,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    tracer = RecordingTracer()
+    runtime = PatternRuntime(execution_id="direct", tracer=tracer)
+    signal = TurnStopSignal()
+    call = make_tool_call("create_artifact_record")
+
+    async def run() -> Any:
+        active_turn_stop_signal.set(signal)
+        return await runtime.run_tool_call(
+            lambda: wrapped.run_json_async_resolved({"title": "invoice", "body": body}),
+            tool_call=call,
+        )
+
+    task = asyncio.create_task(run())
+    stop_when_the_tool_settles(runtime, signal, task)
+    await asyncio.wait([task], timeout=10)
+
+    assert task.cancelled()
+    [event] = tracer.of("action_error_tool")
+    bounded = max_chars + len(DEFAULT_TRUNCATION_MESSAGE)
+    assert body not in event["error"]
+    assert len(event["error"]) <= bounded
+    assert body not in event["result"]["error"]
+
+
+@pytest.mark.asyncio
 async def test_react_artifact_resolution_failure_is_tool_error(tmp_path: Path) -> None:
     workspace = _workspace(tmp_path, "react_failure")
     missing_uri = build_artifact_content_ref("missing-file-id")
@@ -1822,6 +2000,56 @@ async def test_react_artifact_resolution_failure_is_tool_error(tmp_path: Path) -
     assert len(tool_result) == 1
     assert tool_result[0]["success"] is False
     assert "error" in tool_result[0]
+
+
+@pytest.mark.asyncio
+async def test_unloaded_deferred_tool_skips_artifact_resolution(
+    tmp_path: Path,
+) -> None:
+    from xagent.core.agent.context.components import LoadedToolsComponent
+    from xagent.core.agent.deferred_tools import LOADED_TOOLS_COMPONENT
+    from xagent.core.agent.pattern.react import ReActPattern
+    from xagent.core.agent.runtime import PatternRuntime
+
+    class _RecordingResolveWrapper(OutputFilteredToolWrapper):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.resolutions = 0
+
+        async def resolve_effective_args_async(self, args: Any) -> Any:
+            self.resolutions += 1
+            return await super().resolve_effective_args_async(args)
+
+    workspace = _workspace(tmp_path, "react_unloaded_artifact")
+    _, uri = _register_text(workspace, "body.md", "payload")
+    tool = _ArtifactWriteTool()
+    wrapped = _RecordingResolveWrapper(
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    pattern = ReActPattern()
+    pattern._deferred_tool_names = frozenset({"create_artifact_record"})
+    context = ExecutionContext()
+    context.add_user_message("Write", metadata={"turn_id": "turn-1"})
+    context.set_component(LOADED_TOOLS_COMPONENT, LoadedToolsComponent())
+    call = {
+        "id": "call-1",
+        "name": "create_artifact_record",
+        "args": {"title": "invoice", "body": uri},
+        "turn_id": "turn-1",
+    }
+
+    result = await pattern._execute_tool_safely(
+        call, [wrapped], PatternRuntime(), context=context
+    )
+
+    assert result["success"] is False
+    assert "load_tools" in result["error"]
+    assert wrapped.resolutions == 0
+    assert tool.calls == []
 
 
 class _BlockingResolveWrapper(OutputFilteredToolWrapper):

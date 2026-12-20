@@ -375,6 +375,109 @@ async def test_unknown_tool_effect_is_not_reexecuted(canonical):
     assert tool.calls == []
 
 
+def _artifact_failure_call() -> dict:
+    from xagent.core.tools.artifact_ref import build_artifact_content_ref
+
+    return {
+        "id": "call",
+        "name": "create_artifact_record",
+        "args": {
+            "title": "invoice",
+            "body": build_artifact_content_ref("missing-file-id"),
+        },
+        "assistant_message_id": "batch",
+        "tool_attempt_id": "attempt",
+    }
+
+
+def _artifact_failure_tools(tmp_path, name):
+    from tests.core.tools.test_artifact_ref import _ArtifactWriteTool, _workspace
+    from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+        OutputFilteredToolWrapper,
+    )
+
+    wrapper = OutputFilteredToolWrapper(
+        target_tool=_ArtifactWriteTool(),
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=_workspace(tmp_path, name),
+    )
+    return wrapper
+
+
+@pytest.mark.asyncio
+async def test_pre_dispatch_failure_without_terminal_is_safe_to_reprepare(
+    canonical, tmp_path
+):
+    from xagent.core.agent.trace import TraceAction, TraceCategory
+
+    factory, tid = canonical
+    tracer = tracer_for(tid)
+    writer = tracer.event_writer
+
+    async def refuse(event):
+        if (
+            event.event_type.action == TraceAction.ERROR
+            and event.event_type.category == TraceCategory.TOOL
+        ):
+            raise ExecutionEventPersistenceError("write refused")
+        await writer(event)
+
+    tracer.event_writer = refuse
+    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer))
+    call = _artifact_failure_call()
+
+    with pytest.raises(ExecutionEventPersistenceError):
+        await ReActPattern()._execute_tool_safely(
+            call,
+            [_artifact_failure_tools(tmp_path, "pre_dispatch_refused")],
+            runtime,
+            context=ExecutionContext(),
+        )
+
+    with factory() as db:
+        tool_facts = [
+            row.kind for row in facts(db, tid) if row.kind.startswith("tool_execution")
+        ]
+    assert tool_facts == []
+    assert await runtime.load_committed_tool_outcome(call) is None
+
+
+@pytest.mark.asyncio
+async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
+    factory, tid = canonical
+    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer_for(tid)))
+    call = _artifact_failure_call()
+
+    result = await ReActPattern()._execute_tool_safely(
+        call,
+        [_artifact_failure_tools(tmp_path, "pre_dispatch_committed")],
+        runtime,
+        context=ExecutionContext(),
+    )
+
+    assert result["success"] is False
+    with factory() as db:
+        kinds = [row.kind for row in facts(db, tid)]
+    assert "tool_execution_start" not in kinds
+    assert "tool_execution_failed" in kinds
+    outcome = await runtime.load_committed_tool_outcome(call)
+    assert outcome is not None
+    assert outcome["result"] == result
+
+
+@pytest.mark.asyncio
+async def test_dispatch_start_without_terminal_still_refuses_replay(canonical):
+    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer_for(canonical[1])))
+    call = _artifact_failure_call()
+
+    await runtime.on_tool_start(tool_call=call)
+
+    with pytest.raises(UnknownToolEffectError, match="automatic replay is unsafe"):
+        await runtime.load_committed_tool_outcome(call)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pattern", ["ReActPattern", "AutoReact", "AutoDAG"])
 async def test_reader_preflights_all_pending_effects_before_scheduling(

@@ -686,18 +686,39 @@ async def _run_built_config_through_gate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grant_token_type", "instance_url", "provider_user_id", "expect_composio"),
+    [
+        ("Bearer", None, None, False),
+        ("composio", "composio-user-1", "alice@example.com", True),
+    ],
+    ids=["native_gmail", "composio_gmail"],
+)
 async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpoint_app(
     monkeypatch: pytest.MonkeyPatch,
+    grant_token_type: str,
+    instance_url: str | None,
+    provider_user_id: str | None,
+    expect_composio: bool,
 ) -> None:
     from xagent.web.tools.config import WebToolConfig, _LegacyOAuthTokenResolution
 
+    if expect_composio:
+        monkeypatch.setenv("COMPOSIO_API_KEY", "test-composio-key")
     db, server = _seed_builtin_oauth_db(app_id="gmail")
     try:
         cfg = WebToolConfig(db=db, request=None, user_id=1)
         monkeypatch.setattr(
             cfg,
             "_resolve_legacy_oauth_access_token",
-            AsyncMock(return_value=_LegacyOAuthTokenResolution(access_token="tok-1")),
+            AsyncMock(
+                return_value=_LegacyOAuthTokenResolution(
+                    access_token="tok-1",
+                    instance_url=instance_url,
+                    token_type=grant_token_type,
+                    provider_user_id=provider_user_id,
+                )
+            ),
         )
         server_config = await cfg._build_mcp_server_config(
             server=server,
@@ -709,6 +730,7 @@ async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpo
     finally:
         db.close()
 
+    assert bool(server_config["config"].get("composio")) is expect_composio
     assert call.adapter_operation_id == "save-file"
     assert call.adapter_connection_fingerprint == "builtin:gmail"
 
@@ -718,6 +740,8 @@ async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpo
     ("app_id", "custom_launch", "instance_url", "server_managed"),
     [
         ("salesforce", None, "https://acme.my.salesforce.com", "external"),
+        ("jira", None, None, "external"),
+        ("xero", None, None, "external"),
         ("custom-crm", None, None, "external"),
         (
             "word",
@@ -733,6 +757,8 @@ async def test_web_tool_config_exposes_builtin_oauth_fingerprint_for_fixed_endpo
     ],
     ids=[
         "per_instance_url_builtin",
+        "jira_dynamic_site_lookup",
+        "xero_dynamic_tenant_lookup",
         "custom_catalog_oauth",
         "squatted_builtin_id",
         "internally_managed_server",

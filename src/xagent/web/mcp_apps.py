@@ -1179,10 +1179,8 @@ def get_app_for_mcp_server(db: Session, server: Any) -> Dict[str, Any] | None:
 
 _BUILTIN_OAUTH_EXECUTION_KEYS = ("command", "args", "env_mapping", "static_env")
 # Explicit allowlist of builtin OAuth apps whose runtime routes to a single fixed
-# provider API host using only the access token. Apps with per-instance/realm/region
-# host routing (deputy, myob, quickbooks, salesforce, shopify, zendesk, zoho-desk)
-# or multi-host grant modes (instagram) are intentionally omitted so new catalog
-# entries default to withheld (one-time approval) until audited.
+# provider API host without runtime site/tenant lookup (excludes per-instance/realm/
+# region apps, multi-host instagram, and dynamic site/tenant connectors jira/xero).
 _FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS = frozenset(
     {
         "employment-hero",
@@ -1199,7 +1197,6 @@ _FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS = frozenset(
         "google-sheets",
         "google-slides",
         "intercom",
-        "jira",
         "linear",
         "linkedin",
         "meta-ads",
@@ -1212,7 +1209,6 @@ _FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS = frozenset(
         "teams",
         "whatsapp",
         "word",
-        "xero",
         "zoom",
     }
 )

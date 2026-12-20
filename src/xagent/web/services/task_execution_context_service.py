@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -29,6 +31,8 @@ from .trace_event_types import (
     STEP_GENERAL_ERROR_EVENT_TYPE,
     TASK_GENERAL_ERROR_EVENT_TYPE,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -68,41 +72,49 @@ def _tool_event_pairing_key(data: Dict[str, Any]) -> Optional[tuple[str, str]]:
 def loaded_skill_names_from_tool_events(
     events: Iterable[tuple[str, Dict[str, Any]]],
 ) -> List[str]:
-    """Skill names newly loaded by successful ``load_skill`` calls."""
-    ordered = list(events)
-    successful_calls: set[tuple[str, str]] = set()
-    failed_calls: set[tuple[str, str]] = set()
-    for kind, data in ordered:
-        if kind == "tool_execution_start":
-            continue
+    """Skill names newly loaded by successful ``load_skill`` calls.
+
+    Starts and outcomes are paired in event order per pairing key, so a failed
+    attempt never cancels a later success that reuses the same key.
+    """
+    open_starts: dict[tuple[str, str], deque[int]] = {}
+    starts: list[tuple[str, bool]] = []
+    for kind, data in events:
         if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
             continue
         pairing_key = _tool_event_pairing_key(data)
         if pairing_key is None:
             continue
+        if kind == "tool_execution_start":
+            params = data.get("tool_params")
+            skill_name = (
+                str(params.get("skill_name") or "").strip()
+                if isinstance(params, dict)
+                else ""
+            )
+            starts.append((skill_name, False))
+            open_starts.setdefault(pairing_key, deque()).append(len(starts) - 1)
+            continue
+        if kind not in ("tool_execution_end", "tool_execution_failed"):
+            continue
+        pending = open_starts.get(pairing_key)
+        if not pending:
+            continue
+        start_index = pending.popleft()
         if kind == "tool_execution_failed":
-            failed_calls.add(pairing_key)
-        elif (
-            not _load_skill_result_already_loaded(data)
-            and data.get("success") is not False
-            and data.get("is_error") is not True
+            continue
+        if (
+            _load_skill_result_already_loaded(data)
+            or data.get("success") is False
+            or data.get("is_error") is True
         ):
-            successful_calls.add(pairing_key)
-    successful_calls -= failed_calls
+            continue
+        skill_name, _ = starts[start_index]
+        starts[start_index] = (skill_name, True)
     names: List[str] = []
     seen: set[str] = set()
-    for kind, data in ordered:
-        if kind != "tool_execution_start":
-            continue
-        if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
-            continue
-        if _tool_event_pairing_key(data) not in successful_calls:
-            continue
-        params = data.get("tool_params")
-        if not isinstance(params, dict):
-            continue
-        skill_name = str(params.get("skill_name") or "").strip()
-        if skill_name and skill_name not in seen:
+    for skill_name, loaded in starts:
+        if loaded and skill_name and skill_name not in seen:
             seen.add(skill_name)
             names.append(skill_name)
     return names
@@ -211,40 +223,51 @@ async def materialize_task_execution_recovery_state(
 
     parts: List[str] = []
     loaded_names: List[str] = []
-    if snapshot.selected_skill_name and (
-        allowed_set is None or snapshot.selected_skill_name in allowed_set
-    ):
-        if scope is None:
-            selected_context = await _load_skill_context_by_name(
-                snapshot.selected_skill_name
-            )
-        else:
-            selected_context = await _load_skill_context_by_name_with_scope(
-                snapshot.selected_skill_name, scope
-            )
-        if selected_context:
-            parts.append(selected_context)
-            loaded_names.append(snapshot.selected_skill_name)
+    try:
+        if snapshot.selected_skill_name and (
+            allowed_set is None or snapshot.selected_skill_name in allowed_set
+        ):
+            if scope is None:
+                selected_context = await _load_skill_context_by_name(
+                    snapshot.selected_skill_name
+                )
+            else:
+                selected_context = await _load_skill_context_by_name(
+                    snapshot.selected_skill_name, scope
+                )
+            if selected_context:
+                parts.append(selected_context)
+                loaded_names.append(snapshot.selected_skill_name)
 
-    candidates = [
-        name
-        for name in normalize_loaded_skill_names(snapshot.loaded_skill_names)
-        if name not in loaded_names
-    ]
-    # Detached snapshots must not load user skills without a scope.
-    if scope is None:
-        candidates = []
-    if candidates:
-        loaded_context, materialized_names = await _materialize_loaded_skill_contexts(
-            candidates,
-            skill_scope_context=scope,
-            allowed_skills=effective_allowed,
+        candidates = [
+            name
+            for name in normalize_loaded_skill_names(snapshot.loaded_skill_names)
+            if name not in loaded_names
+        ]
+        # Detached snapshots must not load user skills without a scope.
+        if scope is None:
+            candidates = []
+        if candidates:
+            (
+                loaded_context,
+                materialized_names,
+            ) = await _materialize_loaded_skill_contexts(
+                candidates,
+                skill_scope_context=scope,
+                allowed_skills=effective_allowed,
+            )
+            if loaded_context:
+                parts.append(loaded_context)
+            for name in materialized_names:
+                if name not in loaded_names:
+                    loaded_names.append(name)
+    except Exception:
+        logger.warning(
+            "Failed to materialize recovered skill context; continuing without guidance",
+            exc_info=True,
         )
-        if loaded_context:
-            parts.append(loaded_context)
-        for name in materialized_names:
-            if name not in loaded_names:
-                loaded_names.append(name)
+        parts = []
+        loaded_names = []
     return {
         "messages": [dict(message) for message in snapshot.messages],
         "skill_context": "\n\n".join(parts) or None,
@@ -350,6 +373,7 @@ def load_task_loaded_skill_names(
     query = db.query(TraceEvent).filter(
         TraceEvent.task_id == task_id,
         TraceEvent.build_id.is_(None),
+        TraceEvent.data["tool_name"].as_string() == LOAD_SKILL_TOOL_NAME,
         TraceEvent.event_type.in_(
             (
                 "tool_execution_start",
@@ -381,17 +405,6 @@ def load_task_loaded_skill_names(
         )
         for trace_event in trace_events
     )
-
-
-async def _load_skill_context_by_name_with_scope(
-    skill_name: str,
-    skill_scope_context: SkillScopeContext | None,
-) -> Optional[str]:
-    skill_manager = create_skill_manager(context=skill_scope_context)
-    skill = await skill_manager.get_skill(skill_name)
-    if not isinstance(skill, dict):
-        return None
-    return build_skill_context(skill)
 
 
 async def _materialize_loaded_skill_contexts(
@@ -737,9 +750,12 @@ def _looks_like_binary_or_encoded_payload(value: str) -> bool:
     return control_chars / max(len(sample), 1) > 0.02
 
 
-async def _load_skill_context_by_name(skill_name: str) -> Optional[str]:
-    skill_manager = create_skill_manager()
+async def _load_skill_context_by_name(
+    skill_name: str,
+    skill_scope_context: SkillScopeContext | None = None,
+) -> Optional[str]:
+    skill_manager = create_skill_manager(context=skill_scope_context)
     skill = await skill_manager.get_skill(skill_name)
-    if not skill:
+    if not isinstance(skill, dict):
         return None
     return build_skill_context(skill)

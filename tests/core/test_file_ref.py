@@ -77,6 +77,16 @@ def test_final_deliverable_instruction_scopes_workspace_lookup_by_capability() -
     assert "Do not call final_answer claiming" in FILE_REF_OUTPUT_INSTRUCTIONS
 
 
+def test_file_ref_model_instructions_scope_artifact_uris() -> None:
+    instructions = file_ref.FILE_REF_MODEL_INSTRUCTIONS
+
+    assert "ordinary or external tool string parameter" in instructions
+    assert "the tool runtime expands it" in instructions
+    assert "user-facing control actions" in instructions
+    assert "final_answer, send_message, or ask_user_question" in instructions
+    assert "never use them in user-visible Markdown links" in instructions
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

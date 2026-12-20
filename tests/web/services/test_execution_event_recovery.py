@@ -242,6 +242,118 @@ async def test_resume_reuses_tool_result_committed_before_next_checkpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("file_changed", [False, True])
+async def test_resume_restores_effective_args_hash_for_artifact_write(
+    canonical, monkeypatch, tmp_path, file_changed
+):
+    from tests.core.agent.test_react import FakeLLM
+    from tests.core.agent.test_runner import FakeWorkspaceManager
+    from tests.core.tools.test_artifact_ref import (
+        _artifact_tool_call,
+        _ArtifactWriteTool,
+        _register_text,
+        _workspace,
+    )
+    from xagent.core.agent import Agent, AgentRunner
+    from xagent.core.agent.pattern.react.duplicate_write_guard import (
+        DUPLICATE_WRITE_SUPPRESSED_KEY,
+    )
+    from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+        OutputFilteredToolWrapper,
+    )
+
+    def wrap_tool(tool, workspace):
+        return OutputFilteredToolWrapper(
+            target_tool=tool,
+            max_chars=1_000_000,
+            max_fields=100,
+            max_recursion=10,
+            artifact_workspace=workspace,
+        )
+
+    def make_pattern():
+        return ReActPattern(
+            max_iterations=4,
+            repeated_tool_decision_after_consecutive_tool_calls=None,
+            repeated_tool_decision_after_consecutive_work_tool_calls=None,
+        )
+
+    workspace = _workspace(tmp_path, f"resume_artifact_{file_changed}")
+    path, uri = _register_text(workspace, "body.md", "first version")
+    first_tool = _ArtifactWriteTool()
+    first_pattern = make_pattern()
+    factory, tid = canonical
+    tracer = tracer_for(tid)
+    store = TraceCheckpointStore(tracer)
+    runtime = PatternRuntime(tracer=store)
+    original_checkpoint = runtime.checkpoint
+
+    async def crash_after_tool(label, **kwargs):
+        if label.endswith(("after_tool", "after_tool_batch")):
+            raise ExecutionEventPersistenceError("simulated crash after result commit")
+        return await original_checkpoint(label, **kwargs)
+
+    monkeypatch.setattr(runtime, "checkpoint", crash_after_tool)
+    context = ExecutionContext(execution_id="artifact-resume")
+    context.add_user_message("Write the invoice", metadata={"turn_id": "turn-1"})
+    with pytest.raises(ExecutionEventPersistenceError):
+        await first_pattern.run(
+            context=context,
+            tools=[wrap_tool(first_tool, workspace)],
+            runtime=runtime,
+            llm=FakeLLM(responses=[_artifact_tool_call("call_1", uri)]),
+        )
+    assert first_tool.calls == [{"title": "invoice", "body": "first version"}]
+    expected_hash = first_pattern._args_hash(
+        {"title": "invoice", "body": "first version"}
+    )
+    with factory() as db:
+        end_event = db.scalars(
+            sa.select(TaskExecutionEvent).where(
+                TaskExecutionEvent.task_id == tid,
+                TaskExecutionEvent.kind == "tool_execution_end",
+            )
+        ).one()
+        assert end_event.payload["data"]["effective_args_hash"] == expected_hash
+        db.execute(sa.delete(StoredTraceEvent).where(StoredTraceEvent.task_id == tid))
+        db.commit()
+
+    if file_changed:
+        path.write_text("second version", encoding="utf-8")
+
+    resumed_tool = _ArtifactWriteTool()
+    resumed_pattern = make_pattern()
+    runner = AgentRunner(
+        agent=Agent(
+            name="recovered",
+            patterns=[resumed_pattern],
+            tools=[wrap_tool(resumed_tool, workspace)],
+            llm=FakeLLM(
+                responses=[
+                    _artifact_tool_call("call_2", uri),
+                    {"content": "Done.", "done": True},
+                ]
+            ),
+        ),
+        tracer=store,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    result = await runner.resume("artifact-resume", task="Write the invoice")
+    assert result["success"]
+
+    recovered_record = resumed_pattern._record_for_tool_call_id("call_1")
+    assert recovered_record is not None
+    assert recovered_record.args_hash == expected_hash
+    second_record = resumed_pattern._record_for_tool_call_id("call_2")
+    assert second_record is not None
+    if file_changed:
+        assert resumed_tool.calls == [{"title": "invoice", "body": "second version"}]
+    else:
+        assert resumed_tool.calls == []
+        assert second_record.result[DUPLICATE_WRITE_SUPPRESSED_KEY] is True
+
+
+@pytest.mark.asyncio
 async def test_unknown_tool_effect_is_not_reexecuted(canonical):
     from tests.core.agent.test_react import FakeTool
 

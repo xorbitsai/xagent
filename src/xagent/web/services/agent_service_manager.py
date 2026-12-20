@@ -2116,14 +2116,10 @@ class AgentServiceManager:
             skill_scope_context=getattr(agent, "skill_scope_context", None),
             allowed_skills=getattr(agent, "allowed_skills", None),
         )
-        execution_context_messages = recovery_state.get("messages", [])
-        if not execution_context_messages:
-            execution_context_messages = []
-
         apply_task_execution_recovery_state(agent, recovery_state)
         skill_context = recovery_state.get("skill_context")
         logger.info(
-            f"Loaded {len(execution_context_messages)} persisted execution context messages for task {task_id}"
+            f"Loaded {len(recovery_state.get('messages') or [])} persisted execution context messages for task {task_id}"
         )
         if skill_context:
             logger.info(f"Loaded recovered skill context for task {task_id}")

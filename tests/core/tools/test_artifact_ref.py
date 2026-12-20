@@ -797,6 +797,10 @@ def test_format_artifact_ref_observation_hint_sources_and_filters(tmp_path) -> N
     assert "internal" not in hint
     assert "another tool call" in hint
     assert "without retyping" in hint
+    assert "ordinary or external tool string parameter" in hint
+    assert "user-facing control actions" in hint
+    assert "final_answer, send_message, or ask_user_question" in hint
+    assert "never use them in user-visible Markdown links" in hint
 
     write_file_hint = format_artifact_ref_observation_hint(
         {"success": True, **file_ref, "file_ref": file_ref}
@@ -1574,3 +1578,93 @@ async def test_react_artifact_resolution_failure_is_tool_error(tmp_path: Path) -
     assert len(tool_result) == 1
     assert tool_result[0]["success"] is False
     assert "error" in tool_result[0]
+
+
+class _BlockingResolveWrapper(OutputFilteredToolWrapper):
+    def __init__(
+        self,
+        *,
+        started: asyncio.Event,
+        release: asyncio.Event,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._started = started
+        self._release = release
+        self.cancelled = False
+
+    async def resolve_effective_args_async(self, args: Any) -> Any:
+        self._started.set()
+        try:
+            await self._release.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return await super().resolve_effective_args_async(args)
+
+
+@pytest.mark.asyncio
+async def test_react_artifact_resolution_cancels_on_interrupt_before_dispatch(
+    tmp_path: Path,
+) -> None:
+    from xagent.core.agent import PatternRuntime, ReActPattern
+
+    workspace = _workspace(tmp_path, "react_interrupt_prep")
+    _, uri = _register_text(workspace, "body.md", "payload")
+    tool = _ArtifactWriteTool()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    wrapped = _BlockingResolveWrapper(
+        started=started,
+        release=release,
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    runtime = PatternRuntime()
+    pattern = ReActPattern(
+        max_iterations=4,
+        repeated_tool_decision_after_consecutive_tool_calls=None,
+        repeated_tool_decision_after_consecutive_work_tool_calls=None,
+    )
+    context = ExecutionContext()
+    context.add_user_message("Write once", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM([_artifact_tool_call("call_1", uri)])
+    run_task = asyncio.create_task(
+        pattern.run(context=context, tools=[wrapped], llm=llm, runtime=runtime)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert runtime._active_tool_tasks
+        runtime.request_interrupt("paused during artifact preparation")
+        result = await asyncio.wait_for(run_task, 2)
+    finally:
+        release.set()
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+    assert result["success"] is False
+    assert result["status"] == "interrupted"
+    assert result["interrupt_reason"] == "paused during artifact preparation"
+    assert wrapped.cancelled is True
+    assert tool.calls == []
+    assert not runtime._active_tool_tasks
+
+
+@pytest.mark.asyncio
+async def test_tool_preparation_respects_work_admission() -> None:
+    from xagent.core.agent import PatternRuntime, ToolCallInterrupted
+
+    prepared: list[int] = []
+    runtime = PatternRuntime(interrupt_checker=lambda: True)
+
+    async def prepare() -> dict[str, Any]:
+        prepared.append(1)
+        return {"value": "expanded"}
+
+    with pytest.raises(ToolCallInterrupted):
+        await runtime.run_tool_preparation(prepare)
+    assert prepared == []

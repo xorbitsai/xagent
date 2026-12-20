@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from uuid import uuid4
 
 from json_repair import loads as repair_json_loads
 
@@ -239,6 +240,9 @@ class _AutoChildRuntime:
 
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)
+
+    async def run_tool_preparation(self, prepare: Any) -> Any:
+        return await self.parent.run_tool_preparation(prepare)
 
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)
@@ -1156,12 +1160,13 @@ class AutoPattern(AgentPattern):
             return False
         loaded = metadata.get(LOADED_SKILLS_METADATA_KEY)
         loaded_names = set(loaded) if isinstance(loaded, list) else set()
-        if loaded_names:
-            return False
-        return any(
-            isinstance(entry, dict) and str(entry.get("name") or "").strip()
-            for entry in skill_index
-        )
+        for entry in skill_index:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if name and name not in loaded_names:
+                return True
+        return False
 
     async def _execute_routing_skill_load(
         self,
@@ -1176,6 +1181,7 @@ class AutoPattern(AgentPattern):
             "auto_load_skill_"
             f"{self.routing_skill_loads + self.routing_skill_load_failures + 1}"
         )
+        invocation_id = uuid4().hex
         assistant_tool_call = {
             "id": tool_call_id,
             "type": "function",
@@ -1186,6 +1192,7 @@ class AutoPattern(AgentPattern):
         }
         trace_tool_call = {
             "id": tool_call_id,
+            "invocation_id": invocation_id,
             "name": LOAD_SKILL_TOOL_NAME,
             "args": {"skill_name": skill_name},
         }

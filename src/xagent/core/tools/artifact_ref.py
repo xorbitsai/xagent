@@ -38,9 +38,11 @@ _TEXT_ARTIFACT_MIME_TYPES = {
 }
 _ARTIFACT_REF_HINT_HEADER = (
     "[Text artifact content references: pass an exact URI below as the value of "
-    "any string parameter in another tool call to send that file's full text "
-    "content without retyping or copying a truncated preview. Do not use these "
-    "URIs in user-visible Markdown links.]"
+    "an ordinary or external tool string parameter in another tool call to send "
+    "that file's full text content without retyping or copying a truncated "
+    "preview. Do not pass these URIs to user-facing control actions such as "
+    "final_answer, send_message, or ask_user_question, and never use them in "
+    "user-visible Markdown links.]"
 )
 _ARTIFACT_REF_HINT_MAX_ENTRIES = 8
 _ARTIFACT_REF_HINT_LABEL_MAX_CHARS = 120

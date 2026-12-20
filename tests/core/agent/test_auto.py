@@ -607,6 +607,60 @@ async def test_auto_loads_matching_skill_before_selecting_pattern() -> None:
 
 
 @pytest.mark.asyncio
+async def test_auto_loads_remaining_skill_when_an_inherited_skill_is_loaded() -> None:
+    llm = FakeLLM(
+        responses=[
+            load_skill_tool_response("auto-skill"),
+            decision_tool_response("react", "Loaded the remaining skill."),
+        ]
+    )
+    child = CapturingChildPattern()
+    pattern = AutoPattern(react_pattern=child)  # type: ignore[arg-type]
+    context = ExecutionContext(execution_id="auto-inherited-skill")
+    context.add_user_message("Continue the task with the remaining skill")
+    context.metadata["loaded_skills"] = ["inherited-skill"]
+    tracer = RecordingTracer()
+    runtime = PatternRuntime(tracer=tracer)
+
+    result = await pattern.run(
+        context=context,
+        tools=[],
+        llm=llm,
+        runtime=runtime,
+        skill_manager=FakeSkillManager(),
+    )
+
+    assert result["success"] is True
+    assert pattern.selected_pattern == "react"
+    assert pattern.routing_skill_loads == 1
+    assert [tool["function"]["name"] for tool in llm.calls[0]["tools"]] == [
+        DECISION_TOOL_NAME,
+        "load_skill",
+    ]
+    assert context.metadata["loaded_skills"] == ["inherited-skill", "auto-skill"]
+    assert [entry["name"] for entry in context.metadata["available_skills_index"]] == [
+        "auto-skill"
+    ]
+    starts = [
+        event
+        for event in tracer.events
+        if event["event_type"] == "action_start_tool"
+        and event["data"].get("tool_name") == "load_skill"
+    ]
+    ends = [
+        event
+        for event in tracer.events
+        if event["event_type"] == "action_end_tool"
+        and event["data"].get("tool_name") == "load_skill"
+    ]
+    assert len(starts) == 1
+    assert len(ends) == 1
+    invocation_id = starts[0]["data"].get("invocation_id")
+    assert invocation_id
+    assert ends[0]["data"].get("invocation_id") == invocation_id
+
+
+@pytest.mark.asyncio
 async def test_auto_retries_transient_routing_skill_load_failure() -> None:
     llm = FakeLLM(
         responses=[

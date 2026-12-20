@@ -2170,14 +2170,9 @@ class TaskWorkspace:
 
         if path is None:
             raise FileNotFoundError(f"File not found: {file_id}")
-        try:
-            fd = self._open_regular_file_nofollow(Path(path), file_id)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"File not found: {file_id}") from None
+        fd = self._open_regular_file_nofollow(Path(path), file_id)
         try:
             metadata = os.fstat(fd)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise FileNotFoundError(f"File not found: {file_id}")
             if max_bytes is not None and metadata.st_size > max_bytes:
                 raise ValueError(
                     f"Artifact exceeds the {max_bytes}-byte expansion limit."

@@ -192,6 +192,27 @@ def _load_task_event_horizon(
     return int(horizon)
 
 
+def _committed_event_horizon(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None,
+    before_turn_id: str | None,
+) -> Any:
+    if before_message_id is None and before_turn_id is None:
+        return (
+            select(Task.conversation_event_sequence)
+            .where(Task.id == task_id)
+            .scalar_subquery()
+        )
+    return _load_task_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
+    )
+
+
 def load_task_event_skill_name(
     db: Session,
     task_id: int,
@@ -200,19 +221,12 @@ def load_task_event_skill_name(
     before_turn_id: str | None = None,
 ) -> str | None:
     """Read only the latest root skill selection at the committed horizon."""
-    if before_message_id is None and before_turn_id is None:
-        horizon: Any = (
-            select(Task.conversation_event_sequence)
-            .where(Task.id == task_id)
-            .scalar_subquery()
-        )
-    else:
-        horizon = _load_task_event_horizon(
-            db,
-            task_id,
-            before_message_id=before_message_id,
-            before_turn_id=before_turn_id,
-        )
+    horizon = _committed_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
+    )
     event = db.scalar(
         select(TaskExecutionEvent)
         .where(
@@ -235,19 +249,12 @@ def load_task_event_loaded_skill_names(
     before_turn_id: str | None = None,
 ) -> list[str]:
     """Names of skills the task loaded successfully through ``load_skill``."""
-    if before_message_id is None and before_turn_id is None:
-        horizon: Any = (
-            select(Task.conversation_event_sequence)
-            .where(Task.id == task_id)
-            .scalar_subquery()
-        )
-    else:
-        horizon = _load_task_event_horizon(
-            db,
-            task_id,
-            before_message_id=before_message_id,
-            before_turn_id=before_turn_id,
-        )
+    horizon = _committed_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
+    )
     return list(_load_loaded_skill_names_through(db, task_id, horizon))
 
 

@@ -895,6 +895,216 @@ def test_loaded_skill_names_pair_retries_by_invocation_id() -> None:
     assert loaded_skill_names_from_tool_events(events) == ["beta"]
 
 
+def test_loaded_skill_names_pair_starts_in_order_across_reused_call_ids() -> None:
+    from xagent.web.services.task_execution_context_service import (
+        loaded_skill_names_from_tool_events,
+    )
+
+    failed_then_succeeded = [
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "tool_params": {"skill_name": "alpha"},
+            },
+        ),
+        (
+            "tool_execution_failed",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "tool_params": {"skill_name": "beta"},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "success": True,
+            },
+        ),
+    ]
+    assert loaded_skill_names_from_tool_events(failed_then_succeeded) == ["beta"]
+
+    succeeded_then_failed = [
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "tool_params": {"skill_name": "alpha"},
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "tool_params": {"skill_name": "beta"},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+                "success": True,
+            },
+        ),
+        (
+            "tool_execution_failed",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "auto_load_skill_1",
+            },
+        ),
+    ]
+    assert loaded_skill_names_from_tool_events(succeeded_then_failed) == ["alpha"]
+
+
+def test_load_task_loaded_skill_names_filters_tool_name_in_sql(monkeypatch) -> None:
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        now = datetime.now(timezone.utc)
+        db_session.add_all(
+            [
+                TraceEvent(
+                    task_id=int(task.id),
+                    build_id=None,
+                    event_id="filter-start-other",
+                    event_type="tool_execution_start",
+                    timestamp=now,
+                    step_id=None,
+                    parent_event_id=None,
+                    data={
+                        "tool_name": "web_search",
+                        "tool_call_id": "call-other",
+                        "tool_params": {"query": "x" * 200_000},
+                    },
+                ),
+                TraceEvent(
+                    task_id=int(task.id),
+                    build_id=None,
+                    event_id="filter-end-other",
+                    event_type="tool_execution_end",
+                    timestamp=now,
+                    step_id=None,
+                    parent_event_id=None,
+                    data={
+                        "tool_name": "web_search",
+                        "tool_call_id": "call-other",
+                        "success": True,
+                        "result": "y" * 200_000,
+                    },
+                ),
+                TraceEvent(
+                    task_id=int(task.id),
+                    build_id=None,
+                    event_id="filter-start-skill",
+                    event_type="tool_execution_start",
+                    timestamp=now,
+                    step_id=None,
+                    parent_event_id=None,
+                    data={
+                        "tool_name": "load_skill",
+                        "tool_call_id": "call-skill",
+                        "tool_params": {"skill_name": "alpha"},
+                    },
+                ),
+                TraceEvent(
+                    task_id=int(task.id),
+                    build_id=None,
+                    event_id="filter-end-skill",
+                    event_type="tool_execution_end",
+                    timestamp=now,
+                    step_id=None,
+                    parent_event_id=None,
+                    data={
+                        "tool_name": "load_skill",
+                        "tool_call_id": "call-skill",
+                        "success": True,
+                    },
+                ),
+            ]
+        )
+        db_session.commit()
+
+        seen: list[tuple[str, dict[str, Any]]] = []
+        original = context_service.loaded_skill_names_from_tool_events
+
+        def recording(events):
+            collected = list(events)
+            seen.extend(collected)
+            return original(collected)
+
+        monkeypatch.setattr(
+            context_service, "loaded_skill_names_from_tool_events", recording
+        )
+
+        assert load_task_loaded_skill_names(db_session, int(task.id)) == ["alpha"]
+        assert [data["tool_name"] for _, data in seen] == ["load_skill", "load_skill"]
+    finally:
+        db_session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_site", ["manager", "get_skill"])
+async def test_materialize_recovery_degrades_on_skill_provider_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_site: str,
+) -> None:
+    from xagent.skills.library import SkillScopeContext
+
+    if failure_site == "manager":
+
+        def failing_create_skill_manager(**_kwargs: Any) -> Any:
+            raise RuntimeError("skills root is unreadable")
+
+        monkeypatch.setattr(
+            context_service, "create_skill_manager", failing_create_skill_manager
+        )
+    else:
+
+        class FailingSkillManager:
+            async def get_skill(self, name: str) -> Any:
+                raise RuntimeError("personal skill query failed")
+
+        monkeypatch.setattr(
+            context_service,
+            "create_skill_manager",
+            lambda **_kwargs: FailingSkillManager(),
+        )
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        messages=({"role": "system", "content": "prior result"},),
+        selected_skill_name="alpha",
+        loaded_skill_names=("beta",),
+    )
+    with caplog.at_level("WARNING"):
+        state = await context_service.materialize_task_execution_recovery_state(
+            snapshot,
+            skill_scope_context=SkillScopeContext(user_id=7),
+        )
+
+    assert state == {
+        "messages": [{"role": "system", "content": "prior result"}],
+        "skill_context": None,
+        "loaded_skill_names": [],
+    }
+    assert "Failed to materialize recovered skill context" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_materialize_recovery_fails_closed_without_scope(
     monkeypatch: pytest.MonkeyPatch,

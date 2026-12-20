@@ -60,6 +60,7 @@ from xagent.core.model.chat.types import (
     CONTENT_SOURCE_KEY,
     CONTENT_SOURCE_REASONING_FALLBACK,
 )
+from xagent.core.tools.artifact_ref import format_artifact_ref_observation_hint
 from xagent.core.tools.artifacts import format_tool_result_for_observation
 from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS, format_page
 from xagent.core.tools.tool_result_spill import (
@@ -4077,10 +4078,12 @@ def test_spill_report_never_reaches_the_observation_body(tmp_path, shape):
     without_report = ctx._sanitize_tool_result_for_context(
         "acme", _OBSERVATION_BODY_SHAPES[shape]
     )
-    assert tool.content == (
-        _pre_spill_observation("acme", without_report) + "\n" + notice
+    body = _pre_spill_observation("acme", without_report)
+    hint = format_artifact_ref_observation_hint(
+        without_report,
+        spill_records=tuple(tool.metadata["spilled_results"]),
     )
-    body = tool.content[: -len(notice)]
+    assert tool.content == body + "\n" + notice + "\n" + hint
     assert "tool-results/" not in body
     assert SPILL_RESERVED_RESULT_KEY not in body
     # raw_result keeps the report for replay.
@@ -4114,7 +4117,8 @@ def test_a_real_spill_of_a_code_executor_result_keeps_the_path_out_of_the_body(
         tuple(tool.metadata["spilled_results"]), style="observation"
     )
     assert records[0]["relative_path"] in notice
-    body = tool.content[: -len(notice)]
+    assert f"\n{notice}\n" in tool.content
+    body = tool.content.split(f"\n{notice}\n", 1)[0]
     assert "tool-results/" not in body
     assert SPILL_RESERVED_RESULT_KEY not in body
 

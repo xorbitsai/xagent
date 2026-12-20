@@ -23,6 +23,7 @@ from threading import Lock, RLock
 from typing import (
     TYPE_CHECKING,
     Any,
+    BinaryIO,
     Dict,
     Iterator,
     List,
@@ -94,6 +95,10 @@ class ExternalUploadStagingError(ValueError):
 
 class ExternalUploadSizeLimitError(ExternalUploadStagingError):
     """An upload source exceeded the caller's staging byte limit."""
+
+
+class _ArtifactFileTooLargeError(ValueError):
+    """A task-authorized artifact file exceeds the caller's byte limit."""
 
 
 # The name of the output subtree the engine owns for spilled tool results.
@@ -1883,6 +1888,7 @@ class TaskWorkspace:
         file_id: str,
         *,
         use_bound_db_session: bool,
+        max_bytes: Optional[int] = None,
     ) -> Optional[Path]:
         raw_file_id = str(file_id).strip()
         file_id = parse_file_id_ref(raw_file_id) or raw_file_id
@@ -1995,6 +2001,8 @@ class TaskWorkspace:
                             file_id,
                         )
                         return None
+                    if max_bytes is not None:
+                        self._check_artifact_record_size(record, max_bytes)
                     from ..web.services.managed_file_ref import ManagedFileRef
 
                     raw_materialized = ManagedFileRef(record).materialize()
@@ -2012,6 +2020,8 @@ class TaskWorkspace:
             finally:
                 if should_close:
                     db.close()
+        except _ArtifactFileTooLargeError:
+            raise
         except Exception as e:
             # ``exc_info`` because this fault is swallowed -- the caller only
             # sees ``None`` -- so this is its only record. A durable-storage
@@ -2037,7 +2047,9 @@ class TaskWorkspace:
         ]
         return any(resolved == root or resolved.is_relative_to(root) for root in roots)
 
-    def _exact_file_operation_record_path(self, record: Any) -> Optional[Path]:
+    def _exact_file_operation_record_path(
+        self, record: Any, *, max_bytes: Optional[int] = None
+    ) -> Optional[Path]:
         """Resolve an already exact-authorized file record to a local file."""
 
         storage_status = getattr(record, "storage_status", None)
@@ -2067,6 +2079,8 @@ class TaskWorkspace:
             except FileNotFoundError:
                 pass
         if storage_key and storage_status == "available":
+            if max_bytes is not None:
+                self._check_artifact_record_size(record, max_bytes)
             from ..web.services.managed_file_ref import ManagedFileRef
 
             raw_materialized = ManagedFileRef(record).materialize()
@@ -2076,6 +2090,95 @@ class TaskWorkspace:
                     raw_materialized, str(getattr(record, "file_id", "file"))
                 )
         return None
+
+    @staticmethod
+    def _check_artifact_record_size(record: Any, max_bytes: int) -> None:
+        size = getattr(record, "file_size", None)
+        if isinstance(size, int) and not isinstance(size, bool) and size > max_bytes:
+            raise _ArtifactFileTooLargeError(
+                f"Artifact exceeds the {max_bytes}-byte expansion limit."
+            )
+
+    def _load_exact_artifact_record(self, file_id: str) -> Any:
+        if self.owner_user_id is None or self.db_task_id is None:
+            raise FileNotFoundError(f"File not found: {file_id}")
+
+        from ..web.models.database import release_db_connection_if_clean
+        from ..web.models.uploaded_file import UploadedFile
+        from .storage.manager import create_db_session
+
+        db = create_db_session()
+        try:
+            record = (
+                db.query(UploadedFile).filter(UploadedFile.file_id == file_id).first()
+            )
+            if record is None:
+                raise FileNotFoundError(f"File not found: {file_id}")
+            if (
+                int(getattr(record, "user_id", 0) or 0) != int(self.owner_user_id)
+                or int(getattr(record, "task_id", 0) or 0) != int(self.db_task_id)
+                or getattr(record, "detached_reason", None) is not None
+                or getattr(record, "storage_status", None) == "compensating"
+            ):
+                raise FileNotFoundError(f"File not found: {file_id}")
+            db.expunge(record)
+            if not release_db_connection_if_clean(db):
+                raise FileNotFoundError(f"File not found: {file_id}")
+            return record
+        finally:
+            db.close()
+
+    def open_authorized_file_for_artifact_read(
+        self, file_id: str, *, max_bytes: Optional[int] = None
+    ) -> BinaryIO:
+        """Open one task-authorized file by ``file_id`` through a single descriptor.
+
+        Marked share/widget workspaces resolve only an exact owner/task record.
+        """
+
+        raw_file_id = str(file_id).strip()
+        normalized = parse_file_id_ref(raw_file_id) or raw_file_id
+        if not normalized:
+            raise FileNotFoundError(f"File not found: {file_id}")
+        try:
+            exact_scope = self.requires_exact_file_operation_scope()
+        except Exception as exc:
+            logger.warning(
+                "Artifact file policy validation failed for workspace %s and task %s",
+                self.id,
+                self.db_task_id,
+                exc_info=True,
+            )
+            raise FileNotFoundError(f"File not found: {file_id}") from exc
+
+        try:
+            if exact_scope:
+                record = self._load_exact_artifact_record(normalized)
+                path = self._exact_file_operation_record_path(
+                    record, max_bytes=max_bytes
+                )
+            else:
+                path = self._resolve_file_id(
+                    normalized,
+                    use_bound_db_session=False,
+                    max_bytes=max_bytes,
+                )
+        except _ArtifactFileTooLargeError as exc:
+            raise ValueError(str(exc)) from exc
+
+        if path is None:
+            raise FileNotFoundError(f"File not found: {file_id}")
+        fd = self._open_regular_file_nofollow(Path(path), file_id)
+        try:
+            metadata = os.fstat(fd)
+            if max_bytes is not None and metadata.st_size > max_bytes:
+                raise ValueError(
+                    f"Artifact exceeds the {max_bytes}-byte expansion limit."
+                )
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
 
     def resolve_file_operation_path(self, file_path: str) -> Path:
         """Resolve one File Operation selector under its persisted task policy.

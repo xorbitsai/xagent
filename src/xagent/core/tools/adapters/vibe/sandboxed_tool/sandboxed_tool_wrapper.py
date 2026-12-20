@@ -29,7 +29,11 @@ from ......config import SANDBOX_TOOL_RUNNER
 from ......sandbox.base import Sandbox
 from ......sandbox.tool_runtime.bundle import build_runtime_command, sandbox_connection
 from .....workspace import TaskWorkspace
-from ....artifacts import build_generated_file_metadata, build_inline_artifact
+from ....artifacts import (
+    build_generated_file_metadata,
+    build_generated_text_file_refs,
+    build_inline_artifact,
+)
 from ..base import AbstractBaseTool, ToolMetadata
 from ..connector_runtime import (
     normalize_adapter_connection_fingerprint,
@@ -612,6 +616,26 @@ class SandboxedToolWrapper(AbstractBaseTool):
             return {"generated_files": [], "file_refs": [], "artifacts": []}
         return build_generated_file_metadata(workspace=workspace, file_paths=registered)
 
+    @staticmethod
+    def _reregister_text_on_host(
+        workspace: Any, paths: list[str]
+    ) -> list[dict[str, Any]]:
+        registered: list[str] = []
+        for path in paths:
+            try:
+                workspace.register_file(path)
+            except Exception:
+                logger.warning(
+                    "Host-side re-registration failed for %s", path, exc_info=True
+                )
+                continue
+            registered.append(path)
+        if not registered:
+            return []
+        return build_generated_text_file_refs(
+            workspace=workspace, file_paths=registered
+        )
+
     async def _register_sandbox_outputs(self, result: Any) -> Any:
         """Mint usable file_ids for sandbox-produced files.
 
@@ -632,40 +656,64 @@ class SandboxedToolWrapper(AbstractBaseTool):
         original_refs = [
             ref for ref in result.get("file_refs") or [] if isinstance(ref, dict)
         ]
-        if not original_refs:
-            return result
-
-        # Merge on resolved paths: a guest mount point deliberately keeps the
-        # unresolved spelling, while FileRefs carry the resolved one.
-        keys = [self._host_output_key(workspace, ref) for ref in original_refs]
-        paths = [key for key in keys if key]
-        if not paths:
-            return result
-
-        rebuilt = await asyncio.to_thread(
-            self._reregister_on_host,
-            workspace,
-            paths,
-        )
-        rebuilt_by_path = {
-            key: ref
-            for ref in rebuilt["file_refs"]
-            if (key := self._resolved_ref_key(ref))
-        }
-        if not rebuilt_by_path:
-            return result
-
-        # The sandboxed Python, JS and command executors keep artifacts 1:1
-        # with file_refs, so the rebuild below is lossless for them and only
-        # for them.
-        merged = [
-            rebuilt_by_path.get(key or "", ref) for key, ref in zip(keys, original_refs)
+        original_text_refs = [
+            ref for ref in result.get("text_file_refs") or [] if isinstance(ref, dict)
         ]
-        result["file_refs"] = merged
-        result["artifacts"] = [build_inline_artifact(ref) for ref in merged]
-        result["generated_files"] = [
-            str(ref["filename"]) for ref in merged if ref.get("filename")
-        ]
+        if not original_refs and not original_text_refs:
+            return result
+
+        if original_refs:
+            # Merge on resolved paths: a guest mount point deliberately keeps the
+            # unresolved spelling, while FileRefs carry the resolved one.
+            keys = [self._host_output_key(workspace, ref) for ref in original_refs]
+            paths = [key for key in keys if key]
+            if paths:
+                rebuilt = await asyncio.to_thread(
+                    self._reregister_on_host,
+                    workspace,
+                    paths,
+                )
+                rebuilt_by_path = {
+                    key: ref
+                    for ref in rebuilt["file_refs"]
+                    if (key := self._resolved_ref_key(ref))
+                }
+                if rebuilt_by_path:
+                    # The sandboxed Python, JS and command executors keep artifacts
+                    # 1:1 with file_refs, so the rebuild below is lossless for them
+                    # and only for them.
+                    merged = [
+                        rebuilt_by_path.get(key or "", ref)
+                        for key, ref in zip(keys, original_refs)
+                    ]
+                    result["file_refs"] = merged
+                    result["artifacts"] = [build_inline_artifact(ref) for ref in merged]
+                    result["generated_files"] = [
+                        str(ref["filename"]) for ref in merged if ref.get("filename")
+                    ]
+
+        if original_text_refs:
+            text_keys = [
+                self._host_output_key(workspace, ref) for ref in original_text_refs
+            ]
+            text_paths = [key for key in text_keys if key]
+            if text_paths:
+                rebuilt_text = await asyncio.to_thread(
+                    self._reregister_text_on_host,
+                    workspace,
+                    text_paths,
+                )
+                rebuilt_text_by_path = {
+                    key: ref
+                    for ref in rebuilt_text
+                    if (key := self._resolved_ref_key(ref))
+                }
+                if rebuilt_text_by_path:
+                    result["text_file_refs"] = [
+                        rebuilt_text_by_path.get(key or "", ref)
+                        for key, ref in zip(text_keys, original_text_refs)
+                    ]
+
         return result
 
     async def _run_json_in_sandbox(self, args: Mapping[str, Any]) -> Any:

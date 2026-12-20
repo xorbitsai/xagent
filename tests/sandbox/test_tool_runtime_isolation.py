@@ -514,9 +514,11 @@ def test_noneditable_install_also_protects_retained_build_checkout(
     monkeypatch.setattr(
         "importlib.metadata.distribution",
         lambda name: SimpleNamespace(
-            read_text=lambda filename: json.dumps({"url": checkout.as_uri()})
-            if origin == "installation"
-            else None,
+            read_text=lambda filename: (
+                json.dumps({"url": checkout.as_uri()})
+                if origin == "installation"
+                else None
+            ),
         ),
     )
     for source in (
@@ -612,6 +614,7 @@ async def test_executor_result_contract_is_normalized_on_host(kind):
         "generated_files": [],
         "file_refs": [],
         "artifacts": [],
+        "text_file_refs": [],
     }
 
 
@@ -732,3 +735,70 @@ def test_git_object_store_mounts_cannot_recover_platform_source(
     alias.symlink_to(common_dir, target_is_directory=True)
     with pytest.raises(SandboxRuntimeConflictError):
         _reject_platform_source_mounts([(str(alias), "/repository-metadata", "ro")])
+
+
+def test_guest_text_refs_register_on_host_and_expand_artifact_content(tmp_path):
+    from unittest.mock import MagicMock
+
+    from xagent.core.file_ref import is_sandbox_local_file_id
+    from xagent.core.tools.adapters.vibe.python_executor import (
+        PythonExecutorToolForBasic,
+    )
+    from xagent.core.tools.artifact_ref import (
+        build_artifact_content_ref,
+        resolve_artifact_content_text,
+    )
+    from xagent.core.workspace import TaskWorkspace
+
+    workspace = TaskWorkspace("sandbox_guest_text", str(tmp_path / "workspace_base"))
+    output_dir = workspace.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+    code = """from pathlib import Path
+Path('notes.md').write_text('# Notes\\n\\nexact markdown body\\n', encoding='utf-8')
+Path('data.json').write_text('{"answer": 42}\\n', encoding='utf-8')
+Path('table.csv').write_text('a,b\\n1,2\\n', encoding='utf-8')
+"""
+    process, result = _invoke(
+        {
+            "kind": "python",
+            "arguments": {"code": code},
+            "working_directory": str(output_dir),
+            "workspace_variables": {"WORKSPACE_OUTPUT_DIR": str(output_dir)},
+        },
+        tmp_path,
+    )
+    assert process.returncode == 0, process.stderr
+    assert result["success"], result
+    assert sorted(ref["filename"] for ref in result["text_file_refs"]) == [
+        "data.json",
+        "notes.md",
+    ]
+    assert [ref["filename"] for ref in result["file_refs"]] == ["table.csv"]
+    for ref in result["text_file_refs"]:
+        assert set(ref) == {"file_path", "filename", "mime_type"}
+        assert is_sandbox_local_file_id(ref.get("file_id", "")) or not ref.get(
+            "file_id"
+        )
+
+    wrapper = SandboxedToolWrapper(
+        PythonExecutorToolForBasic(workspace=workspace), MagicMock()
+    )
+    import asyncio
+
+    updated = asyncio.run(wrapper._register_sandbox_outputs(result))
+
+    by_name = {ref["filename"]: ref for ref in updated["text_file_refs"]}
+    assert set(by_name) == {"data.json", "notes.md"}
+    expected = {
+        "notes.md": "# Notes\n\nexact markdown body\n",
+        "data.json": '{"answer": 42}\n',
+    }
+    for filename, content in expected.items():
+        ref = by_name[filename]
+        file_id = ref["file_id"]
+        assert not is_sandbox_local_file_id(file_id)
+        assert ref["artifact_ref"] == build_artifact_content_ref(file_id)
+        assert (
+            resolve_artifact_content_text("file", file_id, workspace=workspace)
+            == content
+        )

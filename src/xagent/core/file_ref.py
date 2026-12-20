@@ -87,6 +87,8 @@ Rules:
 - Do not guess storage paths such as /uploads/... or user_id/... paths.
 - For HTML assets, call prepare_html_asset(file_id, html_path, alias) first.
 - Use the returned html_src inside HTML, CSS, script, or image references.
+- When a tool result provides an xagent-artifact://<id> or xagent-artifact://spill/<name> reference, pass that exact URI as the value of an ordinary or external tool string parameter of a runtime-provided standard tool in another tool call; the tool runtime expands it so you can send the full text content without retyping or copying a truncated preview.
+- Expansion applies only to runtime-provided standard tools. Do not pass xagent-artifact:// URIs to user-facing control actions such as final_answer, send_message, or ask_user_question, to custom tools not registered through the runtime, and never use them in user-visible Markdown links; keep [filename](file:file_id) for final deliverables.
 - For user-visible output links, follow the file reference output rules below.
 
 {FILE_REF_OUTPUT_INSTRUCTIONS}"""

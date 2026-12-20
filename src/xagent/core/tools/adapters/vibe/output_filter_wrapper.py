@@ -12,6 +12,10 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Type
 from pydantic import BaseModel
 
 from ....agent.result import normalize_tool_failure_code, tool_result_succeeded
+from ...artifact_ref import (
+    contains_artifact_content_ref,
+    expand_artifact_content_refs,
+)
 from ...tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SpillRunBudget,
@@ -89,6 +93,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         max_recursion: int,
         spill_target: SpillTarget | None = None,
         spill_run_budget: SpillRunBudget | None = None,
+        artifact_workspace: Any = None,
     ):
         """
         Initialize output filter wrapper.
@@ -110,6 +115,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         self._target = target_tool
         self._spill_target = spill_target
         self._spill_run_budget = spill_run_budget or SpillRunBudget()
+        self._artifact_workspace = artifact_workspace
 
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
@@ -157,13 +163,43 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         """Execute tool synchronously with output filtering."""
+        args = self._expand_args_sync(args)
         result = self._target.run_json_sync(args)
         return self._filter_result(result)
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
+        args = await self._expand_args_async(args)
+        return await self.run_json_async_resolved(args)
+
+    async def run_json_async_resolved(self, args: Mapping[str, Any]) -> Any:
+        """Run args already resolved by resolve_effective_args_async."""
         result = await self._target.run_json_async(args)
         return await self._filter_result_async(result)
+
+    async def resolve_effective_args_async(
+        self, args: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return await self._expand_args_async(args)
+
+    def _expand_args_sync(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not contains_artifact_content_ref(args):
+            return args
+        return expand_artifact_content_refs(
+            args,
+            workspace=self._artifact_workspace,
+            spill_dir=self._spill_target.spill_dir if self._spill_target else None,
+        )
+
+    async def _expand_args_async(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not contains_artifact_content_ref(args):
+            return args
+        return await asyncio.to_thread(
+            expand_artifact_content_refs,
+            args,
+            workspace=self._artifact_workspace,
+            spill_dir=self._spill_target.spill_dir if self._spill_target else None,
+        )
 
     async def save_state_json(self) -> Mapping[str, Any]:
         """Save state (delegates to target tool)."""
@@ -230,6 +266,9 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         """Create a sync wrapper that applies output filtering."""
 
         def wrapped_func(*args: Any, **kwargs: Any) -> Any:
+            if kwargs:
+                expanded = self._expand_args_sync(kwargs)
+                kwargs = expanded if isinstance(expanded, dict) else dict(expanded)
             result = original_func(*args, **kwargs)
             return self._filter_result(result)
 
@@ -239,6 +278,9 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         """Create an async wrapper that applies output filtering."""
 
         async def wrapped_func_async(*args: Any, **kwargs: Any) -> Any:
+            if kwargs:
+                expanded = await self._expand_args_async(kwargs)
+                kwargs = expanded if isinstance(expanded, dict) else dict(expanded)
             result = await original_func(*args, **kwargs)
             return await self._filter_result_async(result)
 

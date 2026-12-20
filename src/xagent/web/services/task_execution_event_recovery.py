@@ -364,7 +364,8 @@ def _read_committed_tool_outcome(
     read.rows = len(rows)
     if not rows:
         return None
-    outcome = None
+    outcome: dict[str, Any] | None = None
+    effective_args_hash: str | None = None
     for event in rows:
         data = event.payload.get("data") if isinstance(event.payload, dict) else None
         if (
@@ -380,6 +381,10 @@ def _read_committed_tool_outcome(
                 ),
                 "corrupt",
             )
+        if isinstance(data.get("effective_args_hash"), str) and data.get(
+            "effective_args_hash"
+        ):
+            effective_args_hash = data["effective_args_hash"]
         if event.kind in {"tool_execution_end", "tool_execution_failed"}:
             if data.get("interrupted") is True:
                 raise refused(
@@ -410,6 +415,8 @@ def _read_committed_tool_outcome(
             ),
             "unknown_tool_effect",
         )
+    if effective_args_hash is not None:
+        outcome["args_hash"] = effective_args_hash
     return outcome
 
 

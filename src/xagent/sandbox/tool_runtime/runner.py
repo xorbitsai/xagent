@@ -18,23 +18,31 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .artifact_types import GENERATED_ARTIFACT_EXTENSIONS
+from .artifact_types import (
+    GENERATED_ARTIFACT_EXTENSIONS,
+    GENERATED_TEXT_EXCLUDED_DIR_NAMES,
+    GENERATED_TEXT_FILE_EXTENSIONS,
+)
 
 
-def _snapshot(root: str | None) -> dict[Path, tuple[int, int]]:
+def _snapshot(
+    root: str | None,
+    extensions: frozenset[str],
+    excluded_dir_names: frozenset[str] = frozenset(),
+) -> dict[Path, tuple[int, int]]:
     files: dict[Path, tuple[int, int]] = {}
     if root is None:
         return files
     directory = Path(root)
     for path in directory.rglob("*"):
         try:
+            relative_parts = path.relative_to(directory).parts
             if (
                 path.is_symlink()
                 or not path.is_file()
-                or any(
-                    part.startswith(".") for part in path.relative_to(directory).parts
-                )
-                or path.suffix.lower() not in GENERATED_ARTIFACT_EXTENSIONS
+                or any(part.startswith(".") for part in relative_parts)
+                or any(part in excluded_dir_names for part in relative_parts)
+                or path.suffix.lower() not in extensions
             ):
                 continue
             stat = path.stat()
@@ -42,6 +50,21 @@ def _snapshot(root: str | None) -> dict[Path, tuple[int, int]]:
         except FileNotFoundError:
             continue
     return files
+
+
+def _file_ref(path: Path) -> dict[str, Any]:
+    return {
+        "file_path": str(path),
+        "filename": path.name,
+        "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+    }
+
+
+def _changed_paths(
+    before: dict[Path, tuple[int, int]],
+    after: dict[Path, tuple[int, int]],
+) -> list[Path]:
+    return sorted(path for path, stat in after.items() if before.get(path) != stat)
 
 
 async def _mcp(request: dict[str, Any]) -> Any:
@@ -79,7 +102,21 @@ def execute(request: dict[str, Any]) -> Any:
 
     working_directory = request.get("working_directory")
     args = request["arguments"]
-    before = _snapshot(working_directory) if kind in {"python", "javascript"} else {}
+    watches_output = kind in {"python", "javascript"}
+    before = (
+        _snapshot(working_directory, GENERATED_ARTIFACT_EXTENSIONS)
+        if watches_output
+        else {}
+    )
+    text_before = (
+        _snapshot(
+            working_directory,
+            GENERATED_TEXT_FILE_EXTENSIONS,
+            GENERATED_TEXT_EXCLUDED_DIR_NAMES,
+        )
+        if watches_output
+        else {}
+    )
     if kind == "command":
         from .command_executor import CommandExecutorCore
 
@@ -113,25 +150,24 @@ def execute(request: dict[str, Any]) -> Any:
 
     # Registration and authoritative file IDs remain on the host. Guest paths
     # are untrusted and are checked again against the host's output directory.
-    paths = (
-        sorted(
-            path
-            for path, stat in _snapshot(working_directory).items()
-            if before.get(path) != stat
+    if result.get("success"):
+        paths = _changed_paths(
+            before, _snapshot(working_directory, GENERATED_ARTIFACT_EXTENSIONS)
         )
-        if result.get("success")
-        else []
-    )
+        text_paths = _changed_paths(
+            text_before,
+            _snapshot(
+                working_directory,
+                GENERATED_TEXT_FILE_EXTENSIONS,
+                GENERATED_TEXT_EXCLUDED_DIR_NAMES,
+            ),
+        )
+    else:
+        paths = []
+        text_paths = []
     result["generated_files"] = [path.name for path in paths]
-    result["file_refs"] = [
-        {
-            "file_path": str(path),
-            "filename": path.name,
-            "mime_type": mimetypes.guess_type(path.name)[0]
-            or "application/octet-stream",
-        }
-        for path in paths
-    ]
+    result["file_refs"] = [_file_ref(path) for path in paths]
+    result["text_file_refs"] = [_file_ref(path) for path in text_paths]
     result["artifacts"] = []
     return result
 

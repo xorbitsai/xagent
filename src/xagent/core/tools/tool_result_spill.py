@@ -585,6 +585,68 @@ def spill_read_page_chars(max_chars: int) -> int:
     return max(1, min(SPILL_READ_MAX_CHARS, max_chars))
 
 
+def _read_spilled_descriptor_bytes(
+    resolved: Path,
+    relative_path: str,
+    *,
+    max_bytes: int = SPILL_MAX_FILE_BYTES,
+) -> tuple[bytes | None, str | None]:
+    """Read one stored result through one descriptor and verify its digest.
+
+    Returns ``(raw, None)``, or ``(None, reason)`` with ``not_found``,
+    ``too_large`` or ``integrity``.
+    """
+
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            return None, "not_found"
+        size = metadata.st_size
+        if size > max_bytes:
+            return None, "too_large"
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            raw = handle.read(size + 1)
+    except OSError:
+        return None, "not_found"
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if len(raw) > size:
+        return None, "not_found"
+    stem = relative_path.rsplit("/", 1)[1].rsplit(".", 1)[0]
+    _, separator, stored_digest = stem.rpartition("-")
+    actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
+    if not separator or stored_digest != actual_digest:
+        return None, "integrity"
+    return raw, None
+
+
+def read_verified_spilled_bytes(
+    spill_dir: str | Path | None,
+    name: Any,
+    *,
+    max_bytes: int = SPILL_MAX_FILE_BYTES,
+) -> tuple[bytes | None, str | None]:
+    """Locate and read one stored result's verified bytes by descriptor."""
+
+    relative_path = normalize_spilled_relative_path(name)
+    if relative_path is None:
+        return None, "invalid_path"
+    if not spill_dir:
+        return None, "not_found"
+    try:
+        base = Path(spill_dir).resolve()
+        if not base.is_dir():
+            return None, "not_found"
+    except (OSError, RuntimeError):
+        return None, "not_found"
+    entry = base / relative_path.split("/", 1)[1]
+    return _read_spilled_descriptor_bytes(entry, relative_path, max_bytes=max_bytes)
+
+
 def read_spilled_result(
     spill_dir: str | Path | None,
     name: Any,
@@ -662,58 +724,12 @@ def read_spilled_result(
     resolved = resolve_spilled_under(spill_dir, relative_path)
     if resolved is None:
         return spill_read_unavailable("not_found")
-    # resolve_spilled_under saw a regular file, but the entry can be
-    # replaced before it is opened, so everything below describes the one
-    # file this open reaches rather than whatever the path names later.
-    # O_NOFOLLOW refuses an entry that became a symlink (ELOOP). O_NONBLOCK
-    # keeps an entry that became a FIFO from blocking the open until a
-    # writer appears; the open then succeeds and fstat rejects it as not a
-    # regular file. On a regular file O_NONBLOCK has no effect on Linux or
-    # macOS: reading one never waits, so it never fails with EAGAIN.
-    #
-    # The writer never produces a file above SPILL_MAX_FILE_BYTES, so a
-    # larger file cannot be a stored result and is not read into memory.
-    # The size is taken from the open descriptor, not from the path, and
-    # the read is bounded to one byte past that size, so a file that grows
-    # after fstat still cannot be read whole.
-    descriptor: int | None = None
-    try:
-        descriptor = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            return spill_read_unavailable("not_found")
-        size = metadata.st_size
-        if size > SPILL_MAX_FILE_BYTES:
-            return spill_read_unavailable("not_found")
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            raw = handle.read(size + 1)
-    except OSError:
-        return spill_read_unavailable("not_found")
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-    # The writer replaces a file atomically and never extends one in place,
-    # so a read that returns more bytes than fstat reported means the file
-    # changed after it was opened: it is reported unavailable before any
-    # digest is computed. size is at most SPILL_MAX_FILE_BYTES here, so this
-    # also keeps every read at or under the cap.
-    if len(raw) > size:
-        return spill_read_unavailable("not_found")
-    # The digest is computed over the raw bytes and only then are they
-    # decoded: errors="replace" rewrites invalid bytes, so decoding first
-    # would hash different bytes than the writer did. bytes.decode also
-    # does no newline translation, so a stored \r\n reads back intact,
-    # matching both the byte-original write and the line count
-    # _spill_text_lines computes from the same string. relative_path holds
-    # exactly one "/" (normalize_spilled_relative_path builds it as
-    # "tool-results/<filename>"), and the digest is taken from the name the
-    # caller asked for, not from the resolved file, so a symlink cannot make
-    # a name return bytes that do not hash to the digest in that name.
-    stem = relative_path.rsplit("/", 1)[1].rsplit(".", 1)[0]
-    _, separator, stored_digest = stem.rpartition("-")
-    actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
-    if not separator or stored_digest != actual_digest:
+    # resolve_spilled_under saw a regular file, but the entry can be replaced
+    # before it is opened; the descriptor reader binds every check to one open.
+    raw, failure = _read_spilled_descriptor_bytes(
+        resolved, relative_path, max_bytes=SPILL_MAX_FILE_BYTES
+    )
+    if raw is None or failure is not None:
         return spill_read_unavailable("not_found")
     content = raw.decode("utf-8", errors="replace")
 
@@ -1530,6 +1546,7 @@ def _build_spill_record(
         "kind": kind,
         "item_count": item_count,
         "original_chars": original_chars,
+        "stored_bytes": len(payload.encode("utf-8")),
         "value_path": _format_value_path(path),
         "record_fields": record_fields,
         "truncated_after_items": truncated_after_items,
@@ -1822,6 +1839,13 @@ def _spill_record_shape_failure(record: Any) -> str | None:
         or truncated_after_items < 0
     ):
         return "truncated_after_items is not a non-negative int"
+    stored_bytes = record.get("stored_bytes")
+    if stored_bytes is not None and (
+        not isinstance(stored_bytes, int)
+        or isinstance(stored_bytes, bool)
+        or stored_bytes < 0
+    ):
+        return "stored_bytes is not a non-negative int"
     return None
 
 

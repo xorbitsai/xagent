@@ -177,6 +177,9 @@ class _DAGStepRuntime:
             tool_call = self._with_step(tool_call)
         return await self.parent.run_tool_call(invoke, tool_call=tool_call, **kwargs)
 
+    async def run_tool_preparation(self, prepare: Any) -> Any:
+        return await self.parent.run_tool_preparation(prepare)
+
     async def run_streaming_llm_call(
         self,
         llm: Any,

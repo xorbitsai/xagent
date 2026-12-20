@@ -81,10 +81,16 @@ def build_runtime_archive() -> bytes:
             for target, source in _RUNTIME_FILES.items()
         }
     )
-    from ...core.tools.artifacts import GENERATED_ARTIFACT_EXTENSIONS
+    from ...core.tools.artifacts import (
+        GENERATED_ARTIFACT_EXTENSIONS,
+        GENERATED_TEXT_EXCLUDED_DIR_NAMES,
+        GENERATED_TEXT_FILE_EXTENSIONS,
+    )
 
     files["tool_runtime/artifact_types.py"] = (
         f"GENERATED_ARTIFACT_EXTENSIONS = frozenset({sorted(GENERATED_ARTIFACT_EXTENSIONS)!r})\n"
+        f"GENERATED_TEXT_FILE_EXTENSIONS = frozenset({sorted(GENERATED_TEXT_FILE_EXTENSIONS)!r})\n"
+        f"GENERATED_TEXT_EXCLUDED_DIR_NAMES = frozenset({sorted(GENERATED_TEXT_EXCLUDED_DIR_NAMES)!r})\n"
     )
     javascript = files["tool_runtime/javascript_executor.py"]
     dependency = "from ..artifacts import GENERATED_ARTIFACT_EXTENSIONS"

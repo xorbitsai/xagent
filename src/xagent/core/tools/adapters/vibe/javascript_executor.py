@@ -14,8 +14,10 @@ from xagent.core.workspace import TaskWorkspace
 
 from ...artifacts import (
     build_generated_file_metadata,
+    build_generated_text_file_refs,
     changed_generated_artifact_files,
     snapshot_generated_artifact_files,
+    snapshot_generated_text_files,
 )
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 from .function import FunctionTool
@@ -45,6 +47,7 @@ class JavaScriptExecutorResult(BaseModel):
     generated_files: list[str] = Field(default_factory=list)
     file_refs: list[dict[str, Any]] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    text_file_refs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class JavaScriptExecutorTool(AbstractBaseTool):
@@ -98,6 +101,7 @@ class JavaScriptExecutorTool(AbstractBaseTool):
         # Execute code within auto_register context
         if self._workspace and working_directory:
             files_before = snapshot_generated_artifact_files(working_directory)
+            text_files_before = snapshot_generated_text_files(working_directory)
             with self._workspace.auto_register_files():
                 result = executor.execute_code(exec_args.code, packages=pkg_list)
             if result.get("success"):
@@ -109,6 +113,13 @@ class JavaScriptExecutorTool(AbstractBaseTool):
                     ),
                 )
                 result.update(metadata)
+                text_files_after = snapshot_generated_text_files(working_directory)
+                result["text_file_refs"] = build_generated_text_file_refs(
+                    workspace=self._workspace,
+                    file_paths=changed_generated_artifact_files(
+                        text_files_before, text_files_after
+                    ),
+                )
                 if metadata["generated_files"]:
                     output = (
                         result.get("output") or "Code executed successfully (no output)"

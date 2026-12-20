@@ -911,6 +911,7 @@ class ToolFactory:
         max_fields = config.get_max_field_count()
         max_recursion = config.get_max_recursion_depth()
         spill_target = ToolFactory._resolve_spill_target(tools, max_chars)
+        artifact_workspace = ToolFactory._resolve_artifact_workspace(tools, config)
         # One budget per tool-set construction, shared by reference with
         # every wrapper built below: the 64-file cap accumulates across every
         # tool result produced while this one set of tools is in use -- not
@@ -936,6 +937,7 @@ class ToolFactory:
                         None if tool.name == SPILL_READ_TOOL_NAME else spill_target
                     ),
                     spill_run_budget=spill_run_budget,
+                    artifact_workspace=artifact_workspace,
                 )
                 filtered_tools.append(wrapper)
             else:
@@ -949,6 +951,37 @@ class ToolFactory:
             )
 
         return filtered_tools
+
+    @staticmethod
+    def _resolve_artifact_workspace(
+        tools: list[Tool], config: BaseToolConfig
+    ) -> TaskWorkspace | None:
+        getter = getattr(config, "get_task_runtime_workspace", None)
+        workspace = getter() if callable(getter) else None
+        if isinstance(workspace, TaskWorkspace):
+            return workspace
+
+        from .function import FunctionTool
+        from .sandboxed_tool.sandbox_config import extract_bound_method_target
+        from .sandboxed_tool.sandboxed_tool_wrapper import SandboxedToolWrapper
+
+        for tool in tools:
+            if isinstance(tool, FunctionTool):
+                target = extract_bound_method_target(tool)
+                if target is not None:
+                    instance, _ = target
+                    workspace = getattr(instance, "workspace", None)
+                    if isinstance(workspace, TaskWorkspace):
+                        return workspace
+            workspace = getattr(tool, "_workspace", None)
+            if isinstance(workspace, TaskWorkspace):
+                return workspace
+            if isinstance(tool, SandboxedToolWrapper):
+                reconstruction_target = getattr(tool, "_reconstruction_target", None)
+                workspace = getattr(reconstruction_target, "_workspace", None)
+                if isinstance(workspace, TaskWorkspace):
+                    return workspace
+        return None
 
     @staticmethod
     def _resolve_spill_target(

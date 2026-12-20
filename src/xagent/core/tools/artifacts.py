@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -11,6 +12,12 @@ from ..file_ref import (
     build_workspace_file_ref,
     guess_mime_type,
     is_sandbox_local_file_id,
+)
+from ..workspace import SPILL_DIR_NAME
+from .artifact_ref import (
+    ARTIFACT_REF_MAX_BYTES,
+    TEXT_ARTIFACT_EXTENSIONS,
+    build_artifact_content_ref,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,6 +43,7 @@ GENERATED_ARTIFACT_EXTENSIONS = {
     ".xlsx",
 } | set(default_registry().extensions)
 SAFE_FILE_REF_KEYS = {
+    "artifact_ref",
     "download_url",
     "file_id",
     "filename",
@@ -71,6 +79,7 @@ _OBSERVATION_EXCLUDED_KEYS = {
     "request_id",
     "saved_to_workspace",
     "task_metric",
+    "text_file_refs",
     "usage",
     "video_url",
 }
@@ -79,6 +88,12 @@ _OBSERVATION_EXCLUDED_KEYS = {
 _UNBOUNDED_PAYLOAD_KEYS = {"raw_response"}
 
 GeneratedArtifactSnapshot = dict[Path, tuple[int, int]]
+GENERATED_TEXT_FILE_EXTENSIONS = frozenset(
+    TEXT_ARTIFACT_EXTENSIONS - GENERATED_ARTIFACT_EXTENSIONS
+)
+GENERATED_TEXT_EXCLUDED_DIR_NAMES = frozenset(
+    {"__pycache__", "node_modules", SPILL_DIR_NAME}
+)
 
 
 def artifact_type_for_filename(filename: str) -> str:
@@ -276,6 +291,7 @@ def _sanitize_tool_result_value(value: Any, known_paths: dict[str, str]) -> Any:
 # A sandbox id resolves nowhere outside the runner that minted it, so every key
 # asserting a fetchable file would hand the model a link that 404s.
 _UNRESOLVABLE_FILE_REF_KEYS = {
+    "artifact_ref",
     "download_url",
     "file_id",
     "markdown_link",
@@ -379,7 +395,11 @@ def scan_generated_artifact_files(root: str | Path) -> set[Path]:
     return set(snapshot_generated_artifact_files(root))
 
 
-def snapshot_generated_artifact_files(root: str | Path) -> GeneratedArtifactSnapshot:
+def _snapshot_generated_files(
+    root: str | Path,
+    extensions: AbstractSet[str],
+    excluded_dir_names: AbstractSet[str] = frozenset(),
+) -> GeneratedArtifactSnapshot:
     root_path = Path(root)
     if not root_path.exists():
         return {}
@@ -391,7 +411,8 @@ def snapshot_generated_artifact_files(root: str | Path) -> GeneratedArtifactSnap
             if (
                 not file_path.is_file()
                 or any(part.startswith(".") for part in relative_path.parts)
-                or file_path.suffix.lower() not in GENERATED_ARTIFACT_EXTENSIONS
+                or any(part in excluded_dir_names for part in relative_path.parts)
+                or file_path.suffix.lower() not in extensions
             ):
                 continue
             file_stat = file_path.stat()
@@ -400,6 +421,10 @@ def snapshot_generated_artifact_files(root: str | Path) -> GeneratedArtifactSnap
         snapshot[file_path] = (file_stat.st_mtime_ns, file_stat.st_size)
 
     return snapshot
+
+
+def snapshot_generated_artifact_files(root: str | Path) -> GeneratedArtifactSnapshot:
+    return _snapshot_generated_files(root, GENERATED_ARTIFACT_EXTENSIONS)
 
 
 def changed_generated_artifact_files(
@@ -411,3 +436,50 @@ def changed_generated_artifact_files(
         for file_path, file_snapshot in after.items()
         if before.get(file_path) != file_snapshot
     }
+
+
+def snapshot_generated_text_files(root: str | Path) -> GeneratedArtifactSnapshot:
+    return _snapshot_generated_files(
+        root,
+        GENERATED_TEXT_FILE_EXTENSIONS,
+        GENERATED_TEXT_EXCLUDED_DIR_NAMES,
+    )
+
+
+def build_generated_text_file_refs(
+    *,
+    workspace: Any,
+    file_paths: Iterable[str | Path],
+) -> list[dict[str, Any]]:
+    text_file_refs: list[dict[str, Any]] = []
+    for file_path in sorted({Path(path).resolve() for path in file_paths}):
+        if not file_path.exists() or not file_path.is_file():
+            continue
+        if file_path.suffix.lower() not in GENERATED_TEXT_FILE_EXTENSIONS:
+            continue
+        try:
+            file_ref = build_workspace_file_ref(
+                workspace=workspace, file_path=file_path, validate=False
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to build FileRef for generated text file %s: %s",
+                file_path,
+                exc,
+            )
+            continue
+        file_id = file_ref.get("file_id")
+        size = file_ref.get("size")
+        if (
+            isinstance(file_id, str)
+            and not is_sandbox_local_file_id(file_id)
+            and isinstance(size, int)
+            and not isinstance(size, bool)
+            and size <= ARTIFACT_REF_MAX_BYTES
+        ):
+            try:
+                file_ref["artifact_ref"] = build_artifact_content_ref(file_id)
+            except ValueError:
+                pass
+        text_file_refs.append(file_ref)
+    return text_file_refs

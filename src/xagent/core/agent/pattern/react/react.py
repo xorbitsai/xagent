@@ -67,7 +67,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -104,6 +104,7 @@ from ....tools.adapters.vibe.mcp_approval_gate import (
     ToolCallExecutionContext,
     bind_tool_call_execution_context,
 )
+from ....tools.artifact_ref import contains_artifact_content_ref
 from ....tools.core.document_pages import (
     bind_document_page_limit,
     next_page_offset,
@@ -4375,6 +4376,12 @@ class ReActPattern(AgentPattern):
         if record.assistant_message_id:
             tool_call["assistant_message_id"] = record.assistant_message_id
         settlement_turn_id = getattr(runtime, "active_turn_id", None)
+        preserved_args_hash = (
+            record.args_hash
+            if contains_artifact_content_ref(record.args)
+            and record.args_hash != self._args_hash(record.args)
+            else None
+        )
 
         if settlement.status == "succeeded":
             self._record_tool_call(
@@ -4384,6 +4391,7 @@ class ReActPattern(AgentPattern):
                 settlement_status=settlement.status,
                 settlement_turn_id=settlement_turn_id,
                 settlement_trace_pending=True,
+                args_hash_override=preserved_args_hash,
             )
         else:
             error = str(
@@ -4398,6 +4406,7 @@ class ReActPattern(AgentPattern):
                 settlement_status=settlement.status,
                 settlement_turn_id=settlement_turn_id,
                 settlement_trace_pending=True,
+                args_hash_override=preserved_args_hash,
             )
         # A rejection or an unknown dispatch anywhere in the delivery batch is
         # an authorization boundary for the whole resumed turn. Maintainers
@@ -7273,6 +7282,8 @@ class ReActPattern(AgentPattern):
         self,
         tool_call: dict[str, Any],
         tools: list[Any],
+        *,
+        effective_args: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Return the suppression envelope when this call repeats a completed write.
 
@@ -7321,7 +7332,11 @@ class ReActPattern(AgentPattern):
             return None
 
         tool_name = str(tool_call["name"])
-        args_hash = self._args_hash(self._tool_call_args_dict(tool_call))
+        args_hash = self._args_hash(
+            effective_args
+            if effective_args is not None
+            else self._tool_call_args_dict(tool_call)
+        )
         # The caller runs this scan before recording anything for the current
         # call, so every ledger entry — including one under this call's own
         # id, which a provider may have reused — belongs to an earlier call.
@@ -7442,6 +7457,35 @@ class ReActPattern(AgentPattern):
             ]
         return tool_call
 
+    async def _resolve_effective_tool_args(
+        self,
+        tool_call: dict[str, Any],
+        tools: list[Any],
+        runtime: PatternRuntime | None = None,
+    ) -> dict[str, Any] | None:
+        tool = self._match_tool(str(tool_call["name"]), tools)
+        if tool is None:
+            return None
+        resolver = getattr(tool, "resolve_effective_args_async", None)
+        resolved_dispatch = getattr(tool, "run_json_async_resolved", None)
+        if not callable(resolver) or not callable(resolved_dispatch):
+            return None
+        raw_args = self._tool_call_args_dict(tool_call)
+        if not contains_artifact_content_ref(raw_args):
+            return None
+
+        async def prepare() -> Any:
+            return await resolver(raw_args)
+
+        resolved = (
+            await runtime.run_tool_preparation(prepare)
+            if runtime is not None
+            else await prepare()
+        )
+        if not isinstance(resolved, Mapping):
+            raise ValueError("Tool effective arguments must be a mapping.")
+        return dict(resolved)
+
     async def _execute_tool_safely(
         self,
         tool_call: dict[str, Any],
@@ -7479,8 +7523,47 @@ class ReActPattern(AgentPattern):
                     result=result,
                     error=committed["error"],
                     connector=connector,
+                    args_hash_override=committed.get("args_hash"),
                 )
                 return result
+            try:
+                effective_args = await self._resolve_effective_tool_args(
+                    tool_call, tools, runtime
+                )
+            except ToolCallInterrupted:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                error_result = {
+                    "success": False,
+                    "error": str(exc),
+                    "tool_name": tool_call["name"],
+                }
+                self._record_tool_call(tool_call, status="running", connector=connector)
+                try:
+                    await runtime.on_tool_start(tool_call=tool_call)
+                except Exception:
+                    self._record_tool_call(
+                        tool_call,
+                        status="failed",
+                        result=error_result,
+                        error=str(exc),
+                    )
+                    raise
+                await runtime.on_tool_error(
+                    tool_call=tool_call, error=exc, result=error_result
+                )
+                self._record_tool_call(
+                    tool_call,
+                    status="failed",
+                    result=error_result,
+                    error=str(exc),
+                )
+                return error_result
+            effective_args_hash = (
+                self._args_hash(effective_args) if effective_args is not None else None
+            )
+            if effective_args_hash:
+                tool_call = {**tool_call, "effective_args_hash": effective_args_hash}
             # The duplicate-write scan runs before this call writes any ledger
             # record: provider-supplied tool_call ids are not guaranteed
             # unique (see _run_concurrent_batch), so recording "running" first
@@ -7488,7 +7571,14 @@ class ReActPattern(AgentPattern):
             # evidence when the model reuses the prior call's id. The scan and
             # the envelope record are synchronous, preserving the
             # distinct-fallback-id invariant for concurrent batch members.
-            suppressed = self._suppressed_duplicate_write_result(tool_call, tools)
+            # Only artifact expansion needs the keyword; ordinary calls keep the
+            # original 2-arg signature for existing subclasses and stubs.
+            if effective_args is not None:
+                suppressed = self._suppressed_duplicate_write_result(
+                    tool_call, tools, effective_args=effective_args
+                )
+            else:
+                suppressed = self._suppressed_duplicate_write_result(tool_call, tools)
             if suppressed is not None:
                 # Every surfaced invocation gets its exact row, but on
                 # provider id reuse the envelope must not take over the id in
@@ -7502,11 +7592,20 @@ class ReActPattern(AgentPattern):
                     index_tool_call_id=(
                         str(tool_call["id"]) not in self.tool_call_id_index
                     ),
+                    args_hash_override=effective_args_hash,
                 )
                 await runtime.on_tool_start(tool_call=tool_call)
                 await runtime.on_tool_end(tool_call=tool_call, result=suppressed)
                 return suppressed
-        self._record_tool_call(tool_call, status="running", connector=connector)
+        else:
+            effective_args = None
+            effective_args_hash = None
+        self._record_tool_call(
+            tool_call,
+            status="running",
+            connector=connector,
+            args_hash_override=effective_args_hash,
+        )
         recorded_terminal = False
         try:
             if is_control:
@@ -7546,7 +7645,11 @@ class ReActPattern(AgentPattern):
                     )
                     result = await runtime.run_tool_call(
                         lambda: self._execute_tool(
-                            tool_call, tools, context=context, timing=timing
+                            tool_call,
+                            tools,
+                            context=context,
+                            timing=timing,
+                            effective_args=effective_args,
                         ),
                         tool_call=tool_call,
                         stamp_tool_call=timing.stamp,
@@ -7561,6 +7664,7 @@ class ReActPattern(AgentPattern):
                     tool_call,
                     status="interrupted",
                     error=str(exc),
+                    args_hash_override=effective_args_hash,
                 )
                 recorded_terminal = True
                 raise
@@ -7580,6 +7684,7 @@ class ReActPattern(AgentPattern):
                     status="failed",
                     result=error_result,
                     error=str(exc),
+                    args_hash_override=effective_args_hash,
                 )
                 recorded_terminal = True
                 return error_result
@@ -7607,6 +7712,7 @@ class ReActPattern(AgentPattern):
                     tool_call,
                     status="waiting_for_user",
                     result=result,
+                    args_hash_override=effective_args_hash,
                 )
                 recorded_terminal = True
                 await runtime.on_tool_end(tool_call=tool_call, result=result)
@@ -7626,6 +7732,7 @@ class ReActPattern(AgentPattern):
                     status="failed",
                     result=result,
                     error=error_message,
+                    args_hash_override=effective_args_hash,
                 )
                 recorded_terminal = True
                 return result
@@ -7634,6 +7741,7 @@ class ReActPattern(AgentPattern):
                 tool_call,
                 status="completed",
                 result=result,
+                args_hash_override=effective_args_hash,
             )
             recorded_terminal = True
             await runtime.on_tool_end(tool_call=timing.stamp(tool_call), result=result)
@@ -7662,6 +7770,7 @@ class ReActPattern(AgentPattern):
                     tool_call,
                     status="failed",
                     error="tool execution aborted before completion",
+                    args_hash_override=effective_args_hash,
                 )
 
     def _with_trace_safe_tool_args(
@@ -7834,6 +7943,7 @@ class ReActPattern(AgentPattern):
         settlement_trace_pending: bool = False,
         index_tool_call_id: bool = True,
         connector: ResultCardConnector | None = None,
+        args_hash_override: str | None = None,
     ) -> None:
         """Write one ledger row for ``tool_call``.
 
@@ -7849,7 +7959,7 @@ class ReActPattern(AgentPattern):
         )
         invocation_id = self._normalized_invocation_id(tool_call.get("invocation_id"))
         args = self._tool_call_args_dict(tool_call)
-        args_hash = self._args_hash(args)
+        args_hash = args_hash_override or self._args_hash(args)
         existing = self._find_tool_record(
             tool_call_id=tool_call_id,
             invocation_id=invocation_id,
@@ -8128,6 +8238,7 @@ class ReActPattern(AgentPattern):
         *,
         context: Any,
         timing: _ToolTiming,
+        effective_args: dict[str, Any] | None = None,
     ) -> Any:
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
@@ -8138,12 +8249,21 @@ class ReActPattern(AgentPattern):
             raise ValueError(
                 self._deferred_tool_unloaded_message(tool_call["name"], context)
             )
-        args = self._tool_args_for_execution(tool_call, tool)
+        if effective_args is not None:
+            args = self._apply_tool_arg_defaults(tool_call, tool, dict(effective_args))
+        else:
+            args = self._tool_args_for_execution(tool_call, tool)
 
         execute = getattr(tool, "execute", None)
         if callable(execute):
             with timing.measure():
                 return await self._invoke_callable(execute, **args)
+
+        if effective_args is not None:
+            run_json_async_resolved = getattr(tool, "run_json_async_resolved", None)
+            if callable(run_json_async_resolved):
+                with timing.measure():
+                    return await run_json_async_resolved(args)
 
         run_json_async = getattr(tool, "run_json_async", None)
         if callable(run_json_async):
@@ -8168,6 +8288,11 @@ class ReActPattern(AgentPattern):
         self, tool_call: dict[str, Any], tool: Any
     ) -> dict[str, Any]:
         args = self._tool_call_args_dict(tool_call, require_mapping=True)
+        return self._apply_tool_arg_defaults(tool_call, tool, args)
+
+    def _apply_tool_arg_defaults(
+        self, tool_call: dict[str, Any], tool: Any, args: dict[str, Any]
+    ) -> dict[str, Any]:
         tool_name = self._tool_name(tool)
         if not (tool_name.startswith("browser_") or tool_name == "computer"):
             return args

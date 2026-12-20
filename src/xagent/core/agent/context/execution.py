@@ -37,6 +37,7 @@ from ...model.chat.types import (
 )
 from ...runtime_performance import increment_counter, observe_value
 from ...tools.adapters.vibe.tool_naming_limits import MAX_AGENT_TOOL_NAME_LENGTH
+from ...tools.artifact_ref import format_artifact_ref_observation_hint
 from ...tools.artifacts import (
     format_tool_result_for_observation,
     sanitize_tool_result_for_public_context,
@@ -1091,6 +1092,7 @@ class ExecutionContext:
         unavailable_count: int = 0,
     ) -> str:
         formatted: Any
+        visible: Any = None
         if isinstance(result, dict):
             # The reserved key (and the relative_path inside its records)
             # stays in result itself for raw_result, but none of the branches
@@ -1117,6 +1119,11 @@ class ExecutionContext:
             parts.append(notice)
         if unavailable_count:
             parts.append(SPILL_UNAVAILABLE_NOTICE)
+        hint = format_artifact_ref_observation_hint(
+            visible, spill_records=spill_records
+        )
+        if hint:
+            parts.append(hint)
         return "\n".join(parts)
 
     def _sanitize_tool_result_for_context(self, tool_name: str, result: Any) -> Any:

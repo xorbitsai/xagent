@@ -937,6 +937,37 @@ class PatternRuntime:
                         tool_call = stamp_tool_call(tool_call)
                     await self._record_stopped_tool_call(tool_call, task)
 
+    async def run_tool_preparation(self, prepare: Callable[[], Any]) -> Any:
+        """Run pre-dispatch preparation with a tool call's cancellation and cache tracking, without tool events."""
+        if await self._before_work_call():
+            raise ToolCallInterrupted(
+                self.interrupt_reason or "interrupted before tool call"
+            )
+
+        prepared = prepare()
+        if not inspect.isawaitable(prepared):
+            return prepared
+
+        task: asyncio.Future[Any] = asyncio.ensure_future(prepared)
+        self._active_tool_tasks.add(task)
+        try:
+            await self._sync_cache_phase()
+            return await task
+        except asyncio.CancelledError as exc:
+            if self._interrupt_requested and not stop_requested():
+                raise ToolCallInterrupted(
+                    self.interrupt_reason or "interrupted during tool preparation"
+                ) from exc
+            raise
+        finally:
+            try:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self._active_tool_tasks.discard(task)
+                await self._sync_cache_phase()
+
     async def stream_final_answer(
         self, llm: Any, *, preemptible: bool = False, **kwargs: Any
     ) -> Any:
@@ -2021,6 +2052,8 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            data["effective_args_hash"] = str(tool_call["effective_args_hash"])
         assistant_content = tool_call.get("assistant_content")
         if isinstance(assistant_content, str) and assistant_content.strip():
             data["assistant_content"] = assistant_content.strip()
@@ -2065,6 +2098,8 @@ class PatternRuntime:
             }
             if tool_call.get("invocation_id"):
                 data["invocation_id"] = str(tool_call["invocation_id"])
+            if tool_call.get("effective_args_hash"):
+                data["effective_args_hash"] = str(tool_call["effective_args_hash"])
             if turn_id:
                 data["turn_id"] = turn_id
             await self._emit_trace_event(
@@ -2111,6 +2146,8 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            data["effective_args_hash"] = str(tool_call["effective_args_hash"])
         if turn_id:
             data["turn_id"] = turn_id
         await self._emit_trace_event(
@@ -2158,6 +2195,8 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            data["effective_args_hash"] = str(tool_call["effective_args_hash"])
         if result is not None:
             data["result"] = result
         failure_code = normalize_tool_failure_code(
@@ -2214,6 +2253,8 @@ class PatternRuntime:
             data["error"] = cancellation_reason
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            data["effective_args_hash"] = str(tool_call["effective_args_hash"])
         turn_id = self._turn_id_from_payload(tool_call)
         if turn_id:
             data["turn_id"] = turn_id

@@ -240,6 +240,9 @@ class _AutoChildRuntime:
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)
 
+    async def run_tool_preparation(self, prepare: Any) -> Any:
+        return await self.parent.run_tool_preparation(prepare)
+
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)
 

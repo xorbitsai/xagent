@@ -1671,3 +1671,56 @@ async def test_tool_preparation_respects_work_admission() -> None:
     with pytest.raises(ToolCallInterrupted):
         await runtime.run_tool_preparation(prepare)
     assert prepared == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nesting", ["auto", "auto_dag"])
+async def test_artifact_expansion_reaches_react_under_auto_adapters(
+    tmp_path: Path, nesting: str
+) -> None:
+    """Every runtime adapter must forward the parent's preparation hook.
+
+    Auto and DAG hand ReAct a wrapper around ``PatternRuntime``; a missing
+    forward turns artifact expansion into an AttributeError at dispatch.
+    """
+    from xagent.core.agent import AutoPattern, PatternRuntime, ReActPattern
+    from xagent.core.agent.pattern.auto.auto import _AutoChildRuntime
+    from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
+
+    workspace = _workspace(tmp_path, f"adapter_expand_{nesting}")
+    _, uri = _register_text(workspace, "body.md", "expanded body")
+    tool = _ArtifactWriteTool()
+    wrapped = OutputFilteredToolWrapper(
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    context = ExecutionContext(execution_id=f"adapter-expand-{nesting}")
+    child = _AutoChildRuntime(
+        parent=PatternRuntime(),
+        auto_pattern=AutoPattern(),
+        root_context=context,
+    )
+    runtime: Any = child
+    if nesting == "auto_dag":
+        runtime = _DAGStepRuntime(
+            parent=child,
+            dag_pattern=SimpleNamespace(),
+            root_context=context,
+            step_id="step-1",
+        )
+
+    result = await ReActPattern()._execute_tool_safely(
+        {
+            "id": "call_1",
+            "name": "create_artifact_record",
+            "args": {"title": "invoice", "body": uri},
+        },
+        [wrapped],
+        runtime,
+    )
+
+    assert result["success"] is True
+    assert tool.calls == [{"title": "invoice", "body": "expanded body"}]

@@ -1,3 +1,4 @@
+import importlib
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -1086,6 +1087,42 @@ async def test_recovery_budget_reads_the_smallest_auto_candidate_window(
         context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
         == 2_048
     )
+
+    router_module = importlib.import_module("xagent.core.model.chat.basic.router")
+    monkeypatch.setattr(router_module, "_SERVICE_CACHE", {})
+    monkeypatch.setattr(
+        router_module,
+        "_get_service",
+        lambda: pytest.fail("candidate_context_windows must not build xrouter"),
+    )
+    fresh_router = RouterLLM(
+        candidate_models=["large", "small"],
+        downstream_resolver=lambda model_id: candidates[model_id],
+        use_environment_fallback=False,
+    )
+    assert fresh_router.candidate_context_windows() == (128_000, 8_192)
+
+    class _ForwardingWrapper:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    assert (
+        context_service.recovered_guidance_token_budget(
+            SimpleNamespace(llm=_ForwardingWrapper(fresh_router))
+        )
+        == 2_048
+    )
+
+    unbounded = RouterLLM(
+        candidate_models=["large"],
+        downstream_resolver=lambda model_id: SimpleNamespace(),
+        use_environment_fallback=False,
+    )
+    assert unbounded.candidate_context_windows() == ()
+    assert unbounded._candidate_windows is None
 
     dense_body = "dense skill guidance stays token dense. " * 400
     assert count_request_tokens(dense_body) > 2_048

@@ -59,11 +59,10 @@ def recovered_skill_guidance_token_budget(context_window: Any) -> int | None:
 
 
 def _minimum_router_candidate_window(llm: Any) -> int | None:
-    from ...core.model.chat.basic.router import RouterLLM
-
-    if not isinstance(llm, RouterLLM):
+    getter = getattr(llm, "candidate_context_windows", None)
+    if not callable(getter):
         return None
-    windows = llm.candidate_context_windows()
+    windows = getter()
     return min(windows) if windows else None
 
 

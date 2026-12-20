@@ -348,8 +348,7 @@ def _build_service(model_path: str, models_dir: str, routers_dir: str) -> Any:
     )
 
 
-def _get_service() -> Any:
-    """Lazily build and cache the in-process routing service."""
+def _service_key() -> tuple[str, str, str]:
     from xrouter_llm import (
         default_model_path,
         default_models_dir,
@@ -359,7 +358,20 @@ def _get_service() -> Any:
     model_path = os.getenv("XAGENT_XROUTER_MODEL") or default_model_path()
     models_dir = os.getenv("XAGENT_XROUTER_MODELS_DIR") or default_models_dir()
     routers_dir = os.getenv("XAGENT_XROUTER_ROUTERS_DIR") or default_routers_dir()
-    key = (model_path, models_dir, routers_dir)
+    return (model_path, models_dir, routers_dir)
+
+
+def _cached_service() -> Any | None:
+    """The routing service only if already built; never builds one."""
+    try:
+        return _SERVICE_CACHE.get(_service_key())
+    except Exception:  # noqa: BLE001 - no readable config means no built service
+        return None
+
+
+def _get_service() -> Any:
+    """Lazily build and cache the in-process routing service."""
+    key = _service_key()
 
     service = _SERVICE_CACHE.get(key)
     if service is not None:
@@ -778,9 +790,12 @@ class RouterLLM(BaseLLM):
         """Positive windows of the configured candidates; ``()`` for legacy Auto.
 
         A saved candidate's explicit window wins over catalog data, and a
-        candidate that does not build contributes no bound.
+        candidate that does not build contributes no bound. Only an xrouter
+        service that is already built is consulted, so this never triggers the
+        lazy service build.
         """
         if self._candidate_windows is None:
+            service = _cached_service()
             windows: list[int] = []
             for model_id in self._candidate_models or ():
                 try:
@@ -788,11 +803,14 @@ class RouterLLM(BaseLLM):
                 except Exception:  # noqa: BLE001 - an unbindable candidate adds no bound
                     continue
                 window = getattr(downstream, "context_window", None)
-                if not window:
+                if not window and service is not None:
                     window = self._profile_context_window(self._profile_id(model_id))
                 if isinstance(window, int) and window > 0:
                     windows.append(window)
-            self._candidate_windows = tuple(windows)
+            if windows:
+                self._candidate_windows = tuple(windows)
+                return self._candidate_windows
+            return ()
         return self._candidate_windows
 
     async def _resolve_route(

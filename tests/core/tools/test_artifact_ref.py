@@ -10,6 +10,9 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import BaseModel
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from xagent.core.agent.context import ExecutionContext
 from xagent.core.file_ref import build_workspace_file_ref, is_sandbox_local_file_id
@@ -34,6 +37,7 @@ from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper impor
 from xagent.core.tools.adapters.vibe.workspace_file_tool import WorkspaceFileTools
 from xagent.core.tools.artifact_ref import (
     ARTIFACT_CONTENT_REF_SCHEME,
+    ARTIFACT_REF_MAX_BYTES,
     ARTIFACT_REF_MAX_TOTAL_BYTES,
     ArtifactRefResolutionError,
     build_artifact_content_ref,
@@ -47,7 +51,7 @@ from xagent.core.tools.artifact_ref import (
 )
 from xagent.core.tools.artifacts import (
     build_generated_text_file_refs,
-    changed_generated_text_files,
+    changed_generated_artifact_files,
     snapshot_generated_text_files,
 )
 from xagent.core.tools.tool_result_spill import (
@@ -61,6 +65,10 @@ from xagent.core.workspace import (
     MockWorkspace,
     TaskWorkspace,
 )
+from xagent.web.models import Base
+from xagent.web.models.task import Task
+from xagent.web.models.uploaded_file import UploadedFile
+from xagent.web.models.user import User
 
 
 def _workspace(tmp_path: Path, name: str = "artifact_ref") -> TaskWorkspace:
@@ -618,7 +626,7 @@ def test_snapshot_and_build_generated_text_file_refs(tmp_path) -> None:
     (output / "tool-results" / "spilled.txt").write_text("spilled", encoding="utf-8")
 
     after = snapshot_generated_text_files(output)
-    changed = changed_generated_text_files(before, after)
+    changed = changed_generated_artifact_files(before, after)
 
     assert {path.name for path in changed} == {"notes.md", "data.json"}
     refs = build_generated_text_file_refs(workspace=workspace, file_paths=changed)
@@ -973,3 +981,596 @@ def _write_file_bytes(workspace: TaskWorkspace, name: str, content: bytes) -> Pa
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     return path
+
+
+def _artifact_policy_db(monkeypatch: pytest.MonkeyPatch):
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr(
+        "xagent.core.storage.manager.create_db_session",
+        session_local,
+    )
+    db = session_local()
+    owner = User(username="artifact-owner", password_hash="hash")
+    other = User(username="artifact-other", password_hash="hash")
+    db.add_all([owner, other])
+    db.flush()
+    return engine, session_local, db, owner, other
+
+
+@pytest.mark.parametrize(
+    ("source", "auth_mode"),
+    [("shared_link", "share"), ("widget", "widget")],
+)
+def test_marked_public_task_enforces_exact_file_scope(
+    tmp_path, monkeypatch, source, auth_mode
+) -> None:
+    engine, session_local, db, owner, other = _artifact_policy_db(monkeypatch)
+    try:
+        marked = Task(
+            id=901,
+            user_id=int(owner.id),
+            title="Marked public task",
+            source=source,
+            agent_config={
+                "auth_mode": auth_mode,
+                "__xagent_file_operation_access_version": 1,
+            },
+        )
+        sibling = Task(id=902, user_id=int(owner.id), title="Sibling task")
+        db.add_all([marked, sibling])
+        db.flush()
+        workspace = TaskWorkspace(
+            id="marked_artifact_workspace",
+            base_dir=str(tmp_path / "workspaces"),
+            db_task_id=int(marked.id),
+        )
+        workspace.owner_user_id = int(owner.id)
+        workspace.file_operation_access_version = 1
+        workspace.output_dir.mkdir(parents=True, exist_ok=True)
+        own_path = workspace.output_dir / "own.md"
+        own_path.write_text("own guide", encoding="utf-8")
+        sibling_path = workspace.output_dir / "sibling.md"
+        sibling_path.write_text("sibling secret", encoding="utf-8")
+        other_path = tmp_path / "other.md"
+        other_path.write_text("other secret", encoding="utf-8")
+
+        def add_record(file_id, user_id, task_id, path):
+            db.add(
+                UploadedFile(
+                    file_id=file_id,
+                    user_id=user_id,
+                    task_id=task_id,
+                    filename=path.name,
+                    storage_path=str(path),
+                    storage_status="legacy",
+                    mime_type="text/markdown",
+                    file_size=path.stat().st_size,
+                )
+            )
+            db.commit()
+            return build_artifact_content_ref(file_id)
+
+        taskless_path = workspace.output_dir / "taskless.md"
+        taskless_path.write_text("taskless secret", encoding="utf-8")
+        own_uri = add_record("own-file", int(owner.id), int(marked.id), own_path)
+        sibling_uri = add_record(
+            "sibling-file", int(owner.id), int(sibling.id), sibling_path
+        )
+        foreign_uri = add_record("foreign-file", int(other.id), None, other_path)
+        taskless_uri = add_record("taskless-file", int(owner.id), None, taskless_path)
+
+        assert (
+            resolve_artifact_content_text("file", "own-file", workspace=workspace)
+            == "own guide"
+        )
+        assert expand_artifact_content_refs(
+            {"value": own_uri}, workspace=workspace
+        ) == {"value": "own guide"}
+
+        for uri in (sibling_uri, foreign_uri, taskless_uri):
+            with pytest.raises(ArtifactRefResolutionError):
+                expand_artifact_content_refs({"value": uri}, workspace=workspace)
+
+        workspace.owner_user_id = None
+        with pytest.raises(ArtifactRefResolutionError):
+            expand_artifact_content_refs({"value": own_uri}, workspace=workspace)
+
+        workspace.owner_user_id = int(owner.id)
+        marked.agent_config = {
+            "auth_mode": "widget" if source == "shared_link" else "share",
+            "__xagent_file_operation_access_version": 1,
+        }
+        db.commit()
+        with pytest.raises(ArtifactRefResolutionError):
+            expand_artifact_content_refs({"value": own_uri}, workspace=workspace)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_marked_durable_file_rejected_before_materialization(
+    tmp_path, monkeypatch
+) -> None:
+    from xagent.web.services.managed_file_ref import ManagedFileRef
+
+    engine, _session_local, db, owner, _other = _artifact_policy_db(monkeypatch)
+    try:
+        marked = Task(
+            id=911,
+            user_id=int(owner.id),
+            title="Marked public task",
+            source="shared_link",
+            agent_config={
+                "auth_mode": "share",
+                "__xagent_file_operation_access_version": 1,
+            },
+        )
+        db.add(marked)
+        db.flush()
+        workspace = TaskWorkspace(
+            id="marked_cold_workspace",
+            base_dir=str(tmp_path / "workspaces"),
+            db_task_id=int(marked.id),
+        )
+        workspace.owner_user_id = int(owner.id)
+        workspace.file_operation_access_version = 1
+        missing_path = workspace.output_dir / "cold.txt"
+        db.add(
+            UploadedFile(
+                file_id="cold-durable",
+                user_id=int(owner.id),
+                task_id=int(marked.id),
+                filename="cold.txt",
+                storage_path=str(missing_path),
+                storage_key=f"users/{owner.id}/uploads/cold-durable/cold.txt",
+                storage_status="available",
+                mime_type="text/plain",
+                file_size=500,
+            )
+        )
+        db.commit()
+
+        def fail_materialize(_self):
+            pytest.fail("oversized cold object was materialized")
+
+        monkeypatch.setattr(ManagedFileRef, "materialize", fail_materialize)
+        with pytest.raises(ArtifactRefResolutionError, match="limit"):
+            expand_artifact_content_refs(
+                {"value": build_artifact_content_ref("cold-durable")},
+                workspace=workspace,
+                max_bytes=10,
+            )
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_legacy_durable_file_rejected_before_materialization(
+    tmp_path, monkeypatch
+) -> None:
+    from xagent.web.services.managed_file_ref import ManagedFileRef
+
+    engine, _session_local, db, owner, _other = _artifact_policy_db(monkeypatch)
+    try:
+        workspace = TaskWorkspace(
+            id="legacy_cold_workspace",
+            base_dir=str(tmp_path / "workspaces"),
+        )
+        missing_path = workspace.output_dir / "cold.txt"
+        db.add(
+            UploadedFile(
+                file_id="legacy-cold-durable",
+                user_id=int(owner.id),
+                task_id=None,
+                filename="cold.txt",
+                storage_path=str(missing_path),
+                storage_key=f"users/{owner.id}/uploads/legacy-cold/cold.txt",
+                storage_status="available",
+                mime_type="text/plain",
+                file_size=500,
+            )
+        )
+        db.commit()
+
+        def fail_materialize(_self):
+            pytest.fail("oversized cold object was materialized")
+
+        monkeypatch.setattr(ManagedFileRef, "materialize", fail_materialize)
+        with pytest.raises(ArtifactRefResolutionError, match="limit"):
+            expand_artifact_content_refs(
+                {"value": build_artifact_content_ref("legacy-cold-durable")},
+                workspace=workspace,
+                max_bytes=10,
+            )
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_artifact_read_binds_validation_and_read_to_one_descriptor(
+    tmp_path,
+) -> None:
+    workspace = _workspace(tmp_path, "single_descriptor")
+    path, uri = _register_text(workspace, "doc.md", "original bytes")
+    file_id = "doc-file"
+    # Re-register with a known file id for the direct workspace open.
+    file_id = workspace.register_file(str(path), file_id=file_id)
+    handle = workspace.open_authorized_file_for_artifact_read(file_id, max_bytes=1024)
+    replacement = tmp_path / "replacement.md"
+    replacement.write_text("replacement bytes", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(replacement)
+    try:
+        assert handle.read() == b"original bytes"
+    finally:
+        handle.close()
+    with pytest.raises(ArtifactRefResolutionError):
+        expand_artifact_content_refs(
+            {"value": build_artifact_content_ref(file_id)}, workspace=workspace
+        )
+    assert uri  # registered helper URI remains valid syntax
+
+
+def test_spilled_reference_rejects_symlink_replacement(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "spill_symlink")
+    payload = "stored payload " * 10
+    relative_path, uri = _make_spill(workspace, payload)
+    spill_dir = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    stored_file = spill_dir / relative_path.split("/", 1)[1]
+    raw = stored_file.read_bytes()
+    target = spill_dir / "copy.txt"
+    target.write_bytes(raw)
+    stored_file.unlink()
+    stored_file.symlink_to(target)
+
+    with pytest.raises(ArtifactRefResolutionError):
+        expand_artifact_content_refs({"value": uri}, workspace=workspace)
+
+
+def test_observation_hint_omits_oversized_refs_and_spills() -> None:
+    huge = ARTIFACT_REF_MAX_BYTES + 1
+    oversized_ref = {
+        "file_id": "huge-text",
+        "filename": "huge.md",
+        "mime_type": "text/markdown",
+        "size": huge,
+    }
+    missing_size_ref = {
+        "file_id": "unknown-size",
+        "filename": "unknown.md",
+        "mime_type": "text/markdown",
+    }
+    at_limit_ref = {
+        "file_id": "at-limit",
+        "filename": "limit.md",
+        "mime_type": "text/markdown",
+        "size": ARTIFACT_REF_MAX_BYTES,
+    }
+    hint = format_artifact_ref_observation_hint(
+        {"text_file_refs": [oversized_ref, missing_size_ref, at_limit_ref]}
+    )
+    assert "xagent-artifact://at-limit" in hint
+    assert "xagent-artifact://huge-text" not in hint
+    assert "xagent-artifact://unknown-size" not in hint
+
+    relative_path = "tool-results/acme-0123456789abcdef0123456789abcdef.txt"
+    oversized_spill = {
+        "relative_path": relative_path,
+        "kind": "text",
+        "item_count": 1,
+        "original_chars": huge,
+        "stored_bytes": huge,
+        "value_path": "(whole result)",
+        "record_fields": None,
+        "truncated_after_items": None,
+    }
+    assert (
+        format_artifact_ref_observation_hint(
+            {"success": True}, spill_records=(oversized_spill,)
+        )
+        == ""
+    )
+    legacy_oversized_spill = {
+        **oversized_spill,
+        "original_chars": huge,
+    }
+    legacy_oversized_spill.pop("stored_bytes")
+    assert (
+        format_artifact_ref_observation_hint(
+            {"success": True}, spill_records=(legacy_oversized_spill,)
+        )
+        == ""
+    )
+    small_spill = {
+        **oversized_spill,
+        "original_chars": 12,
+        "stored_bytes": 12,
+    }
+    small_hint = format_artifact_ref_observation_hint(
+        {"success": True}, spill_records=(small_spill,)
+    )
+    assert f"xagent-artifact://spill/{relative_path.split('/', 1)[1]}" in small_hint
+    assert "12 B" in small_hint
+
+
+def test_generated_text_refs_omit_artifact_ref_above_cap(tmp_path, monkeypatch) -> None:
+    from xagent.core.tools import artifacts as artifacts_module
+
+    workspace = _workspace(tmp_path, "generated_cap")
+    path = _write_file(workspace, "big.md", "x" * 20)
+    monkeypatch.setattr(artifacts_module, "ARTIFACT_REF_MAX_BYTES", 10)
+
+    refs = build_generated_text_file_refs(workspace=workspace, file_paths=[path])
+
+    assert len(refs) == 1
+    assert "artifact_ref" not in refs[0]
+
+
+def test_record_written_by_spill_writer_has_stored_bytes(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "stored_bytes")
+    payload = "abc" * 100
+    spill_dir = spill_dir_for_workspace(workspace.workspace_dir)
+    _, records = spill_oversized_values(
+        {"value": payload},
+        SpillTarget(spill_dir=spill_dir, max_chars=40),
+        tool_name="acme",
+        max_recursion=20,
+    )
+    assert len(records) == 1
+    relative_path = records[0]["relative_path"]
+    stored_file = Path(spill_dir) / relative_path.split("/", 1)[1]
+    stored_size = len(stored_file.read_bytes())
+    assert stored_size > 0
+    assert records[0]["stored_bytes"] == stored_size
+
+
+class _ArtifactWriteArgs(BaseModel):
+    title: str
+    body: str
+
+
+class _ArtifactWriteTool:
+    def __init__(self, *, on_first_call: Any = None) -> None:
+        self.name = "create_artifact_record"
+        self.description = "Writes a record from expanded artifact content."
+        self.tags: list[str] = []
+        self.calls: list[dict[str, Any]] = []
+        self._on_first_call = on_first_call
+
+        class Metadata:
+            description = self.description
+            non_idempotent = True
+            mcp_non_idempotent_write = None
+            concurrency_safe = False
+
+        Metadata.name = self.name
+        self.metadata = Metadata()
+
+    def args_type(self) -> type[Any]:
+        return _ArtifactWriteArgs
+
+    async def run_json_async(self, args: dict[str, Any]) -> Any:
+        self.calls.append(dict(args))
+        if self._on_first_call is not None and len(self.calls) == 1:
+            self._on_first_call()
+        return {"success": True, "count": len(self.calls)}
+
+
+class _ArtifactFakeLLM:
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = responses
+
+    async def chat(self, **kwargs: Any) -> Any:
+        return self.responses.pop(0)
+
+
+def _artifact_tool_call(call_id: str, body: str) -> dict[str, Any]:
+    return {
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "function": {
+                    "name": "create_artifact_record",
+                    "arguments": json.dumps({"title": "invoice", "body": body}),
+                },
+            }
+        ],
+        "done": False,
+    }
+
+
+def _react_with_artifact_workspace(
+    workspace: TaskWorkspace, tool: Any
+) -> tuple[Any, Any]:
+    from xagent.core.agent import ReActPattern
+    from xagent.core.agent.pattern.react.react import ReActPattern as _ReAct
+
+    assert ReActPattern is _ReAct
+    wrapped = OutputFilteredToolWrapper(
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    return wrapped, ReActPattern(
+        max_iterations=8,
+        repeated_tool_decision_after_consecutive_tool_calls=None,
+        repeated_tool_decision_after_consecutive_work_tool_calls=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_react_guard_expands_artifact_refs_once_before_dispatch(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path, "react_react_once")
+    path, uri = _register_text(workspace, "body.md", "first version")
+
+    def update() -> None:
+        path.write_text("second version", encoding="utf-8")
+
+    tool = _ArtifactWriteTool(on_first_call=update)
+    wrapped, pattern = _react_with_artifact_workspace(workspace, tool)
+    context = ExecutionContext()
+    context.add_user_message("Write twice", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", uri),
+            _artifact_tool_call("call_2", uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert result["success"] is True
+    assert tool.calls == [
+        {"title": "invoice", "body": "first version"},
+        {"title": "invoice", "body": "second version"},
+    ]
+    assistant_messages = [
+        message
+        for message in context.messages
+        if message.role == "assistant" and message.tool_calls
+    ]
+    assert len(assistant_messages) == 2
+    for message in assistant_messages:
+        arguments = message.tool_calls[0]["function"]["arguments"]
+        assert uri in arguments
+        assert "first version" not in arguments
+        assert "second version" not in arguments
+    for message in context.messages:
+        if message.role == "tool":
+            assert "first version" not in message.content
+            assert "second version" not in message.content
+    ledger_args = [record.args for record in pattern.tool_ledger.values()]
+    assert len(ledger_args) == 2
+    for recorded in ledger_args:
+        assert recorded["body"] == uri
+
+
+@pytest.mark.asyncio
+async def test_react_guard_still_suppresses_identical_expanded_content(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path, "react_same_expanded")
+    _, first_uri = _register_text(workspace, "first.md", "same content")
+    _, second_uri = _register_text(workspace, "second.md", "same content")
+    tool = _ArtifactWriteTool()
+    wrapped, pattern = _react_with_artifact_workspace(workspace, tool)
+    context = ExecutionContext()
+    context.add_user_message("Write twice", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", first_uri),
+            _artifact_tool_call("call_2", second_uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert result["success"] is True
+    assert tool.calls == [{"title": "invoice", "body": "same content"}]
+    envelope = [
+        message.metadata["raw_result"]
+        for message in context.messages
+        if message.role == "tool"
+    ][1]
+    from xagent.core.agent.pattern.react.duplicate_write_guard import (
+        DUPLICATE_WRITE_SUPPRESSED_KEY,
+    )
+
+    assert envelope[DUPLICATE_WRITE_SUPPRESSED_KEY] is True
+
+
+@pytest.mark.asyncio
+async def test_react_artifact_expansion_does_not_double_expand(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path, "react_no_double")
+    nested_uri = "xagent-artifact://not-expanded-again"
+    _, outer_uri = _register_text(workspace, "outer.md", nested_uri)
+    tool = _ArtifactWriteTool()
+    wrapped, pattern = _react_with_artifact_workspace(workspace, tool)
+    context = ExecutionContext()
+    context.add_user_message("Write nested", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", outer_uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert tool.calls == [{"title": "invoice", "body": nested_uri}]
+
+
+@pytest.mark.asyncio
+async def test_react_large_artifact_keeps_compact_uri_in_history_and_ledger(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path, "react_large")
+    body = "line\n" * 4001
+    assert len(body.encode("utf-8")) > 20_000
+    _, uri = _register_text(workspace, "large.md", body)
+    tool = _ArtifactWriteTool()
+    wrapped, pattern = _react_with_artifact_workspace(workspace, tool)
+    context = ExecutionContext()
+    context.add_user_message("Write large", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert tool.calls == [{"title": "invoice", "body": body}]
+    assistant_messages = [
+        message
+        for message in context.messages
+        if message.role == "assistant" and message.tool_calls
+    ]
+    assert len(assistant_messages) == 1
+    arguments = assistant_messages[0].tool_calls[0]["function"]["arguments"]
+    assert uri in arguments
+    assert len(arguments) < 1000
+    [record] = list(pattern.tool_ledger.values())
+    assert record.args["body"] == uri
+    assert record.args_hash == pattern._args_hash({"title": "invoice", "body": body})
+
+
+@pytest.mark.asyncio
+async def test_react_artifact_resolution_failure_is_tool_error(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path, "react_failure")
+    missing_uri = build_artifact_content_ref("missing-file-id")
+    tool = _ArtifactWriteTool()
+    wrapped, pattern = _react_with_artifact_workspace(workspace, tool)
+    context = ExecutionContext()
+    context.add_user_message("Write missing", metadata={"turn_id": "turn-1"})
+    llm = _ArtifactFakeLLM(
+        [
+            _artifact_tool_call("call_1", missing_uri),
+            {"content": "Done.", "done": True},
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[wrapped], llm=llm)
+
+    assert result["success"] is True
+    assert tool.calls == []
+    tool_result = [
+        message.metadata["raw_result"]
+        for message in context.messages
+        if message.role == "tool"
+    ]
+    assert len(tool_result) == 1
+    assert tool_result[0]["success"] is False
+    assert "error" in tool_result[0]

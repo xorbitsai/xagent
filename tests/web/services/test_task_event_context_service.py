@@ -889,12 +889,15 @@ def test_skill_only_recovery_reads_latest_root_selection_without_model_payloads(
             sa.event.remove(db.get_bind(), "before_cursor_execute", record)
         assert recovered.selected_skill_name == "csv"
         assert recovered.messages == ()
-        assert len(statements) == 2  # storage version + one bounded skill selection
-        parameters = statements[-1][1]
-        assert "skill_select_end" in (
-            parameters.values() if isinstance(parameters, dict) else parameters
-        )
-        assert "LIMIT" in statements[-1][0]
+        assert len(statements) == 3  # storage version + bounded skill facts
+        selection_statements = [
+            (statement, params)
+            for statement, params in statements
+            if "skill_select_end"
+            in (params.values() if isinstance(params, dict) else params)
+        ]
+        assert len(selection_statements) == 1
+        assert "LIMIT" in selection_statements[0][0]
         db.get(Task, task_id).conversation_event_sequence = future.sequence
         fact(
             db,

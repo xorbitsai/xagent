@@ -164,14 +164,30 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         """Execute tool synchronously with output filtering."""
         args = self._expand_args_sync(args)
+        return self.run_json_sync_resolved(args)
+
+    def run_json_sync_resolved(self, args: Mapping[str, Any]) -> Any:
+        """Run args already resolved by resolve_effective_args_sync."""
         result = self._target.run_json_sync(args)
         return self._filter_result(result)
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
         args = await self._expand_args_async(args)
+        return await self.run_json_async_resolved(args)
+
+    async def run_json_async_resolved(self, args: Mapping[str, Any]) -> Any:
+        """Run args already resolved by resolve_effective_args_async."""
         result = await self._target.run_json_async(args)
         return await self._filter_result_async(result)
+
+    def resolve_effective_args_sync(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._expand_args_sync(args)
+
+    async def resolve_effective_args_async(
+        self, args: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return await self._expand_args_async(args)
 
     def _expand_args_sync(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
         if not contains_artifact_content_ref(args):

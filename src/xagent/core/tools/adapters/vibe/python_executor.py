@@ -15,7 +15,6 @@ from ...artifacts import (
     build_generated_file_metadata,
     build_generated_text_file_refs,
     changed_generated_artifact_files,
-    changed_generated_text_files,
     snapshot_generated_artifact_files,
     snapshot_generated_text_files,
 )
@@ -116,7 +115,7 @@ class PythonExecutorTool(AbstractBaseTool):
                 text_files_after = snapshot_generated_text_files(working_directory)
                 result["text_file_refs"] = build_generated_text_file_refs(
                     workspace=self._workspace,
-                    file_paths=changed_generated_text_files(
+                    file_paths=changed_generated_artifact_files(
                         text_files_before, text_files_after
                     ),
                 )

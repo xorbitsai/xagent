@@ -407,6 +407,7 @@ def test_execution_metadata_marks_recovered_skills_loaded() -> None:
             pattern="react",
             llm=FakeLLM([]),
             recovered_skill_context=recovered,
+            recovered_loaded_skill_names=["writer", "coder"],
         )
     )
 

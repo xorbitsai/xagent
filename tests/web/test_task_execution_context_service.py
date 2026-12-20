@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from typing import Any
 
 import pytest
 from sqlalchemy import create_engine
@@ -836,4 +837,561 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
+        "loaded_skill_names": ["translator"],
     }
+
+
+def test_loaded_skill_names_skip_already_loaded_results() -> None:
+    from xagent.web.services.task_execution_context_service import (
+        loaded_skill_names_from_tool_events,
+    )
+
+    events = [
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c1",
+                "tool_params": {"skill_name": "alpha"},
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c2",
+                "tool_params": {"skill_name": "alpha"},
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c3",
+                "tool_params": {"skill_name": "beta"},
+            },
+        ),
+        (
+            "tool_execution_start",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c4",
+                "tool_params": {"skill_name": "gamma"},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c1",
+                "result": {"success": True},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c2",
+                "result": {"success": True, "already_loaded": True},
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c3",
+                "already_loaded": True,
+                "success": True,
+            },
+        ),
+        (
+            "tool_execution_end",
+            {
+                "tool_name": "load_skill",
+                "tool_call_id": "c4",
+                "result": {"success": True},
+            },
+        ),
+    ]
+
+    assert loaded_skill_names_from_tool_events(events) == ["alpha", "gamma"]
+
+
+def test_legacy_recovery_snapshot_uses_transcript_boundary() -> None:
+    from xagent.web.models.chat_message import TaskChatMessage
+
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        boundary = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        message = TaskChatMessage(
+            task_id=int(task.id),
+            user_id=int(task.user_id),
+            role="user",
+            content="next turn",
+            message_type="chat",
+            created_at=boundary,
+        )
+        db_session.add(message)
+        events = [
+            ("alpha", "call-before", datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)),
+            ("beta", "call-after", datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc)),
+        ]
+        for index, (skill_name, call_id, timestamp) in enumerate(events):
+            db_session.add_all(
+                [
+                    TraceEvent(
+                        task_id=int(task.id),
+                        build_id=None,
+                        event_id=f"legacy-boundary-start-{index}",
+                        event_type="tool_execution_start",
+                        timestamp=timestamp,
+                        step_id=None,
+                        parent_event_id=None,
+                        data={
+                            "tool_name": "load_skill",
+                            "tool_call_id": call_id,
+                            "tool_params": {"skill_name": skill_name},
+                        },
+                    ),
+                    TraceEvent(
+                        task_id=int(task.id),
+                        build_id=None,
+                        event_id=f"legacy-boundary-end-{index}",
+                        event_type="tool_execution_end",
+                        timestamp=timestamp,
+                        step_id=None,
+                        parent_event_id=None,
+                        data={
+                            "tool_name": "load_skill",
+                            "tool_call_id": call_id,
+                            "success": True,
+                        },
+                    ),
+                ]
+            )
+        db_session.commit()
+
+        snapshot = context_service.load_task_execution_recovery_snapshot_sync(
+            db_session,
+            int(task.id),
+            before_message_id=int(message.id),
+        )
+
+        assert snapshot.loaded_skill_names == ("alpha",)
+    finally:
+        db_session.close()
+
+
+def test_v2_recovery_snapshot_uses_turn_boundary() -> None:
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        task.conversation_storage_version = 2
+        task.conversation_event_sequence = 6
+        events = [
+            ("input_accepted", {"turn_id": "turn-1"}, {}),
+            (
+                "tool_execution_start",
+                {},
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "c1",
+                    "tool_params": {"skill_name": "alpha"},
+                },
+            ),
+            (
+                "tool_execution_end",
+                {},
+                {"tool_name": "load_skill", "tool_call_id": "c1", "success": True},
+            ),
+            ("input_accepted", {"turn_id": "turn-2"}, {}),
+            (
+                "tool_execution_start",
+                {},
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "c2",
+                    "tool_params": {"skill_name": "beta"},
+                },
+            ),
+            (
+                "skill_select_end",
+                {},
+                {"selected": True, "skill_name": "gamma"},
+            ),
+        ]
+        for sequence, (kind, extra, data) in enumerate(events, start=1):
+            payload = {"data": data}
+            db_session.add(
+                TaskExecutionEvent(
+                    event_id=f"v2-boundary-event-{sequence}",
+                    task_id=int(task.id),
+                    sequence=sequence,
+                    scope_id="root",
+                    turn_id=extra.get("turn_id"),
+                    idempotency_key=f"v2-boundary-{sequence}",
+                    kind=kind,
+                    payload_version=1,
+                    payload=payload,
+                    occurred_at=datetime.now(timezone.utc),
+                )
+            )
+        db_session.commit()
+
+        snapshot = context_service.load_task_execution_recovery_snapshot_sync(
+            db_session,
+            int(task.id),
+            before_turn_id="turn-2",
+        )
+
+        assert snapshot.selected_skill_name is None
+        assert snapshot.loaded_skill_names == ("alpha",)
+    finally:
+        db_session.close()
+
+
+@pytest.mark.asyncio
+async def test_materialize_recovery_respects_allowlist_and_task_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.agent.context.skill_tool import normalize_loaded_skill_names
+
+    calls: list[tuple[str, int | None]] = []
+    visible = {"alpha", "beta", "gamma", "secret"}
+
+    class FakeSkillManager:
+        def __init__(self, context):
+            self._context = context
+
+        async def get_skill(self, name):
+            calls.append((name, self._context.user_id))
+            if name not in visible:
+                return None
+            return {"name": name, "content": f"Use {name}."}
+
+    def fake_create_skill_manager(**kwargs):
+        return FakeSkillManager(kwargs.get("context"))
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", fake_create_skill_manager
+    )
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        selected_skill_name="alpha",
+        loaded_skill_names=("alpha", "beta", "gamma", "secret"),
+        skill_scope_user_id=42,
+        allowed_skills=("alpha", "beta", "missing"),
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+
+    assert state["loaded_skill_names"] == ["alpha", "beta"]
+    assert calls == [("alpha", 42), ("beta", 42)]
+    assert "Use alpha." in state["skill_context"]
+    assert "Use beta." in state["skill_context"]
+    assert "gamma" not in state["skill_context"]
+    assert "secret" not in state["skill_context"]
+    assert normalize_loaded_skill_names(state["loaded_skill_names"]) == [
+        "alpha",
+        "beta",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_materialize_recovery_rejects_disallowed_selected_skill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class FakeSkillManager:
+        async def get_skill(self, name):
+            calls.append(name)
+            return {"name": name, "content": f"Use {name}."}
+
+    monkeypatch.setattr(
+        context_service,
+        "create_skill_manager",
+        lambda **kwargs: FakeSkillManager(),
+    )
+
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        selected_skill_name="alpha",
+        loaded_skill_names=("beta", "secret"),
+        skill_scope_user_id=7,
+        allowed_skills=("beta",),
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+
+    assert calls == ["beta"]
+    assert state["loaded_skill_names"] == ["beta"]
+    assert "alpha" not in state["skill_context"]
+    assert "secret" not in state["skill_context"]
+
+
+def test_apply_recovery_state_hides_recovered_skills_from_lazy_index() -> None:
+    from xagent.core.agent import ExecutionContext
+    from xagent.core.agent.context.skill_tool import (
+        LOADED_SKILLS_METADATA_KEY,
+        SKILL_INDEX_METADATA_KEY,
+    )
+
+    class FakeAgentService:
+        def __init__(self) -> None:
+            self.messages = None
+            self.skill_context = None
+            self.loaded_skill_names: list[str] = []
+
+        def set_execution_context_messages(self, messages):
+            self.messages = messages
+
+        def set_recovered_skill_context(self, skill_context):
+            self.skill_context = skill_context
+
+        def set_recovered_loaded_skill_names(self, names):
+            from xagent.core.agent.context.skill_tool import (
+                normalize_loaded_skill_names,
+            )
+
+            self.loaded_skill_names = normalize_loaded_skill_names(names)
+
+    service = FakeAgentService()
+    state = {
+        "messages": [{"role": "system", "content": "prior"}],
+        "skill_context": "Use writer.",
+        "loaded_skill_names": ["writer"],
+    }
+
+    context_service.apply_task_execution_recovery_state(service, state)
+
+    assert service.messages == state["messages"]
+    assert service.skill_context == "Use writer."
+    assert service.loaded_skill_names == ["writer"]
+
+    context = ExecutionContext(system_prompt="Base prompt.")
+    context.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "writer", "description": "Writes copy", "when_to_use": ""},
+        {"name": "coder", "description": "Writes code", "when_to_use": ""},
+    ]
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = service.loaded_skill_names
+    context.add_user_message("follow up")
+
+    system_content = context.get_messages_for_llm()[0]["content"]
+
+    assert "- writer:" not in system_content
+    assert "- coder: Writes code" in system_content
+
+
+class _FollowUpLLM:
+    model_name = "follow-up-fake"
+
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = responses
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return self.responses.pop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_version", [1, 2])
+async def test_follow_up_execution_recovers_loaded_skill_without_relisting(
+    monkeypatch: pytest.MonkeyPatch, storage_version: int
+) -> None:
+    from sqlalchemy.pool import StaticPool
+
+    from xagent.core.agent.service import AgentService
+    from xagent.skills.library import SkillScopeContext
+    from xagent.web.services.task_setup_snapshot import (
+        load_task_setup_snapshot_sync,
+    )
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+    db_session = session_local()
+    try:
+        user = User(username="followup", password_hash="hash", is_admin=False)
+        db_session.add(user)
+        db_session.commit()
+        db_session.refresh(user)
+        task = Task(
+            user_id=int(user.id),
+            title="Follow-up task",
+            description="",
+            status=TaskStatus.COMPLETED,
+            agent_config={"skills": ["alpha", "beta"]},
+            conversation_storage_version=storage_version,
+        )
+        db_session.add(task)
+        db_session.commit()
+        db_session.refresh(task)
+
+        if storage_version == 2:
+            task.conversation_event_sequence = 3
+            v2_events = [
+                (
+                    "tool_execution_start",
+                    {
+                        "tool_name": "load_skill",
+                        "tool_call_id": "call-alpha",
+                        "tool_params": {"skill_name": "alpha"},
+                    },
+                ),
+                (
+                    "tool_execution_end",
+                    {
+                        "tool_name": "load_skill",
+                        "tool_call_id": "call-alpha",
+                        "success": True,
+                        "result": {"success": True, "skill_name": "alpha"},
+                    },
+                ),
+                (
+                    "tool_execution_start",
+                    {
+                        "tool_name": "load_skill",
+                        "tool_call_id": "call-beta",
+                        "tool_params": {"skill_name": "beta"},
+                    },
+                ),
+            ]
+            for sequence, (kind, data) in enumerate(v2_events, start=1):
+                db_session.add(
+                    TaskExecutionEvent(
+                        event_id=f"followup-v2-{sequence}",
+                        task_id=int(task.id),
+                        sequence=sequence,
+                        scope_id="root",
+                        idempotency_key=f"followup-v2-{sequence}",
+                        kind=kind,
+                        payload_version=1,
+                        tool_attempt_id=("call-alpha" if sequence < 3 else "call-beta"),
+                        assistant_message_id="batch-1",
+                        payload={"data": data},
+                        occurred_at=datetime.now(timezone.utc),
+                    )
+                )
+        else:
+            for index, event_type in enumerate(
+                ["tool_execution_start", "tool_execution_end"]
+            ):
+                data = {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-alpha",
+                    "success": True,
+                }
+                if event_type == "tool_execution_start":
+                    data["tool_params"] = {"skill_name": "alpha"}
+                db_session.add(
+                    TraceEvent(
+                        task_id=int(task.id),
+                        build_id=None,
+                        event_id=f"followup-legacy-{index}",
+                        event_type=event_type,
+                        timestamp=datetime.now(timezone.utc),
+                        step_id=None,
+                        parent_event_id=None,
+                        data=data,
+                    )
+                )
+        db_session.commit()
+
+        monkeypatch.setattr(
+            "xagent.web.services.task_setup_snapshot.get_session_local",
+            lambda: session_local,
+        )
+
+        scopes: list[int | None] = []
+        available = {
+            "alpha": "Use alpha workflow.",
+            "beta": "Use beta workflow.",
+            "gamma": "Use gamma workflow.",
+        }
+
+        class FakeSkillManager:
+            def __init__(self, context):
+                self._context = context
+
+            async def list_skills(self):
+                return [
+                    {"name": name, "description": text, "when_to_use": ""}
+                    for name, text in available.items()
+                ]
+
+            async def get_skill(self, name):
+                scopes.append(
+                    self._context.user_id
+                    if isinstance(self._context, SkillScopeContext)
+                    else None
+                )
+                if name not in available:
+                    return None
+                return {"name": name, "content": available[name]}
+
+        def fake_create_skill_manager(**kwargs):
+            return FakeSkillManager(kwargs.get("context"))
+
+        monkeypatch.setattr(
+            "xagent.skills.utils.create_skill_manager", fake_create_skill_manager
+        )
+        monkeypatch.setattr(
+            context_service,
+            "create_skill_manager",
+            fake_create_skill_manager,
+        )
+
+        setup = load_task_setup_snapshot_sync(int(task.id), int(task.user_id))
+        assert setup is not None
+        recovery_state = (
+            await context_service.materialize_task_execution_recovery_state(
+                setup.execution_recovery
+            )
+        )
+        assert recovery_state["loaded_skill_names"] == ["alpha"]
+        assert scopes == [int(user.id)]
+
+        llm = _FollowUpLLM(["Follow-up answer."])
+        service = AgentService(
+            name="follow-up-service",
+            id=f"follow-up-{storage_version}",
+            pattern="react",
+            llm=llm,
+            tools=[],
+            enable_default_tools=False,
+            enable_workspace=False,
+            memory_enabled=False,
+            skills_enabled=True,
+            user_interaction_enabled=False,
+            react_max_iterations=3,
+            system_prompt="Base prompt.",
+        )
+        service.allowed_skills = ["alpha", "beta"]
+        service.skill_scope_context = SkillScopeContext(user_id=int(user.id))
+        context_service.apply_task_execution_recovery_state(service, recovery_state)
+
+        result = await service.execute_task(
+            "Continue the follow-up", task_id=str(task.id)
+        )
+
+        assert result["success"] is True
+        messages = llm.calls[0]["messages"]
+        system_content = "\n".join(
+            str(message["content"])
+            for message in messages
+            if message["role"] == "system"
+        )
+        assert "Use alpha workflow." in system_content
+        assert "Selected skill guidance" in system_content
+        assert "- alpha" not in system_content
+        assert "- beta: Use beta workflow." in system_content
+        assert scopes[-1] == int(user.id)
+    finally:
+        db_session.close()
+        engine.dispose()

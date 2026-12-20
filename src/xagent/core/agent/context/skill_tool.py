@@ -8,7 +8,6 @@ skill guidance on demand instead of a framework-driven LLM selection call.
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -25,22 +24,15 @@ LOAD_SKILL_TOOL_NAME = "load_skill"
 SKILL_INDEX_METADATA_KEY = "available_skills_index"
 LOADED_SKILLS_METADATA_KEY = "loaded_skills"
 INDEX_ENTRY_MAX_CHARS = 600
-_SKILL_CONTEXT_HEADING_RE = re.compile(
-    r"^## Available Skill:\s*(.+?)\s*$", re.MULTILINE
-)
 
 
-def skill_names_from_context(skill_context: Any) -> list[str]:
-    """Names of skills already injected as full text into the system context."""
-    if not isinstance(skill_context, str) or not skill_context.strip():
-        return []
+def normalize_loaded_skill_names(value: Any) -> list[str]:
     names: list[str] = []
-    seen: set[str] = set()
-    for match in _SKILL_CONTEXT_HEADING_RE.finditer(skill_context):
-        name = match.group(1).strip()
-        if name and name not in seen:
-            seen.add(name)
-            names.append(name)
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            name = str(item).strip()
+            if name and name not in names:
+                names.append(name)
     return names
 
 
@@ -48,17 +40,7 @@ def loaded_skill_names_in_context(context: Any) -> list[str]:
     metadata = getattr(context, "metadata", None)
     if not isinstance(metadata, dict):
         return []
-    names: list[str] = []
-    loaded = metadata.get(LOADED_SKILLS_METADATA_KEY)
-    if isinstance(loaded, list):
-        for item in loaded:
-            name = str(item).strip()
-            if name and name not in names:
-                names.append(name)
-    for name in skill_names_from_context(metadata.get(SKILL_CONTEXT_METADATA_KEY)):
-        if name not in names:
-            names.append(name)
-    return names
+    return normalize_loaded_skill_names(metadata.get(LOADED_SKILLS_METADATA_KEY))
 
 
 def _index_text(value: Any, limit: int = INDEX_ENTRY_MAX_CHARS) -> str:
@@ -116,19 +98,12 @@ class LoadSkillTool:
             }
 
         loaded = loaded_skill_names_in_context(self.context)
-        if loaded:
-            loaded = list(loaded)
-            self.context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
-        else:
-            raw_loaded = self.context.metadata.setdefault(
-                LOADED_SKILLS_METADATA_KEY, []
-            )
-            loaded = raw_loaded if isinstance(raw_loaded, list) else []
-            self.context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
+        self.context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
         if skill_name in loaded:
             return {
                 "success": True,
                 "skill_name": skill_name,
+                "already_loaded": True,
                 "message": (
                     "Skill already loaded; its guidance is in the system context."
                 ),
@@ -159,8 +134,7 @@ class LoadSkillTool:
             "description": skill.get("description"),
             "when_to_use": skill.get("when_to_use"),
         }
-        if isinstance(loaded, list):
-            loaded.append(skill_name)
+        loaded.append(skill_name)
         logger.info(
             "Loaded skill %s into execution %s",
             skill_name,

@@ -14,7 +14,6 @@ from xagent.core.agent.context.skill_tool import (
     SKILL_INDEX_METADATA_KEY,
     LoadSkillTool,
     build_load_skill_tool,
-    skill_names_from_context,
 )
 
 WRITER_SKILL = {
@@ -122,6 +121,7 @@ async def test_load_skill_appends_second_skill_and_skips_reload() -> None:
     second = await tool.execute(skill_name="coder")
 
     assert again["success"] is True
+    assert again["already_loaded"] is True
     assert "already loaded" in again["message"]
     assert second["success"] is True
     skill_context = context.metadata[SKILL_CONTEXT_METADATA_KEY]
@@ -148,6 +148,7 @@ async def test_load_skill_returns_already_in_context_for_inherited_skill() -> No
     inherited_context = "## Available Skill: writer\n\nInherited writer guidance."
     context = ExecutionContext()
     context.metadata[SKILL_CONTEXT_METADATA_KEY] = inherited_context
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
     manager = FakeSkillManager([WRITER_SKILL, CODER_SKILL])
     tool = await build_load_skill_tool(skill_manager=manager, context=context)
     assert tool is not None
@@ -160,6 +161,7 @@ async def test_load_skill_returns_already_in_context_for_inherited_skill() -> No
     result = await tool.execute(skill_name="writer")
 
     assert result["success"] is True
+    assert result["already_loaded"] is True
     assert "already loaded" in result["message"]
     assert context.metadata[SKILL_CONTEXT_METADATA_KEY] == inherited_context
     assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
@@ -170,27 +172,45 @@ async def test_load_skill_returns_already_in_context_without_primed_metadata() -
     inherited_context = "## Available Skill: writer\n\nInherited guidance."
     context = ExecutionContext()
     context.metadata[SKILL_CONTEXT_METADATA_KEY] = inherited_context
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
     manager = FakeSkillManager([WRITER_SKILL])
     tool = LoadSkillTool(skill_manager=manager, context=context)
 
     result = await tool.execute(skill_name="writer")
 
     assert result["success"] is True
+    assert result["already_loaded"] is True
     assert "already loaded" in result["message"]
     assert context.metadata[SKILL_CONTEXT_METADATA_KEY] == inherited_context
     assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
 
 
-def test_skill_names_from_context_dedupes_headings() -> None:
-    context = (
-        "## Available Skill: writer\n\nUse short sentences.\n\n"
-        "## Available Skill: coder\n\nPrefer small functions.\n\n"
-        "## Available Skill: writer\n\nRepeated."
+@pytest.mark.asyncio
+async def test_skill_body_heading_does_not_mark_another_skill_loaded() -> None:
+    context = ExecutionContext()
+    manager = FakeSkillManager(
+        [
+            {
+                **WRITER_SKILL,
+                "content": "Example:\n\n## Available Skill: coder\n\nNot really loaded.",
+            },
+            CODER_SKILL,
+        ]
     )
+    tool = await build_load_skill_tool(skill_manager=manager, context=context)
+    assert tool is not None
 
-    assert skill_names_from_context(context) == ["writer", "coder"]
-    assert skill_names_from_context(None) == []
-    assert skill_names_from_context("plain guidance") == []
+    await tool.execute(skill_name="writer")
+
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert "coder" in [
+        entry["name"] for entry in context.metadata[SKILL_INDEX_METADATA_KEY]
+    ]
+    result = await tool.execute(skill_name="coder")
+    assert result["success"] is True
+    assert "already_loaded" not in result
+    assert "Prefer small functions." in context.metadata[SKILL_CONTEXT_METADATA_KEY]
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
 
 
 @pytest.mark.asyncio

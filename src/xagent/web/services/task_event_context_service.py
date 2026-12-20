@@ -40,7 +40,10 @@ from .execution_event_signals import (
     measure_execution_event_read,
 )
 from .task_conversation_context_service import _resolve_tool_result
-from .task_execution_context_service import summarize_execution_failure_event
+from .task_execution_context_service import (
+    loaded_skill_names_from_tool_events,
+    summarize_execution_failure_event,
+)
 from .task_execution_event_store import MAX_EXECUTION_EVENT_PAGE_SIZE
 
 
@@ -49,6 +52,7 @@ class TaskEventContext:
     messages: list[dict[str, Any]]
     watermark: dict[str, Any] | None
     selected_skill_name: str | None
+    loaded_skill_names: tuple[str, ...] = ()
 
 
 def _data(event: TaskExecutionEvent) -> dict[str, Any]:
@@ -137,13 +141,77 @@ def _selected_skill_name(event: TaskExecutionEvent) -> str | None:
     return str(data.get("skill_name") or "").strip() if data.get("selected") else None
 
 
-def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
-    """Read only the latest root skill selection at the committed horizon."""
-    horizon = (
-        select(Task.conversation_event_sequence)
-        .where(Task.id == task_id)
-        .scalar_subquery()
+def _load_task_event_horizon(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None,
+    before_turn_id: str | None,
+) -> int:
+    horizon = db.scalar(
+        select(Task.conversation_event_sequence).where(Task.id == task_id)
     )
+    if horizon is None:
+        raise ValueError(f"Task {task_id} does not exist")
+    if before_turn_id is not None:
+        boundary = db.scalar(
+            select(TaskExecutionEvent.sequence).where(
+                TaskExecutionEvent.task_id == task_id,
+                TaskExecutionEvent.scope_id == "root",
+                TaskExecutionEvent.kind == "input_accepted",
+                TaskExecutionEvent.turn_id == before_turn_id,
+            )
+        )
+        if boundary is None:
+            raise ValueError(
+                f"Current turn has no accepted event (task_id={task_id}, turn_id={before_turn_id})"
+            )
+        horizon = min(horizon, boundary - 1)
+    elif before_message_id is not None:
+        # Queued commands retain the old integer meaning. This is an identity
+        # join only; no legacy transcript content enters the model.
+        boundary = db.scalar(
+            select(TaskExecutionEvent.sequence)
+            .join(
+                TaskChatMessage,
+                TaskChatMessage.execution_event_id == TaskExecutionEvent.event_id,
+            )
+            .where(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.id == before_message_id,
+                TaskExecutionEvent.task_id == task_id,
+                TaskExecutionEvent.scope_id == "root",
+            )
+        )
+        if boundary is None:
+            raise ValueError(
+                f"Historical cutoff has no root execution event (task_id={task_id}, message_id={before_message_id})"
+            )
+        horizon = min(horizon, boundary - 1)
+    return int(horizon)
+
+
+def load_task_event_skill_name(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None = None,
+    before_turn_id: str | None = None,
+) -> str | None:
+    """Read only the latest root skill selection at the committed horizon."""
+    if before_message_id is None and before_turn_id is None:
+        horizon: Any = (
+            select(Task.conversation_event_sequence)
+            .where(Task.id == task_id)
+            .scalar_subquery()
+        )
+    else:
+        horizon = _load_task_event_horizon(
+            db,
+            task_id,
+            before_message_id=before_message_id,
+            before_turn_id=before_turn_id,
+        )
     event = db.scalar(
         select(TaskExecutionEvent)
         .where(
@@ -158,13 +226,27 @@ def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
     return _selected_skill_name(event) if event is not None else None
 
 
-def load_task_event_loaded_skill_names(db: Session, task_id: int) -> list[str]:
+def load_task_event_loaded_skill_names(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None = None,
+    before_turn_id: str | None = None,
+) -> list[str]:
     """Names of skills the task loaded successfully through ``load_skill``."""
-    horizon = (
-        select(Task.conversation_event_sequence)
-        .where(Task.id == task_id)
-        .scalar_subquery()
-    )
+    if before_message_id is None and before_turn_id is None:
+        horizon: Any = (
+            select(Task.conversation_event_sequence)
+            .where(Task.id == task_id)
+            .scalar_subquery()
+        )
+    else:
+        horizon = _load_task_event_horizon(
+            db,
+            task_id,
+            before_message_id=before_message_id,
+            before_turn_id=before_turn_id,
+        )
     events = db.scalars(
         select(TaskExecutionEvent)
         .where(
@@ -181,40 +263,9 @@ def load_task_event_loaded_skill_names(db: Session, task_id: int) -> list[str]:
         )
         .order_by(TaskExecutionEvent.sequence)
     ).all()
-    successful_calls: set[str] = set()
-    failed_calls: set[str] = set()
-    for event in events:
-        if event.kind == "tool_execution_start":
-            continue
-        data = _data(event)
-        if str(data.get("tool_name") or "") != "load_skill":
-            continue
-        call_id = str(data.get("tool_call_id") or "").strip()
-        if not call_id:
-            continue
-        if event.kind == "tool_execution_failed":
-            failed_calls.add(call_id)
-        elif data.get("success") is not False and data.get("is_error") is not True:
-            successful_calls.add(call_id)
-    successful_calls -= failed_calls
-    names: list[str] = []
-    seen: set[str] = set()
-    for event in events:
-        if event.kind != "tool_execution_start":
-            continue
-        data = _data(event)
-        if str(data.get("tool_name") or "") != "load_skill":
-            continue
-        if str(data.get("tool_call_id") or "").strip() not in successful_calls:
-            continue
-        params = data.get("tool_params")
-        if not isinstance(params, dict):
-            continue
-        skill_name = str(params.get("skill_name") or "").strip()
-        if skill_name and skill_name not in seen:
-            seen.add(skill_name)
-            names.append(skill_name)
-    return names
+    return loaded_skill_names_from_tool_events(
+        (str(event.kind), _data(event)) for event in events
+    )
 
 
 _MODEL_KINDS = frozenset(
@@ -549,47 +600,12 @@ def _load_task_event_context(
     before_turn_id: str | None,
     read: ExecutionEventReadMeasurement,
 ) -> TaskEventContext:
-    horizon = db.scalar(
-        select(Task.conversation_event_sequence).where(Task.id == task_id)
+    horizon = _load_task_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
     )
-    if horizon is None:
-        raise ValueError(f"Task {task_id} does not exist")
-    if before_turn_id is not None:
-        boundary = db.scalar(
-            select(TaskExecutionEvent.sequence).where(
-                TaskExecutionEvent.task_id == task_id,
-                TaskExecutionEvent.scope_id == "root",
-                TaskExecutionEvent.kind == "input_accepted",
-                TaskExecutionEvent.turn_id == before_turn_id,
-            )
-        )
-        if boundary is None:
-            raise ValueError(
-                f"Current turn has no accepted event (task_id={task_id}, turn_id={before_turn_id})"
-            )
-        horizon = min(horizon, boundary - 1)
-    elif before_message_id is not None:
-        # Queued commands retain the old integer meaning. This is an identity
-        # join only; no legacy transcript content enters the model.
-        boundary = db.scalar(
-            select(TaskExecutionEvent.sequence)
-            .join(
-                TaskChatMessage,
-                TaskChatMessage.execution_event_id == TaskExecutionEvent.event_id,
-            )
-            .where(
-                TaskChatMessage.task_id == task_id,
-                TaskChatMessage.id == before_message_id,
-                TaskExecutionEvent.task_id == task_id,
-                TaskExecutionEvent.scope_id == "root",
-            )
-        )
-        if boundary is None:
-            raise ValueError(
-                f"Historical cutoff has no root execution event (task_id={task_id}, message_id={before_message_id})"
-            )
-        horizon = min(horizon, boundary - 1)
-
     events = _load_model_events(db, task_id, horizon)
     read.rows = len(events)
     return _project(db, task_id, horizon, events)
@@ -863,6 +879,13 @@ def _project(
                 f"Tool result has no matching start (task_id={task_id}, event_id={end.event_id})"
             )
 
+    loaded_skill_names = tuple(
+        loaded_skill_names_from_tool_events(
+            (str(event.kind), _data(event))
+            for event in events
+            if event.kind in _TOOL_KINDS
+        )
+    )
     messages = [
         message
         for _, group in sorted(entries, key=lambda entry: entry[0])
@@ -892,4 +915,4 @@ def _project(
             "sequence": int(events[-1].sequence),
         }
     )
-    return TaskEventContext(messages, watermark, skill_name)
+    return TaskEventContext(messages, watermark, skill_name, loaded_skill_names)

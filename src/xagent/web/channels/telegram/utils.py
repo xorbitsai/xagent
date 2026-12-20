@@ -219,6 +219,7 @@ async def restore_telegram_task_context(
     """Restore prior chat transcript and execution context for a Telegram turn."""
     from ...services.chat_history_service import load_task_transcript_window
     from ...services.task_execution_context_service import (
+        apply_task_execution_recovery_state,
         load_task_execution_recovery_state,
     )
 
@@ -232,8 +233,7 @@ async def restore_telegram_task_context(
     recovery_state: dict[str, Any] = await load_task_execution_recovery_state(
         db, task_id
     )
-    agent_service.set_execution_context_messages(recovery_state.get("messages", []))
-    agent_service.set_recovered_skill_context(recovery_state.get("skill_context"))
+    apply_task_execution_recovery_state(agent_service, recovery_state)
 
 
 def persist_telegram_assistant_turn(

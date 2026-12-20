@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -171,22 +169,16 @@ def _decode_utf8_text(raw: bytes) -> str:
         ) from exc
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+def _read_bounded_stream(handle: Any, max_bytes: int) -> bytes:
     try:
-        metadata = path.stat()
-    except OSError as exc:
-        raise ArtifactRefResolutionError("Artifact file is not available.") from exc
-    if not stat.S_ISREG(metadata.st_mode):
-        raise ArtifactRefResolutionError("Artifact path is not a regular file.")
-    if metadata.st_size > max_bytes:
-        raise ArtifactRefResolutionError(
-            f"Artifact exceeds the {max_bytes}-byte expansion limit."
-        )
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        raw: bytes = handle.read(max_bytes + 1)
     except OSError as exc:
         raise ArtifactRefResolutionError("Artifact file could not be read.") from exc
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
     if len(raw) > max_bytes:
         raise ArtifactRefResolutionError(
             f"Artifact exceeds the {max_bytes}-byte expansion limit."
@@ -210,28 +202,29 @@ def resolve_artifact_content_text(
                 "Resolving an artifact file reference requires a task workspace."
             )
         try:
-            path = workspace.resolve_file_id_detached(ref_target)
+            handle = workspace.open_authorized_file_for_artifact_read(
+                ref_target, max_bytes=max_bytes
+            )
+        except FileNotFoundError as exc:
+            raise ArtifactRefResolutionError(
+                "Artifact file was not found or is not accessible."
+            ) from exc
+        except ValueError as exc:
+            if str(exc).startswith("Artifact exceeds"):
+                raise ArtifactRefResolutionError(str(exc)) from exc
+            raise ArtifactRefResolutionError(
+                "Artifact file reference could not be resolved."
+            ) from exc
         except Exception as exc:
             raise ArtifactRefResolutionError(
                 "Artifact file reference could not be resolved."
             ) from exc
-        if path is None:
-            raise ArtifactRefResolutionError(
-                "Artifact file was not found or is not accessible."
-            )
-        try:
-            resolved = Path(path).resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ArtifactRefResolutionError(
-                "Artifact file reference could not be resolved."
-            ) from exc
-        raw = _read_bounded_regular_file(resolved, max_bytes)
+        raw = _read_bounded_stream(handle, max_bytes)
         return _decode_utf8_text(raw)
 
     if ref_kind == ARTIFACT_SPILL_HOST:
         from .tool_result_spill import (
-            SPILL_DIGEST_HEX_CHARS,
-            resolve_spilled_under,
+            read_verified_spilled_bytes,
             spill_dir_for_workspace,
         )
 
@@ -247,21 +240,22 @@ def resolve_artifact_content_text(
             raise ArtifactRefResolutionError(
                 "Stored artifact is unavailable: no spill directory is available."
             )
-        resolved_spill = resolve_spilled_under(effective_spill_dir, ref_target)
-        if resolved_spill is None:
+        spill_raw, failure = read_verified_spilled_bytes(
+            effective_spill_dir, ref_target, max_bytes=max_bytes
+        )
+        if failure == "too_large":
             raise ArtifactRefResolutionError(
-                "Stored artifact is not available in this workspace."
+                f"Artifact exceeds the {max_bytes}-byte expansion limit."
             )
-        raw = _read_bounded_regular_file(resolved_spill, max_bytes)
-        filename = ref_target.rsplit("/", 1)[-1]
-        stem = filename.rsplit(".", 1)[0]
-        _, separator, stored_digest = stem.rpartition("-")
-        actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
-        if not separator or stored_digest != actual_digest:
+        if failure == "integrity":
             raise ArtifactRefResolutionError(
                 "Stored artifact failed its integrity check."
             )
-        return _decode_utf8_text(raw)
+        if spill_raw is None or failure is not None:
+            raise ArtifactRefResolutionError(
+                "Stored artifact is not available in this workspace."
+            )
+        return _decode_utf8_text(spill_raw)
 
     raise ArtifactRefResolutionError(f"Unknown artifact reference kind: {ref_kind!r}")
 
@@ -363,11 +357,19 @@ def format_artifact_ref_observation_hint(
             filename, mime_type if isinstance(mime_type, str) else None
         ):
             return
+        size = ref.get("size")
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, int)
+            or size < 0
+            or size > ARTIFACT_REF_MAX_BYTES
+        ):
+            return
         try:
             uri = build_artifact_content_ref(file_id)
         except ValueError:
             return
-        add_entry(_hint_label(filename), _format_size_label(ref.get("size")), uri)
+        add_entry(_hint_label(filename), _format_size_label(size), uri)
 
     result_dict: dict[str, Any] = {}
     if isinstance(result, Mapping):
@@ -399,18 +401,29 @@ def format_artifact_ref_observation_hint(
         relative_path = record.get("relative_path")
         if not isinstance(relative_path, str):
             continue
+        stored_bytes = record.get("stored_bytes")
+        if (
+            isinstance(stored_bytes, int)
+            and not isinstance(stored_bytes, bool)
+            and stored_bytes >= 0
+        ):
+            if stored_bytes > ARTIFACT_REF_MAX_BYTES:
+                continue
+            size_label = _format_size_label(stored_bytes)
+        else:
+            original_chars = record.get("original_chars")
+            if (
+                isinstance(original_chars, bool)
+                or not isinstance(original_chars, int)
+                or original_chars < 0
+                or original_chars * 4 > ARTIFACT_REF_MAX_BYTES
+            ):
+                continue
+            size_label = f"{original_chars} chars"
         try:
             uri = build_spilled_artifact_content_ref(relative_path)
         except ValueError:
             continue
-        original_chars = record.get("original_chars")
-        size_label = (
-            f"{original_chars} chars"
-            if isinstance(original_chars, int)
-            and not isinstance(original_chars, bool)
-            and original_chars >= 0
-            else ""
-        )
         add_entry(
             _hint_label(relative_path.rsplit("/", 1)[-1]),
             size_label,

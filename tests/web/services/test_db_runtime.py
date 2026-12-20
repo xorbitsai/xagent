@@ -340,16 +340,25 @@ async def test_regain_cancelled_while_its_thread_waits_ends_after_the_thread(
     )
     holder = Session(engine)
     waiting = Session(engine)
-    try:
-        holder.connection()
-        waiting_for_pool = threading.Event()
-        checkout = waiting.connection
+    waiting_for_pool = threading.Event()
+    # Held by the checkout thread while it uses ``waiting``. Cleanup takes it
+    # before closing anything, and a thread that starts after that finds
+    # ``closed`` set and leaves the session alone.
+    in_use = threading.Lock()
+    closed = False
+    checkout = waiting.connection
 
-        def announce_then_check_out() -> object:
+    def announce_then_check_out() -> object:
+        with in_use:
+            if closed:
+                raise RuntimeError("checkout started after cleanup")
             waiting_for_pool.set()
             return checkout()
 
-        waiting.connection = announce_then_check_out  # type: ignore[method-assign]
+    waiting.connection = announce_then_check_out  # type: ignore[method-assign]
+    regain: asyncio.Task[None] | None = None
+    try:
+        holder.connection()
         regain = asyncio.create_task(regain_db_connection(waiting))
         await _wait_for_thread_event(waiting_for_pool)
         regain.cancel()
@@ -363,9 +372,18 @@ async def test_regain_cancelled_while_its_thread_waits_ends_after_the_thread(
         waiting.close()
         assert engine.pool.checkedout() == 0
     finally:
+        # On a failure the checkout may still be running: free the connection
+        # it waits for, drain the task, then wait for the thread, so that a
+        # cleanup error never replaces the failure being reported.
         holder.close()
-        waiting.close()
-        engine.dispose()
+        if regain is not None:
+            regain.cancel()
+            await asyncio.wait({regain}, timeout=6)
+        if await asyncio.to_thread(in_use.acquire, timeout=6):
+            closed = True
+            in_use.release()
+            waiting.close()
+            engine.dispose()
 
 
 def test_pool_timeout_classifier_walks_exception_chain() -> None:

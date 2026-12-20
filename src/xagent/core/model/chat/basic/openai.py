@@ -26,6 +26,7 @@ from ..error import (
     is_retryable_stream_error_frame,
     mark_provider_retry_vetoed,
     response_header_retry_vetoed,
+    stream_frame_reports_unknown_usage,
 )
 from ..exceptions import (
     LLMEmptyContentError,
@@ -587,6 +588,39 @@ def _delta_reasoning_fields(delta: Any) -> tuple[list[str], list[str], bool]:
         elif value:
             opaque = True
     return names, texts, opaque
+
+
+_UPSTREAM_WORK_DELTA_FIELDS = (
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+)
+
+
+def _raw_chunk_shows_upstream_work(raw_chunk: Any) -> bool:
+    """Whether a raw SSE chunk proves the upstream has performed work.
+
+    Any non-empty delta field, finish reason or usage counts; an empty
+    keepalive does not. Missing financial metadata is not evidence of nothing.
+    """
+    if getattr(raw_chunk, "usage", None):
+        return True
+    for choice in getattr(raw_chunk, "choices", None) or ():
+        if getattr(choice, "finish_reason", None):
+            return True
+        delta = getattr(choice, "delta", None)
+        if delta is None:
+            continue
+        for name in _UPSTREAM_WORK_DELTA_FIELDS:
+            present, value = field_content(delta, name)
+            if present and value not in (None, "", [], {}):
+                return True
+        _, texts, opaque = _delta_reasoning_fields(delta)
+        if any(texts) or opaque:
+            return True
+    return False
 
 
 async def _close_stream(stream: Any) -> None:
@@ -1259,9 +1293,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error(
-                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
-            ) from e
+            raise _model_provider_error("OpenAI API error", e) from e
 
         except Exception as e:
             # Handle any other unexpected errors
@@ -1555,9 +1587,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error(
-                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
-            ) from e
+            raise _model_provider_error("OpenAI API error", e) from e
 
         except Exception as e:
             # Handle any other unexpected errors
@@ -1659,6 +1689,7 @@ class OpenAICompatibleLLM(BaseLLM):
         )
 
         stream_retry_vetoed = False
+        upstream_work_started = False
 
         try:
             # Create streaming response
@@ -1769,6 +1800,10 @@ class OpenAICompatibleLLM(BaseLLM):
 
                 # Store last raw chunk for potential usage extraction
                 last_raw_chunk = raw_chunk
+                if not upstream_work_started and _raw_chunk_shows_upstream_work(
+                    raw_chunk
+                ):
+                    upstream_work_started = True
 
                 # Parse chunk
                 reasoning_texts: list[str] = []
@@ -1968,10 +2003,15 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
+            # A stream that already did upstream work, or a frame reporting
+            # unknown usage, may hold a pending reservation, so it must not be
+            # replayed; checkpoint recovery still sees the transient frame.
             retryable = self._stream_retryable(
                 e,
                 retryable=is_retryable_stream_error_frame(e),
-                vetoed=stream_retry_vetoed,
+                vetoed=stream_retry_vetoed
+                or upstream_work_started
+                or stream_frame_reports_unknown_usage(e),
             )
             raise _model_provider_error(
                 "OpenAI API error", e, retryable=retryable

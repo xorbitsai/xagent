@@ -82,9 +82,6 @@ _XINFERENCE_STREAM_FRAME_STATUSES = {
     "upstream_error": 502,
     "upstream_rate_limited": 429,
 }
-# The gateway contract forbids resending a rejection frame, so a rejected 409
-# must not join these even though an HTTP 409 status is transient elsewhere.
-_XINFERENCE_TRANSIENT_STREAM_CODES = frozenset(_XINFERENCE_STREAM_FRAME_STATUSES)
 # The backend statuses the gateway passes on as a rejection: its
 # ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
 # backend/app/api/inference_errors.py) without 429, which has its own code. It
@@ -113,6 +110,33 @@ def xinference_stream_frame_status(exc: BaseException) -> int | None:
     if not isinstance(code, str):
         return None
     return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
+
+
+_UNKNOWN_USAGE_FLAGS = ("usage_unknown", "unknown_usage")
+_UNKNOWN_USAGE_CODES = frozenset({"usage_unknown", "unknown_usage"})
+
+
+def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
+    """Whether a gateway stream error frame explicitly reports unknown usage.
+
+    A frame that says so may have left billable work this response could not
+    measure, so it must not be replayed even if no caller-visible chunk was
+    produced. An absent financial marker is not the same as an explicit one.
+    """
+    body = getattr(error, "body", None)
+    payloads = [body] if isinstance(body, dict) else []
+    nested = body.get("error") if isinstance(body, dict) else None
+    if isinstance(nested, dict):
+        payloads.append(nested)
+    for payload in payloads:
+        if any(payload.get(flag) is True for flag in _UNKNOWN_USAGE_FLAGS):
+            return True
+        if payload.get("usage_status") == "unknown":
+            return True
+    return any(
+        getattr(error, field, None) in _UNKNOWN_USAGE_CODES
+        for field in ("code", "type")
+    )
 
 
 def _status_code_of(error: BaseException) -> int | None:
@@ -183,7 +207,7 @@ def is_transient_stream_error_frame(error: BaseException) -> bool:
     if getattr(error, "type", None) != "upstream_error":
         return False
     code = getattr(error, "code", None)
-    return isinstance(code, str) and code in _XINFERENCE_TRANSIENT_STREAM_CODES
+    return isinstance(code, str) and code in _XINFERENCE_STREAM_FRAME_STATUSES
 
 
 def is_retryable_stream_error_frame(error: BaseException) -> bool:

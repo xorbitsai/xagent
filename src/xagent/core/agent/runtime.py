@@ -415,13 +415,14 @@ def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
 def _budget_cannot_help(exc: Exception) -> bool:
     """True when asking again with a smaller output budget is pointless.
 
-    Either the failure is transient by class (``retry_on``), so the model's
-    own retries are already spent, or it is a ``ProviderCallError`` -- which
-    by construction carries no cause for ``retry_on`` to read -- whose code a
-    smaller budget cannot fix, or whose ``transient`` flag says the guarded
-    model's retry layer already treated it as transient. ``retry_on`` itself
-    is deliberately not taught these: a host that wraps a guarded model in
-    another retry layer would then retry every exhausted call again.
+    Either the failure is transient by class (``retry_on`` with the live-stream
+    veto bypassed), so replaying it cannot help, or it is a
+    ``ProviderCallError`` -- which by construction carries no cause for
+    ``retry_on`` to read -- whose code a smaller budget cannot fix, or whose
+    ``transient`` flag records recovery classification rather than proof that a
+    retry was spent. ``retry_on`` itself is deliberately not taught these: a
+    host that wraps a guarded model in another retry layer would then retry
+    every exhausted call again.
     """
     if retry_on(exc, honor_stream_veto=False):
         return True
@@ -2540,12 +2541,11 @@ class PatternRuntime:
             if not budgets:
                 raise
             if _budget_cannot_help(exc):
-                # Transient by class -- the LLM object is already wrapped in
-                # backoff retries, so reaching here means those are spent --
-                # or a guarded model's failure that is not about the budget.
-                # Sending the same request again with a smaller output budget
-                # would not address the cause and would double an outage's
-                # cost, for a fallback that is free.
+                # Transient by class (a live-stream veto can still stop the
+                # replay on the first attempt) or a guarded model's failure
+                # that is not about the budget. Sending the same request again
+                # with a smaller output budget would not address the cause and
+                # would double an outage's cost, for a fallback that is free.
                 raise
             if self._interrupt_requested:
                 raise

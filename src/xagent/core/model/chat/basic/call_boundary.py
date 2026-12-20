@@ -183,11 +183,12 @@ _BUDGET_MARKERS = ("max_tokens", "max_output_tokens", "max_completion_tokens")
 class ProviderCallError(RuntimeError):
     """A provider call failed; only a fixed code and message are kept.
 
-    ``transient`` is a text-free flag: the retry predicate (``retry_on``)
-    treats the failure as transient -- behind a retry layer, its retries are
-    already spent -- and the provider did not name the output budget as the
-    problem. A caller that steps its budget down after a failure (the
-    runtime's compaction-summary ladder) stops on it.
+    ``transient`` is a text-free flag: the failure is transient by class
+    (``retry_on`` with the live-stream veto bypassed), so checkpoint recovery
+    may resume it; a refusal that names the output budget is excluded. It does
+    not prove the retry budget was spent -- a live-stream veto stops the replay
+    on the first attempt. A caller that steps its budget down after a failure
+    (the runtime's compaction-summary ladder) stops on it.
 
     ``budget_sensitive`` is a text-free flag: the provider named the output
     budget (for example OpenRouter's 402 "fewer max_tokens"), so the same

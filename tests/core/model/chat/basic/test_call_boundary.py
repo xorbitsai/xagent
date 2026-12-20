@@ -751,9 +751,9 @@ class TestTransient:
     @pytest.mark.parametrize(
         ("error", "transient"),
         [
-            # Retried by the retry layer: its retries are spent.
+            # Transient by class: recovery classification, not proof of replay.
             (LLMRetryableError(f"provider overloaded {SECRET}"), True),
-            # Retried, but the provider named the output budget: a smaller
+            # Transient, but the provider named the output budget: a smaller
             # budget may fix it, so it is not marked.
             (LLMRetryableError("max_tokens: 8000 is too large"), False),
             (LLMRetryableError("max_output_tokens exceeds the limit"), False),
@@ -761,9 +761,7 @@ class TestTransient:
             (_echo(400), False),
         ],
     )
-    async def test_transient_records_what_the_retry_layer_decided(
-        self, error, transient
-    ):
+    async def test_transient_records_recovery_classification(self, error, transient):
         llm = guard_llm_calls(FakeLLM(behaviour=error), call_scope=ScopeProbe())
         with pytest.raises(ProviderCallError) as caught:
             await llm.chat(MESSAGES)

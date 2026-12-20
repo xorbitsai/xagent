@@ -69,9 +69,13 @@ incorrectness rather than an error.
    than infer identity from the model-facing tool alias or stored configuration.
    At resume, the gate re-observes the selected replay target's adapter identity
    and exposes it on :class:`MCPApprovalReplayExecutor` (before dispatch) and on
-   :class:`MCPApprovalReplayContext` (during dispatch); a host that froze those
-   values at pause time must compare them before acknowledging dispatch and
-   refuse on mismatch.
+   :class:`MCPApprovalReplayContext` (during dispatch), alongside the separate
+   read-only :attr:`MCPApprovalReplayExecutor.dispatch_allowed` signal (which
+   is ``False`` when reading adapter identity raised). A host must reconcile
+   any prior durable outcome first, then verify both
+   :attr:`MCPApprovalReplayExecutor.dispatch_allowed` and any frozen identity
+   values before persisting or acknowledging a fresh dispatch marker, refusing
+   if either check fails.
 
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
@@ -477,6 +481,9 @@ class MCPApprovalReplayExecutor:
     performs the acknowledgement immediately before connector dispatch. The
     capability is created for one resume interaction and becomes unusable when
     that resume finishes, so it cannot opt another interaction into dispatch.
+    Check :attr:`dispatch_allowed` before recording a fresh dispatch marker;
+    when ``False``, only reconciliation of prior durable outcomes is safe and
+    awaiting the executor is refused.
     """
 
     def __init__(
@@ -486,6 +493,7 @@ class MCPApprovalReplayExecutor:
         loop: asyncio.AbstractEventLoop,
         adapter_operation_id: str | None = None,
         adapter_connection_fingerprint: str | None = None,
+        dispatch_allowed: bool = True,
     ) -> None:
         _validate_adapter_identity(
             adapter_operation_id,
@@ -495,6 +503,7 @@ class MCPApprovalReplayExecutor:
         self._loop = loop
         self._adapter_operation_id = adapter_operation_id
         self._adapter_connection_fingerprint = adapter_connection_fingerprint
+        self._dispatch_allowed = bool(dispatch_allowed)
         self._dispatch_acknowledged = ThreadEvent()
         self._dispatch_notification = asyncio.Event()
         self._lifecycle_lock = RLock()
@@ -511,6 +520,12 @@ class MCPApprovalReplayExecutor:
         """Adapter connection fingerprint observed on the selected replay target."""
 
         return self._adapter_connection_fingerprint
+
+    @property
+    def dispatch_allowed(self) -> bool:
+        """Whether fresh connector dispatch is permitted on this executor."""
+
+        return self._dispatch_allowed
 
     def acknowledge_dispatch(self) -> None:
         """Mark the host's durable transition into non-retryable dispatch.
@@ -543,6 +558,10 @@ class MCPApprovalReplayExecutor:
         with self._lifecycle_lock:
             if not self._active:
                 raise RuntimeError("approval replay executor is no longer available")
+            if not self._dispatch_allowed:
+                raise RuntimeError(
+                    "MCP adapter identity is unavailable; fresh dispatch is refused"
+                )
         return await _ensure_awaitable(self._execute(arguments))
 
     def _deactivate(self) -> None:
@@ -1407,6 +1426,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
             replay_connection_fingerprint = self.adapter_connection_fingerprint
         except Exception:
             identity_unavailable = True
+            replay_operation_id = None
+            replay_connection_fingerprint = None
             logger.warning(
                 "MCP approval resume could not read adapter identity; consulting "
                 "host resume in reconcile-only mode for tool=%s task_id=%s "
@@ -1423,10 +1444,6 @@ class MCPApprovalGateTool(AbstractBaseTool):
 
         async def execute(arguments: Mapping[str, Any]) -> Any:
             nonlocal used
-            if identity_unavailable:
-                raise RuntimeError(
-                    "MCP adapter identity is unavailable; fresh dispatch is refused"
-                )
             if used:
                 raise RuntimeError("approval replay executor is no longer available")
             used = True
@@ -1459,6 +1476,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
             loop=asyncio.get_running_loop(),
             adapter_operation_id=replay_operation_id,
             adapter_connection_fingerprint=replay_connection_fingerprint,
+            dispatch_allowed=not identity_unavailable,
         )
 
         try:

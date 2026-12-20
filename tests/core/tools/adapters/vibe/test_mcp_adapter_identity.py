@@ -677,6 +677,7 @@ async def test_resume_reconciles_or_reports_dispatch_unknown_when_identity_acces
         return GateDecision.deny()
 
     async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        assert executor.dispatch_allowed is False
         assert executor.adapter_operation_id is None
         assert executor.adapter_connection_fingerprint is None
         if mode[0] == "reconcile_succeeded":
@@ -732,3 +733,198 @@ async def test_resume_reconciles_or_reports_dispatch_unknown_when_identity_acces
     assert (
         failed_reconcile is not None and failed_reconcile.status == "dispatch_unknown"
     )
+
+
+@pytest.mark.asyncio
+async def test_resume_dispatch_allowed_distinguishes_missing_fingerprint_from_throwing_accessor() -> (
+    None
+):
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
+        MCPApprovalReplayExecutor,
+        _gated_interaction_id,
+    )
+    from xagent.core.tools.user_interaction import ToolInteractionSettlement
+
+    class _ConfigurableIdentityTool(AbstractBaseTool):
+        def __init__(
+            self,
+            *,
+            op_id: str | None,
+            raise_on_fingerprint: bool = False,
+        ) -> None:
+            self._op_id = op_id
+            self._raise_on_fingerprint = raise_on_fingerprint
+            self.dispatched: list[dict[str, Any]] = []
+
+        @property
+        def metadata(self) -> ToolMetadata:
+            return ToolMetadata(name=self.name)
+
+        @property
+        def name(self) -> str:
+            return "mcp_notes_write"
+
+        @property
+        def description(self) -> str:
+            return "Write note."
+
+        @property
+        def adapter_operation_id(self) -> str | None:
+            return self._op_id
+
+        @property
+        def adapter_connection_fingerprint(self) -> str | None:
+            if self._raise_on_fingerprint:
+                raise RuntimeError("fingerprint accessor failed")
+            return None
+
+        def args_type(self) -> type[Any]:
+            from pydantic import BaseModel
+
+            return BaseModel
+
+        def return_type(self) -> type[Any]:
+            from pydantic import BaseModel
+
+            return BaseModel
+
+        def run_json_sync(self, args: Mapping[str, Any]) -> Any:
+            raise AssertionError("async only")
+
+        async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+            self.dispatched.append(dict(args))
+            return {"ok": True, "args": dict(args)}
+
+    frozen_identities: dict[str, tuple[str | None, str | None]] = {
+        "op-only-healthy": ("create_note", None),
+        "op-only-broken": ("create_note", None),
+        "none-id-healthy": (None, None),
+        "none-id-broken": (None, None),
+    }
+    prior_outcomes: dict[str, ToolInteractionSettlement] = {
+        "prior-healthy": ToolInteractionSettlement.succeeded({"reconciled": "healthy"}),
+        "prior-broken": ToolInteractionSettlement.succeeded({"reconciled": "broken"}),
+    }
+    written_markers: list[str] = []
+    observed_flags: list[tuple[str, bool, str | None, str | None]] = []
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.deny()
+
+    async def resume(
+        *,
+        interaction_id: str,
+        executor: MCPApprovalReplayExecutor,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        observed_flags.append(
+            (
+                interaction_id,
+                executor.dispatch_allowed,
+                executor.adapter_operation_id,
+                executor.adapter_connection_fingerprint,
+            )
+        )
+        if interaction_id in prior_outcomes:
+            return prior_outcomes[interaction_id]
+        if not executor.dispatch_allowed:
+            return ToolInteractionSettlement.failed(
+                result={"success": False, "status": "error"},
+                error="adapter identity unavailable before marker",
+            )
+        expected_op, expected_fp = frozen_identities[interaction_id]
+        if (
+            executor.adapter_operation_id != expected_op
+            or executor.adapter_connection_fingerprint != expected_fp
+        ):
+            return ToolInteractionSettlement.failed(
+                result={"success": False, "status": "error"},
+                error="adapter identity mismatch",
+            )
+        written_markers.append(interaction_id)
+        executor.acknowledge_dispatch()
+        return ToolInteractionSettlement.succeeded(
+            await executor({"text": interaction_id})
+        )
+
+    healthy_op = _ConfigurableIdentityTool(op_id="create_note")
+    broken_fp_with_op = _ConfigurableIdentityTool(
+        op_id="create_note", raise_on_fingerprint=True
+    )
+    healthy_none = _ConfigurableIdentityTool(op_id=None)
+    broken_fp_none = _ConfigurableIdentityTool(op_id=None, raise_on_fingerprint=True)
+
+    (gated_healthy_op,) = gate_mcp_tools(
+        [healthy_op], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+    (gated_broken_fp_with_op,) = gate_mcp_tools(
+        [broken_fp_with_op], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+    (gated_healthy_none,) = gate_mcp_tools(
+        [healthy_none], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+    (gated_broken_fp_none,) = gate_mcp_tools(
+        [broken_fp_none], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
+    )
+    try:
+        with bind_tool_call_execution_context(_context()):
+            # Both healthy and throwing-fingerprint paths reconcile prior outcomes without writing markers.
+            reconciled_healthy = await gated_healthy_op.resume_user_interaction(
+                interaction_id=_gated_interaction_id("identity-test", "prior-healthy"),
+                response="approve",
+            )
+            reconciled_broken = await gated_broken_fp_with_op.resume_user_interaction(
+                interaction_id=_gated_interaction_id("identity-test", "prior-broken"),
+                response="approve",
+            )
+            # Fresh dispatch: healthy operation-only adapter writes a marker and runs;
+            # throwing fingerprint accessor fails before writing a marker.
+            dispatched_op = await gated_healthy_op.resume_user_interaction(
+                interaction_id=_gated_interaction_id(
+                    "identity-test", "op-only-healthy"
+                ),
+                response="approve",
+            )
+            refused_op = await gated_broken_fp_with_op.resume_user_interaction(
+                interaction_id=_gated_interaction_id("identity-test", "op-only-broken"),
+                response="approve",
+            )
+            # Even when frozen identity is (None, None), dispatch_allowed separates healthy from broken.
+            dispatched_none = await gated_healthy_none.resume_user_interaction(
+                interaction_id=_gated_interaction_id(
+                    "identity-test", "none-id-healthy"
+                ),
+                response="approve",
+            )
+            refused_none = await gated_broken_fp_none.resume_user_interaction(
+                interaction_id=_gated_interaction_id("identity-test", "none-id-broken"),
+                response="approve",
+            )
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert reconciled_healthy is not None and reconciled_healthy.status == "succeeded"
+    assert reconciled_healthy.result == {"reconciled": "healthy"}
+    assert reconciled_broken is not None and reconciled_broken.status == "succeeded"
+    assert reconciled_broken.result == {"reconciled": "broken"}
+    assert dispatched_op is not None and dispatched_op.status == "succeeded"
+    assert refused_op is not None and refused_op.status == "failed"
+    assert dispatched_none is not None and dispatched_none.status == "succeeded"
+    assert refused_none is not None and refused_none.status == "failed"
+    assert written_markers == ["op-only-healthy", "none-id-healthy"]
+    assert healthy_op.dispatched == [{"text": "op-only-healthy"}]
+    assert healthy_none.dispatched == [{"text": "none-id-healthy"}]
+    assert broken_fp_with_op.dispatched == []
+    assert broken_fp_none.dispatched == []
+    assert observed_flags == [
+        ("prior-healthy", True, "create_note", None),
+        ("prior-broken", False, None, None),
+        ("op-only-healthy", True, "create_note", None),
+        ("op-only-broken", False, None, None),
+        ("none-id-healthy", True, None, None),
+        ("none-id-broken", False, None, None),
+    ]

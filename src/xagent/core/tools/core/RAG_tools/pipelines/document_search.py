@@ -853,7 +853,7 @@ def _search_documents_impl(
             )
         warnings.extend(rerank_warnings)
 
-        return _build_pipeline_result(
+        result = _build_pipeline_result(
             status=status,
             search_type=actual_type,
             results=results,
@@ -862,8 +862,13 @@ def _search_documents_impl(
             used_rerank=used_rerank,
             cfg=cfg,
         )
+        progress_manager.complete_task(
+            task_id, success=result.status not in ("error", "failed")
+        )
+        return result
 
     except (RagCoreException, Exception) as exc:
+        progress_manager.complete_task(task_id, success=False)
         return _handle_search_error(
             exc=exc,
             current_step=current_step,

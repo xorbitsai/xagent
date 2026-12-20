@@ -322,3 +322,40 @@ class TestProgressManager:
         assert task is not None
         assert task.user_id == 2
         assert task.status == DocumentProcessingStatus.PENDING
+
+    def test_cleanup_stale_tasks_sweeps_expired_persisted_files(
+        self, monkeypatch, tmp_path
+    ):
+        """Stale-task cleanup periodically removes expired terminal JSON files."""
+        from xagent.core.tools.core.RAG_tools.progress.persistence import (
+            ProgressPersistence,
+        )
+
+        now = [1_700_000_000.0]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+
+        manager = ProgressManager()
+        orig_persistence = manager.persistence
+        orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
+        manager.persistence = ProgressPersistence(storage_dir=str(tmp_path))
+        manager._last_persistence_cleanup = None
+        manager._active_tasks.clear()
+        try:
+            task_id = manager.create_task("search", task_id="search_expire_01", user_id=1)
+            manager.complete_task(task_id, success=True)
+            assert len(list(tmp_path.glob("*.json"))) == 1
+
+            # Still inside retention window: file survives.
+            now[0] += 2 * 3600
+            manager._cleanup_stale_tasks()
+            assert len(list(tmp_path.glob("*.json"))) == 1
+
+            # Past 24-hour retention window: file is removed automatically.
+            now[0] += 25 * 3600
+            manager.create_task("search", task_id="search_fresh_02", user_id=1)
+            remaining = [p.name for p in tmp_path.glob("*.json")]
+            assert remaining == ["search_fresh_02.json"]
+        finally:
+            manager._active_tasks.clear()
+            manager.persistence = orig_persistence
+            manager._last_persistence_cleanup = orig_last_cleanup

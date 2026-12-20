@@ -711,3 +711,92 @@ def test_search_documents_passes_resolved_model_name_to_query_encoding(
     adapter.encode.assert_called_once_with(
         document_search.QWEN3_EMBEDDING_QUERY_INSTRUCTION + "what is x"
     )
+
+
+@pytest.mark.parametrize(
+    "mode,expected_status",
+    [
+        ("success", "SUCCESS"),
+        ("error_result", "FAILED"),
+        ("exception", "FAILED"),
+    ],
+)
+def test_search_documents_completes_and_cleans_up_repeated_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    expected_status: str,
+) -> None:
+    """Repeated searches finalize their tasks on success, error results, and exceptions."""
+    import time
+
+    from xagent.core.tools.core.RAG_tools.core.schemas import (
+        DocumentProcessingStatus,
+        SparseSearchResponse,
+    )
+    from xagent.core.tools.core.RAG_tools.progress.manager import ProgressManager
+    from xagent.core.tools.core.RAG_tools.progress.persistence import (
+        ProgressPersistence,
+    )
+
+    monkeypatch.setattr(
+        "xagent.core.tools.core.RAG_tools.management.collection_manager."
+        "resolve_effective_embedding_model_sync",
+        lambda _collection, model_id: model_id,
+    )
+    _patch_embedding_adapter(monkeypatch, "emb-model")
+
+    def fake_search_sparse(**_kwargs: Any) -> SparseSearchResponse:
+        if mode == "exception":
+            raise RuntimeError("sparse boom")
+        return SparseSearchResponse(
+            results=[],
+            total_count=0,
+            status="error" if mode == "error_result" else "success",
+            warnings=[],
+            fts_enabled=True,
+            query_text="same query",
+        )
+
+    monkeypatch.setattr(document_search, "search_sparse", fake_search_sparse)
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    manager = ProgressManager()
+    orig_persistence = manager.persistence
+    orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
+    manager.persistence = ProgressPersistence(storage_dir=str(tmp_path))
+    manager._last_persistence_cleanup = None
+    manager._active_tasks.clear()
+    try:
+        for _ in range(5):
+            result = document_search.search_documents(
+                collection="kb_cleanup",
+                query_text="same query",
+                config=SearchConfig(
+                    search_type=SearchType.SPARSE,
+                    top_k=3,
+                    embedding_model_id="emb-model",
+                ),
+                progress_manager=manager,
+                user_id=1,
+            )
+            if mode == "success":
+                assert result.status == "success"
+            else:
+                assert result.status == "error"
+
+        tasks = manager.get_active_tasks(user_id=1)
+        assert len(tasks) == 5
+        expected_enum = DocumentProcessingStatus[expected_status]
+        assert all(task.status == expected_enum for task in tasks.values())
+        assert len(list(tmp_path.glob("*.json"))) == 5
+
+        now[0] += 48 * 3600
+        assert manager.get_active_tasks(user_id=1) == {}
+        assert list(tmp_path.glob("*.json")) == []
+    finally:
+        manager._active_tasks.clear()
+        manager.persistence = orig_persistence
+        manager._last_persistence_cleanup = orig_last_cleanup

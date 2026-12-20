@@ -1715,6 +1715,7 @@ def _process_document_impl(
                 parse_hash=parse_hash,
                 user_id=user_id,
             )
+            progress_manager.complete_task(task_id, success=True)
             return IngestionResult(
                 status="success",
                 doc_id=doc_id,

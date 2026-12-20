@@ -26,6 +26,8 @@ class ProgressManager:
 
     _instance: Optional[ProgressManager] = None
     _instance_lock = threading.Lock()
+    PERSISTENCE_CLEANUP_INTERVAL_SECONDS = 3600
+    PERSISTENCE_CLEANUP_MAX_AGE_HOURS = 24
 
     def __new__(cls, *args: Any, **kwargs: Any) -> ProgressManager:
         """Ensure singleton pattern."""
@@ -48,6 +50,7 @@ class ProgressManager:
         self.broadcaster = broadcaster or progress_broadcaster
         self._active_tasks: Dict[str, TaskProgress] = {}
         self._lock = threading.RLock()
+        self._last_persistence_cleanup: Optional[float] = None
         self._initialized: bool = True
 
         # For broadcasting from sync context to async broadcaster
@@ -142,6 +145,7 @@ class ProgressManager:
 
         now = time.time()
         tasks_to_remove = []
+        run_persistence_cleanup = False
 
         with self._lock:
             for task_id, task in self._active_tasks.items():
@@ -156,6 +160,23 @@ class ProgressManager:
             for task_id in tasks_to_remove:
                 self._active_tasks.pop(task_id, None)
                 logger.debug("Cleaned up stale task: %s", task_id)
+
+            last_cleanup = getattr(self, "_last_persistence_cleanup", None)
+            if (
+                last_cleanup is None
+                or now < last_cleanup
+                or now - last_cleanup >= self.PERSISTENCE_CLEANUP_INTERVAL_SECONDS
+            ):
+                self._last_persistence_cleanup = now
+                run_persistence_cleanup = True
+
+        if run_persistence_cleanup:
+            cleanup = getattr(self.persistence, "cleanup_old_tasks", None)
+            if callable(cleanup):
+                try:
+                    cleanup(max_age_hours=self.PERSISTENCE_CLEANUP_MAX_AGE_HOURS)
+                except Exception as exc:
+                    logger.debug("Failed to clean up old persisted tasks: %s", exc)
 
     def get_task_progress(self, task_id: str) -> Optional[TaskProgress]:
         """Get current progress for a task."""

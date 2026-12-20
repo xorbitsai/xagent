@@ -1945,6 +1945,79 @@ def test_source_with_a_scope_still_refuses_nested_mcp(
     _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
 
     assert has_approval_gate_for_source("slack") is True
+    assert has_approval_gate_for_source("slack", execution_context=_context()) is True
+
+
+@pytest.mark.asyncio
+async def test_context_applies_to_gates_and_scopes_nested_mcp_without_blocking_resume(
+    registrations: list[Any],
+) -> None:
+    in_scope = [False]
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("interaction-ctx-1")
+
+    resumed: list[str] = []
+
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        resumed.append("yes")
+        return ToolInteractionSettlement.succeeded(await executor({"text": "a"}))
+
+    _register(
+        registrations,
+        gate,
+        resume,
+        context_applies_to=lambda ctx: in_scope[0] and ctx is not None,
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    # Out of scope: direct call passes through and nested check returns False.
+    ctx = _context()
+    assert has_approval_gate_for_source("slack", execution_context=ctx) is False
+    # Without execution_context, fails closed.
+    assert has_approval_gate_for_source("slack") is True
+    with bind_tool_call_execution_context(ctx):
+        passed = await tool.run_json_async({"text": "bypass"})
+    assert passed["success"] is True
+    assert target.calls == [{"text": "bypass"}]
+
+    # In scope: pauses; then context_applies_to flips False (e.g. flag rollback)
+    # and the paused interaction still resumes cleanly.
+    in_scope[0] = True
+    assert has_approval_gate_for_source("slack", execution_context=ctx) is True
+    with bind_tool_call_execution_context(ctx):
+        paused = await tool.run_json_async({"text": "a"})
+        assert paused["status"] == "waiting_for_user"
+        in_scope[0] = False
+        assert has_approval_gate_for_source("slack", execution_context=ctx) is False
+        settlement = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+    assert resumed == ["yes"]
+    assert settlement is not None and settlement.status == "succeeded"
+    assert target.calls == [{"text": "bypass"}, {"text": "a"}]
+
+
+def test_context_applies_to_fails_closed_on_error_and_rejects_async(
+    registrations: list[Any],
+) -> None:
+    def boom(_: Any) -> bool:
+        raise RuntimeError("broken predicate")
+
+    _register(registrations, lambda _: None, _unused_resume, context_applies_to=boom)
+    assert has_approval_gate_for_source("slack", execution_context=_context()) is True
+
+    async def async_pred(_: Any) -> bool:
+        return False
+
+    with pytest.raises(TypeError, match="context_applies_to"):
+        register_mcp_approval_gate(
+            task_source="other",
+            gate=lambda _: None,
+            resume=_unused_resume,
+            context_applies_to=async_pred,  # type: ignore[arg-type]
+        )
 
 
 def test_gated_interaction_source_public_shape() -> None:

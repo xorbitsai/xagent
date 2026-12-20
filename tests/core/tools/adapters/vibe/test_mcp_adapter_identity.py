@@ -525,3 +525,155 @@ async def test_loader_withholds_fingerprint_for_sdk_oauth_auth(
 
     assert captured[0].adapter_operation_id == "save-file"
     assert captured[0].adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_resume_exposes_replay_adapter_identity_before_and_during_dispatch() -> (
+    None
+):
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
+        MCPApprovalReplayContext,
+        MCPApprovalReplayExecutor,
+        ToolInteractionSettlement,
+        current_mcp_approval_replay_context,
+    )
+
+    class _IdentityTool(AbstractBaseTool):
+        def __init__(self, op_id: str, fp: str | None) -> None:
+            self._op_id = op_id
+            self._fp = fp
+            self.seen_replay: list[MCPApprovalReplayContext | None] = []
+
+        @property
+        def metadata(self) -> ToolMetadata:
+            return ToolMetadata(name=self.name)
+
+        @property
+        def name(self) -> str:
+            return "mcp_notes_write"
+
+        @property
+        def description(self) -> str:
+            return "Write note."
+
+        @property
+        def adapter_operation_id(self) -> str:
+            return self._op_id
+
+        @property
+        def adapter_connection_fingerprint(self) -> str | None:
+            return self._fp
+
+        def args_type(self) -> type[Any]:
+            from pydantic import BaseModel
+
+            return BaseModel
+
+        def return_type(self) -> type[Any]:
+            from pydantic import BaseModel
+
+            return BaseModel
+
+        def run_json_sync(self, args: Mapping[str, Any]) -> Any:
+            raise AssertionError("async only")
+
+        async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+            self.seen_replay.append(current_mcp_approval_replay_context())
+            return {"ok": True, "args": dict(args)}
+
+    frozen: list[tuple[str | None, str | None]] = []
+    seen_on_executor: list[tuple[str | None, str | None]] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        frozen.append((call.adapter_operation_id, call.adapter_connection_fingerprint))
+        return GateDecision.require_approval("interaction-replay-1")
+
+    async def resume(
+        *, executor: MCPApprovalReplayExecutor, **_: Any
+    ) -> ToolInteractionSettlement:
+        seen_on_executor.append(
+            (executor.adapter_operation_id, executor.adapter_connection_fingerprint)
+        )
+        if (
+            executor.adapter_operation_id != frozen[0][0]
+            or executor.adapter_connection_fingerprint != frozen[0][1]
+        ):
+            return ToolInteractionSettlement.failed(
+                result={"success": False, "status": "error"},
+                error="adapter identity mismatch",
+            )
+        return ToolInteractionSettlement.succeeded(await executor({"text": "hello"}))
+
+    fp = "a" * 64
+    original = _IdentityTool("create_note", fp)
+    swapped = _IdentityTool("delete_note", fp)
+    (gated_original,) = gate_mcp_tools(
+        [original], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+    (gated_swapped,) = gate_mcp_tools(
+        [swapped], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
+    )
+    try:
+        with bind_tool_call_execution_context(_context()):
+            paused = await gated_original.run_json_async({"text": "hello"})
+            # Swapped raw operation on the same model-facing name is rejected before dispatch.
+            mismatch = await gated_swapped.resume_user_interaction(
+                interaction_id=paused["interaction_id"], response="approve"
+            )
+            # Matching replay target dispatches and binds replay adapter identity.
+            matched = await gated_original.resume_user_interaction(
+                interaction_id=paused["interaction_id"], response="approve"
+            )
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert mismatch is not None and mismatch.status == "failed"
+    assert swapped.seen_replay == []
+    assert matched is not None and matched.status == "succeeded"
+    assert seen_on_executor == [("delete_note", fp), ("create_note", fp)]
+    assert len(original.seen_replay) == 1
+    assert original.seen_replay[0] is not None
+    assert original.seen_replay[0].adapter_operation_id == "create_note"
+    assert original.seen_replay[0].adapter_connection_fingerprint == fp
+
+
+@pytest.mark.asyncio
+async def test_resume_fails_closed_when_replay_adapter_identity_accessor_raises() -> (
+    None
+):
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
+        _gated_interaction_id,
+    )
+
+    resume_calls: list[Any] = []
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.deny()
+
+    async def resume(**kwargs: Any) -> Any:
+        resume_calls.append(kwargs)
+        raise AssertionError("resume hook must not run")
+
+    handle = register_mcp_approval_gate(
+        task_source="identity-test", gate=gate, resume=resume
+    )
+    try:
+        (broken,) = gate_mcp_tools(
+            [_BrokenIdentityTarget()],
+            connection={"id": 7},
+            connector_ref=ConnectorRef("mcp", 7),
+        )
+        with bind_tool_call_execution_context(_context()):
+            settlement = await broken.resume_user_interaction(
+                interaction_id=_gated_interaction_id("identity-test", "host-1"),
+                response="approve",
+            )
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert resume_calls == []
+    assert settlement is not None and settlement.status == "failed"

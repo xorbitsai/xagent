@@ -60,16 +60,17 @@ incorrectness rather than an error.
    ledger froze at approval time, and refuse on mismatch. Until it does, the
    "approved call == executed call" property is *not* enforced anywhere.
 
-3. **Treat missing adapter identity as non-reusable.** When present,
-   :attr:`GatedCall.adapter_operation_id` and
+3. **Treat missing adapter identity as non-reusable and verify it at resume.**
+   When present, :attr:`GatedCall.adapter_operation_id` and
    :attr:`GatedCall.adapter_connection_fingerprint` identify the raw operation
    and connection the adapter will dispatch. The gate forwards only evidence the
    adapter supplies; ``None`` means the host must use one-time approval rather
    than infer identity from the model-facing tool alias or stored configuration.
-   These values are observed before the decision: the resume callback receives
-   no raw identity for the selected replay target (resume may rebuild tools), so
-   a host cannot compare its frozen identity with the actual replay target
-   through the resume hook.
+   At resume, the gate re-observes the selected replay target's adapter identity
+   and exposes it on :class:`MCPApprovalReplayExecutor` (before dispatch) and on
+   :class:`MCPApprovalReplayContext` (during dispatch); a host that froze those
+   values at pause time must compare them before acknowledging dispatch and
+   refuse on mismatch.
 
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
@@ -254,8 +255,9 @@ class GatedCall:
     ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are optional
     evidence from the wrapped adapter about the call it will dispatch. They are
     ``None`` when the adapter cannot prove them; a host must then fall back to
-    one-time approval. They describe the pre-decision target and are not
-    re-observed at resume.
+    one-time approval. At resume, the gate re-observes these attributes on the
+    selected replay target and exposes them on
+    :class:`MCPApprovalReplayExecutor` and :class:`MCPApprovalReplayContext`.
     """
 
     connector_ref: ConnectorRef
@@ -361,6 +363,7 @@ class GateDecision:
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
 ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
+ContextScopeHook = Callable[[ToolCallExecutionContext | None], bool]
 
 
 @dataclass(frozen=True)
@@ -390,6 +393,20 @@ class MCPApprovalReplayContext:
     interaction_id: str
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
+    adapter_operation_id: str | None = None
+    adapter_connection_fingerprint: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_adapter_identity_value(
+            self.adapter_operation_id,
+            "adapter_operation_id",
+            MAX_ADAPTER_OPERATION_ID_LENGTH,
+        )
+        validate_adapter_identity_value(
+            self.adapter_connection_fingerprint,
+            "adapter_connection_fingerprint",
+            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+        )
 
 
 class MCPApprovalReplayExecutor:
@@ -413,13 +430,39 @@ class MCPApprovalReplayExecutor:
         *,
         execute: Callable[[Mapping[str, Any]], Any],
         loop: asyncio.AbstractEventLoop,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
     ) -> None:
+        validate_adapter_identity_value(
+            adapter_operation_id,
+            "adapter_operation_id",
+            MAX_ADAPTER_OPERATION_ID_LENGTH,
+        )
+        validate_adapter_identity_value(
+            adapter_connection_fingerprint,
+            "adapter_connection_fingerprint",
+            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+        )
         self._execute = execute
         self._loop = loop
+        self._adapter_operation_id = adapter_operation_id
+        self._adapter_connection_fingerprint = adapter_connection_fingerprint
         self._dispatch_acknowledged = ThreadEvent()
         self._dispatch_notification = asyncio.Event()
         self._lifecycle_lock = RLock()
         self._active = True
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        """Raw adapter operation id observed on the selected replay target."""
+
+        return self._adapter_operation_id
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        """Adapter connection fingerprint observed on the selected replay target."""
+
+        return self._adapter_connection_fingerprint
 
     def acknowledge_dispatch(self) -> None:
         """Mark the host's durable transition into non-retryable dispatch.
@@ -467,6 +510,7 @@ class _RegisteredHooks:
     timeout_seconds: float
     dispatch_observe_seconds: float
     applies_to: ScopeHook | None = None
+    context_applies_to: ContextScopeHook | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -487,8 +531,16 @@ def register_mcp_approval_gate(
     timeout_seconds: float = 10.0,
     dispatch_observe_seconds: float | None = None,
     applies_to: ScopeHook | None = None,
+    context_applies_to: ContextScopeHook | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
+
+    ``context_applies_to(context)`` is an optional synchronous predicate that
+    depends only on the bound :class:`ToolCallExecutionContext` (never on tool
+    identity). Because it needs no tool identity, both first-dispatch gating
+    and nested delegation refusal (:func:`has_approval_gate_for_source`) can
+    evaluate it; exactly ``False`` treats the context as out of scope, and
+    anything else, including an exception, fails closed and keeps it in scope.
 
     ``applies_to(context, tool_name, connector_ref)`` is an optional
     synchronous scope predicate, evaluated on a call's first dispatch before
@@ -521,6 +573,11 @@ def register_mcp_approval_gate(
         not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
     ):
         raise TypeError("applies_to must be a synchronous callable")
+    if context_applies_to is not None and (
+        not callable(context_applies_to)
+        or inspect.iscoroutinefunction(context_applies_to)
+    ):
+        raise TypeError("context_applies_to must be a synchronous callable")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     if dispatch_observe_seconds is not None and (
@@ -545,6 +602,7 @@ def register_mcp_approval_gate(
             timeout_seconds=float(timeout_seconds),
             dispatch_observe_seconds=resolved_observe_seconds,
             applies_to=applies_to,
+            context_applies_to=context_applies_to,
         )
     return handle
 
@@ -565,7 +623,30 @@ def _registration_for(task_source: str | None) -> _RegisteredHooks | None:
         return _REGISTRATIONS.get(task_source) if task_source is not None else None
 
 
-def has_approval_gate_for_source(task_source: str | None) -> bool:
+def _context_in_scope(
+    registration: _RegisteredHooks,
+    context: ToolCallExecutionContext | None,
+) -> bool:
+    if registration.context_applies_to is None:
+        return True
+    try:
+        in_scope = registration.context_applies_to(context)
+    except Exception:
+        logger.warning(
+            "MCP approval gate context scope predicate failed for source=%r; "
+            "treating context as in scope",
+            registration.handle.task_source,
+            exc_info=True,
+        )
+        return True
+    return in_scope is not False
+
+
+def has_approval_gate_for_source(
+    task_source: str | None,
+    *,
+    execution_context: ToolCallExecutionContext | None = None,
+) -> bool:
     """Whether calls bound to ``task_source`` are subject to an approval gate.
 
     Public because the host wiring has to answer one question this module
@@ -576,11 +657,19 @@ def has_approval_gate_for_source(task_source: str | None) -> bool:
     parent's scope. ``None`` is never gated, matching dispatch.
 
     Deliberately ignores ``applies_to``: the delegating call's tool identity
-    is unknown here, and a child cannot pause, so a scoped source stays
-    refused rather than risk an unapproved dispatch.
+    is unknown here, and a child cannot pause, so a tool-scoped source stays
+    refused rather than risk an unapproved dispatch. When ``execution_context``
+    is supplied and the registration declares a tool-independent
+    ``context_applies_to`` predicate, that predicate is consulted and fails
+    closed on any exception.
     """
 
-    return _registration_for(task_source) is not None
+    registration = _registration_for(task_source)
+    if registration is None:
+        return False
+    if execution_context is not None and registration.context_applies_to is not None:
+        return _context_in_scope(registration, execution_context)
+    return True
 
 
 def _has_registrations() -> bool:
@@ -1093,7 +1182,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         self, context: ToolCallExecutionContext | None
     ) -> _RegisteredHooks | None:
         registration = _registration_for(context.task_source if context else None)
-        if registration is None or registration.applies_to is None:
+        if registration is None:
+            return None
+        if not _context_in_scope(registration, context):
+            return None
+        if registration.applies_to is None:
             return registration
         try:
             in_scope = registration.applies_to(context, self.name, self._connector_ref)
@@ -1256,6 +1349,21 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if context is None or not context.is_complete() or self._connector_ref is None:
             return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
+        try:
+            replay_operation_id = self.adapter_operation_id
+            replay_connection_fingerprint = self.adapter_connection_fingerprint
+        except Exception:
+            logger.warning(
+                "MCP approval resume failed closed reading adapter identity for "
+                "tool=%s task_id=%s tool_call_id=%s interaction_id=%s",
+                self.name,
+                context.task_id,
+                context.tool_call_id,
+                interaction_id,
+                exc_info=True,
+            )
+            return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
+
         connector_ref = self._connector_ref
         used = False
 
@@ -1274,6 +1382,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 interaction_id=host_interaction_id,
                 arguments_sha256=canonical.arguments_sha256,
                 execution_context=context,
+                adapter_operation_id=replay_operation_id,
+                adapter_connection_fingerprint=replay_connection_fingerprint,
             )
             token = _CURRENT_REPLAY_CONTEXT.set(replay)
             try:
@@ -1289,6 +1399,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
         executor = MCPApprovalReplayExecutor(
             execute=execute,
             loop=asyncio.get_running_loop(),
+            adapter_operation_id=replay_operation_id,
+            adapter_connection_fingerprint=replay_connection_fingerprint,
         )
 
         try:

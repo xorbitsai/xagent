@@ -136,6 +136,46 @@ def test_agent_tool_refuses_nothing_while_no_gate_is_registered() -> None:
         assert _nested_mcp_refusal_reason() is None
 
 
+def test_agent_tool_honors_context_applies_to_for_shared_source() -> None:
+    """A shared source with ``context_applies_to`` refuses only matching parents."""
+
+    handle = register_mcp_approval_gate(
+        task_source="external",
+        gate=lambda _: None,
+        resume=lambda **_: None,
+        context_applies_to=lambda ctx: bool(
+            ctx is not None and ctx.task_id == "toby-task"
+        ),
+    )
+    try:
+        non_toby = ToolCallExecutionContext(
+            task_source="external",
+            task_id="other-tenant-task",
+            run_id="run-1",
+            turn_id="turn-1",
+            pattern="react",
+            react_step_id="step-1",
+            tool_call_id="call-1",
+        )
+        toby = ToolCallExecutionContext(
+            task_source="external",
+            task_id="toby-task",
+            run_id="run-1",
+            turn_id="turn-1",
+            pattern="react",
+            react_step_id="step-1",
+            tool_call_id="call-1",
+        )
+        with bind_tool_call_execution_context(non_toby):
+            assert _nested_mcp_refusal_reason() is None
+        with bind_tool_call_execution_context(toby):
+            assert (
+                _nested_mcp_refusal_reason() == NESTED_DELEGATION_NOT_APPROVABLE_REASON
+            )
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+
 def _stub_loader(config: WebToolConfig, calls: list[str]) -> None:
     """Replace the real DB loader so the ordinary path is observable."""
 

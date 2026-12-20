@@ -2009,7 +2009,7 @@ def _nested_mcp_refusal_reason() -> Optional[str]:
 
     parent_call = current_tool_call_execution_context()
     parent_source = parent_call.task_source if parent_call is not None else None
-    if not has_approval_gate_for_source(parent_source):
+    if not has_approval_gate_for_source(parent_source, execution_context=parent_call):
         return None
     return NESTED_DELEGATION_NOT_APPROVABLE_REASON
 

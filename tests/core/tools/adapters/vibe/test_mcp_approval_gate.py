@@ -1955,3 +1955,113 @@ def test_gated_interaction_source_public_shape() -> None:
     assert (found.task_source, found.host_interaction_id) == ("a:b", "host-1")
     assert gated_interaction_source("host-1") is None
     assert _gated_interaction_source is gated_interaction_source
+
+
+def test_register_rejects_async_or_non_callable_is_active(
+    registrations: list[Any],
+) -> None:
+    async def async_predicate() -> bool:
+        return True
+
+    with pytest.raises(TypeError, match="is_active"):
+        _register(
+            registrations,
+            lambda _: GateDecision.allow(),
+            _unused_resume,
+            is_active=async_predicate,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="is_active"):
+        _register(
+            registrations,
+            lambda _: GateDecision.allow(),
+            _unused_resume,
+            is_active="not-callable",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.asyncio
+async def test_is_active_scopes_new_dispatch_while_keeping_paused_resume_alive(
+    registrations: list[Any],
+) -> None:
+    active = [True]
+    applies_to_calls: list[str] = []
+    gate_calls: list[GatedCall] = []
+    resumed: list[str] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        gate_calls.append(call)
+        return GateDecision.require_approval("host-1")
+
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        resumed.append("yes")
+        return ToolInteractionSettlement.succeeded(await executor({"text": "a"}))
+
+    def applies_to(_ctx: Any, tool_name: str, _ref: Any) -> bool:
+        applies_to_calls.append(tool_name)
+        return True
+
+    _register(
+        registrations,
+        gate,
+        resume,
+        is_active=lambda: active[0],
+        applies_to=applies_to,
+    )
+
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 42})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await tool.run_json_async({"text": "a"})
+        assert paused["status"] == "waiting_for_user"
+        assert len(gate_calls) == 1
+        assert len(applies_to_calls) == 1
+
+        # Flipping is_active off bypasses both applies_to and gate for new calls,
+        # while the paused interaction still resumes through the registration.
+        active[0] = False
+        direct = await tool.run_json_async({"text": "bypass"})
+        assert direct == {"success": True, "arguments": {"text": "bypass"}}
+        assert len(gate_calls) == 1
+        assert len(applies_to_calls) == 1
+
+        settlement = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert resumed == ["yes"]
+    assert settlement is not None and settlement.status == "succeeded"
+    assert target.calls == [{"text": "bypass"}, {"text": "a"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_predicate",
+    [
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        lambda: None,
+        lambda: 0,
+        lambda: "",
+    ],
+)
+async def test_is_active_fails_closed_on_exception_or_non_false(
+    registrations: list[Any],
+    bad_predicate: Any,
+) -> None:
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.deny(message="blocked")
+
+    _register(registrations, gate, _unused_resume, is_active=bad_predicate)
+    assert has_approval_gate_for_source("slack") is True
+
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 42})
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "x"})
+
+    assert result["status"] == "denied"
+    assert len(seen) == 1
+    assert target.calls == []

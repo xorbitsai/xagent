@@ -6237,6 +6237,9 @@ async def get_recrawl_schedule_api(
     collection, storage_user_id = await _authorize_recrawl_schedule(
         db, _user, collection_name
     )
+    # The schedule is read in a session of its own; the request session is not
+    # used again, so it gives its connection back rather than hold a second.
+    release_db_connection_if_clean(db)
     return await _recrawl_schedule_response(collection, storage_user_id)
 
 
@@ -6255,6 +6258,10 @@ async def put_recrawl_schedule_api(
     collection, storage_user_id = await _authorize_recrawl_schedule(
         db, _user, collection_name
     )
+    # As in the GET: the schedule is written and read in sessions of their own.
+    # The id is read first, since the release expires ``_user``.
+    user_id = int(_user.id)
+    release_db_connection_if_clean(db)
     unavailable_reason: RecrawlUnavailableReason | None | _NotProbed = _NOT_PROBED
     if body.frequency != "off":
         probed_reason = await asyncio.to_thread(recrawl_unavailable_reason)
@@ -6272,7 +6279,7 @@ async def put_recrawl_schedule_api(
         set_recrawl_frequency,
         collection,
         storage_user_id,
-        int(_user.id),
+        user_id,
         body.frequency,
     )
     if not recorded:
@@ -6900,14 +6907,20 @@ async def _drop_recrawl_schedule_if_idle(
     every account's data, so it deletes the row whatever account it names.
 
     The row is deleted in its own session and transaction, never the caller's,
-    which may already hold hook writes that a rollback undoes.
+    which may already hold hook writes that a rollback undoes. A caller that
+    has only read gives its connection back first, so the request never holds
+    two connections at once; one that may have written keeps it.
     """
     _reject_if_kb_ingesting(db, collection)
+    # Read before the release: it expires ``user``, and reading it afterwards
+    # would check a connection out again on the event loop.
+    storage_user_id = None if bool(user.is_admin) else int(access.storage_user_id)
+    released = release_db_connection_if_clean(db)
     await asyncio.to_thread(
-        delete_recrawl_schedule,
-        collection,
-        storage_user_id=None if bool(user.is_admin) else int(access.storage_user_id),
+        delete_recrawl_schedule, collection, storage_user_id=storage_user_id
     )
+    if released:
+        await regain_db_connection(db)
     _reject_if_kb_ingesting(db, collection)
 
 
@@ -7856,15 +7869,18 @@ async def delete_document_api(
 # Threads for the rename hook and its commit only. A hook may wait on a row lock
 # for as long as another transaction holds it. However many renames reach it, at
 # most this many hooks run at once, each on the session opened for it, and none
-# takes a thread of the loop's default executor.
-_RENAME_HOOK_WORKERS = 2
+# takes a thread of the loop's default executor. One, because each running hook
+# holds a connection of the shared pool: a stuck hook then leaves every
+# connection but one to other requests, so a pool of two still has one for a
+# request that needs one connection at a time.
+_RENAME_HOOK_WORKERS = 1
 _rename_hook_executor: ThreadPoolExecutor | None = None
 
 
 def _get_rename_hook_executor() -> ThreadPoolExecutor:
     """The rename hook's own pool, created on first use and kept for the process.
 
-    While every thread is blocked, further renames queue behind them, still
+    While its thread is blocked, further renames queue behind it, still
     holding their names but no executor thread and no database connection:
     each committed its request session, which gives its connection back,
     before it queued, and its hook opens a session only once a thread runs it.

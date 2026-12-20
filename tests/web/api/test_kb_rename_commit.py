@@ -1,6 +1,6 @@
 """The last database step of a knowledge base rename: hook, then commit.
 
-It runs on the rename hook's own threads, on a session of its own, and the
+It runs on the rename hook's own thread, on a session of its own, and the
 rename holds both names until that step has ended. Renames and deletes of either
 name wait for it, and so does a request that reaches the name guard while the
 names are held; one that passed the guard before the names were taken is not
@@ -31,9 +31,12 @@ import xagent.web.api.kb as kb_module
 from tests.web.api.test_kb_reject_during_ingest import _rename_patches, _user
 from xagent.web.api.kb import (
     BatchDeleteCollectionsRequest,
+    RecrawlScheduleUpdate,
     batch_delete_collections_api,
     delete_collection_api,
+    get_recrawl_schedule_api,
     kb_router,
+    put_recrawl_schedule_api,
     rename_collection_api,
     save_collection_config,
 )
@@ -41,6 +44,7 @@ from xagent.web.auth_dependencies import get_current_user
 from xagent.web.models.background_job import BackgroundJob
 from xagent.web.models.database import get_db
 from xagent.web.models.kb_web_recrawl_schedule import KBWebRecrawlSchedule
+from xagent.web.models.user import User
 from xagent.web.services import kb_recrawl
 from xagent.web.services import knowledge_base_team_scope as kb_scope
 
@@ -491,8 +495,23 @@ async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
 
 @pytest.mark.asyncio
 async def test_rename_of_other_names_is_not_held_up(kbs: _KnowledgeBases) -> None:
+    """The first rename stops while it holds its names but before its hook: a
+    rename of other names would otherwise queue for the hook's one thread."""
+    kbs.first.release.set()
+    stopped, go_on = asyncio.Event(), asyncio.Event()
+    drop = kb_module._drop_recrawl_schedule_if_idle
+
+    async def stop_the_first(db: Session, collection: str, *args: Any) -> None:
+        await drop(db, collection, *args)
+        if collection == "kb":
+            stopped.set()
+            await go_on.wait()
+
+    kbs.patch("_drop_recrawl_schedule_if_idle", stop_the_first)
     arrivals = _Arrivals(kbs.patch)
-    first = await kbs.start_first()
+    first = kbs.rename("kb", "kb2")
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        await stopped.wait()
     assert await kbs.rename("other", "other2") == DONE
     assert arrivals.names == []
     # Ending it must not let go of the names the first one still holds.
@@ -500,7 +519,7 @@ async def test_rename_of_other_names_is_not_held_up(kbs: _KnowledgeBases) -> Non
     await arrivals.reached(1)
     arrivals.assert_held()
     assert not second.done()
-    kbs.first.release.set()
+    go_on.set()
     assert await first == await second == DONE
 
 
@@ -1156,6 +1175,124 @@ async def test_stuck_hooks_use_only_their_own_threads_and_one_connection_each(
         f"{queued} hook ended holding its names: True",
         f"{queued} request ended",
     ]
+
+
+# Requests on another collection that use a session of their own besides the
+# request session: what each returns once that session has done its work, and
+# how many times it checks a connection out again off the event loop. Only the
+# delete uses its request session afterwards.
+_SECOND_SESSION_REQUESTS: dict[
+    str, tuple[Callable[..., Any], dict[str, Any], Any, int]
+] = {
+    "delete": (delete_collection_api, {}, "success", 1),
+    "schedule-get": (get_recrawl_schedule_api, {}, "daily", 0),
+    "schedule-put": (
+        put_recrawl_schedule_api,
+        {"body": RecrawlScheduleUpdate(frequency="off")},
+        "off",
+        0,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", list(_SECOND_SESSION_REQUESTS))
+async def test_stuck_hooks_leave_a_two_connection_pool_to_other_requests(
+    kbs: _KnowledgeBases, tmp_path: Path, route: str
+) -> None:
+    """With two connections, as many stuck renames as connections, and a
+    request whose session has loaded the caller, as authentication does.
+
+    The renames start one after the other; the first stops in its hook and the
+    second queues for the hook's thread, holding no connection: hooks that ran
+    at once could each hold a connection and leave the request none. The
+    request then needs its second session while its first holds the other
+    connection, unless it gives that one back first, without reading the
+    loaded caller afterwards, since that would check one out again.
+    """
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'two.db'}",
+        connect_args={"check_same_thread": False},
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+    for table in (BackgroundJob, KBWebRecrawlSchedule, User):
+        table.__table__.create(engine)
+    kbs.factory.configure(bind=engine)
+    with kbs.factory() as db:
+        db.add(User(id=OWNER.id, username="owner", password_hash="x"))
+        db.add(
+            KBWebRecrawlSchedule(
+                collection="other",
+                storage_user_id=OWNER.id,
+                frequency="daily",
+                crawl_config={},
+                ingestion_config={},
+            )
+        )
+        db.commit()
+    kbs.stored = {"kb0", "kb1", "other"}
+    kbs.patch("recrawl_unavailable_reason", lambda: None)
+    release = threading.Event()
+    entered: list[str] = []
+
+    def stuck(db: Session, user_id: int, old: str, new: str) -> None:
+        db.query(BackgroundJob).count()
+        entered.append(old)
+        if not release.wait(GIVE_UP_SECONDS):
+            raise AssertionError("the hooks were never let go on")
+
+    submitted: list[str] = []
+    run = kb_module.run_db_io_cancellation_safe
+
+    async def record(operation: functools.partial[Any], **kwargs: Any) -> Any:
+        # Called once the request session has committed.
+        submitted.append(operation.args[1])
+        return await run(operation, **kwargs)
+
+    kbs.patch("run_db_io_cancellation_safe", record)
+    kb_scope.set_knowledge_base_team_hooks(renamed=stuck)
+    handler, kwargs, expected, regains = _SECOND_SESSION_REQUESTS[route]
+    renames: list[asyncio.Task[Any]] = []
+    try:
+        for old in ("kb0", "kb1"):
+            renames.append(kbs.rename(old, f"{old}n"))
+            async with asyncio.timeout(GIVE_UP_SECONDS):
+                while old not in submitted:
+                    assert not renames[-1].done(), await renames[-1]
+                    await asyncio.sleep(0.01)
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            # Every hook that can run has taken its connection.
+            while len(entered) < min(len(renames), kb_module._RENAME_HOOK_WORKERS):
+                await asyncio.sleep(0.01)
+
+        regained: list[Session] = []
+        regain = kb_module.regain_db_connection
+
+        async def count(db: Session) -> None:
+            regained.append(db)
+            await regain(db)
+
+        kbs.patch("regain_db_connection", count)
+        with kbs.factory() as db:
+            caller = db.get(User, OWNER.id)
+            async with asyncio.timeout(GIVE_UP_SECONDS):
+                result = await handler(
+                    collection_name="other", _user=caller, db=db, **kwargs
+                )
+        answer = result["frequency"] if isinstance(result, dict) else result.status
+        assert answer == expected
+        assert len(regained) == regains
+    finally:
+        release.set()
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            renamed = await asyncio.gather(*renames, return_exceptions=True)
+        engine.dispose()
+    assert renamed == [DONE, DONE]
+    if route == "delete":
+        assert kbs.deleted == ["other"]
+        assert kbs.schedules() == []
 
 
 @pytest.mark.asyncio

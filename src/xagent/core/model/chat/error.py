@@ -138,7 +138,8 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
-def _stream_retry_vetoed(error: BaseException) -> bool:
+def is_stream_retry_vetoed(error: BaseException) -> bool:
+    """Whether ``error`` or its cause chain carries a live-stream retry veto."""
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -157,8 +158,13 @@ def is_retryable_stream_error_frame(error: BaseException) -> bool:
     return status is not None and is_retryable_http_status(status)
 
 
-def retry_on(e: Exception) -> bool:
-    if _stream_retry_vetoed(e):
+def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
+    """Whether replaying the identical request may help.
+
+    ``honor_stream_veto=False`` classifies the failure's transient nature only:
+    a live-stream veto stops immediate replay, not checkpoint recovery.
+    """
+    if honor_stream_veto and is_stream_retry_vetoed(e):
         return False
     if is_model_network_policy_error(e):
         return False

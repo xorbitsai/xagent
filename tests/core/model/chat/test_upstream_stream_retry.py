@@ -33,6 +33,7 @@ from xagent.core.model.chat.error import (
 )
 from xagent.core.model.chat.exceptions import (
     LLMRetryableError,
+    LLMTimeoutError,
     ModelProviderError,
     ModelProviderRetryableError,
 )
@@ -292,6 +293,82 @@ def test_retry_on_rejects_a_marked_live_stream_veto_for_every_error_type(
     wrapped = RuntimeError("wrapped")
     wrapped.__cause__ = error
     assert retry_on(wrapped) is False
+
+
+def test_a_stream_veto_blocks_replay_but_keeps_checkpoint_recovery() -> None:
+    from xagent.core.agent.interruption import InterruptionReason, classify_run_failure
+
+    error = LLMTimeoutError("first token timeout")
+    mark_provider_retry_vetoed(error)
+
+    assert retry_on(error) is False
+    assert classify_run_failure(error) == InterruptionReason.LLM_UNAVAILABLE
+
+
+class _BodyReadTimeoutSSEStream(httpx.AsyncByteStream):
+    """Sends part of an SSE frame, then times out reading the body."""
+
+    async def __aiter__(self):
+        yield (
+            b'data: {"id":"c1","object":"chat.completion.chunk",'
+            b'"choices":[{"index":0,"delta":{"content":"Rec'
+        )
+        raise httpx.ReadTimeout("timed out reading the SSE body")
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_live_stream_retry_veto_blocks_midstream_body_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[str] = []
+
+    async def handle_async_request(
+        _self: Any, request: httpx.Request
+    ) -> httpx.Response:
+        await request.aread()
+        requests.append(str(request.url))
+        response = httpx.Response(
+            200,
+            headers={
+                "content-type": "text/event-stream",
+                "x-should-retry": "false",
+            },
+            stream=_BodyReadTimeoutSSEStream(),
+        )
+        response.request = request
+        return response
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
+    )
+    monkeypatch.setattr(
+        "xagent.core.model.network_policy.socket.getaddrinfo",
+        lambda *args: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+
+    model = attach_chat_retry_wrapper(
+        OpenAILLM(
+            "gpt-4o-mini",
+            base_url="https://api.example.test/v1",
+            api_key="k",
+        ),
+        max_retries=3,
+    )
+
+    with pytest.raises(Exception) as caught:
+        async for _ in model.stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert not isinstance(caught.value, LLMRetryableError)
 
 
 class _DisconnectingSSEStream(httpx.AsyncByteStream):

@@ -97,6 +97,11 @@ class Sample:
                 (time.perf_counter() - self.started) * 1000, 3
             )
 
+    def reset_attempt(self) -> None:
+        """Forget attempt-local observations when its partial stream is discarded."""
+        self.fields.pop("inference_id", None)
+        self.fields.pop("first_delta_ms", None)
+
     def finish(self, response: Any = None, *, status: str = "ok") -> None:
         if self.done:
             return

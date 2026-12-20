@@ -25,6 +25,7 @@ from xagent.core.model.chat.basic.call_boundary import (
 )
 from xagent.core.model.chat.basic.openai import _model_provider_error
 from xagent.core.model.chat.basic.router import RouterLLM
+from xagent.core.model.chat.error import mark_provider_retry_vetoed
 from xagent.core.model.chat.exceptions import (
     LLMEmptyContentError,
     LLMToolProtocolError,
@@ -514,6 +515,102 @@ async def test_sequential_stream_keeps_a_gateway_rejection(monkeypatch):
         await _collect(prepared.stream_chat(MESSAGES))
     assert raised.value is error
     assert [model.calls for model in models.values()] == [1, 0]
+
+
+class _TargetLLM(_FakeLLM):
+    def __init__(
+        self,
+        saved_id: str,
+        *,
+        target_model: str,
+        base_url: str,
+        api_key: str,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(saved_id, **kwargs)
+        self._target_model = target_model
+        self.base_url = base_url
+        self.api_key = api_key
+
+    @property
+    def model_name(self) -> str:
+        return self._target_model
+
+
+def _vetoed_gateway_error() -> ModelProviderError:
+    error = _gateway_stream_error(code="upstream_error")
+    mark_provider_retry_vetoed(error)
+    return error
+
+
+@pytest.mark.asyncio
+async def test_stream_veto_skips_an_equivalent_fallback(monkeypatch):
+    models = {
+        PRIMARY: _TargetLLM(
+            "saved-primary",
+            target_model="shared-model",
+            base_url="https://shared.example/v1",
+            api_key="shared-key",
+            error=_vetoed_gateway_error(),
+        ),
+        FALLBACK: _TargetLLM(
+            "saved-equivalent",
+            target_model="shared-model",
+            base_url="https://shared.example/v1/",
+            api_key="shared-key",
+        ),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    with pytest.raises(ModelProviderError) as raised:
+        await _collect(prepared.stream_chat(MESSAGES))
+    assert raised.value is models[PRIMARY].error
+    assert [model.calls for model in models.values()] == [1, 0]
+    assert models[PRIMARY].stream_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "target_model", "api_key"),
+    [
+        ("https://other.example/v1", "shared-model", "shared-key"),
+        ("https://shared.example/v1", "other-model", "shared-key"),
+        ("https://shared.example/v1", "shared-model", "other-key"),
+    ],
+    ids=["endpoint", "model", "credentials"],
+)
+async def test_stream_veto_still_fails_over_to_a_distinct_target(
+    monkeypatch, base_url, target_model, api_key
+):
+    models = {
+        PRIMARY: _TargetLLM(
+            "saved-primary",
+            target_model="shared-model",
+            base_url="https://shared.example/v1",
+            api_key="shared-key",
+            error=_vetoed_gateway_error(),
+        ),
+        FALLBACK: _TargetLLM(
+            "saved-equivalent",
+            target_model="shared-model",
+            base_url="https://shared.example/v1",
+            api_key="shared-key",
+        ),
+        THIRD: _TargetLLM(
+            "saved-distinct",
+            target_model=target_model,
+            base_url=base_url,
+            api_key=api_key,
+        ),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await _collect(prepared.stream_chat(MESSAGES)) == ["saved-distinct"]
+    assert [model.calls for model in models.values()] == [1, 0, 1]
 
 
 @pytest.mark.asyncio

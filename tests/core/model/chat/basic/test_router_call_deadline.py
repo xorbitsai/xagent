@@ -30,7 +30,15 @@ from xagent.core.model.chat.basic.call_boundary import (
     classify_provider_failure,
 )
 from xagent.core.model.chat.basic.router import RouterLLM
+from xagent.core.model.chat.error import retry_on
+from xagent.core.model.chat.exceptions import LLMRetryableError
 from xagent.core.model.chat.types import ChunkType, StreamChunk
+from xagent.core.retry.discard_stream import (
+    DiscardStreamHook,
+    use_discard_stream_hook,
+)
+from xagent.core.retry.strategy import FixedDelay
+from xagent.core.retry.wrapper import create_retry_wrapper
 
 PRIMARY = "deepseek/deepseek-v4-flash"
 FALLBACK = "anthropic/claude-haiku-5.5"
@@ -755,6 +763,125 @@ async def test_a_stream_is_not_cut_after_its_first_chunk(monkeypatch):
 
     assert [chunk.type for chunk in chunks] == [ChunkType.TOKEN, ChunkType.END]
     assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_fragment_still_cuts_a_retrying_stream_at_the_attempt_deadline(
+    monkeypatch,
+):
+    class _FragmentThenHang(_SlowLLM):
+        async def stream_chat(
+            self, messages: list[dict[str, Any]], **kwargs: Any
+        ) -> AsyncIterator[StreamChunk]:
+            del messages, kwargs
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamChunk(
+                    type=ChunkType.TOOL_CALL,
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "function": {
+                                "name": "calculator",
+                                "arguments": '{"expression":"2+',
+                            },
+                        }
+                    ],
+                )
+                raise LLMRetryableError("connection reset")
+            try:
+                await asyncio.sleep(HANG)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            yield StreamChunk(type=ChunkType.END)
+
+    slow = _FragmentThenHang("primary")
+    primary = create_retry_wrapper(
+        slow,
+        BaseLLM,  # type: ignore[type-abstract]
+        retry_methods={"stream_chat"},
+        strategy=FixedDelay(delay_ms=0),
+        max_retries=3,
+        retry_on=retry_on,
+    )
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    hook = DiscardStreamHook(can_discard=lambda: True, on_discard=lambda: None)
+    received: list[str] = []
+
+    started = time.monotonic()
+    with use_discard_stream_hook(hook):
+        async for chunk in router.stream_chat(MESSAGES):
+            received.append(chunk.content)
+    elapsed = time.monotonic() - started
+
+    assert received[-1] == "fallback"
+    assert elapsed < PROMPT
+    assert slow.calls == 2
+    assert slow.cancelled
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_discardable_stream_does_not_refresh_its_candidate_deadline(
+    monkeypatch,
+):
+    class _TricklingToolCalls(_SlowLLM):
+        async def stream_chat(
+            self, messages: list[dict[str, Any]], **kwargs: Any
+        ) -> AsyncIterator[StreamChunk]:
+            del messages, kwargs
+            self.calls += 1
+            for index in range(10):
+                await asyncio.sleep(0.04)
+                yield StreamChunk(
+                    type=ChunkType.TOOL_CALL,
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "function": {
+                                "name": "calculator",
+                                "arguments": f'{{"expression":"{index}+',
+                            },
+                        }
+                    ],
+                )
+            yield StreamChunk(type=ChunkType.END)
+
+    primary = _TricklingToolCalls("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    hook = DiscardStreamHook(can_discard=lambda: True, on_discard=lambda: None)
+
+    started = time.monotonic()
+    with use_discard_stream_hook(hook):
+        chunks = [chunk async for chunk in router.stream_chat(MESSAGES)]
+    elapsed = time.monotonic() - started
+
+    assert any(chunk.content == "fallback" for chunk in chunks)
+    assert elapsed < 0.25
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_committed_stream_is_not_cut_by_the_auto_deadline(monkeypatch):
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.2")
+    primary = _SlowLLM("primary", chunk_gap=0.4)
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    hook = DiscardStreamHook(can_discard=lambda: False, on_discard=lambda: None)
+
+    started = time.monotonic()
+    with use_discard_stream_hook(hook):
+        chunks = [chunk async for chunk in router.stream_chat(MESSAGES)]
+    elapsed = time.monotonic() - started
+
+    assert [chunk.type for chunk in chunks] == [ChunkType.TOKEN, ChunkType.END]
+    assert primary.calls == 1
+    assert not primary.cancelled
+    assert fallback.calls == 0
+    assert elapsed >= 0.35
 
 
 @pytest.mark.asyncio

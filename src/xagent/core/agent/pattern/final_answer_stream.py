@@ -41,7 +41,7 @@ class FinalAnswerStreamSession:
         return bool(self._content)
 
     async def start(self) -> str | None:
-        if not self.enabled or self.message_id is not None or self.start_attempted:
+        if not self.enabled or self.start_attempted:
             return self.message_id
         self.start_attempted = True
         self.message_id = await self.runtime.start_final_answer_stream()

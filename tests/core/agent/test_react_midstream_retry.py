@@ -274,7 +274,8 @@ async def test_stream_failure_before_any_chunk_is_not_retried_again_by_react() -
 
 
 @pytest.mark.asyncio
-async def test_midstream_retry_is_bounded_to_one_shot() -> None:
+async def test_midstream_replay_shares_the_configured_retry_budget() -> None:
+    """Mid-stream replay draws from the configured retry budget, not a separate cap."""
     llm = _ScriptedStreamLLM(
         [
             [_partial_calculator_chunk(), _upstream_error()],

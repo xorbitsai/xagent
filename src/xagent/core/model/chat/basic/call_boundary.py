@@ -368,7 +368,7 @@ def _retried_as_transient(exc: BaseException) -> bool:
     if not isinstance(exc, Exception):
         return False
     try:
-        return retry_on(exc) and not names_output_budget(exc)
+        return retry_on(exc, honor_stream_veto=False) and not names_output_budget(exc)
     except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure
         return False
 

@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import logging
 import os
@@ -93,6 +94,7 @@ from typing import (
     Optional,
     Sequence,
 )
+from urllib.parse import urlsplit, urlunsplit
 
 from .....config import (
     get_auto_candidate_cooldown_seconds,
@@ -106,6 +108,7 @@ from ....task_runtime import normalize_input_modalities
 from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
 from ..candidate_failure import CandidateFailure, report_candidate_failure
+from ..error import is_stream_retry_vetoed
 from ..task_context import model_call_task_id
 from ..types import ChunkType, StreamChunk
 from .auto_deadline import AutoCallDeadline, AutoCallDeadlineExceeded
@@ -223,6 +226,62 @@ def _logged_error(error: BaseException) -> str:
 def _logged_task_id() -> str:
     """The task the current model call is made for, or ``-`` outside a run."""
     return model_call_task_id.get() or "-"
+
+
+def _normalized_endpoint(value: str) -> str:
+    endpoint = value.strip().rstrip("/")
+    parts = urlsplit(endpoint)
+    if not parts.scheme or not parts.netloc:
+        return endpoint
+    return urlunsplit(
+        (
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            parts.query,
+            "",
+        )
+    )
+
+
+def _credential_fingerprint(llm: Any) -> str | None:
+    parts: list[str] = []
+    for name in ("api_key", "aws_access_key_id", "aws_secret_access_key"):
+        value = getattr(llm, name, None)
+        if isinstance(value, str) and value:
+            parts.append(f"{name}={value}")
+    if not parts:
+        return None
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def _provider_target_identity(llm: Any) -> tuple[str, str, str | None] | None:
+    """The endpoint, model and credential hash a candidate request targets."""
+    try:
+        target = llm
+        seen: set[int] = set()
+        while id(target) not in seen:
+            seen.add(id(target))
+            inner = getattr(target, "_inner", None)
+            if inner is None or inner is target:
+                break
+            target = inner
+        endpoint = None
+        for attr in ("azure_endpoint", "endpoint_url", "base_url", "endpoint"):
+            value = getattr(target, attr, None)
+            if isinstance(value, str) and value.strip():
+                endpoint = _normalized_endpoint(value)
+                break
+        if endpoint is None:
+            region = getattr(target, "region_name", None)
+            if isinstance(region, str) and region.strip():
+                endpoint = f"bedrock:{region.strip().lower()}"
+        model_name = getattr(target, "model_name", None)
+        if endpoint is None or not isinstance(model_name, str):
+            return None
+        return endpoint, model_name.strip(), _credential_fingerprint(target)
+    except Exception:  # noqa: BLE001 - identity is best effort for a fallback skip
+        return None
 
 
 def _raise_keeping_context(error: BaseException) -> NoReturn:
@@ -1403,15 +1462,22 @@ class _ResolvedRouterLLM(BaseLLM):
         failure_code = await self._record_failure(error, deadline)
         if failure_code is None:
             return False
+        skip_target = (
+            _provider_target_identity(self._downstream)
+            if is_stream_retry_vetoed(error)
+            else None
+        )
         if deadline is None:
-            moved = await self._move_to_fallback(failure_code)
+            moved = await self._move_to_fallback(failure_code, skip_target=skip_target)
             if moved:
                 await self._report_move(failure, deadline)
             return moved
         failed_model = self._selected_model
         try:
             async with deadline.bound(failed_model, failover_available=False):
-                moved = await self._move_to_fallback(failure_code)
+                moved = await self._move_to_fallback(
+                    failure_code, skip_target=skip_target
+                )
             if not moved:
                 return False
             if not deadline.expired():
@@ -1423,7 +1489,12 @@ class _ResolvedRouterLLM(BaseLLM):
             return False
         return deadline.ran_out_after(failed_model, failure_code)
 
-    async def _move_to_fallback(self, failure_code: str) -> bool:
+    async def _move_to_fallback(
+        self,
+        failure_code: str,
+        *,
+        skip_target: tuple[str, str, str | None] | None = None,
+    ) -> bool:
         """Bind the next fallback that takes the call; whether there was one.
 
         Each fallback leaves the queue only after its last await, so a move
@@ -1444,6 +1515,21 @@ class _ResolvedRouterLLM(BaseLLM):
                     "Could not build Auto fallback %s after %s failed",
                     fallback_model,
                     failed_model,
+                )
+                self._fallback_models = rest
+                continue
+            if (
+                skip_target is not None
+                and _provider_target_identity(fallback) == skip_target
+            ):
+                logger.warning(
+                    "Auto candidate %s failed (%s); fallback %s targets the "
+                    "same endpoint, model and credentials, so this call skips it "
+                    "(task_id=%s)",
+                    failed_model,
+                    failure_code,
+                    fallback_model,
+                    _logged_task_id(),
                 )
                 self._fallback_models = rest
                 continue
@@ -1702,6 +1788,11 @@ class _ResolvedRouterLLM(BaseLLM):
             started = False
             failure: BaseException | None = None
             stream_closed = False
+            attempt_deadline = (
+                deadline.attempt_deadline(failover_available=self._failover_available)
+                if deadline is not None
+                else None
+            )
 
             async def close_stream() -> None:
                 nonlocal stream_closed
@@ -1720,39 +1811,25 @@ class _ResolvedRouterLLM(BaseLLM):
             try:
                 chunks = aiter(stream)
                 while True:
-                    # Only the wait for the first chunk is bounded: a
-                    # stream can move only before it, and one that has
-                    # started is not cut.
+                    hook = current_discard_stream_hook()
+                    discardable = not started or (
+                        hook is not None and hook.can_discard()
+                    )
                     try:
-                        async with self._bounded(None if started else deadline):
-                            try:
+                        if discardable and deadline is not None:
+                            async with deadline.bound(
+                                self._selected_model,
+                                failover_available=self._failover_available,
+                                when=attempt_deadline,
+                            ):
                                 chunk = await anext(chunks)
-                            except StopAsyncIteration:
-                                break
+                        else:
+                            chunk = await anext(chunks)
+                    except StopAsyncIteration:
+                        break
                     except Exception as exc:
-                        await close_stream()
-                        if not started:
-                            outcome = await self._fail_over(exc, deadline)
-                            if isinstance(outcome, AutoCallDeadlineExceeded):
-                                _raise_keeping_context(outcome)
-                            if outcome:
-                                failed_over = True
-                                break
-                            self._add_exhaustion_note(exc)
-                            raise
-                        hook = current_discard_stream_hook()
-                        if hook is not None and hook.can_discard():
-                            outcome = await self._fail_over(exc, deadline)
-                            if isinstance(outcome, AutoCallDeadlineExceeded):
-                                _raise_keeping_context(outcome)
-                            if outcome:
-                                hook.on_discard()
-                                failed_over = True
-                                break
-                            self._add_exhaustion_note(exc)
-                            raise
-                        await self._record_failure(exc)
-                        raise
+                        failure = exc
+                        break
                     raw = getattr(chunk, "raw", None)
                     if getattr(chunk, "type", None) == ChunkType.ERROR and isinstance(
                         raw, BaseException
@@ -1767,29 +1844,20 @@ class _ResolvedRouterLLM(BaseLLM):
             finally:
                 await close_stream()
             if failure is not None:
-                if not started:
+                hook = current_discard_stream_hook()
+                if not started or (hook is not None and hook.can_discard()):
                     outcome = await self._fail_over(failure, deadline)
                     if isinstance(outcome, AutoCallDeadlineExceeded):
                         _raise_keeping_context(outcome)
                     if outcome:
+                        if started and hook is not None:
+                            hook.on_discard()
                         failed_over = True
                     else:
                         self._add_exhaustion_note(failure)
                         _raise_keeping_context(failure)
                 else:
-                    hook = current_discard_stream_hook()
-                    if hook is not None and hook.can_discard():
-                        outcome = await self._fail_over(failure, deadline)
-                        if isinstance(outcome, AutoCallDeadlineExceeded):
-                            _raise_keeping_context(outcome)
-                        if outcome:
-                            hook.on_discard()
-                            failed_over = True
-                        else:
-                            self._add_exhaustion_note(failure)
-                            _raise_keeping_context(failure)
-                    else:
-                        await self._record_failure(failure)
-                        _raise_keeping_context(failure)
+                    await self._record_failure(failure)
+                    _raise_keeping_context(failure)
             if not failed_over:
                 return

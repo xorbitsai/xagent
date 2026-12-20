@@ -14,8 +14,9 @@ The router reads that as a provider timeout: the call moves on and the
 candidate cools down. Moving to the next model counts against the clock too,
 and no model is started once it has run out. The model that serves the call
 last is cancelled when ``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` runs out, and the
-call fails with a timeout. A stream is bounded only until its first chunk:
-once output has started, the call cannot move, and it is not cut.
+call fails with a timeout. A stream is bounded while it is still discardable (no chunk yielded, or the
+consumer can still discard what it yielded); once output is committed it can
+no longer move, and it is not cut.
 
 Telling the run about a failure or a move is not the call's own work, so the
 clock stands still for it (``paused``) and the call can end that much later. It
@@ -81,7 +82,11 @@ class AutoCallDeadline:
 
     @contextlib.asynccontextmanager
     async def bound(
-        self, model: str, *, failover_available: bool
+        self,
+        model: str,
+        *,
+        failover_available: bool,
+        when: float | None = None,
     ) -> AsyncIterator[None]:
         """Cancel the body when ``model``'s share of the call runs out.
 
@@ -92,12 +97,16 @@ class AutoCallDeadline:
         itself, propagates unchanged. When the call is already out of time,
         the body does not run at all: started, it could begin a provider
         request before the cancellation reached it.
+
+        ``when`` pins an attempt's fixed slice (from :meth:`attempt_deadline`)
+        so repeated waits share it instead of re-slicing on every wait.
         """
         loop = asyncio.get_running_loop()
         now = loop.time()
-        when = self._end
-        if failover_available:
-            when = min(when, now + self._primary_seconds)
+        if when is None:
+            when = self._end
+            if failover_available:
+                when = min(when, now + self._primary_seconds)
         if when <= now:
             raise self._exceeded(model, 0.0)
         timeout = asyncio.timeout_at(when)
@@ -108,6 +117,13 @@ class AutoCallDeadline:
             if not timeout.expired():
                 raise
             raise self._exceeded(model, when - now) from exc
+
+    def attempt_deadline(self, *, failover_available: bool) -> float:
+        """The fixed absolute deadline for one model attempt starting now."""
+        when = self._end
+        if failover_available:
+            when = min(when, asyncio.get_running_loop().time() + self._primary_seconds)
+        return when
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:

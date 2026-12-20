@@ -1985,10 +1985,12 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except Exception as e:
             logger.error("OpenAI stream chat failed: %s", redact_sensitive_text(str(e)))
+            if stream_retry_vetoed:
+                mark_provider_retry_vetoed(e)
+                error = RuntimeError(f"LLM stream chat failed: {str(e)}")
+                mark_provider_retry_vetoed(error)
+                raise error from e
             if _is_retryable_stream_transport_error(e):
-                if stream_retry_vetoed:
-                    mark_provider_retry_vetoed(e)
-                    raise RuntimeError(f"LLM stream chat failed: {str(e)}") from e
                 raise LLMRetryableError(
                     f"OpenAI stream connection failed: {str(e)}"
                 ) from e

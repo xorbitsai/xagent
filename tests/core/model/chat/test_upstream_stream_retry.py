@@ -73,7 +73,6 @@ def _api_error_from_frame(
     [
         {"code": "upstream_error"},
         {"code": "upstream_rate_limited"},
-        {"code": "upstream_rejected", "status": 409},
     ],
 )
 def test_retry_on_accepts_transient_gateway_stream_frames(
@@ -96,6 +95,7 @@ def test_retry_on_accepts_transient_gateway_stream_frames(
     [
         {"code": "upstream_rejected", "status": 400},
         {"code": "upstream_rejected", "status": 404},
+        {"code": "upstream_rejected", "status": 409},
         {"code": "upstream_rejected", "status": 413},
         {"code": "upstream_rejected", "status": 415},
         {"code": "upstream_rejected", "status": 422},
@@ -158,18 +158,8 @@ class _FrameRaisingLLM(BaseLLM):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("frame", "code"),
-    [
-        ({"code": "upstream_error"}, PROVIDER_UNAVAILABLE),
-        ({"code": "upstream_rejected", "status": 409}, INVALID_REQUEST),
-    ],
-    ids=["gateway-502", "gateway-409"],
-)
-async def test_a_vetoed_guarded_gateway_frame_still_pauses_the_run(
-    frame: dict[str, Any], code: str
-) -> None:
-    error = _api_error_from_frame(frame)
+async def test_a_vetoed_guarded_gateway_frame_still_pauses_the_run() -> None:
+    error = _api_error_from_frame({"code": "upstream_error"})
     mark_provider_retry_vetoed(error)
     llm = guard_llm_calls(
         _FrameRaisingLLM(error), call_scope=lambda: contextlib.nullcontext()
@@ -178,7 +168,7 @@ async def test_a_vetoed_guarded_gateway_frame_still_pauses_the_run(
     with pytest.raises(ProviderCallError) as caught:
         await llm.chat(MESSAGES)
 
-    assert caught.value.code == code
+    assert caught.value.code == PROVIDER_UNAVAILABLE
     assert caught.value.transient is True
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
 
@@ -291,6 +281,7 @@ def _install_transport(
     )
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XAGENT_LLM_RETRY_DEADLINE_SECONDS", raising=False)
     return requests
 
 
@@ -519,6 +510,35 @@ async def test_permanent_gateway_rejection_does_not_retry(
     assert not isinstance(caught.value, ModelProviderRetryableError)
     assert caught.value.status_code is None
     assert caught.value.provider_code == "upstream_rejected"
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_upstream_rejected_409_frame_is_never_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = _gateway_frame("upstream_rejected", status=409)
+    requests = _install_sse_transport(monkeypatch, [_sse_error(frame), _SUCCESS_BODY])
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is False
+    assert classify_run_failure(caught.value) is None
+
+    llm = guard_llm_calls(
+        _FrameRaisingLLM(_api_error_from_frame(frame)),
+        call_scope=lambda: contextlib.nullcontext(),
+    )
+
+    with pytest.raises(ProviderCallError) as guarded:
+        await llm.chat(MESSAGES)
+
+    assert guarded.value.code == INVALID_REQUEST
+    assert guarded.value.transient is False
+    assert classify_run_failure(guarded.value) is None
 
 
 @pytest.mark.asyncio

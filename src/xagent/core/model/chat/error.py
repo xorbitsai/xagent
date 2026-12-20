@@ -82,6 +82,9 @@ _XINFERENCE_STREAM_FRAME_STATUSES = {
     "upstream_error": 502,
     "upstream_rate_limited": 429,
 }
+# The gateway contract forbids resending a rejection frame, so a rejected 409
+# must not join these even though an HTTP 409 status is transient elsewhere.
+_XINFERENCE_TRANSIENT_STREAM_CODES = frozenset(_XINFERENCE_STREAM_FRAME_STATUSES)
 # The backend statuses the gateway passes on as a rejection: its
 # ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
 # backend/app/api/inference_errors.py) without 429, which has its own code. It
@@ -156,14 +159,13 @@ def response_header_retry_vetoed(subject: Any) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
-def _provider_vetoed_retry(error: BaseException) -> bool:
-    """Whether the provider told us not to replay this response."""
-    return response_header_retry_vetoed(error) or is_stream_retry_vetoed(error)
+def _retry_vetoed(error: BaseException, *, honor_stream_veto: bool = True) -> bool:
+    """Whether the provider told us not to replay this response.
 
-
-def _status_retry_vetoed(error: BaseException, *, honor_stream_veto: bool) -> bool:
-    # A status response's own header veto applies in both modes; recovery
-    # classification only bypasses the live-stream marker.
+    ``honor_stream_veto=False`` only bypasses the live-stream marker: recovery
+    classification resumes from a checkpoint, not from this response, but a
+    status response's own header veto applies in both modes.
+    """
     if response_header_retry_vetoed(error):
         return True
     return honor_stream_veto and is_stream_retry_vetoed(error)
@@ -173,17 +175,20 @@ def is_transient_stream_error_frame(error: BaseException) -> bool:
     """Whether ``error`` is an intrinsically transient gateway SSE error frame.
 
     The replay veto is deliberately not read here: a vetoed frame still names
-    the provider's transient failure, which checkpoint recovery must see.
+    the provider's transient failure, which checkpoint recovery must see. A
+    rejection frame is never transient: the gateway forbids replaying it.
     """
     if isinstance(error, openai.APIStatusError):
         return False
-    status = xinference_stream_frame_status(error)
-    return status is not None and is_retryable_http_status(status)
+    if getattr(error, "type", None) != "upstream_error":
+        return False
+    code = getattr(error, "code", None)
+    return isinstance(code, str) and code in _XINFERENCE_TRANSIENT_STREAM_CODES
 
 
 def is_retryable_stream_error_frame(error: BaseException) -> bool:
     """Whether ``error`` is a transient gateway frame the provider lets us replay."""
-    if _provider_vetoed_retry(error):
+    if _retry_vetoed(error):
         return False
     return is_transient_stream_error_frame(error)
 
@@ -247,7 +252,7 @@ def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
         #
         # A vetoed status error skips this branch in both modes. A vetoed 429
         # still reaches the tuple test below: narrowing that is a separate change.
-        if isinstance(exc, openai.APIStatusError) and not _status_retry_vetoed(
+        if isinstance(exc, openai.APIStatusError) and not _retry_vetoed(
             exc, honor_stream_veto=honor_stream_veto
         ):
             status = _status_code_of(exc)
@@ -256,13 +261,13 @@ def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
 
         # Gateway stream error frames arrive as a status-less ``APIError``.
         if isinstance(exc, openai.APIError) and is_transient_stream_error_frame(exc):
-            return not (honor_stream_veto and _provider_vetoed_retry(exc))
+            return not (honor_stream_veto and _retry_vetoed(exc))
 
         # Handle Zai/Zhipu SDK errors
         if (
             ZaiAPIStatusError is not None
             and isinstance(exc, ZaiAPIStatusError)
-            and not _status_retry_vetoed(exc, honor_stream_veto=honor_stream_veto)
+            and not _retry_vetoed(exc, honor_stream_veto=honor_stream_veto)
         ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):

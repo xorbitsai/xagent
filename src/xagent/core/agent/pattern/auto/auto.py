@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from uuid import uuid4
 
 from json_repair import loads as repair_json_loads
 
@@ -27,9 +28,12 @@ from ...context.execution import (
 from ...context.skill_tool import (
     LOAD_SKILL_TOOL_NAME,
     LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_METADATA_KEY,
     SKILL_INDEX_METADATA_KEY,
     LoadSkillTool,
     build_load_skill_tool,
+    normalize_loaded_skill_names,
 )
 from ...frame import ExecutionFrame, ExecutionSnapshot, ExecutionStatus
 from ...grounding import VALUE_KINDS, evidence_facts, grounding_rule
@@ -1156,12 +1160,13 @@ class AutoPattern(AgentPattern):
             return False
         loaded = metadata.get(LOADED_SKILLS_METADATA_KEY)
         loaded_names = set(loaded) if isinstance(loaded, list) else set()
-        if loaded_names:
-            return False
-        return any(
-            isinstance(entry, dict) and str(entry.get("name") or "").strip()
-            for entry in skill_index
-        )
+        for entry in skill_index:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if name and name not in loaded_names:
+                return True
+        return False
 
     async def _execute_routing_skill_load(
         self,
@@ -1176,6 +1181,7 @@ class AutoPattern(AgentPattern):
             "auto_load_skill_"
             f"{self.routing_skill_loads + self.routing_skill_load_failures + 1}"
         )
+        invocation_id = uuid4().hex
         assistant_tool_call = {
             "id": tool_call_id,
             "type": "function",
@@ -1186,6 +1192,7 @@ class AutoPattern(AgentPattern):
         }
         trace_tool_call = {
             "id": tool_call_id,
+            "invocation_id": invocation_id,
             "name": LOAD_SKILL_TOOL_NAME,
             "args": {"skill_name": skill_name},
         }
@@ -1855,6 +1862,16 @@ class AutoPattern(AgentPattern):
             IMAGE_EDIT_UNAVAILABLE_METADATA_KEY,
         ):
             metadata.pop(key, None)
+        # Recovered cross-turn guidance is not request-local; its tool result
+        # may no longer exist, so the adapter-seeded baseline is the only copy.
+        recovered_context = metadata.get(RECOVERED_SKILL_CONTEXT_METADATA_KEY)
+        if isinstance(recovered_context, str) and recovered_context.strip():
+            metadata[SKILL_CONTEXT_METADATA_KEY] = recovered_context
+        recovered_names = normalize_loaded_skill_names(
+            metadata.get(RECOVERED_LOADED_SKILLS_METADATA_KEY)
+        )
+        if recovered_names:
+            metadata[LOADED_SKILLS_METADATA_KEY] = recovered_names
 
     def _user_message_signature(self, context: Any) -> dict[str, Any]:
         user_contents = [

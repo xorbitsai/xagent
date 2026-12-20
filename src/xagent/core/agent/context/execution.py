@@ -94,6 +94,7 @@ from .skill_tool import (
     LOAD_SKILL_TOOL_NAME,
     LOADED_SKILLS_METADATA_KEY,
     SKILL_INDEX_METADATA_KEY,
+    normalize_loaded_skill_names,
 )
 
 logger = logging.getLogger(__name__)
@@ -189,6 +190,10 @@ COMPACT_WATERMARK_METADATA_KEY = "watermark_message_id"
 # restores the summary must restore them too or it silently drops images the
 # compaction judged worth the budget.
 COMPACT_CONTEXT_REFS_METADATA_KEY = "summary_context_refs"
+# Skill names loaded when a native summary replaces the history. A later turn
+# reads this committed baseline instead of the covered ``load_skill`` facts,
+# which the suffix-bounded reader intentionally skips.
+COMPACT_LOADED_SKILLS_METADATA_KEY = "loaded_skill_names"
 # Marks the system message a compaction inserts to list this execution's
 # stored tool results. That message is written by the engine from the spill
 # registry and is not history: it is kept out of the persisted summary, out of
@@ -2515,6 +2520,9 @@ class ExecutionContext:
                 # it: the in-memory context holding it does not survive the
                 # turn, and the checkpoint that does is pruned within it.
                 COMPACT_SUMMARY_METADATA_KEY: summary_content,
+                COMPACT_LOADED_SKILLS_METADATA_KEY: normalize_loaded_skill_names(
+                    self.metadata.get(LOADED_SKILLS_METADATA_KEY)
+                ),
                 COMPACT_CONTEXT_REFS_METADATA_KEY: [
                     reference.durable_dict() for reference in compacted_context_refs
                 ],

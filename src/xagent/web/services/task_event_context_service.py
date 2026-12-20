@@ -7,16 +7,22 @@ permissions and file materialization remain at their existing boundaries.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import ARRAY, Text, case, func, literal, select, type_coerce
+from sqlalchemy import ARRAY, Text, and_, case, func, literal, or_, select, type_coerce
 from sqlalchemy.orm import Session
 
 from ...core.agent.attachments import build_image_context_references
 from ...core.agent.context.execution import (
     COMPACT_CONTEXT_REFS_METADATA_KEY,
+    COMPACT_LOADED_SKILLS_METADATA_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
+)
+from ...core.agent.context.skill_tool import (
+    LOAD_SKILL_TOOL_NAME,
+    normalize_loaded_skill_names,
 )
 from ...core.agent.result import CONTROL_TOOL_NAMES
 from ...core.agent.transcript import build_assistant_transcript_content
@@ -40,7 +46,10 @@ from .execution_event_signals import (
     measure_execution_event_read,
 )
 from .task_conversation_context_service import _resolve_tool_result
-from .task_execution_context_service import summarize_execution_failure_event
+from .task_execution_context_service import (
+    loaded_skill_names_from_tool_events,
+    summarize_execution_failure_event,
+)
 from .task_execution_event_store import MAX_EXECUTION_EVENT_PAGE_SIZE
 
 
@@ -49,6 +58,7 @@ class TaskEventContext:
     messages: list[dict[str, Any]]
     watermark: dict[str, Any] | None
     selected_skill_name: str | None
+    loaded_skill_names: tuple[str, ...] = ()
 
 
 def _data(event: TaskExecutionEvent) -> dict[str, Any]:
@@ -137,12 +147,90 @@ def _selected_skill_name(event: TaskExecutionEvent) -> str | None:
     return str(data.get("skill_name") or "").strip() if data.get("selected") else None
 
 
-def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
+def _load_task_event_horizon(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None,
+    before_turn_id: str | None,
+) -> int:
+    horizon = db.scalar(
+        select(Task.conversation_event_sequence).where(Task.id == task_id)
+    )
+    if horizon is None:
+        raise ValueError(f"Task {task_id} does not exist")
+    if before_turn_id is not None:
+        boundary = db.scalar(
+            select(TaskExecutionEvent.sequence).where(
+                TaskExecutionEvent.task_id == task_id,
+                TaskExecutionEvent.scope_id == "root",
+                TaskExecutionEvent.kind == "input_accepted",
+                TaskExecutionEvent.turn_id == before_turn_id,
+            )
+        )
+        if boundary is None:
+            raise ValueError(
+                f"Current turn has no accepted event (task_id={task_id}, turn_id={before_turn_id})"
+            )
+        horizon = min(horizon, boundary - 1)
+    elif before_message_id is not None:
+        # Queued commands retain the old integer meaning. This is an identity
+        # join only; no legacy transcript content enters the model.
+        boundary = db.scalar(
+            select(TaskExecutionEvent.sequence)
+            .join(
+                TaskChatMessage,
+                TaskChatMessage.execution_event_id == TaskExecutionEvent.event_id,
+            )
+            .where(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.id == before_message_id,
+                TaskExecutionEvent.task_id == task_id,
+                TaskExecutionEvent.scope_id == "root",
+            )
+        )
+        if boundary is None:
+            raise ValueError(
+                f"Historical cutoff has no root execution event (task_id={task_id}, message_id={before_message_id})"
+            )
+        horizon = min(horizon, boundary - 1)
+    return int(horizon)
+
+
+def _committed_event_horizon(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None,
+    before_turn_id: str | None,
+) -> Any:
+    if before_message_id is None and before_turn_id is None:
+        return (
+            select(Task.conversation_event_sequence)
+            .where(Task.id == task_id)
+            .scalar_subquery()
+        )
+    return _load_task_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
+    )
+
+
+def load_task_event_skill_name(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None = None,
+    before_turn_id: str | None = None,
+) -> str | None:
     """Read only the latest root skill selection at the committed horizon."""
-    horizon = (
-        select(Task.conversation_event_sequence)
-        .where(Task.id == task_id)
-        .scalar_subquery()
+    horizon = _committed_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
     )
     event = db.scalar(
         select(TaskExecutionEvent)
@@ -156,6 +244,84 @@ def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
         .limit(1)
     )
     return _selected_skill_name(event) if event is not None else None
+
+
+def load_task_event_loaded_skill_names(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: int | None = None,
+    before_turn_id: str | None = None,
+) -> list[str]:
+    """Names of skills the task loaded successfully through ``load_skill``."""
+    horizon = _load_task_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
+    )
+    return list(_loaded_skill_names_at_horizon(db, task_id, horizon))
+
+
+def _load_loaded_skill_names_between(
+    db: Session, task_id: int, *, after: int, through: int
+) -> tuple[str, ...]:
+    data_tool_name = TaskExecutionEvent.payload["data"]["tool_name"].as_string()
+    flat_tool_name = TaskExecutionEvent.payload["tool_name"].as_string()
+    events = db.scalars(
+        select(TaskExecutionEvent)
+        .where(
+            TaskExecutionEvent.task_id == task_id,
+            TaskExecutionEvent.scope_id == "root",
+            TaskExecutionEvent.kind.in_(_TOOL_KINDS),
+            TaskExecutionEvent.sequence > after,
+            TaskExecutionEvent.sequence <= through,
+            or_(
+                data_tool_name == LOAD_SKILL_TOOL_NAME,
+                and_(
+                    data_tool_name.is_(None),
+                    flat_tool_name == LOAD_SKILL_TOOL_NAME,
+                ),
+            ),
+        )
+        .order_by(TaskExecutionEvent.sequence)
+    ).all()
+    return tuple(
+        loaded_skill_names_from_tool_events(
+            (str(event.kind), _data(event)) for event in events
+        )
+    )
+
+
+def _unique_skill_names(names: Iterable[str]) -> tuple[str, ...]:
+    unique: list[str] = []
+    for name in names:
+        if name and name not in unique:
+            unique.append(name)
+    return tuple(unique)
+
+
+def _loaded_skill_names_at_horizon(
+    db: Session, task_id: int, horizon: int
+) -> tuple[str, ...]:
+    """Loaded names from committed facts, never re-reading covered skill rows.
+
+    A native summary commits the loaded set it replaced; only ``load_skill``
+    rows after its floor still need reading. Legacy summaries cover transcript
+    facts only, so every tool fact remains eligible.
+    """
+    found = _latest_summary(db, task_id, horizon)
+    if found is not None:
+        summary_event, floor, native = found
+        if native:
+            baseline = normalize_loaded_skill_names(
+                _data(summary_event).get(COMPACT_LOADED_SKILLS_METADATA_KEY)
+            )
+            suffix = _load_loaded_skill_names_between(
+                db, task_id, after=floor, through=horizon
+            )
+            return _unique_skill_names([*baseline, *suffix])
+    return _load_loaded_skill_names_between(db, task_id, after=0, through=horizon)
 
 
 _MODEL_KINDS = frozenset(
@@ -325,13 +491,13 @@ def _root_events_matching(
     return events
 
 
-def _latest_summary_floor(
+def _latest_summary(
     db: Session, task_id: int, horizon: int
-) -> tuple[int, bool] | None:
+) -> tuple[TaskExecutionEvent, int, bool] | None:
     """Find the summary the projection will keep, newest first.
 
-    Returns its floor and whether the coverage is native (model history), or
-    None when no summary at the horizon makes a usable coverage claim.
+    Returns the event, its floor and whether the coverage is native (model
+    history), or None when no summary at the horizon makes a usable claim.
     """
     query = select(TaskExecutionEvent).where(
         TaskExecutionEvent.task_id == task_id,
@@ -354,7 +520,7 @@ def _latest_summary_floor(
             anchors = _load_context_anchors(db, task_id, horizon, [event])
             coverage = _summary_coverage(event, anchors)
             if coverage is not None:
-                return coverage[1], coverage[2] != 0
+                return event, coverage[1], coverage[2] != 0
         cursor, limit = int(page[-1].sequence), MAX_EXECUTION_EVENT_PAGE_SIZE
     return None
 
@@ -429,10 +595,10 @@ def _load_model_events(
     projects; covered facts that are not projected are neither read nor
     revalidated.
     """
-    found = _latest_summary_floor(db, task_id, horizon)
+    found = _latest_summary(db, task_id, horizon)
     if found is None:
         return _root_events(db, task_id, after=0, through=horizon, kinds=_MODEL_KINDS)
-    floor, native = found
+    _, floor, native = found
     suffix = _root_events(db, task_id, after=floor, through=horizon, kinds=_MODEL_KINDS)
     if native:
         prior = _covered_facts_still_used(db, task_id, floor, suffix)
@@ -490,47 +656,12 @@ def _load_task_event_context(
     before_turn_id: str | None,
     read: ExecutionEventReadMeasurement,
 ) -> TaskEventContext:
-    horizon = db.scalar(
-        select(Task.conversation_event_sequence).where(Task.id == task_id)
+    horizon = _load_task_event_horizon(
+        db,
+        task_id,
+        before_message_id=before_message_id,
+        before_turn_id=before_turn_id,
     )
-    if horizon is None:
-        raise ValueError(f"Task {task_id} does not exist")
-    if before_turn_id is not None:
-        boundary = db.scalar(
-            select(TaskExecutionEvent.sequence).where(
-                TaskExecutionEvent.task_id == task_id,
-                TaskExecutionEvent.scope_id == "root",
-                TaskExecutionEvent.kind == "input_accepted",
-                TaskExecutionEvent.turn_id == before_turn_id,
-            )
-        )
-        if boundary is None:
-            raise ValueError(
-                f"Current turn has no accepted event (task_id={task_id}, turn_id={before_turn_id})"
-            )
-        horizon = min(horizon, boundary - 1)
-    elif before_message_id is not None:
-        # Queued commands retain the old integer meaning. This is an identity
-        # join only; no legacy transcript content enters the model.
-        boundary = db.scalar(
-            select(TaskExecutionEvent.sequence)
-            .join(
-                TaskChatMessage,
-                TaskChatMessage.execution_event_id == TaskExecutionEvent.event_id,
-            )
-            .where(
-                TaskChatMessage.task_id == task_id,
-                TaskChatMessage.id == before_message_id,
-                TaskExecutionEvent.task_id == task_id,
-                TaskExecutionEvent.scope_id == "root",
-            )
-        )
-        if boundary is None:
-            raise ValueError(
-                f"Historical cutoff has no root execution event (task_id={task_id}, message_id={before_message_id})"
-            )
-        horizon = min(horizon, boundary - 1)
-
     events = _load_model_events(db, task_id, horizon)
     read.rows = len(events)
     return _project(db, task_id, horizon, events)
@@ -549,6 +680,7 @@ def _project(
     applied: dict[str, int] = {}
     skill_name = None
     summary: dict[str, Any] | None = None
+    summary_loaded_names: list[str] = []
     transcript_floor = model_floor = 0
     for event in events:
         if event.kind == "input_accepted":
@@ -584,6 +716,13 @@ def _project(
             coverage = _summary_coverage(event, anchors)
             if coverage is not None:
                 summary, transcript_floor, model_floor = coverage
+                summary_loaded_names = (
+                    normalize_loaded_skill_names(
+                        _data(event).get(COMPACT_LOADED_SKILLS_METADATA_KEY)
+                    )
+                    if model_floor
+                    else []
+                )
 
     entries: list[tuple[int, list[dict[str, Any]]]] = []
     if summary is not None:
@@ -804,6 +943,31 @@ def _project(
                 f"Tool result has no matching start (task_id={task_id}, event_id={end.event_id})"
             )
 
+    if model_floor:
+        # The native summary commits the pre-floor loaded set; only suffix
+        # ``load_skill`` facts still need reading here.
+        loaded_skill_names = _unique_skill_names(
+            [
+                *summary_loaded_names,
+                *loaded_skill_names_from_tool_events(
+                    (str(event.kind), _data(event))
+                    for event in events
+                    if event.kind in _TOOL_KINDS
+                    and (
+                        event.sequence > model_floor
+                        or event.kind == "tool_execution_start"
+                    )
+                ),
+            ]
+        )
+    else:
+        loaded_skill_names = tuple(
+            loaded_skill_names_from_tool_events(
+                (str(event.kind), _data(event))
+                for event in events
+                if event.kind in _TOOL_KINDS
+            )
+        )
     messages = [
         message
         for _, group in sorted(entries, key=lambda entry: entry[0])
@@ -833,4 +997,4 @@ def _project(
             "sequence": int(events[-1].sequence),
         }
     )
-    return TaskEventContext(messages, watermark, skill_name)
+    return TaskEventContext(messages, watermark, skill_name, loaded_skill_names)

@@ -45,6 +45,7 @@ from ..models.user import User
 from .llm_utils import AgentRuntimeFields
 from .task_execution_context_service import (
     TaskExecutionRecoverySnapshot,
+    allowed_skills_from_agent_config,
     load_task_execution_recovery_snapshot_sync,
 )
 
@@ -642,6 +643,8 @@ def load_task_setup_snapshot_sync(
 
         from .chat_history_service import load_task_transcript_window
 
+        allowed_skills = allowed_skills_from_agent_config(core.agent_config)
+
         event_watermark = None
         if task_fields.conversation_storage_version == 2:
             from .task_event_context_service import load_task_event_context
@@ -657,6 +660,9 @@ def load_task_setup_snapshot_sync(
             event_watermark = event_context.watermark
             execution_recovery = TaskExecutionRecoverySnapshot(
                 selected_skill_name=event_context.selected_skill_name,
+                loaded_skill_names=tuple(event_context.loaded_skill_names),
+                skill_scope_user_id=owner_user_id,
+                allowed_skills=allowed_skills,
             )
         else:
             transcript_window = load_task_transcript_window(
@@ -666,8 +672,14 @@ def load_task_setup_snapshot_sync(
             )
             conversation_history = tuple(transcript_window.messages)
             conversation_watermark = transcript_window.watermark
-            execution_recovery = load_task_execution_recovery_snapshot_sync(
-                session, task_id
+            execution_recovery = replace(
+                load_task_execution_recovery_snapshot_sync(
+                    session,
+                    task_id,
+                    before_message_id=before_message_id,
+                ),
+                skill_scope_user_id=owner_user_id,
+                allowed_skills=allowed_skills,
             )
         reconstruction = load_task_reconstruction_snapshot_sync(session, task_id)
 

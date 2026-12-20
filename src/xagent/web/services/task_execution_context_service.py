@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+from collections import deque
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ...core.agent.context.enrichment import build_skill_context
+from ...core.agent.context.skill_tool import (
+    LOAD_SKILL_TOOL_NAME,
+    normalize_loaded_skill_names,
+)
 from ...core.file_ref import build_file_id_ref
 from ...core.utils.security import is_credential_key
+from ...skills.library import SkillScopeContext
 from ...skills.utils import create_skill_manager
-from ..models.task import TraceEvent
+from ..models.task import Task, TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
 from .client_error_messages import mask_provider_secrets
 from .trace_event_types import (
@@ -22,18 +32,152 @@ from .trace_event_types import (
     TASK_GENERAL_ERROR_EVENT_TYPE,
 )
 
+logger = logging.getLogger(__name__)
+
+# Aggregate prompt budget for inherited skill guidance: whole bodies are
+# admitted in order while they fit, and omitted names stay lazy-loadable.
+MAX_RECOVERED_SKILL_GUIDANCE_CHARS = 32_000
+
 
 @dataclass(frozen=True)
 class TaskExecutionRecoverySnapshot:
     """Detached DB portion of cross-round execution recovery.
 
     Skill content is intentionally absent: loading it is async filesystem/plugin
-    work. The worker-side DB boundary only returns the selected skill name; the
-    event loop materializes that name after the snapshot Session is closed.
+    work. The worker-side DB boundary returns names at the transcript boundary;
+    the event loop materializes them under the receiving task's scope.
     """
 
     messages: tuple[Dict[str, str], ...] = ()
     selected_skill_name: Optional[str] = None
+    loaded_skill_names: tuple[str, ...] = ()
+    skill_scope_user_id: Optional[int] = None
+    allowed_skills: Optional[tuple[str, ...]] = None
+
+
+def _load_skill_result_already_loaded(data: Dict[str, Any]) -> bool:
+    if data.get("already_loaded") is True:
+        return True
+    result = data.get("result")
+    return isinstance(result, dict) and result.get("already_loaded") is True
+
+
+_DURABLE_PAIRING_FIELDS = ("invocation_id", "tool_attempt_id")
+
+
+def _durable_pairing_key(data: Dict[str, Any]) -> Optional[tuple[str, str]]:
+    for field in _DURABLE_PAIRING_FIELDS:
+        value = str(data.get(field) or "").strip()
+        if value:
+            return field, value
+    return None
+
+
+def _terminal_skill_name(data: Dict[str, Any]) -> str:
+    """The skill a ``load_skill`` terminal names, from its own payload only.
+
+    A rolling ``tool_call_id`` can pair a terminal with an orphaned start left
+    by an earlier run, so an identity-less terminal is never attributed from a
+    start. Every successful terminal carries the name in ``result``;
+    ``tool_params`` is the same call's own arguments.
+    """
+    for source in (data.get("result"), data):
+        if isinstance(source, dict):
+            name = str(source.get("skill_name") or "").strip()
+            if name:
+                return name
+        elif isinstance(source, str) and source.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(source)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                name = str(parsed.get("skill_name") or "").strip()
+                if name:
+                    return name
+    params = data.get("tool_params")
+    if isinstance(params, dict):
+        return str(params.get("skill_name") or "").strip()
+    return ""
+
+
+def loaded_skill_names_from_tool_events(
+    events: Iterable[tuple[str, Dict[str, Any]]],
+) -> List[str]:
+    """Skill names newly loaded by successful ``load_skill`` calls.
+
+    Starts and outcomes are paired in event order per durable identity, so a
+    failed attempt never cancels a later success that reuses the same rolling
+    ``tool_call_id``.
+    """
+    open_starts: dict[tuple[str, str], deque[str]] = {}
+    names: List[str] = []
+    seen: set[str] = set()
+
+    def record(skill_name: str) -> None:
+        if skill_name and skill_name not in seen:
+            seen.add(skill_name)
+            names.append(skill_name)
+
+    for kind, data in events:
+        if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
+            continue
+        if kind == "tool_execution_start":
+            params = data.get("tool_params")
+            skill_name = (
+                str(params.get("skill_name") or "").strip()
+                if isinstance(params, dict)
+                else ""
+            )
+            key = _durable_pairing_key(data)
+            if key is not None:
+                open_starts.setdefault(key, deque()).append(skill_name)
+            continue
+        if kind not in ("tool_execution_end", "tool_execution_failed"):
+            continue
+        key = _durable_pairing_key(data)
+        start_name = ""
+        if key is not None and open_starts.get(key):
+            start_name = open_starts[key].popleft()
+        if kind == "tool_execution_failed":
+            continue
+        if (
+            _load_skill_result_already_loaded(data)
+            or data.get("success") is False
+            or data.get("is_error") is True
+        ):
+            continue
+        record(_terminal_skill_name(data) or start_name)
+    return names
+
+
+def allowed_skills_from_agent_config(agent_config: Any) -> Optional[tuple[str, ...]]:
+    if not isinstance(agent_config, dict):
+        return None
+    raw_skills = agent_config.get("skills")
+    if not isinstance(raw_skills, list):
+        return None
+    return tuple(str(name) for name in raw_skills)
+
+
+def _load_task_recovery_scope(
+    db: Session, task_id: int
+) -> tuple[bool, Optional[int], Optional[tuple[str, ...]]]:
+    row = db.execute(
+        select(
+            Task.conversation_storage_version,
+            Task.user_id,
+            Task.agent_config,
+        ).where(Task.id == task_id)
+    ).first()
+    if row is None:
+        return False, None, None
+    version, user_id, agent_config = row
+    return (
+        version == 2,
+        int(user_id) if user_id is not None else None,
+        allowed_skills_from_agent_config(agent_config),
+    )
 
 
 def load_task_execution_recovery_snapshot_sync(
@@ -41,15 +185,36 @@ def load_task_execution_recovery_snapshot_sync(
     task_id: int,
     *,
     max_tool_events: int = 8,
+    before_message_id: Optional[int] = None,
+    before_turn_id: Optional[str] = None,
 ) -> TaskExecutionRecoverySnapshot:
     """Read the database-backed recovery inputs into detached primitives."""
-    from .task_execution_event_writer import uses_execution_events
-
-    if uses_execution_events(db, task_id):
-        from .task_event_context_service import load_task_event_skill_name
+    uses_v2, skill_scope_user_id, allowed_skills = _load_task_recovery_scope(
+        db, task_id
+    )
+    if uses_v2:
+        from .task_event_context_service import (
+            load_task_event_loaded_skill_names,
+            load_task_event_skill_name,
+        )
 
         return TaskExecutionRecoverySnapshot(
-            selected_skill_name=load_task_event_skill_name(db, task_id)
+            selected_skill_name=load_task_event_skill_name(
+                db,
+                task_id,
+                before_message_id=before_message_id,
+                before_turn_id=before_turn_id,
+            ),
+            loaded_skill_names=tuple(
+                load_task_event_loaded_skill_names(
+                    db,
+                    task_id,
+                    before_message_id=before_message_id,
+                    before_turn_id=before_turn_id,
+                )
+            ),
+            skill_scope_user_id=skill_scope_user_id,
+            allowed_skills=allowed_skills,
         )
     return TaskExecutionRecoverySnapshot(
         messages=tuple(
@@ -60,20 +225,77 @@ def load_task_execution_recovery_snapshot_sync(
             )
         ),
         selected_skill_name=load_task_recovered_skill_name(db, task_id),
+        loaded_skill_names=tuple(
+            load_task_loaded_skill_names(
+                db, task_id, before_message_id=before_message_id
+            )
+        ),
+        skill_scope_user_id=skill_scope_user_id,
+        allowed_skills=allowed_skills,
     )
 
 
 async def materialize_task_execution_recovery_state(
     snapshot: TaskExecutionRecoverySnapshot,
+    *,
+    skill_scope_context: SkillScopeContext | None = None,
+    allowed_skills: Sequence[str] | None = None,
 ) -> Dict[str, Any]:
     """Finish async skill loading after the DB snapshot has been detached."""
+    scope = skill_scope_context
+    if scope is None and snapshot.skill_scope_user_id is not None:
+        from .skill_runtime import build_detached_skill_scope
+
+        scope = build_detached_skill_scope(user_id=int(snapshot.skill_scope_user_id))
+    effective_allowed = allowed_skills
+    if effective_allowed is None and snapshot.allowed_skills is not None:
+        effective_allowed = list(snapshot.allowed_skills)
+    allowed_set = set(effective_allowed) if effective_allowed is not None else None
+
+    names: List[str] = []
+    selected_name = snapshot.selected_skill_name
+    if selected_name and (allowed_set is None or selected_name in allowed_set):
+        names.append(selected_name)
+    # Detached snapshots must not load user skills without a scope.
+    if scope is not None:
+        names.extend(
+            name
+            for name in normalize_loaded_skill_names(snapshot.loaded_skill_names)
+            if name not in names
+        )
+
     skill_context = None
-    if snapshot.selected_skill_name:
-        skill_context = await _load_skill_context_by_name(snapshot.selected_skill_name)
+    loaded_names: List[str] = []
+    try:
+        if names:
+            skill_context, loaded_names = await load_loaded_skill_guidance_by_names(
+                names,
+                skill_scope_context=scope,
+                allowed_skills=effective_allowed,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to materialize recovered skill context; continuing without guidance",
+            exc_info=True,
+        )
+        skill_context = None
+        loaded_names = []
     return {
         "messages": [dict(message) for message in snapshot.messages],
         "skill_context": skill_context,
+        "loaded_skill_names": loaded_names,
     }
+
+
+def apply_task_execution_recovery_state(
+    agent_service: Any,
+    recovery_state: Dict[str, Any],
+) -> None:
+    agent_service.set_execution_context_messages(recovery_state.get("messages", []))
+    agent_service.set_recovered_skill_context(recovery_state.get("skill_context"))
+    set_loaded_names = getattr(agent_service, "set_recovered_loaded_skill_names", None)
+    if callable(set_loaded_names):
+        set_loaded_names(recovery_state.get("loaded_skill_names") or [])
 
 
 async def load_task_execution_recovery_state(
@@ -143,6 +365,111 @@ def load_task_execution_context_messages(
         + "\n".join(context_lines)
     )
     return [{"role": "system", "content": content}]
+
+
+def load_task_loaded_skill_names(
+    db: Session,
+    task_id: int,
+    *,
+    before_message_id: Optional[int] = None,
+) -> List[str]:
+    """Names of skills the task loaded successfully through ``load_skill``."""
+    from .task_execution_event_writer import uses_execution_events
+
+    if uses_execution_events(db, task_id):
+        from .task_event_context_service import load_task_event_loaded_skill_names
+
+        return load_task_event_loaded_skill_names(
+            db, task_id, before_message_id=before_message_id
+        )
+    query = db.query(TraceEvent).filter(
+        TraceEvent.task_id == task_id,
+        TraceEvent.build_id.is_(None),
+        TraceEvent.data["tool_name"].as_string() == LOAD_SKILL_TOOL_NAME,
+        TraceEvent.event_type.in_(
+            (
+                "tool_execution_start",
+                "tool_execution_end",
+                "tool_execution_failed",
+            )
+        ),
+    )
+    if before_message_id is not None:
+        from ..models.chat_message import TaskChatMessage
+
+        boundary = (
+            db.query(TaskChatMessage.created_at)
+            .filter(
+                TaskChatMessage.id == before_message_id,
+                TaskChatMessage.task_id == task_id,
+            )
+            .first()
+        )
+        if boundary is None:
+            return []
+        if boundary[0] is not None:
+            query = query.filter(TraceEvent.timestamp < boundary[0])
+    trace_events = query.order_by(TraceEvent.timestamp.asc(), TraceEvent.id.asc()).all()
+    return loaded_skill_names_from_tool_events(
+        (
+            str(trace_event.event_type),
+            trace_event.data if isinstance(trace_event.data, dict) else {},
+        )
+        for trace_event in trace_events
+    )
+
+
+async def load_loaded_skill_guidance_by_names(
+    skill_names: Sequence[str],
+    *,
+    skill_scope_context: SkillScopeContext | None = None,
+    allowed_skills: Sequence[str] | None = None,
+    max_chars: int = MAX_RECOVERED_SKILL_GUIDANCE_CHARS,
+    skill_manager: Any | None = None,
+) -> tuple[Optional[str], List[str]]:
+    """Guidance for already-loaded names, bounded as one aggregate prompt part.
+
+    Whole skill bodies are admitted in order while they fit; a body that would
+    exceed the budget is omitted rather than truncated. The returned names are
+    exactly the ones whose guidance is present, so omitted skills stay in the
+    lazy index for ``load_skill``. Pass ``skill_manager`` to reuse a scoped
+    manager already built for the same turn.
+    """
+    if not skill_names:
+        return None, []
+    allowed = set(allowed_skills) if allowed_skills is not None else None
+    manager = skill_manager or create_skill_manager(context=skill_scope_context)
+    parts: List[str] = []
+    loaded_names: List[str] = []
+    total_chars = 0
+    for skill_name in skill_names:
+        if allowed is not None and skill_name not in allowed:
+            continue
+        skill = await manager.get_skill(skill_name)
+        if not isinstance(skill, dict):
+            continue
+        part = build_skill_context(skill)
+        if not part:
+            continue
+        separator = 2 if parts else 0
+        if total_chars + separator + len(part) > max_chars:
+            continue
+        total_chars += separator + len(part)
+        parts.append(part)
+        loaded_names.append(skill_name)
+    return "\n\n".join(parts) or None, loaded_names
+
+
+async def load_loaded_skill_context_by_names(
+    names: List[str],
+    *,
+    skill_scope_context: SkillScopeContext | None = None,
+) -> Optional[str]:
+    """Full text for names already read out of a task's trace."""
+    context, _ = await load_loaded_skill_guidance_by_names(
+        names, skill_scope_context=skill_scope_context
+    )
+    return context
 
 
 async def load_task_recovered_skill_context(db: Session, task_id: int) -> Optional[str]:
@@ -453,14 +780,14 @@ def _looks_like_binary_or_encoded_payload(value: str) -> bool:
     return control_chars / max(len(sample), 1) > 0.02
 
 
-async def _load_skill_context_by_name(skill_name: str) -> Optional[str]:
-    skill_manager = create_skill_manager()
-    skill = await skill_manager.get_skill(skill_name)
-    if not skill:
+async def _load_skill_context_by_name(
+    skill_name: str,
+    skill_scope_context: SkillScopeContext | None = None,
+    *,
+    skill_manager: Any | None = None,
+) -> Optional[str]:
+    manager = skill_manager or create_skill_manager(context=skill_scope_context)
+    skill = await manager.get_skill(skill_name)
+    if not isinstance(skill, dict):
         return None
-    return _build_skill_context(skill)
-
-
-def _build_skill_context(skill: Dict[str, Any]) -> str:
-    content = str(skill.get("content", "")).strip()
-    return f"## Available Skill: {skill['name']}\n\n{content}"
+    return build_skill_context(skill)

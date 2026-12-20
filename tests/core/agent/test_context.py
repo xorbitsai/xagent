@@ -30,6 +30,7 @@ from xagent.core.agent.context.enrichment import (
 from xagent.core.agent.context.execution import (
     CLOCK_TIMEZONE_METADATA_KEY,
     COMPACT_DROPPED_TOOL_NOTICE_MAX_NAMES,
+    COMPACT_LOADED_SKILLS_METADATA_KEY,
     COMPACT_SPILL_INDEX_METADATA_KEY,
     COMPACT_SUMMARY_METADATA_KEY,
     COMPACT_THRESHOLD_SOURCE_CONTEXT_WINDOW,
@@ -4528,6 +4529,7 @@ _SUMMARY_WITHOUT_SPILL = (
         "dropped_tool_results_by_name",
         "removed_count",
         "retained_context_ref_count",
+        COMPACT_LOADED_SKILLS_METADATA_KEY,
         COMPACT_SUMMARY_METADATA_KEY,
         "summary_chars",
         "summary_context_refs",
@@ -4591,6 +4593,17 @@ def test_compaction_unchanged_without_spill(tmp_path, compact, expected):
     assert set(result.metadata) == keys
     assert _spill_index_messages(ctx) == []
     assert "spilled_results" not in ctx.components
+
+
+def test_compaction_commits_loaded_skill_names(tmp_path):
+    from xagent.core.agent.context.skill_tool import LOADED_SKILLS_METADATA_KEY
+
+    ctx = _context_without_stored_results(tmp_path)
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer", "coder"]
+
+    result = _compact_by_summary(ctx)
+
+    assert result.metadata[COMPACT_LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
 
 
 @pytest.mark.parametrize("registry", ["stored_results", "no_registry"])

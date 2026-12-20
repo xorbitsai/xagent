@@ -101,6 +101,7 @@ from ...services.shared_channel_execution import (
 )
 from ...services.task_event_bridge import get_task_event_bridge
 from ...services.task_execution_context_service import (
+    apply_task_execution_recovery_state,
     materialize_task_execution_recovery_state,
 )
 from ...services.task_lease_service import TaskLeaseLostError
@@ -2317,12 +2318,7 @@ class TelegramBotInstance(BatchChannelControl[int]):
             recovery_state = await materialize_task_execution_recovery_state(
                 setup_snapshot.execution_recovery
             )
-            agent_service.set_execution_context_messages(
-                recovery_state.get("messages", [])
-            )
-            agent_service.set_recovered_skill_context(
-                recovery_state.get("skill_context")
-            )
+            apply_task_execution_recovery_state(agent_service, recovery_state)
 
             context: dict = {"turn_id": message_turn_id}
             bind_channel_turn_identity(

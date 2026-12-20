@@ -322,6 +322,61 @@ def test_multiple_summaries_pick_the_last_usable_coverage(canonical):
     ]
 
 
+def test_native_summary_commits_loaded_skill_names(canonical):
+    factory, task_id = canonical
+
+    def load(db, batch, attempt, name):
+        fact(
+            db,
+            task_id,
+            "tool_execution_start",
+            f"{attempt}:start",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": attempt,
+                    "tool_params": {"skill_name": name},
+                }
+            },
+            tool_attempt_id=attempt,
+            assistant_message_id=batch,
+        )
+        fact(
+            db,
+            task_id,
+            "tool_execution_end",
+            f"{attempt}:end",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": attempt,
+                    "success": True,
+                    "result": {"success": True, "skill_name": name},
+                }
+            },
+            tool_attempt_id=attempt,
+            assistant_message_id=batch,
+        )
+
+    with factory() as db:
+        accept(db, task_id, "turn", "do the work")
+        apply(db, task_id, "turn")
+        load(db, "batch-a", "alpha", "alpha")
+        summarize(
+            db,
+            task_id,
+            "s",
+            last_root(db, task_id),
+            loaded_skill_names=["alpha"],
+        )
+        load(db, "batch-b", "beta", "beta")
+        say(db, task_id, "tail")
+        purge_legacy(db, task_id)
+    outcome = sweep_live(factory, task_id)
+    assert outcome[0] == "ok", outcome
+    assert outcome[1].loaded_skill_names == ("alpha", "beta")
+
+
 def test_legacy_summary_keeps_earlier_tool_and_settlement_facts(canonical):
     factory, task_id = canonical
     with factory() as db:

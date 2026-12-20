@@ -23,7 +23,29 @@ logger = logging.getLogger(__name__)
 LOAD_SKILL_TOOL_NAME = "load_skill"
 SKILL_INDEX_METADATA_KEY = "available_skills_index"
 LOADED_SKILLS_METADATA_KEY = "loaded_skills"
-INDEX_ENTRY_MAX_CHARS = 200
+# Cross-turn baseline seeded by the execution adapter. Request-scoped
+# enrichment clearing must restore these instead of dropping recovered
+# guidance that no retained tool result carries.
+RECOVERED_SKILL_CONTEXT_METADATA_KEY = "recovered_skill_context"
+RECOVERED_LOADED_SKILLS_METADATA_KEY = "recovered_loaded_skill_names"
+INDEX_ENTRY_MAX_CHARS = 600
+
+
+def normalize_loaded_skill_names(value: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            name = str(item).strip()
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def loaded_skill_names_in_context(context: Any) -> list[str]:
+    metadata = getattr(context, "metadata", None)
+    if not isinstance(metadata, dict):
+        return []
+    return normalize_loaded_skill_names(metadata.get(LOADED_SKILLS_METADATA_KEY))
 
 
 def _index_text(value: Any, limit: int = INDEX_ENTRY_MAX_CHARS) -> str:
@@ -80,11 +102,13 @@ class LoadSkillTool:
                 "error": f"Skill '{skill_name}' is not available for this agent.",
             }
 
-        loaded = self.context.metadata.setdefault(LOADED_SKILLS_METADATA_KEY, [])
-        if isinstance(loaded, list) and skill_name in loaded:
+        loaded = loaded_skill_names_in_context(self.context)
+        self.context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
+        if skill_name in loaded:
             return {
                 "success": True,
                 "skill_name": skill_name,
+                "already_loaded": True,
                 "message": (
                     "Skill already loaded; its guidance is in the system context."
                 ),
@@ -115,8 +139,7 @@ class LoadSkillTool:
             "description": skill.get("description"),
             "when_to_use": skill.get("when_to_use"),
         }
-        if isinstance(loaded, list):
-            loaded.append(skill_name)
+        loaded.append(skill_name)
         logger.info(
             "Loaded skill %s into execution %s",
             skill_name,
@@ -160,6 +183,10 @@ async def build_load_skill_tool(
     if not skills:
         return None
 
+    loaded_names_list = loaded_skill_names_in_context(context)
+    if loaded_names_list:
+        context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded_names_list
+    loaded_names = set(loaded_names_list)
     context.metadata[SKILL_INDEX_METADATA_KEY] = [
         {
             "name": skill.get("name"),
@@ -167,6 +194,7 @@ async def build_load_skill_tool(
             "when_to_use": _index_text(skill.get("when_to_use")),
         }
         for skill in skills
+        if str(skill.get("name") or "").strip() not in loaded_names
     ]
     return LoadSkillTool(
         skill_manager=skill_manager,

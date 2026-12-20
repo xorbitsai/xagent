@@ -13,6 +13,12 @@ from ..task_runtime import (
 from .agent import Agent
 from .attachments import build_image_context_references
 from .budget import BudgetPolicyProvider
+from .context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_METADATA_KEY,
+    normalize_loaded_skill_names,
+)
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
 from .interruption import (
     INTERRUPTION_REASON_KEY,
@@ -64,6 +70,7 @@ class AgentExecutionConfig:
     conversation_history: list[dict[str, Any]] = field(default_factory=list)
     execution_context_messages: list[dict[str, Any]] = field(default_factory=list)
     recovered_skill_context: str | None = None
+    recovered_loaded_skill_names: list[str] = field(default_factory=list)
     memory_store: Any | None = None
     memory_tools_factory: Any | None = None
     memory_similarity_threshold: float | None = None
@@ -313,9 +320,20 @@ class AgentExecutionAdapter:
             "execution_type": execution_type,
             "pattern": self.config.pattern,
         }
+        recovered_skill_names = normalize_loaded_skill_names(
+            self.config.recovered_loaded_skill_names
+        )
+        if self.config.recovered_skill_context:
+            metadata[RECOVERED_SKILL_CONTEXT_METADATA_KEY] = (
+                self.config.recovered_skill_context
+            )
+        if recovered_skill_names:
+            metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_skill_names
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
+            if recovered_skill_names:
+                metadata[LOADED_SKILLS_METADATA_KEY] = recovered_skill_names
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities
         )

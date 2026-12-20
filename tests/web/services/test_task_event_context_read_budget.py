@@ -95,7 +95,12 @@ def _measure(factory, task_id):
     finally:
         tracemalloc.stop()
     with factory() as db:
-        assert reference_load_task_event_context(db, task_id) == loaded
+        # The frozen oracle predates committed skill names; the live
+        # projection in the equivalence tests covers the rest of the record.
+        expected = reference_load_task_event_context(db, task_id)
+        assert loaded.messages == expected.messages
+        assert loaded.watermark == expected.watermark
+        assert loaded.selected_skill_name == expected.selected_skill_name
     return loaded, metrics
 
 
@@ -132,7 +137,61 @@ def _seed(factory, owner_task_id, size):
                 for i in range(1, size + 1)
             ],
         )
-        task.conversation_event_sequence = size
+        # ``load_skill`` facts in the covered prefix: a reader that rescans
+        # them grows with history. The compaction event commits their result.
+        skills = size // 5
+        skill_rows = []
+        for i in range(1, skills + 1):
+            attempt = f"skill-{i}"
+            skill_rows.extend(
+                [
+                    {
+                        "task_id": task_id,
+                        "scope_id": "root",
+                        "sequence": size + 2 * i - 1,
+                        "event_id": f"{task_id}-skill-{i}-start",
+                        "idempotency_key": f"skill-{i}-start",
+                        "kind": "tool_execution_start",
+                        "payload_version": 1,
+                        "occurred_at": now,
+                        "tool_attempt_id": attempt,
+                        "assistant_message_id": f"skill-batch-{i}",
+                        "payload": {
+                            "data": {
+                                "tool_name": "load_skill",
+                                "tool_call_id": attempt,
+                                "tool_params": {"skill_name": attempt},
+                            }
+                        },
+                    },
+                    {
+                        "task_id": task_id,
+                        "scope_id": "root",
+                        "sequence": size + 2 * i,
+                        "event_id": f"{task_id}-skill-{i}-end",
+                        "idempotency_key": f"skill-{i}-end",
+                        "kind": "tool_execution_end",
+                        "payload_version": 1,
+                        "occurred_at": now,
+                        "tool_attempt_id": attempt,
+                        "assistant_message_id": f"skill-batch-{i}",
+                        "payload": {
+                            "data": {
+                                "tool_name": "load_skill",
+                                "tool_call_id": attempt,
+                                "success": True,
+                                "result": {
+                                    "success": True,
+                                    "skill_name": attempt,
+                                    "body": "z" * 2048,
+                                },
+                            }
+                        },
+                    },
+                ]
+            )
+        db.execute(sa.insert(TaskExecutionEvent), skill_rows)
+        task.conversation_event_sequence = size + 2 * skills
         db.commit()
         # Many earlier usable summaries with large bodies: reading more than
         # the newest one would grow rows and bytes.
@@ -142,7 +201,9 @@ def _seed(factory, owner_task_id, size):
         call(db, task_id, "cross", "a")
         call(db, task_id, "cross", "b")
         done(db, task_id, "cross", "a")
-        summarize(db, task_id, "s", last_root(db, task_id))
+        summarize(
+            db, task_id, "s", last_root(db, task_id), loaded_skill_names=["alpha"]
+        )
         apply(db, task_id, "late")
         done(db, task_id, "cross", "b")
         say(db, task_id, "tail")
@@ -162,6 +223,7 @@ def _assert_bounded(factory, owner_task_id, sizes):
         "assistant",
     ]
     assert small["rows"] > 0 and small["bytes"] > 0
+    assert first.loaded_skill_names == ("alpha",)
     for loaded, metrics in rest:
         assert metrics["rows"] > 0 and metrics["bytes"] > 0
         assert loaded.messages == first.messages

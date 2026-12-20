@@ -605,13 +605,18 @@ async def test_resume_exposes_replay_adapter_identity_before_and_during_dispatch
         return ToolInteractionSettlement.succeeded(await executor({"text": "hello"}))
 
     fp = "a" * 64
+    other_fp = "b" * 64
     original = _IdentityTool("create_note", fp)
-    swapped = _IdentityTool("delete_note", fp)
+    swapped_op = _IdentityTool("delete_note", fp)
+    swapped_fp = _IdentityTool("create_note", other_fp)
     (gated_original,) = gate_mcp_tools(
         [original], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
     )
-    (gated_swapped,) = gate_mcp_tools(
-        [swapped], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    (gated_swapped_op,) = gate_mcp_tools(
+        [swapped_op], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
+    )
+    (gated_swapped_fp,) = gate_mcp_tools(
+        [swapped_fp], connection={"id": 7}, connector_ref=ConnectorRef("mcp", 7)
     )
 
     handle = register_mcp_approval_gate(
@@ -621,7 +626,11 @@ async def test_resume_exposes_replay_adapter_identity_before_and_during_dispatch
         with bind_tool_call_execution_context(_context()):
             paused = await gated_original.run_json_async({"text": "hello"})
             # Swapped raw operation on the same model-facing name is rejected before dispatch.
-            mismatch = await gated_swapped.resume_user_interaction(
+            mismatch_op = await gated_swapped_op.resume_user_interaction(
+                interaction_id=paused["interaction_id"], response="approve"
+            )
+            # Same operation on a different connection fingerprint is rejected before dispatch.
+            mismatch_fp = await gated_swapped_fp.resume_user_interaction(
                 interaction_id=paused["interaction_id"], response="approve"
             )
             # Matching replay target dispatches and binds replay adapter identity.
@@ -631,10 +640,16 @@ async def test_resume_exposes_replay_adapter_identity_before_and_during_dispatch
     finally:
         unregister_mcp_approval_gate(handle)
 
-    assert mismatch is not None and mismatch.status == "failed"
-    assert swapped.seen_replay == []
+    assert mismatch_op is not None and mismatch_op.status == "failed"
+    assert swapped_op.seen_replay == []
+    assert mismatch_fp is not None and mismatch_fp.status == "failed"
+    assert swapped_fp.seen_replay == []
     assert matched is not None and matched.status == "succeeded"
-    assert seen_on_executor == [("delete_note", fp), ("create_note", fp)]
+    assert seen_on_executor == [
+        ("delete_note", fp),
+        ("create_note", other_fp),
+        ("create_note", fp),
+    ]
     assert len(original.seen_replay) == 1
     assert original.seen_replay[0] is not None
     assert original.seen_replay[0].adapter_operation_id == "create_note"

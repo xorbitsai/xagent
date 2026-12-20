@@ -137,15 +137,25 @@ def test_agent_tool_refuses_nothing_while_no_gate_is_registered() -> None:
 
 
 def test_agent_tool_honors_context_applies_to_for_shared_source() -> None:
-    """A shared source with ``context_applies_to`` refuses only matching parents."""
+    """A shared source with ``context_applies_to`` refuses only matching parents,
+    exposes only run/turn-stable fields, and never lets call-level ``applies_to``
+    release the child-wide restriction."""
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import TaskScopeContext
+
+    seen_scopes: list[Any] = []
+
+    def context_pred(scope: TaskScopeContext | None) -> bool:
+        seen_scopes.append(scope)
+        return bool(scope is not None and scope.task_id == "toby-task")
 
     handle = register_mcp_approval_gate(
         task_source="external",
         gate=lambda _: None,
         resume=lambda **_: None,
-        context_applies_to=lambda ctx: bool(
-            ctx is not None and ctx.task_id == "toby-task"
-        ),
+        # Call-level predicate returns False for every call, yet must NOT release
+        # nested delegation refusal when context_applies_to keeps the task in scope.
+        applies_to=lambda _ctx, _tool, _ref: False,
+        context_applies_to=context_pred,
     )
     try:
         non_toby = ToolCallExecutionContext(
@@ -174,6 +184,12 @@ def test_agent_tool_honors_context_applies_to_for_shared_source() -> None:
             )
     finally:
         unregister_mcp_approval_gate(handle)
+
+    assert len(seen_scopes) == 2
+    assert all(isinstance(s, TaskScopeContext) for s in seen_scopes)
+    assert all(not hasattr(s, "tool_call_id") for s in seen_scopes)
+    assert all(not hasattr(s, "react_step_id") for s in seen_scopes)
+    assert all(not hasattr(s, "dag_step_id") for s in seen_scopes)
 
 
 def _stub_loader(config: WebToolConfig, calls: list[str]) -> None:

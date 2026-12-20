@@ -107,10 +107,16 @@ Two consequences a host must plan for.
 that selects Slack/Telegram/Feishu without also selecting the web UI, because
 both are ``"internal"``. Registering ``"internal"`` gates the entire default
 surface of the deployment - every web chat turn as well as every channel turn.
-A host that wants to gate one tenant or one channel flow must therefore
-**stamp a distinct ``Task.source`` on the tasks it creates** and register that
-value. This is the supported way to scope the gate; there is no per-channel
-registration key.
+A host that wants to gate one tenant or one channel flow can either **stamp a
+distinct ``Task.source`` on the tasks it creates** and register that value, or
+(when a source such as ``"external"`` is shared across tenants) supply a
+run/turn-stable :data:`ContextScopeHook` via ``context_applies_to`` on
+:func:`register_mcp_approval_gate`. When ``context_applies_to`` is absent, or
+when no execution context is bound, the registration fails closed and treats
+the source as in scope. Neither ``context_applies_to`` nor ``applies_to`` is
+consulted by :meth:`MCPApprovalGateTool.resume_user_interaction`: once a call
+was paused under a gating source, its pending interaction stays resumable even
+after a scope or feature-flag rollback.
 
 **A nested sub-agent run is not covered by the parent's registration.** An
 ``AgentTool`` delegation builds a fresh execution context with no inherited
@@ -119,8 +125,12 @@ registration key.
 failure), so a child cannot pause for approval even in principle. Rather than
 let a delegated run dispatch governed connector writes outside the parent's
 approval scope, ``AgentTool`` refuses to materialize MCP tools for a child
-whose parent source has a registration, and reports them to the model as
-unavailable. A parent whose source is unregistered is unaffected.
+whose parent is subject to a registration, and reports them to the model as
+unavailable. When the parent's source uses ``context_applies_to``, nested
+delegation evaluates only that run/turn-stable :class:`TaskScopeContext`
+predicate (never call-level ``applies_to``), failing closed whenever no parent
+context is bound or the predicate raises. A parent whose source is unregistered
+or excluded by ``context_applies_to`` is unaffected.
 """
 
 from __future__ import annotations
@@ -237,6 +247,52 @@ class ToolCallExecutionContext:
         )
 
 
+def _validate_adapter_identity(
+    operation_id: str | None,
+    connection_fingerprint: str | None,
+) -> None:
+    validate_adapter_identity_value(
+        operation_id,
+        "adapter_operation_id",
+        MAX_ADAPTER_OPERATION_ID_LENGTH,
+    )
+    validate_adapter_identity_value(
+        connection_fingerprint,
+        "adapter_connection_fingerprint",
+        MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+    )
+
+
+@dataclass(frozen=True)
+class TaskScopeContext:
+    """Run/turn-stable task identity for source-wide approval scoping.
+
+    Deliberately omits call- and step-level fields (``tool_call_id``,
+    ``react_step_id``, ``dag_step_id``) so ``context_applies_to`` cannot vary
+    per invocation and is safe to apply to an entire delegated child run and
+    its descendants. Call-level filtering belongs in ``applies_to``, which runs
+    at dispatch only and never releases the nested delegation restriction.
+    """
+
+    task_source: str | None
+    task_id: str | None = None
+    run_id: str | None = None
+    turn_id: str | None = None
+
+    @classmethod
+    def from_execution_context(
+        cls, context: ToolCallExecutionContext | None
+    ) -> TaskScopeContext | None:
+        if context is None:
+            return None
+        return cls(
+            task_source=context.task_source,
+            task_id=context.task_id,
+            run_id=context.run_id,
+            turn_id=context.turn_id,
+        )
+
+
 def _undeclared_hint() -> MCPWriteHint:
     from .mcp_adapter import MCPWriteHint
 
@@ -271,15 +327,9 @@ class GatedCall:
     adapter_connection_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
-        validate_adapter_identity_value(
+        _validate_adapter_identity(
             self.adapter_operation_id,
-            "adapter_operation_id",
-            MAX_ADAPTER_OPERATION_ID_LENGTH,
-        )
-        validate_adapter_identity_value(
             self.adapter_connection_fingerprint,
-            "adapter_connection_fingerprint",
-            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
         )
 
     @classmethod
@@ -363,7 +413,7 @@ class GateDecision:
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
 ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
-ContextScopeHook = Callable[[ToolCallExecutionContext | None], bool]
+ContextScopeHook = Callable[[TaskScopeContext | None], bool]
 
 
 @dataclass(frozen=True)
@@ -397,15 +447,9 @@ class MCPApprovalReplayContext:
     adapter_connection_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
-        validate_adapter_identity_value(
+        _validate_adapter_identity(
             self.adapter_operation_id,
-            "adapter_operation_id",
-            MAX_ADAPTER_OPERATION_ID_LENGTH,
-        )
-        validate_adapter_identity_value(
             self.adapter_connection_fingerprint,
-            "adapter_connection_fingerprint",
-            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
         )
 
 
@@ -433,15 +477,9 @@ class MCPApprovalReplayExecutor:
         adapter_operation_id: str | None = None,
         adapter_connection_fingerprint: str | None = None,
     ) -> None:
-        validate_adapter_identity_value(
+        _validate_adapter_identity(
             adapter_operation_id,
-            "adapter_operation_id",
-            MAX_ADAPTER_OPERATION_ID_LENGTH,
-        )
-        validate_adapter_identity_value(
             adapter_connection_fingerprint,
-            "adapter_connection_fingerprint",
-            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
         )
         self._execute = execute
         self._loop = loop
@@ -535,12 +573,13 @@ def register_mcp_approval_gate(
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
 
-    ``context_applies_to(context)`` is an optional synchronous predicate that
-    depends only on the bound :class:`ToolCallExecutionContext` (never on tool
-    identity). Because it needs no tool identity, both first-dispatch gating
-    and nested delegation refusal (:func:`has_approval_gate_for_source`) can
-    evaluate it; exactly ``False`` treats the context as out of scope, and
-    anything else, including an exception, fails closed and keeps it in scope.
+    ``context_applies_to(task_scope)`` is an optional synchronous predicate
+    receiving only the run/turn-stable :class:`TaskScopeContext` (never tool,
+    call, or step identity). Because its answer is stable across a turn/run,
+    both first-dispatch gating and nested delegation refusal
+    (:func:`has_approval_gate_for_source`) evaluate it; exactly ``False``
+    treats the task scope as out of scope, and anything else, including an
+    exception, fails closed and keeps it in scope.
 
     ``applies_to(context, tool_name, connector_ref)`` is an optional
     synchronous scope predicate, evaluated on a call's first dispatch before
@@ -629,8 +668,9 @@ def _context_in_scope(
 ) -> bool:
     if registration.context_applies_to is None:
         return True
+    task_scope = TaskScopeContext.from_execution_context(context)
     try:
-        in_scope = registration.context_applies_to(context)
+        in_scope = registration.context_applies_to(task_scope)
     except Exception:
         logger.warning(
             "MCP approval gate context scope predicate failed for source=%r; "
@@ -656,18 +696,18 @@ def has_approval_gate_for_source(
     this to refuse those connectors rather than let them dispatch outside the
     parent's scope. ``None`` is never gated, matching dispatch.
 
-    Deliberately ignores ``applies_to``: the delegating call's tool identity
-    is unknown here, and a child cannot pause, so a tool-scoped source stays
-    refused rather than risk an unapproved dispatch. When ``execution_context``
-    is supplied and the registration declares a tool-independent
-    ``context_applies_to`` predicate, that predicate is consulted and fails
-    closed on any exception.
+    Deliberately ignores ``applies_to``: the delegating call's tool and step
+    identity cannot govern a child's entire run, so a call/tool-scoped source
+    stays refused rather than risk an unapproved dispatch. When
+    ``execution_context`` is supplied, any registration-level run/turn-stable
+    ``context_applies_to`` predicate is consulted (projected to
+    :class:`TaskScopeContext`) and fails closed on any exception.
     """
 
     registration = _registration_for(task_source)
     if registration is None:
         return False
-    if execution_context is not None and registration.context_applies_to is not None:
+    if execution_context is not None:
         return _context_in_scope(registration, execution_context)
     return True
 

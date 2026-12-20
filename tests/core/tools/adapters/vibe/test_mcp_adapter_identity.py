@@ -657,38 +657,78 @@ async def test_resume_exposes_replay_adapter_identity_before_and_during_dispatch
 
 
 @pytest.mark.asyncio
-async def test_resume_fails_closed_when_replay_adapter_identity_accessor_raises() -> (
+async def test_resume_reconciles_or_reports_dispatch_unknown_when_identity_accessor_raises() -> (
     None
 ):
     from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
         _gated_interaction_id,
     )
+    from xagent.core.tools.user_interaction import ToolInteractionSettlement
 
-    resume_calls: list[Any] = []
+    mode = ["reconcile_succeeded"]
+    target_calls: list[Any] = []
+
+    class _TrackingBrokenIdentityTarget(_BrokenIdentityTarget):
+        async def run_json_async(self, arguments: dict[str, Any]) -> Any:
+            target_calls.append(arguments)
+            return {"success": True}
 
     async def gate(_: GatedCall) -> GateDecision:
         return GateDecision.deny()
 
-    async def resume(**kwargs: Any) -> Any:
-        resume_calls.append(kwargs)
-        raise AssertionError("resume hook must not run")
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        assert executor.adapter_operation_id is None
+        assert executor.adapter_connection_fingerprint is None
+        if mode[0] == "reconcile_succeeded":
+            return ToolInteractionSettlement.succeeded({"already": "recorded"})
+        if mode[0] == "reconcile_unknown":
+            return ToolInteractionSettlement.dispatch_unknown(
+                error="prior dispatch unknown"
+            )
+        if mode[0] == "attempt_dispatch":
+            await executor({"text": "must-not-dispatch"})
+            raise AssertionError("reconcile-only executor must refuse dispatch")
+        raise RuntimeError("reconciliation storage unavailable")
 
     handle = register_mcp_approval_gate(
         task_source="identity-test", gate=gate, resume=resume
     )
     try:
         (broken,) = gate_mcp_tools(
-            [_BrokenIdentityTarget()],
+            [_TrackingBrokenIdentityTarget()],
             connection={"id": 7},
             connector_ref=ConnectorRef("mcp", 7),
         )
+        wire_id = _gated_interaction_id("identity-test", "host-1")
         with bind_tool_call_execution_context(_context()):
-            settlement = await broken.resume_user_interaction(
-                interaction_id=_gated_interaction_id("identity-test", "host-1"),
-                response="approve",
+            reconciled_ok = await broken.resume_user_interaction(
+                interaction_id=wire_id, response="approve"
+            )
+            mode[0] = "reconcile_unknown"
+            reconciled_unknown = await broken.resume_user_interaction(
+                interaction_id=wire_id, response="approve"
+            )
+            mode[0] = "attempt_dispatch"
+            blocked_dispatch = await broken.resume_user_interaction(
+                interaction_id=wire_id, response="approve"
+            )
+            mode[0] = "reconcile_error"
+            failed_reconcile = await broken.resume_user_interaction(
+                interaction_id=wire_id, response="approve"
             )
     finally:
         unregister_mcp_approval_gate(handle)
 
-    assert resume_calls == []
-    assert settlement is not None and settlement.status == "failed"
+    assert target_calls == []
+    assert reconciled_ok is not None and reconciled_ok.status == "succeeded"
+    assert reconciled_ok.result == {"already": "recorded"}
+    assert (
+        reconciled_unknown is not None
+        and reconciled_unknown.status == "dispatch_unknown"
+    )
+    assert (
+        blocked_dispatch is not None and blocked_dispatch.status == "dispatch_unknown"
+    )
+    assert (
+        failed_reconcile is not None and failed_reconcile.status == "dispatch_unknown"
+    )

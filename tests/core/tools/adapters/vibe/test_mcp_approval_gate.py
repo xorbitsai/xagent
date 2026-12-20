@@ -2178,13 +2178,15 @@ async def test_restored_dag_step_projects_post_resume_root_run_id(
         metadata={"dag_step_id": "dag-step-1"},
     ).to_dict()
 
-    # On resume, runner updates root_context.metadata["run_id"] to the new run id
-    # while active_step_contexts restores the child with its pre-resume run_id.
+    # On resume, runner updates root_context.metadata["run_id"] (and optionally
+    # task_source) while active_step_contexts restores the child with pre-resume values.
     resumed_root = ExecutionContext.from_dict(initial_root.to_dict())
     resumed_root.metadata["run_id"] = "run-after-resume"
+    resumed_root.metadata["task_source"] = "external"
     restored_child = ExecutionContext.from_dict(checkpointed_child_dict)
     DAGPattern._refresh_restored_step_runtime_metadata(restored_child, resumed_root)
     assert restored_child.metadata["run_id"] == "run-before-resume"
+    assert restored_child.metadata["task_source"] == "slack"
 
     step_runtime = _DAGStepRuntime(
         parent=SimpleNamespace(execution_id=resumed_root.execution_id),  # type: ignore[arg-type]
@@ -2198,16 +2200,24 @@ async def test_restored_dag_step_projects_post_resume_root_run_id(
         step_runtime,  # type: ignore[arg-type]
     )
 
+    assert ctx.task_source == "external"
     scope = TaskScopeContext.from_execution_context(ctx)
     assert scope is not None
+    assert scope.task_source == "external"
     assert scope.task_id == "root-task-resume"
     assert scope.run_id == "run-after-resume"
 
-    _register(
-        registrations,
-        lambda _: (_ for _ in ()).throw(AssertionError("should fail closed")),
-        _unused_resume,
-        context_applies_to=lambda s: s is not None and s.run_id == "run-after-resume",
+    registrations.append(
+        register_mcp_approval_gate(
+            task_source="external",
+            gate=lambda _: (_ for _ in ()).throw(AssertionError("should fail closed")),
+            resume=_unused_resume,
+            context_applies_to=lambda s: (
+                s is not None
+                and s.task_source == "external"
+                and s.run_id == "run-after-resume"
+            ),
+        )
     )
     target = _Target()
     (tool,) = gate_mcp_tools([target], connection={"id": 41})

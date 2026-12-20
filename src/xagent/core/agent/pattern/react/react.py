@@ -7716,7 +7716,7 @@ class ReActPattern(AgentPattern):
         root_metadata = getattr(root_context, "metadata", None)
         root_metadata = root_metadata if isinstance(root_metadata, dict) else {}
         dag_step_id = metadata.get("dag_step_id")
-        task_source = metadata.get("task_source")
+        task_source = root_metadata.get("task_source") or metadata.get("task_source")
         run_id = metadata.get("run_id")
         root_run_id = root_metadata.get("run_id") or run_id
         return ToolCallExecutionContext(

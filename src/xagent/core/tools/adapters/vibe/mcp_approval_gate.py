@@ -1399,26 +1399,34 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if context is None or not context.is_complete() or self._connector_ref is None:
             return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
+        identity_unavailable = False
+        replay_operation_id: str | None = None
+        replay_connection_fingerprint: str | None = None
         try:
             replay_operation_id = self.adapter_operation_id
             replay_connection_fingerprint = self.adapter_connection_fingerprint
         except Exception:
+            identity_unavailable = True
             logger.warning(
-                "MCP approval resume failed closed reading adapter identity for "
-                "tool=%s task_id=%s tool_call_id=%s interaction_id=%s",
+                "MCP approval resume could not read adapter identity; consulting "
+                "host resume in reconcile-only mode for tool=%s task_id=%s "
+                "tool_call_id=%s interaction_id=%s",
                 self.name,
                 context.task_id,
                 context.tool_call_id,
                 interaction_id,
                 exc_info=True,
             )
-            return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
         connector_ref = self._connector_ref
         used = False
 
         async def execute(arguments: Mapping[str, Any]) -> Any:
             nonlocal used
+            if identity_unavailable:
+                raise RuntimeError(
+                    "MCP adapter identity is unavailable; fresh dispatch is refused"
+                )
             if used:
                 raise RuntimeError("approval replay executor is no longer available")
             used = True
@@ -1481,7 +1489,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 interaction_id,
                 exc_info=True,
             )
-            if executor.dispatch_acknowledged:
+            if executor.dispatch_acknowledged or identity_unavailable:
                 return ToolInteractionSettlement.dispatch_unknown(
                     error=(
                         "The connector call may have reached the external system. "

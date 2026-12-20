@@ -7712,9 +7712,13 @@ class ReActPattern(AgentPattern):
     ) -> ToolCallExecutionContext:
         metadata = getattr(context, "metadata", None)
         metadata = metadata if isinstance(metadata, dict) else {}
+        root_context = getattr(runtime, "root_context", None)
+        root_metadata = getattr(root_context, "metadata", None)
+        root_metadata = root_metadata if isinstance(root_metadata, dict) else {}
         dag_step_id = metadata.get("dag_step_id")
         task_source = metadata.get("task_source")
         run_id = metadata.get("run_id")
+        root_run_id = root_metadata.get("run_id") or run_id
         return ToolCallExecutionContext(
             task_source=str(task_source) if task_source else None,
             task_id=str(
@@ -7724,11 +7728,13 @@ class ReActPattern(AgentPattern):
             )
             or None,
             root_task_id=str(
-                getattr(runtime, "execution_id", None)
+                getattr(root_context, "execution_id", None)
+                or getattr(runtime, "execution_id", None)
                 or getattr(context, "execution_id", None)
                 or ""
             )
             or None,
+            root_run_id=str(root_run_id) if root_run_id else None,
             run_id=str(run_id) if run_id else None,
             turn_id=str(tool_call.get("turn_id")) if tool_call.get("turn_id") else None,
             tool_call_id=str(tool_call.get("id") or ""),

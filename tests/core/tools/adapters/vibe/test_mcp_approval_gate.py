@@ -2093,3 +2093,129 @@ async def test_dag_step_context_projects_root_task_id_for_direct_and_nested_scop
     assert target.calls == []
     assert refusal == "nested_delegation_not_approvable"
     assert any(s is not None and s.task_id == "root-task-42" for s in seen_scopes)
+
+
+@pytest.mark.asyncio
+async def test_dag_step_context_uses_root_context_id_when_runtime_has_no_execution_id(
+    registrations: list[Any],
+) -> None:
+    from types import SimpleNamespace
+
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.agent.runtime import PatternRuntime
+    from xagent.core.tools.adapters.vibe.agent_tool import (
+        _nested_mcp_refusal_reason,
+    )
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import TaskScopeContext
+
+    root_context = ExecutionContext(
+        execution_id="root-task-lib-7",
+        metadata={"task_source": "slack", "run_id": "run-1"},
+    )
+    child_context = root_context.create_child_context(
+        metadata={"dag_step_id": "dag-step-1"},
+    )
+    assert child_context.execution_id != root_context.execution_id
+
+    # Library caller supplies PatternRuntime() with execution_id=None; ReAct fills
+    # step_runtime.execution_id from child_context.execution_id during execute.
+    step_runtime = _DAGStepRuntime(
+        parent=PatternRuntime(),
+        dag_pattern=SimpleNamespace(),  # type: ignore[arg-type]
+        root_context=root_context,
+        step_id="dag-step-1",
+    )
+    step_runtime.execution_id = child_context.execution_id
+
+    ctx = ReActPattern._mcp_gate_execution_context(
+        {"id": "call-dag-lib-1", "turn_id": "turn-1", "step_id": "react-step-1"},
+        child_context,
+        step_runtime,  # type: ignore[arg-type]
+    )
+    assert ctx.task_id == child_context.execution_id
+    scope = TaskScopeContext.from_execution_context(ctx)
+    assert scope is not None and scope.task_id == "root-task-lib-7"
+
+    _register(
+        registrations,
+        lambda _: (_ for _ in ()).throw(AssertionError("should fail closed")),
+        _unused_resume,
+        context_applies_to=lambda s: s is not None and s.task_id == "root-task-lib-7",
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(ctx):
+        direct = await tool.run_json_async({"text": "x"})
+        refusal = _nested_mcp_refusal_reason()
+
+    assert direct["status"] == "denied"
+    assert target.calls == []
+    assert refusal == "nested_delegation_not_approvable"
+
+
+@pytest.mark.asyncio
+async def test_restored_dag_step_projects_post_resume_root_run_id(
+    registrations: list[Any],
+) -> None:
+    from types import SimpleNamespace
+
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.pattern.dag.dag import DAGPattern, _DAGStepRuntime
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.tools.adapters.vibe.agent_tool import (
+        _nested_mcp_refusal_reason,
+    )
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import TaskScopeContext
+
+    initial_root = ExecutionContext(
+        execution_id="root-task-resume",
+        metadata={"task_source": "slack", "run_id": "run-before-resume"},
+    )
+    checkpointed_child_dict = initial_root.create_child_context(
+        metadata={"dag_step_id": "dag-step-1"},
+    ).to_dict()
+
+    # On resume, runner updates root_context.metadata["run_id"] to the new run id
+    # while active_step_contexts restores the child with its pre-resume run_id.
+    resumed_root = ExecutionContext.from_dict(initial_root.to_dict())
+    resumed_root.metadata["run_id"] = "run-after-resume"
+    restored_child = ExecutionContext.from_dict(checkpointed_child_dict)
+    DAGPattern._refresh_restored_step_runtime_metadata(restored_child, resumed_root)
+    assert restored_child.metadata["run_id"] == "run-before-resume"
+
+    step_runtime = _DAGStepRuntime(
+        parent=SimpleNamespace(execution_id=resumed_root.execution_id),  # type: ignore[arg-type]
+        dag_pattern=SimpleNamespace(),  # type: ignore[arg-type]
+        root_context=resumed_root,
+        step_id="dag-step-1",
+    )
+    ctx = ReActPattern._mcp_gate_execution_context(
+        {"id": "call-dag-resumed-1", "turn_id": "turn-2", "step_id": "react-step-2"},
+        restored_child,
+        step_runtime,  # type: ignore[arg-type]
+    )
+
+    scope = TaskScopeContext.from_execution_context(ctx)
+    assert scope is not None
+    assert scope.task_id == "root-task-resume"
+    assert scope.run_id == "run-after-resume"
+
+    _register(
+        registrations,
+        lambda _: (_ for _ in ()).throw(AssertionError("should fail closed")),
+        _unused_resume,
+        context_applies_to=lambda s: s is not None and s.run_id == "run-after-resume",
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(ctx):
+        direct = await tool.run_json_async({"text": "x"})
+        refusal = _nested_mcp_refusal_reason()
+
+    assert direct["status"] == "denied"
+    assert target.calls == []
+    assert refusal == "nested_delegation_not_approvable"

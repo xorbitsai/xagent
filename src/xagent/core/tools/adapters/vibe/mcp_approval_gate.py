@@ -119,7 +119,11 @@ Neither ``context_applies_to`` nor ``applies_to`` is consulted by
 :meth:`MCPApprovalGateTool.resume_user_interaction`: once a call was paused
 under a gating source, its pending interaction stays resumable after a scope or
 feature-flag rollback as long as the matching source registration remains
-installed.
+installed. Note that while any registration remains installed (even in a
+replay-only rollback), :attr:`MCPApprovalGateTool.metadata` reports
+``concurrency_safe=False`` globally for every wrapped MCP tool, including tasks
+excluded by ``context_applies_to``, so parallel MCP tool batching stays
+disabled for hosts with parallel tool execution enabled.
 
 **A nested sub-agent run is not covered by the parent's registration.** An
 ``AgentTool`` delegation builds a fresh execution context with no inherited
@@ -231,6 +235,7 @@ class ToolCallExecutionContext:
     react_step_id: str | None = None
     dag_step_id: str | None = None
     root_task_id: str | None = None
+    root_run_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_call_id:
@@ -292,7 +297,7 @@ class TaskScopeContext:
         return cls(
             task_source=context.task_source,
             task_id=context.root_task_id or context.task_id,
-            run_id=context.run_id,
+            run_id=context.root_run_id or context.run_id,
             turn_id=context.turn_id,
         )
 
@@ -586,11 +591,11 @@ def register_mcp_approval_gate(
     exception, fails closed and keeps it in scope.
 
     ``applies_to(context, tool_name, connector_ref)`` is an optional
-    synchronous scope predicate, evaluated on a call's first dispatch before
-    any other check. Exactly ``False`` passes the call through untouched, as
-    if the source were unregistered; anything else, including an exception,
-    keeps it in scope. Resume is never scoped: a paused interaction is already
-    in scope.
+    synchronous scope predicate, evaluated on a call's first dispatch after
+    ``context_applies_to`` and before any other check. Exactly ``False`` passes
+    the call through untouched, as if the source were unregistered; anything
+    else, including an exception, keeps it in scope. Resume is never scoped: a
+    paused interaction is already in scope.
 
     ``dispatch_observe_seconds`` bounds how long the gate will wait to OBSERVE
     a connector write *this registration* has already dispatched, once its

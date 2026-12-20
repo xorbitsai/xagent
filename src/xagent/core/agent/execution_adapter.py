@@ -13,6 +13,10 @@ from ..task_runtime import (
 from .agent import Agent
 from .attachments import build_image_context_references
 from .budget import BudgetPolicyProvider
+from .context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    skill_names_from_context,
+)
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
 from .interruption import (
     INTERRUPTION_REASON_KEY,
@@ -316,6 +320,11 @@ class AgentExecutionAdapter:
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
+            recovered_skill_names = skill_names_from_context(
+                self.config.recovered_skill_context
+            )
+            if recovered_skill_names:
+                metadata[LOADED_SKILLS_METADATA_KEY] = recovered_skill_names
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities
         )

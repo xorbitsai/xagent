@@ -14,6 +14,7 @@ from xagent.core.agent.context.skill_tool import (
     SKILL_INDEX_METADATA_KEY,
     LoadSkillTool,
     build_load_skill_tool,
+    skill_names_from_context,
 )
 
 WRITER_SKILL = {
@@ -130,6 +131,69 @@ async def test_load_skill_appends_second_skill_and_skips_reload() -> None:
 
 
 @pytest.mark.asyncio
+async def test_build_load_skill_tool_skips_loaded_skills_in_index() -> None:
+    context = ExecutionContext()
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
+    manager = FakeSkillManager([WRITER_SKILL, CODER_SKILL])
+
+    tool = await build_load_skill_tool(skill_manager=manager, context=context)
+
+    assert tool is not None
+    index = context.metadata[SKILL_INDEX_METADATA_KEY]
+    assert [entry["name"] for entry in index] == ["coder"]
+
+
+@pytest.mark.asyncio
+async def test_load_skill_returns_already_in_context_for_inherited_skill() -> None:
+    inherited_context = "## Available Skill: writer\n\nInherited writer guidance."
+    context = ExecutionContext()
+    context.metadata[SKILL_CONTEXT_METADATA_KEY] = inherited_context
+    manager = FakeSkillManager([WRITER_SKILL, CODER_SKILL])
+    tool = await build_load_skill_tool(skill_manager=manager, context=context)
+    assert tool is not None
+
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert [entry["name"] for entry in context.metadata[SKILL_INDEX_METADATA_KEY]] == [
+        "coder"
+    ]
+
+    result = await tool.execute(skill_name="writer")
+
+    assert result["success"] is True
+    assert "already loaded" in result["message"]
+    assert context.metadata[SKILL_CONTEXT_METADATA_KEY] == inherited_context
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+
+
+@pytest.mark.asyncio
+async def test_load_skill_returns_already_in_context_without_primed_metadata() -> None:
+    inherited_context = "## Available Skill: writer\n\nInherited guidance."
+    context = ExecutionContext()
+    context.metadata[SKILL_CONTEXT_METADATA_KEY] = inherited_context
+    manager = FakeSkillManager([WRITER_SKILL])
+    tool = LoadSkillTool(skill_manager=manager, context=context)
+
+    result = await tool.execute(skill_name="writer")
+
+    assert result["success"] is True
+    assert "already loaded" in result["message"]
+    assert context.metadata[SKILL_CONTEXT_METADATA_KEY] == inherited_context
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+
+
+def test_skill_names_from_context_dedupes_headings() -> None:
+    context = (
+        "## Available Skill: writer\n\nUse short sentences.\n\n"
+        "## Available Skill: coder\n\nPrefer small functions.\n\n"
+        "## Available Skill: writer\n\nRepeated."
+    )
+
+    assert skill_names_from_context(context) == ["writer", "coder"]
+    assert skill_names_from_context(None) == []
+    assert skill_names_from_context("plain guidance") == []
+
+
+@pytest.mark.asyncio
 async def test_load_skill_rejects_unknown_and_disallowed_skills() -> None:
     context = ExecutionContext()
     manager = FakeSkillManager([WRITER_SKILL, CODER_SKILL])
@@ -211,10 +275,39 @@ async def test_build_load_skill_tool_bounds_index_entries() -> None:
 
     assert tool is not None
     entry = context.metadata[SKILL_INDEX_METADATA_KEY][0]
-    assert len(entry["description"]) <= 200
+    assert 200 < len(entry["description"]) <= 600
     assert entry["description"].endswith("…")
     assert "\n" not in entry["when_to_use"]
     assert entry["when_to_use"] == "Line one. Line two with spaces."
+
+
+@pytest.mark.asyncio
+async def test_build_load_skill_tool_keeps_a_600_char_description_whole() -> None:
+    context = ExecutionContext()
+    description = "x" * 600
+    manager = FakeSkillManager([{"name": "exact", "description": description}])
+
+    tool = await build_load_skill_tool(skill_manager=manager, context=context)
+
+    assert tool is not None
+    entry = context.metadata[SKILL_INDEX_METADATA_KEY][0]
+    assert entry["description"] == description
+
+
+@pytest.mark.asyncio
+async def test_build_load_skill_tool_keeps_release_trigger_words_visible() -> None:
+    context = ExecutionContext()
+    prefix = "Release process for the xorbitsai org. " * 7
+    description = prefix + "Use when asked to cut a release in xorbitsai."
+    manager = FakeSkillManager(
+        [{"name": "xinference-release", "description": description}]
+    )
+
+    tool = await build_load_skill_tool(skill_manager=manager, context=context)
+
+    assert tool is not None
+    entry = context.metadata[SKILL_INDEX_METADATA_KEY][0]
+    assert "Use when asked to cut a release" in entry["description"]
 
 
 def test_skill_index_renders_name_only_for_empty_meta() -> None:

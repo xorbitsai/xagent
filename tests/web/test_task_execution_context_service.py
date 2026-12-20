@@ -7,11 +7,14 @@ from sqlalchemy.orm import sessionmaker
 
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task, TaskStatus, TraceEvent
+from xagent.web.models.task_execution_event import TaskExecutionEvent
 from xagent.web.models.user import User
 from xagent.web.services import task_execution_context_service as context_service
 from xagent.web.services.task_execution_context_service import (
+    load_loaded_skill_context_by_names,
     load_task_execution_context_messages,
     load_task_execution_recovery_state,
+    load_task_loaded_skill_names,
     summarize_execution_failure_event,
     summarize_tool_event,
 )
@@ -584,6 +587,179 @@ async def test_load_task_execution_recovery_state_recovers_skill_context(monkeyp
         assert recovery_state["messages"] == []
     finally:
         db_session.close()
+
+
+def test_load_task_loaded_skill_names_requires_a_successful_end():
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        events = [
+            ("tool_execution_start", "load_skill", "alpha", "call-1", None),
+            ("tool_execution_start", "web_search", None, "call-2", None),
+            ("tool_execution_start", "load_skill", "beta", "call-3", None),
+            ("tool_execution_start", "load_skill", "gamma", "call-4", None),
+            ("tool_execution_start", "load_skill", "alpha", "call-5", None),
+            ("tool_execution_start", "load_skill", "delta", "call-6", None),
+            ("tool_execution_end", "load_skill", None, "call-1", True),
+            ("tool_execution_end", "load_skill", None, "call-3", False),
+            ("tool_execution_end", "load_skill", None, "call-5", True),
+            ("tool_execution_end", "load_skill", None, "call-6", None),
+            ("tool_execution_failed", "load_skill", None, "call-4", None),
+        ]
+        for index, (event_type, tool_name, skill_name, call_id, success) in enumerate(
+            events
+        ):
+            data = {"tool_name": tool_name, "tool_call_id": call_id}
+            if skill_name is not None:
+                data["tool_params"] = {"skill_name": skill_name}
+            if success is not None:
+                data["success"] = success
+            db_session.add(
+                TraceEvent(
+                    task_id=int(task.id),
+                    build_id=None,
+                    event_id=f"load-skill-event-{index}",
+                    event_type=event_type,
+                    timestamp=datetime.now(timezone.utc),
+                    step_id=None,
+                    parent_event_id=None,
+                    data=data,
+                )
+            )
+        db_session.commit()
+
+        assert load_task_loaded_skill_names(db_session, int(task.id)) == [
+            "alpha",
+            "delta",
+        ]
+    finally:
+        db_session.close()
+
+
+def test_loaded_skill_names_stop_at_a_task_that_only_inherited():
+    db_session = _create_db_session()
+    try:
+        source = _create_task(db_session)
+        inherited = Task(
+            user_id=int(source.user_id),
+            title="Inherited task",
+            description="",
+            status=TaskStatus.COMPLETED,
+        )
+        db_session.add(inherited)
+        db_session.commit()
+        db_session.refresh(inherited)
+
+        events = [
+            ("tool_execution_start", "call-1", True),
+            ("tool_execution_end", "call-1", True),
+        ]
+        for index, (event_type, call_id, _end) in enumerate(events):
+            data = {"tool_name": "load_skill", "tool_call_id": call_id}
+            if event_type == "tool_execution_start":
+                data["tool_params"] = {"skill_name": "alpha"}
+            db_session.add(
+                TraceEvent(
+                    task_id=int(source.id),
+                    build_id=None,
+                    event_id=f"chain-event-{index}",
+                    event_type=event_type,
+                    timestamp=datetime.now(timezone.utc),
+                    step_id=None,
+                    parent_event_id=None,
+                    data=data,
+                )
+            )
+        db_session.commit()
+
+        assert load_task_loaded_skill_names(db_session, int(source.id)) == ["alpha"]
+        assert load_task_loaded_skill_names(db_session, int(inherited.id)) == []
+    finally:
+        db_session.close()
+
+
+def test_load_task_event_loaded_skill_names_reads_v2_events():
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        task.conversation_event_sequence = 4
+        events = [
+            (
+                "tool_execution_start",
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "c1",
+                    "tool_params": {"skill_name": "alpha"},
+                },
+            ),
+            (
+                "tool_execution_end",
+                {"tool_name": "load_skill", "tool_call_id": "c1"},
+            ),
+            (
+                "tool_execution_start",
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "c2",
+                    "tool_params": {"skill_name": "beta"},
+                },
+            ),
+            (
+                "tool_execution_failed",
+                {"tool_name": "load_skill", "tool_call_id": "c2"},
+            ),
+        ]
+        for sequence, (kind, data) in enumerate(events, start=1):
+            db_session.add(
+                TaskExecutionEvent(
+                    event_id=f"v2-skill-event-{sequence}",
+                    task_id=int(task.id),
+                    sequence=sequence,
+                    scope_id="root",
+                    idempotency_key=f"v2-skill-{sequence}",
+                    kind=kind,
+                    payload_version=1,
+                    payload={"data": data},
+                    occurred_at=datetime.now(timezone.utc),
+                )
+            )
+        db_session.commit()
+
+        from xagent.web.services.task_event_context_service import (
+            load_task_event_loaded_skill_names,
+        )
+
+        assert load_task_event_loaded_skill_names(db_session, int(task.id)) == ["alpha"]
+    finally:
+        db_session.close()
+
+
+@pytest.mark.asyncio
+async def test_load_loaded_skill_context_by_names_loads_full_text(monkeypatch):
+    captured = {}
+
+    class FakeSkillManager:
+        async def get_skill(self, name):
+            return {"name": name, "content": f"Use {name}."}
+
+    def fake_create_skill_manager(**kwargs):
+        captured.update(kwargs)
+        return FakeSkillManager()
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", fake_create_skill_manager
+    )
+
+    context = await load_loaded_skill_context_by_names(
+        ["alpha", "beta"],
+        skill_scope_context="scope",
+    )
+
+    assert context == (
+        "## Available Skill: alpha\n\nUse alpha.\n\n"
+        "## Available Skill: beta\n\nUse beta."
+    )
+    assert captured["context"] == "scope"
 
 
 def test_recovery_snapshot_separates_database_read_from_skill_loading() -> None:

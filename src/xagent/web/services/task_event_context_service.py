@@ -158,6 +158,65 @@ def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
     return _selected_skill_name(event) if event is not None else None
 
 
+def load_task_event_loaded_skill_names(db: Session, task_id: int) -> list[str]:
+    """Names of skills the task loaded successfully through ``load_skill``."""
+    horizon = (
+        select(Task.conversation_event_sequence)
+        .where(Task.id == task_id)
+        .scalar_subquery()
+    )
+    events = db.scalars(
+        select(TaskExecutionEvent)
+        .where(
+            TaskExecutionEvent.task_id == task_id,
+            TaskExecutionEvent.scope_id == "root",
+            TaskExecutionEvent.kind.in_(
+                (
+                    "tool_execution_start",
+                    "tool_execution_end",
+                    "tool_execution_failed",
+                )
+            ),
+            TaskExecutionEvent.sequence <= horizon,
+        )
+        .order_by(TaskExecutionEvent.sequence)
+    ).all()
+    successful_calls: set[str] = set()
+    failed_calls: set[str] = set()
+    for event in events:
+        if event.kind == "tool_execution_start":
+            continue
+        data = _data(event)
+        if str(data.get("tool_name") or "") != "load_skill":
+            continue
+        call_id = str(data.get("tool_call_id") or "").strip()
+        if not call_id:
+            continue
+        if event.kind == "tool_execution_failed":
+            failed_calls.add(call_id)
+        elif data.get("success") is not False and data.get("is_error") is not True:
+            successful_calls.add(call_id)
+    successful_calls -= failed_calls
+    names: list[str] = []
+    seen: set[str] = set()
+    for event in events:
+        if event.kind != "tool_execution_start":
+            continue
+        data = _data(event)
+        if str(data.get("tool_name") or "") != "load_skill":
+            continue
+        if str(data.get("tool_call_id") or "").strip() not in successful_calls:
+            continue
+        params = data.get("tool_params")
+        if not isinstance(params, dict):
+            continue
+        skill_name = str(params.get("skill_name") or "").strip()
+        if skill_name and skill_name not in seen:
+            seen.add(skill_name)
+            names.append(skill_name)
+    return names
+
+
 _MODEL_KINDS = frozenset(
     {
         "input_accepted",

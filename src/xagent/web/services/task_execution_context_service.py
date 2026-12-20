@@ -10,8 +10,11 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
+from ...core.agent.context.enrichment import build_skill_context
+from ...core.agent.context.skill_tool import LOAD_SKILL_TOOL_NAME
 from ...core.file_ref import build_file_id_ref
 from ...core.utils.security import is_credential_key
+from ...skills.library import SkillScopeContext
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
@@ -143,6 +146,85 @@ def load_task_execution_context_messages(
         + "\n".join(context_lines)
     )
     return [{"role": "system", "content": content}]
+
+
+def load_task_loaded_skill_names(db: Session, task_id: int) -> List[str]:
+    """Names of skills the task loaded successfully through ``load_skill``."""
+    from .task_execution_event_writer import uses_execution_events
+
+    if uses_execution_events(db, task_id):
+        from .task_event_context_service import load_task_event_loaded_skill_names
+
+        return load_task_event_loaded_skill_names(db, task_id)
+    trace_events = (
+        db.query(TraceEvent)
+        .filter(
+            TraceEvent.task_id == task_id,
+            TraceEvent.build_id.is_(None),
+            TraceEvent.event_type.in_(
+                (
+                    "tool_execution_start",
+                    "tool_execution_end",
+                    "tool_execution_failed",
+                )
+            ),
+        )
+        .order_by(TraceEvent.timestamp.asc(), TraceEvent.id.asc())
+        .all()
+    )
+    successful_calls: set[str] = set()
+    failed_calls: set[str] = set()
+    for trace_event in trace_events:
+        if trace_event.event_type == "tool_execution_start":
+            continue
+        data: Dict[str, Any] = (
+            trace_event.data if isinstance(trace_event.data, dict) else {}
+        )
+        if data.get("tool_name") != LOAD_SKILL_TOOL_NAME:
+            continue
+        call_id = str(data.get("tool_call_id") or "").strip()
+        if not call_id:
+            continue
+        if trace_event.event_type == "tool_execution_failed":
+            failed_calls.add(call_id)
+        elif data.get("success") is not False and data.get("is_error") is not True:
+            successful_calls.add(call_id)
+    successful_calls -= failed_calls
+    names: List[str] = []
+    seen: set[str] = set()
+    for trace_event in trace_events:
+        if trace_event.event_type != "tool_execution_start":
+            continue
+        data = trace_event.data if isinstance(trace_event.data, dict) else {}
+        if data.get("tool_name") != LOAD_SKILL_TOOL_NAME:
+            continue
+        if str(data.get("tool_call_id") or "").strip() not in successful_calls:
+            continue
+        params = data.get("tool_params")
+        if not isinstance(params, dict):
+            continue
+        skill_name = str(params.get("skill_name") or "").strip()
+        if skill_name and skill_name not in seen:
+            seen.add(skill_name)
+            names.append(skill_name)
+    return names
+
+
+async def load_loaded_skill_context_by_names(
+    names: List[str],
+    *,
+    skill_scope_context: SkillScopeContext | None = None,
+) -> Optional[str]:
+    """Full text for names already read out of a task's trace."""
+    if not names:
+        return None
+    skill_manager = create_skill_manager(context=skill_scope_context)
+    parts: List[str] = []
+    for skill_name in names:
+        skill = await skill_manager.get_skill(skill_name)
+        if skill:
+            parts.append(build_skill_context(skill))
+    return "\n\n".join(parts) or None
 
 
 async def load_task_recovered_skill_context(db: Session, task_id: int) -> Optional[str]:
@@ -458,9 +540,4 @@ async def _load_skill_context_by_name(skill_name: str) -> Optional[str]:
     skill = await skill_manager.get_skill(skill_name)
     if not skill:
         return None
-    return _build_skill_context(skill)
-
-
-def _build_skill_context(skill: Dict[str, Any]) -> str:
-    content = str(skill.get("content", "")).strip()
-    return f"## Available Skill: {skill['name']}\n\n{content}"
+    return build_skill_context(skill)

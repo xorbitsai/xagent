@@ -97,11 +97,7 @@ def xinference_stream_frame_status(exc: BaseException) -> int | None:
     if code == "upstream_rejected":
         body = getattr(exc, "body", None)
         status = body.get("status") if isinstance(body, dict) else None
-        if (
-            isinstance(status, int)
-            and not isinstance(status, bool)
-            and status in _XINFERENCE_STREAM_REJECTION_STATUSES
-        ):
+        if isinstance(status, int) and status in _XINFERENCE_STREAM_REJECTION_STATUSES:
             return status
         return None
     if not isinstance(code, str):
@@ -115,6 +111,17 @@ def _status_code_of(error: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
+_RETRY_VETOED_ATTR = "_xagent_retry_vetoed"
+
+
+def mark_provider_retry_vetoed(error: BaseException) -> None:
+    """Record a provider retry veto seen outside the exception's own headers."""
+    try:
+        setattr(error, _RETRY_VETOED_ATTR, True)
+    except Exception:  # noqa: BLE001 - a veto marker must not replace the error
+        pass
+
+
 def _provider_vetoed_retry(error: BaseException) -> bool:
     """Whether the provider told us not to replay this response.
 
@@ -122,6 +129,8 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     of its own status classification. Disabling the SDK's retries took that
     precedence with it, so this layer has to apply it.
     """
+    if getattr(error, _RETRY_VETOED_ATTR, False):
+        return True
     response = getattr(error, "response", None)
     getter = getattr(getattr(response, "headers", None), "get", None)
     if not callable(getter):

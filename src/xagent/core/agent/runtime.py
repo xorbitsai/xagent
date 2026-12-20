@@ -60,6 +60,7 @@ from ..model.chat.stream_progress import (
 from ..model.chat.token_context import extract_cached_input_tokens
 from ..model.chat.tool_protocol import TOOL_PROTOCOL_ERROR_KEY
 from ..model.chat.types import ChunkType
+from ..retry.discard_stream import DiscardStreamHook, use_discard_stream_hook
 from ..task_runtime import (
     PREFERRED_INPUT_MODALITIES_METADATA_KEY,
     normalize_input_modalities,
@@ -994,12 +995,19 @@ class PatternRuntime:
         *,
         on_chunk: Callable[[Any], Any] | None = None,
         preemptible: bool = False,
+        can_discard_stream: Callable[[], bool] | None = None,
+        on_discard_stream: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Run a native streaming LLM call and reconstruct a chat-like response.
 
         ``preemptible`` has the meaning it has for :meth:`run_llm_call`,
         including for a model that has to fall back to it.
+
+        ``can_discard_stream`` and ``on_discard_stream`` let the model retry
+        and router layers replay a stream that drops after yielding chunks the
+        caller has not delivered anywhere yet; ``on_discard_stream`` also
+        clears its own partial buffers.
         """
 
         stream_chat = getattr(llm, "stream_chat", None)
@@ -1027,54 +1035,79 @@ class PatternRuntime:
             protocol_error_payload: dict[str, Any] = {}
             saw_payload_chunk = False
             finish_reason = ""
+
+            def discard_partial() -> None:
+                nonlocal saw_payload_chunk, finish_reason
+                content_parts.clear()
+                tool_call_chunks.clear()
+                usage_payload.clear()
+                provider_payload.clear()
+                protocol_error_payload.clear()
+                saw_payload_chunk = False
+                finish_reason = ""
+                if on_discard_stream is not None:
+                    on_discard_stream()
+
+            hook = (
+                DiscardStreamHook(can_discard_stream, discard_partial)
+                if can_discard_stream is not None
+                else None
+            )
             stream = aiter(stream_chat(**kwargs))
             loop_completed = False
             try:
-                async for chunk in stream:
-                    # Buffered streams and synchronous callbacks may never suspend.
-                    # Give API requests and cancellation callbacks a scheduling turn
-                    # before checking interruption or provider errors. Keep this above
-                    # the protocol-error continue so every chunk yields; cancellation
-                    # deliberately takes precedence over a concurrently received error.
-                    await asyncio.sleep(0)
-                    await self._raise_if_interrupted("interrupted during LLM stream")
-                    self._raise_for_stream_error(chunk)
-                    is_protocol_error = (
-                        callable(getattr(chunk, "is_protocol_error", None))
-                        and chunk.is_protocol_error()
-                    )
-                    if (
-                        getattr(chunk, "type", None) == ChunkType.PROTOCOL_ERROR
-                        or is_protocol_error
-                    ):
-                        payload = getattr(chunk, "protocol_error", None)
-                        if isinstance(payload, dict):
-                            protocol_error_payload.update(payload)
-                        saw_payload_chunk = True
+                # Bound only around provider iteration: the non-streaming
+                # fallback below is a completed logical call of its own.
+                with use_discard_stream_hook(hook):
+                    async for chunk in stream:
+                        # Buffered streams and synchronous callbacks may never suspend.
+                        # Give API requests and cancellation callbacks a scheduling turn
+                        # before checking interruption or provider errors. Keep this above
+                        # the protocol-error continue so every chunk yields; cancellation
+                        # deliberately takes precedence over a concurrently received error.
+                        await asyncio.sleep(0)
+                        await self._raise_if_interrupted(
+                            "interrupted during LLM stream"
+                        )
+                        self._raise_for_stream_error(chunk)
+                        is_protocol_error = (
+                            callable(getattr(chunk, "is_protocol_error", None))
+                            and chunk.is_protocol_error()
+                        )
+                        if (
+                            getattr(chunk, "type", None) == ChunkType.PROTOCOL_ERROR
+                            or is_protocol_error
+                        ):
+                            payload = getattr(chunk, "protocol_error", None)
+                            if isinstance(payload, dict):
+                                protocol_error_payload.update(payload)
+                            saw_payload_chunk = True
+                            if on_chunk is not None:
+                                await self._maybe_await(on_chunk(chunk))
+                            continue
+                        if sample:
+                            sample.observe_id(getattr(chunk, "raw", None))
+                        text_delta = self._chunk_text_delta(chunk)
+                        if text_delta:
+                            saw_payload_chunk = True
+                            content_parts.append(text_delta)
+                        chunk_tool_calls = self._chunk_tool_calls(chunk)
+                        if sample and (text_delta or chunk_tool_calls):
+                            sample.first_delta()
+                        if chunk_tool_calls:
+                            saw_payload_chunk = True
+                            self._merge_tool_call_chunks(
+                                tool_call_chunks, chunk_tool_calls
+                            )
+                        chunk_usage = self._chunk_usage(chunk)
+                        if chunk_usage:
+                            self._merge_usage(usage_payload, chunk_usage)
+                        self._merge_provider_payload(provider_payload, chunk)
+                        chunk_finish_reason = getattr(chunk, "finish_reason", None)
+                        if isinstance(chunk_finish_reason, str) and chunk_finish_reason:
+                            finish_reason = chunk_finish_reason
                         if on_chunk is not None:
                             await self._maybe_await(on_chunk(chunk))
-                        continue
-                    if sample:
-                        sample.observe_id(getattr(chunk, "raw", None))
-                    text_delta = self._chunk_text_delta(chunk)
-                    if text_delta:
-                        saw_payload_chunk = True
-                        content_parts.append(text_delta)
-                    chunk_tool_calls = self._chunk_tool_calls(chunk)
-                    if sample and (text_delta or chunk_tool_calls):
-                        sample.first_delta()
-                    if chunk_tool_calls:
-                        saw_payload_chunk = True
-                        self._merge_tool_call_chunks(tool_call_chunks, chunk_tool_calls)
-                    chunk_usage = self._chunk_usage(chunk)
-                    if chunk_usage:
-                        self._merge_usage(usage_payload, chunk_usage)
-                    self._merge_provider_payload(provider_payload, chunk)
-                    chunk_finish_reason = getattr(chunk, "finish_reason", None)
-                    if isinstance(chunk_finish_reason, str) and chunk_finish_reason:
-                        finish_reason = chunk_finish_reason
-                    if on_chunk is not None:
-                        await self._maybe_await(on_chunk(chunk))
                 loop_completed = True
             finally:
                 close = getattr(stream, "aclose", None)

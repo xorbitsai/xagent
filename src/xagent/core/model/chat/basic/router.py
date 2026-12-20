@@ -100,6 +100,7 @@ from .....config import (
 )
 from ....context_ref import CONTEXT_REFS_KEY, normalize_context_references
 from ....model import ChatModelConfig
+from ....retry.discard_stream import current_discard_stream_hook
 from ....task_runtime import normalize_input_modalities
 from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
@@ -1688,47 +1689,34 @@ class _ResolvedRouterLLM(BaseLLM):
             )
             failed_over = False
             ran_out: AutoCallDeadlineExceeded | None = None
+            started = False
+            failure: BaseException | None = None
             try:
-                started = False
-                try:
-                    chunks = aiter(stream)
-                    while True:
-                        # Only the wait for the first chunk is bounded: a
-                        # stream can move only before it, and one that has
-                        # started is not cut.
+                chunks = aiter(stream)
+                while True:
+                    # Only the wait for the first chunk is bounded: a
+                    # stream can move only before it, and one that has
+                    # started is not cut.
+                    try:
                         async with self._bounded(None if started else deadline):
                             try:
                                 chunk = await anext(chunks)
                             except StopAsyncIteration:
                                 break
-                        raw = getattr(chunk, "raw", None)
-                        if getattr(
-                            chunk, "type", None
-                        ) == ChunkType.ERROR and isinstance(raw, BaseException):
-                            if started:
-                                await self._record_failure(raw)
-                            else:
-                                outcome = await self._fail_over(raw, deadline)
-                                if isinstance(outcome, AutoCallDeadlineExceeded):
-                                    ran_out = outcome
-                                    break
-                                if outcome:
-                                    failed_over = True
-                                    break
-                        started = True
-                        yield chunk
-                except Exception as exc:
-                    if started:
-                        await self._record_failure(exc)
-                        raise
-                    outcome = await self._fail_over(exc, deadline)
-                    if isinstance(outcome, AutoCallDeadlineExceeded):
-                        ran_out = outcome
-                    elif outcome:
-                        failed_over = True
-                    else:
-                        self._add_exhaustion_note(exc)
-                        raise
+                    except Exception as exc:
+                        failure = exc
+                        break
+                    raw = getattr(chunk, "raw", None)
+                    if getattr(chunk, "type", None) == ChunkType.ERROR and isinstance(
+                        raw, BaseException
+                    ):
+                        hook = current_discard_stream_hook()
+                        if not started or (hook is not None and hook.can_discard()):
+                            failure = raw
+                            break
+                        await self._record_failure(raw)
+                    started = True
+                    yield chunk
             finally:
                 aclose = getattr(stream, "aclose", None)
                 if aclose is not None:
@@ -1738,6 +1726,31 @@ class _ResolvedRouterLLM(BaseLLM):
                         logger.warning(
                             "Could not close the Auto candidate stream", exc_info=True
                         )
+            if failure is not None:
+                if not started:
+                    outcome = await self._fail_over(failure, deadline)
+                    if isinstance(outcome, AutoCallDeadlineExceeded):
+                        ran_out = outcome
+                    elif outcome:
+                        failed_over = True
+                    else:
+                        self._add_exhaustion_note(failure)
+                        raise failure
+                else:
+                    hook = current_discard_stream_hook()
+                    if hook is not None and hook.can_discard():
+                        outcome = await self._fail_over(failure, deadline)
+                        if isinstance(outcome, AutoCallDeadlineExceeded):
+                            ran_out = outcome
+                        elif outcome:
+                            hook.on_discard()
+                            failed_over = True
+                        else:
+                            self._add_exhaustion_note(failure)
+                            raise failure
+                    else:
+                        await self._record_failure(failure)
+                        raise failure
             if ran_out is not None:
                 # Raised outside the ``except`` block: see ``_fail_over``.
                 raise ran_out

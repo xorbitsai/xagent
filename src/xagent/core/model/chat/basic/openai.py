@@ -22,7 +22,7 @@ from openai import AsyncOpenAI
 from ....runtime_performance import run_in_thread_with_telemetry
 from ....utils.security import redact_sensitive_text
 from ...public_http import create_owned_async_sdk_client
-from ..error import is_retryable_stream_error_frame
+from ..error import is_retryable_stream_error_frame, mark_provider_retry_vetoed
 from ..exceptions import (
     LLMEmptyContentError,
     LLMRetryableError,
@@ -1559,6 +1559,15 @@ class OpenAICompatibleLLM(BaseLLM):
             # Handle any other unexpected errors
             raise RuntimeError(f"LLM vision chat failed: {str(e)}") from e
 
+    @staticmethod
+    def _stream_retryable(
+        error: BaseException, *, retryable: bool = True, vetoed: bool = False
+    ) -> bool:
+        if vetoed:
+            mark_provider_retry_vetoed(error)
+            return False
+        return retryable
+
     async def stream_chat(
         self,
         messages: List[Dict[str, str]],
@@ -1645,6 +1654,8 @@ class OpenAICompatibleLLM(BaseLLM):
             completion_params, thinking=thinking
         )
 
+        stream_retry_vetoed = False
+
         try:
             # Create streaming response
             client = self._client
@@ -1702,6 +1713,17 @@ class OpenAICompatibleLLM(BaseLLM):
                     # parameter per response. Bounded by construction: each
                     # degrade removes or renames a parameter and fires only
                     # while it is still in the request.
+
+            # The SDK's SSE errors carry no response, so keep the live HTTP
+            # response's retry veto for the exception handlers below.
+            response_headers = getattr(
+                getattr(stream, "response", None), "headers", None
+            )
+            get_header = getattr(response_headers, "get", None)
+            if callable(get_header):
+                stream_retry_vetoed = (
+                    str(get_header("x-should-retry") or "").strip().lower() == "false"
+                )
 
             # Accumulate tool calls (across multiple chunks)
             accumulated_tool_calls: Dict[str, Dict] = {}
@@ -1910,14 +1932,20 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APITimeoutError as e:
             logger.error(f"OpenAI API timeout: {e}")
-            raise _model_provider_error("OpenAI API timeout", e, retryable=True) from e
+            raise _model_provider_error(
+                "OpenAI API timeout",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
+            ) from e
 
         except openai.RateLimitError as e:
             logger.error(
                 "OpenAI rate limit exceeded: %s", redact_sensitive_text(str(e))
             )
             raise _model_provider_error(
-                "OpenAI rate limit exceeded", e, retryable=True
+                "OpenAI rate limit exceeded",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
             ) from e
 
         except openai.APIConnectionError as e:
@@ -1925,7 +1953,9 @@ class OpenAICompatibleLLM(BaseLLM):
                 "OpenAI stream connection failed: %s", redact_sensitive_text(str(e))
             )
             raise _model_provider_error(
-                "OpenAI stream connection failed", e, retryable=True
+                "OpenAI stream connection failed",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
             ) from e
 
         except openai.AuthenticationError as e:
@@ -1940,8 +1970,13 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
+            retryable = self._stream_retryable(
+                e,
+                retryable=is_retryable_stream_error_frame(e),
+                vetoed=stream_retry_vetoed,
+            )
             raise _model_provider_error(
-                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+                "OpenAI API error", e, retryable=retryable
             ) from e
 
         except TimeoutError:

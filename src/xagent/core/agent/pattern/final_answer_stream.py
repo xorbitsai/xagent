@@ -26,6 +26,9 @@ class FinalAnswerStreamSession:
         self.runtime = runtime
         self.enabled = enabled
         self.message_id: str | None = None
+        # Set before awaiting START: a delivered START frame forbids replay
+        # even when the publish call itself fails before returning an id.
+        self.start_attempted = False
         self._content = ""
         self._closed = False
 
@@ -38,8 +41,9 @@ class FinalAnswerStreamSession:
         return bool(self._content)
 
     async def start(self) -> str | None:
-        if not self.enabled or self.message_id is not None:
+        if not self.enabled or self.message_id is not None or self.start_attempted:
             return self.message_id
+        self.start_attempted = True
         self.message_id = await self.runtime.start_final_answer_stream()
         return self.message_id
 
@@ -120,6 +124,11 @@ class ToolCallStringFieldStreamer:
     def has_candidate(self) -> bool:
         return self.emitter.has_content
 
+    def reset_buffer(self) -> None:
+        self._arguments_buffer = ""
+        self._guard_confirmed = self.guard_field is None
+        self._disabled = not self.emitter.enabled
+
     async def handle_chunk(self, chunk: Any) -> None:
         if self._disabled or not _is_tool_call_chunk(chunk):
             return
@@ -176,6 +185,15 @@ class ReActFinalAnswerStreamer:
     @property
     def started(self) -> bool:
         return self._tool_answer_streamer.has_candidate
+
+    def can_discard_stream(self) -> bool:
+        return not self.emitter.start_attempted
+
+    def reset_buffer(self) -> None:
+        if not self.can_discard_stream():
+            return
+        self._tool_answer_streamer.reset_buffer()
+        self._disabled = not self.emitter.enabled
 
     async def handle_chunk(self, chunk: Any) -> None:
         if self._disabled:

@@ -32,6 +32,10 @@ from xagent.core.model.chat.exceptions import (
 )
 from xagent.core.model.chat.types import ChunkType, StreamChunk
 from xagent.core.model.model import ChatModelConfig
+from xagent.core.retry.discard_stream import (
+    DiscardStreamHook,
+    use_discard_stream_hook,
+)
 
 PRIMARY = "deepseek/deepseek-v4-flash"
 FALLBACK = "openai/gpt-5.5"
@@ -440,6 +444,59 @@ async def test_sequential_stream_fails_over_after_the_candidate_retry_budget(
     assert await _collect(prepared.stream_chat(MESSAGES)) == ["saved-fallback"]
     assert len(failing_gateway_stream) == 2
     assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sequential_stream_discards_a_partial_tool_call_and_fails_over(
+    monkeypatch,
+):
+    partial_tool_call = StreamChunk(
+        type=ChunkType.TOOL_CALL,
+        tool_calls=[
+            {
+                "id": "call_1",
+                "function": {"name": "calculator", "arguments": '{"expression":"2+'},
+            }
+        ],
+    )
+    models = {
+        PRIMARY: _FakeLLM(
+            "saved-primary",
+            chunks=[partial_tool_call],
+            error=_gateway_stream_error(code="upstream_error"),
+            error_after_chunks=True,
+        ),
+        FALLBACK: _FakeLLM("saved-fallback"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+    prepared = await router.prepare_for_call(MESSAGES)
+    deadline_starts: list[Any] = []
+    real_start = router_module.AutoCallDeadline.start
+
+    def counting_start(cls: Any) -> Any:
+        deadline_starts.append(cls)
+        return real_start()
+
+    monkeypatch.setattr(
+        router_module.AutoCallDeadline, "start", classmethod(counting_start)
+    )
+    discarded: list[bool] = []
+    received: list[str] = []
+
+    def on_discard() -> None:
+        discarded.append(True)
+        received.clear()
+
+    hook = DiscardStreamHook(can_discard=lambda: True, on_discard=on_discard)
+    with use_discard_stream_hook(hook):
+        async for chunk in prepared.stream_chat(MESSAGES):
+            received.append(chunk.content)
+
+    assert received == ["saved-fallback"]
+    assert discarded == [True]
+    assert len(deadline_starts) == 1
+    assert [model.calls for model in models.values()] == [1, 1]
+    assert router_module._CANDIDATE_COOLDOWNS.active("saved-primary")
 
 
 @pytest.mark.asyncio

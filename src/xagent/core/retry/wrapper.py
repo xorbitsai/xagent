@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
@@ -14,6 +15,7 @@ from typing import (
     runtime_checkable,
 )
 
+from .discard_stream import current_discard_stream_hook
 from .policy import RetryBudget, retry_after_seconds
 from .strategy import ExponentialBackoff, RetryStrategy
 
@@ -242,46 +244,68 @@ def create_retry_wrapper(
                                     )
                                 break
                             yielded_item = False
+                            error: Exception | None = None
+                            async_gen: Any = None
                             try:
-                                # Get a new async generator for each attempt
-                                async_gen = getattr(self._inner, method_name)(
-                                    *args, **kwargs
+                                try:
+                                    # Get a new async generator for each attempt
+                                    async_gen = getattr(self._inner, method_name)(
+                                        *args, **kwargs
+                                    )
+                                except Exception as e:
+                                    error = e
+                                if error is None:
+                                    while True:
+                                        # Only pulling from the provider is retried:
+                                        # anything the consumer raises at the yield
+                                        # below, or in its callback, is its own.
+                                        try:
+                                            item = await anext(async_gen)
+                                        except StopAsyncIteration:
+                                            return
+                                        except Exception as e:
+                                            error = e
+                                            break
+                                        yielded_item = True
+                                        yield item
+                            finally:
+                                aclose = getattr(async_gen, "aclose", None)
+                                if callable(aclose):
+                                    with contextlib.suppress(Exception):
+                                        await aclose()
+                            assert error is not None
+                            hook = (
+                                current_discard_stream_hook() if yielded_item else None
+                            )
+                            if yielded_item and (
+                                hook is None or not hook.can_discard()
+                            ):
+                                raise error
+
+                            if not self._retry_wrapper.retry_on(error):
+                                raise error
+
+                            last_exception = error
+                            if attempt < self._retry_wrapper.max_retries - 1:
+                                plan = self._retry_wrapper._plan_retry(
+                                    error, attempt, deadline
                                 )
-
-                                # Yield items from the generator
-                                async for item in async_gen:
-                                    yielded_item = True
-                                    yield item
-
-                                # If we get here, the generator completed successfully
-                                return
-
-                            except Exception as e:
-                                if yielded_item:
-                                    raise
-
-                                if not self._retry_wrapper.retry_on(e):
-                                    raise
-
-                                last_exception = e
-                                if attempt < self._retry_wrapper.max_retries - 1:
-                                    plan = self._retry_wrapper._plan_retry(
-                                        e, attempt, deadline
+                                if isinstance(plan, str):
+                                    self._retry_wrapper._log_give_up(
+                                        plan, attempt, error, method_name
                                     )
-                                    if isinstance(plan, str):
-                                        self._retry_wrapper._log_give_up(
-                                            plan, attempt, e, method_name
-                                        )
-                                        break
-                                    delay = plan
-                                    logger.warning(
-                                        f"Async generator {method_name} attempt {attempt + 1} failed: {e}. Retrying in {delay:.2f}s..."
-                                    )
-                                    await asyncio.sleep(delay)
-                                else:
-                                    logger.error(
-                                        f"Async generator {method_name} failed after {self._retry_wrapper.max_retries} attempts"
-                                    )
+                                    break
+                                if yielded_item and hook is not None:
+                                    hook.on_discard()
+                                delay = plan
+                                logger.warning(
+                                    f"Async generator {method_name} attempt {attempt + 1} failed: {error}. Retrying in {delay:.2f}s..."
+                                )
+                                await asyncio.sleep(delay)
+                            else:
+                                logger.error(
+                                    f"Async generator {method_name} failed after {self._retry_wrapper.max_retries} attempts"
+                                )
 
                         # If we exhausted all retries, raise the last exception
                         if last_exception:

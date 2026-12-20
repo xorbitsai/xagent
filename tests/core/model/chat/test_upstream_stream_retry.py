@@ -13,11 +13,15 @@ import openai
 import pytest
 
 from xagent.core.model import ChatModelConfig
-from xagent.core.model.chat.basic.adapter import create_base_llm
+from xagent.core.model.chat.basic.adapter import (
+    attach_chat_retry_wrapper,
+    create_base_llm,
+)
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.basic.call_boundary import (
     PROVIDER_UNAVAILABLE,
     ProviderCallError,
+    classify_provider_failure,
     guard_llm_calls,
 )
 from xagent.core.model.chat.basic.openai import OpenAILLM, _model_provider_error
@@ -166,7 +170,10 @@ _REASONING_THEN_FAILURE = _sse_chunk(
 
 
 def _install_sse_transport(
-    monkeypatch: pytest.MonkeyPatch, bodies: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: list[str],
+    *,
+    headers: dict[str, str] | None = None,
 ) -> list[str]:
     requests: list[str] = []
 
@@ -178,7 +185,7 @@ def _install_sse_transport(
         index = min(len(requests) - 1, len(bodies) - 1)
         response = httpx.Response(
             200,
-            headers={"content-type": "text/event-stream"},
+            headers={"content-type": "text/event-stream", **(headers or {})},
             content=bodies[index].encode(),
         )
         response.request = request
@@ -230,6 +237,34 @@ async def test_gateway_stream_failure_retries_and_recovers(
     assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
         "recovered"
     )
+
+
+@pytest.mark.asyncio
+async def test_live_stream_retry_veto_prevents_replay_without_masking_the_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_body = _sse_error(_gateway_frame("upstream_error"))
+    requests = _install_sse_transport(
+        monkeypatch,
+        [failure_body, _SUCCESS_BODY],
+        headers={"x-should-retry": "false"},
+    )
+    model = attach_chat_retry_wrapper(
+        OpenAILLM(
+            "gpt-4o-mini",
+            base_url="https://api.example.test/v1",
+            api_key="k",
+        ),
+        max_retries=3,
+    )
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in model.stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert classify_provider_failure(caught.value) == PROVIDER_UNAVAILABLE
 
 
 @pytest.mark.asyncio

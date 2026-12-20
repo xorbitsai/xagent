@@ -1,4 +1,4 @@
-"""One-shot mid-stream retry before any user-visible output in ReAct."""
+"""Mid-stream replay before any user-visible output in ReAct."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import pytest
 from pydantic import BaseModel
 
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
-from xagent.core.agent.pattern.react import react as react_module
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.error import retry_on
 from xagent.core.model.chat.types import ChunkType, StreamChunk
@@ -63,6 +62,18 @@ class _OutboundCollector:
         self.events.append(payload)
 
 
+class _AckTimeoutOnStart:
+    """Publishes the START frame, then times out waiting for acknowledgement."""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    async def __call__(self, payload: dict[str, Any]) -> None:
+        self.events.append(payload)
+        if payload.get("type") == "final_answer_start":
+            raise httpx.ReadTimeout("acknowledgement timed out")
+
+
 class _ScriptedStreamLLM(BaseLLM):
     """Each script is one ``stream_chat`` call: chunks yielded, or an error raised."""
 
@@ -96,6 +107,36 @@ class _ScriptedStreamLLM(BaseLLM):
             yield item
 
 
+class _EndThenFallbackLLM(BaseLLM):
+    """Stream ends without payload, then its non-streaming fallback fails."""
+
+    def __init__(self) -> None:
+        self.stream_calls = 0
+        self.chat_calls = 0
+
+    @property
+    def abilities(self) -> list[str]:
+        return ["chat", "tool_calling"]
+
+    @property
+    def model_name(self) -> str:
+        return "end-then-fallback"
+
+    @property
+    def supports_thinking_mode(self) -> bool:
+        return False
+
+    async def chat(self, *args: Any, **kwargs: Any) -> str | dict[str, Any]:
+        self.chat_calls += 1
+        raise _upstream_error()
+
+    async def stream_chat(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        self.stream_calls += 1
+        yield StreamChunk(type=ChunkType.END)
+
+
 def _tool_call_chunk(*, call_id: str, name: str, arguments: str) -> StreamChunk:
     return StreamChunk(
         type=ChunkType.TOOL_CALL,
@@ -114,6 +155,12 @@ def _partial_calculator_chunk() -> StreamChunk:
     )
 
 
+def _complete_calculator_chunk() -> StreamChunk:
+    return _tool_call_chunk(
+        call_id="call_1", name="calculator", arguments='{"expression":"7*6"}'
+    )
+
+
 def _final_answer_chunk(answer: str) -> StreamChunk:
     return _tool_call_chunk(
         call_id="call_final",
@@ -122,22 +169,27 @@ def _final_answer_chunk(answer: str) -> StreamChunk:
     )
 
 
-def _wrapped(llm: _ScriptedStreamLLM) -> BaseLLM:
+def _wrapped(llm: BaseLLM, *, max_retries: int = 2) -> BaseLLM:
     return create_retry_wrapper(
         llm,
         BaseLLM,  # type: ignore[type-abstract]
         retry_methods={"chat", "vision_chat", "stream_chat"},
         strategy=FixedDelay(delay_ms=0),
-        max_retries=2,
+        max_retries=max_retries,
         retry_on=retry_on,
     )
 
 
+def _react_runtime(outbound: Any) -> tuple[ExecutionContext, PatternRuntime]:
+    context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
+    context.add_user_message("Question")
+    return context, PatternRuntime(
+        execution_id="task-1", outbound_message_handler=outbound
+    )
+
+
 @pytest.mark.asyncio
-async def test_midstream_drop_after_partial_tool_call_retries_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(react_module, "_MIDSTREAM_RETRY_DELAY_SECONDS", 0)
+async def test_midstream_drop_after_partial_tool_call_retries_once() -> None:
     llm = _ScriptedStreamLLM(
         [
             [_partial_calculator_chunk(), _upstream_error()],
@@ -146,10 +198,8 @@ async def test_midstream_drop_after_partial_tool_call_retries_once(
     )
     pattern = ReActPattern(max_iterations=3)
     tool = _FakeTool()
-    context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
-    context.add_user_message("Question")
     outbound = _OutboundCollector()
-    runtime = PatternRuntime(execution_id="task-1", outbound_message_handler=outbound)
+    context, runtime = _react_runtime(outbound)
 
     result = await pattern.run(
         context=context, tools=[tool], llm=_wrapped(llm), runtime=runtime
@@ -167,10 +217,7 @@ async def test_midstream_drop_after_partial_tool_call_retries_once(
 
 
 @pytest.mark.asyncio
-async def test_midstream_drop_after_visible_answer_does_not_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(react_module, "_MIDSTREAM_RETRY_DELAY_SECONDS", 0)
+async def test_midstream_drop_after_visible_answer_does_not_retry() -> None:
     llm = _ScriptedStreamLLM(
         [
             [_final_answer_chunk("Partial answer."), _upstream_error()],
@@ -179,10 +226,8 @@ async def test_midstream_drop_after_visible_answer_does_not_retry(
     )
     pattern = ReActPattern(max_iterations=3)
     tool = _FakeTool()
-    context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
-    context.add_user_message("Question")
     outbound = _OutboundCollector()
-    runtime = PatternRuntime(execution_id="task-1", outbound_message_handler=outbound)
+    context, runtime = _react_runtime(outbound)
 
     with pytest.raises(openai.APIError):
         await pattern.run(
@@ -197,17 +242,12 @@ async def test_midstream_drop_after_visible_answer_does_not_retry(
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_before_any_chunk_is_not_retried_again_by_react(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(react_module, "_MIDSTREAM_RETRY_DELAY_SECONDS", 0)
+async def test_stream_failure_before_any_chunk_is_not_retried_again_by_react() -> None:
     llm = _ScriptedStreamLLM([[_upstream_error()]])
     pattern = ReActPattern(max_iterations=3)
     tool = _FakeTool()
-    context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
-    context.add_user_message("Question")
     outbound = _OutboundCollector()
-    runtime = PatternRuntime(execution_id="task-1", outbound_message_handler=outbound)
+    context, runtime = _react_runtime(outbound)
 
     with pytest.raises(openai.APIError):
         await pattern.run(
@@ -219,10 +259,7 @@ async def test_stream_failure_before_any_chunk_is_not_retried_again_by_react(
 
 
 @pytest.mark.asyncio
-async def test_midstream_retry_is_bounded_to_one_shot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(react_module, "_MIDSTREAM_RETRY_DELAY_SECONDS", 0)
+async def test_midstream_retry_is_bounded_to_one_shot() -> None:
     llm = _ScriptedStreamLLM(
         [
             [_partial_calculator_chunk(), _upstream_error()],
@@ -232,10 +269,8 @@ async def test_midstream_retry_is_bounded_to_one_shot(
     )
     pattern = ReActPattern(max_iterations=3)
     tool = _FakeTool()
-    context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
-    context.add_user_message("Question")
     outbound = _OutboundCollector()
-    runtime = PatternRuntime(execution_id="task-1", outbound_message_handler=outbound)
+    context, runtime = _react_runtime(outbound)
 
     with pytest.raises(openai.APIError):
         await pattern.run(
@@ -243,3 +278,137 @@ async def test_midstream_retry_is_bounded_to_one_shot(
         )
 
     assert len(llm.stream_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_single_attempt_config_makes_no_second_request_after_partial_fragment() -> (
+    None
+):
+    llm = _ScriptedStreamLLM(
+        [
+            [_partial_calculator_chunk(), _upstream_error()],
+            [
+                _final_answer_chunk("Must not be requested."),
+                StreamChunk(type=ChunkType.END),
+            ],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _OutboundCollector()
+    context, runtime = _react_runtime(outbound)
+
+    with pytest.raises(openai.APIError):
+        await pattern.run(
+            context=context,
+            tools=[tool],
+            llm=_wrapped(llm, max_retries=1),
+            runtime=runtime,
+        )
+
+    assert len(llm.stream_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_pre_yield_failure_then_partial_drop_still_uses_configured_budget() -> (
+    None
+):
+    llm = _ScriptedStreamLLM(
+        [
+            [_upstream_error()],
+            [_partial_calculator_chunk(), _upstream_error()],
+            [
+                _final_answer_chunk("Must not be requested."),
+                StreamChunk(type=ChunkType.END),
+            ],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _OutboundCollector()
+    context, runtime = _react_runtime(outbound)
+
+    with pytest.raises(openai.APIError):
+        await pattern.run(
+            context=context,
+            tools=[tool],
+            llm=_wrapped(llm, max_retries=2),
+            runtime=runtime,
+        )
+
+    assert len(llm.stream_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_discarded_partial_tool_arguments_are_not_concatenated() -> None:
+    llm = _ScriptedStreamLLM(
+        [
+            [_partial_calculator_chunk(), _upstream_error()],
+            [_complete_calculator_chunk(), StreamChunk(type=ChunkType.END)],
+            [_final_answer_chunk("Recovered."), StreamChunk(type=ChunkType.END)],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _OutboundCollector()
+    context, runtime = _react_runtime(outbound)
+
+    result = await pattern.run(
+        context=context,
+        tools=[tool],
+        llm=_wrapped(llm, max_retries=3),
+        runtime=runtime,
+    )
+
+    assert result["success"] is True
+    assert result["response"] == "Recovered."
+    assert len(llm.stream_calls) == 3
+    assert tool.calls == [{"expression": "7*6"}]
+
+
+@pytest.mark.asyncio
+async def test_outbound_start_timeout_is_not_replayed() -> None:
+    llm = _ScriptedStreamLLM(
+        [
+            [_final_answer_chunk("Partial answer."), StreamChunk(type=ChunkType.END)],
+            [_final_answer_chunk("Second answer."), StreamChunk(type=ChunkType.END)],
+        ]
+    )
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _AckTimeoutOnStart()
+    context, runtime = _react_runtime(outbound)
+
+    with pytest.raises(httpx.ReadTimeout):
+        await pattern.run(
+            context=context,
+            tools=[tool],
+            llm=_wrapped(llm, max_retries=3),
+            runtime=runtime,
+        )
+
+    assert len(llm.stream_calls) == 1
+    starts = [
+        event for event in outbound.events if event["type"] == "final_answer_start"
+    ]
+    assert len(starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_fallback_failure_does_not_restart_the_stream() -> None:
+    llm = _EndThenFallbackLLM()
+    pattern = ReActPattern(max_iterations=3)
+    tool = _FakeTool()
+    outbound = _OutboundCollector()
+    context, runtime = _react_runtime(outbound)
+
+    with pytest.raises(openai.APIError):
+        await pattern.run(
+            context=context,
+            tools=[tool],
+            llm=_wrapped(llm, max_retries=1),
+            runtime=runtime,
+        )
+
+    assert llm.stream_calls == 1
+    assert llm.chat_calls == 1

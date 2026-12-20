@@ -13,8 +13,11 @@ from .....config import get_python_executor_timeout_seconds, in_sandbox_tool_run
 from ....workspace import TaskWorkspace
 from ...artifacts import (
     build_generated_file_metadata,
+    build_generated_text_file_refs,
     changed_generated_artifact_files,
+    changed_generated_text_files,
     snapshot_generated_artifact_files,
+    snapshot_generated_text_files,
 )
 from ...core.python_executor import PythonExecutorCore
 from ...core.python_subprocess import run_python_code_in_subprocess
@@ -45,6 +48,7 @@ class PythonExecutorResult(BaseModel):
     generated_files: list[str] = Field(default_factory=list)
     file_refs: list[dict[str, Any]] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    text_file_refs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PythonExecutorTool(AbstractBaseTool):
@@ -94,6 +98,7 @@ class PythonExecutorTool(AbstractBaseTool):
         # Execute code within auto_register context
         if self._workspace and working_directory:
             files_before = snapshot_generated_artifact_files(working_directory)
+            text_files_before = snapshot_generated_text_files(working_directory)
             with self._workspace.auto_register_files():
                 result = self._execute(
                     full_code, exec_args.capture_output, working_directory
@@ -107,6 +112,13 @@ class PythonExecutorTool(AbstractBaseTool):
                             files_before, files_after
                         ),
                     )
+                )
+                text_files_after = snapshot_generated_text_files(working_directory)
+                result["text_file_refs"] = build_generated_text_file_refs(
+                    workspace=self._workspace,
+                    file_paths=changed_generated_text_files(
+                        text_files_before, text_files_after
+                    ),
                 )
         else:
             result = self._execute(

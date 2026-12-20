@@ -221,6 +221,7 @@ async def restore_telegram_task_context(
     from ...services.task_execution_context_service import (
         apply_task_execution_recovery_state,
         load_task_execution_recovery_state,
+        recovered_guidance_token_budget,
     )
 
     transcript_window = load_task_transcript_window(db, task_id)
@@ -231,7 +232,9 @@ async def restore_telegram_task_context(
     )
 
     recovery_state: dict[str, Any] = await load_task_execution_recovery_state(
-        db, task_id
+        db,
+        task_id,
+        max_tokens=recovered_guidance_token_budget(agent_service),
     )
     apply_task_execution_recovery_state(agent_service, recovery_state)
 

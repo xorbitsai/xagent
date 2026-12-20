@@ -294,11 +294,7 @@ def _load_loaded_skill_names_between(
 
 
 def _unique_skill_names(names: Iterable[str]) -> tuple[str, ...]:
-    unique: list[str] = []
-    for name in names:
-        if name and name not in unique:
-            unique.append(name)
-    return tuple(unique)
+    return tuple(dict.fromkeys(name for name in names if name))
 
 
 def _loaded_skill_names_at_horizon(
@@ -344,6 +340,28 @@ _TOOL_KINDS = frozenset(
 _START_KINDS = frozenset({"tool_execution_start"})
 _ACCEPTED_KINDS = frozenset({"input_accepted"})
 _OUTCOME_KINDS = _TOOL_KINDS - _START_KINDS
+
+
+def _project_loaded_skill_names(
+    events: Iterable[TaskExecutionEvent],
+    *,
+    floor: int,
+    baseline: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Baseline plus successful loads, with starts paired across a native floor.
+
+    A start covered by the floor can pair with an outcome in the suffix, so
+    starts are read across it while outcomes stay suffix-bounded.
+    """
+    suffix = loaded_skill_names_from_tool_events(
+        (str(event.kind), _data(event))
+        for event in events
+        if event.kind in _TOOL_KINDS
+        and (
+            not floor or event.sequence > floor or event.kind == "tool_execution_start"
+        )
+    )
+    return _unique_skill_names([*baseline, *suffix])
 
 
 def _page_root_events(
@@ -943,31 +961,11 @@ def _project(
                 f"Tool result has no matching start (task_id={task_id}, event_id={end.event_id})"
             )
 
-    if model_floor:
-        # The native summary commits the pre-floor loaded set; only suffix
-        # ``load_skill`` facts still need reading here.
-        loaded_skill_names = _unique_skill_names(
-            [
-                *summary_loaded_names,
-                *loaded_skill_names_from_tool_events(
-                    (str(event.kind), _data(event))
-                    for event in events
-                    if event.kind in _TOOL_KINDS
-                    and (
-                        event.sequence > model_floor
-                        or event.kind == "tool_execution_start"
-                    )
-                ),
-            ]
-        )
-    else:
-        loaded_skill_names = tuple(
-            loaded_skill_names_from_tool_events(
-                (str(event.kind), _data(event))
-                for event in events
-                if event.kind in _TOOL_KINDS
-            )
-        )
+    loaded_skill_names = _project_loaded_skill_names(
+        events,
+        floor=model_floor,
+        baseline=summary_loaded_names if model_floor else (),
+    )
     messages = [
         message
         for _, group in sorted(entries, key=lambda entry: entry[0])

@@ -10,6 +10,7 @@ from xagent.core.agent.context.enrichment import (
     SKILL_CONTEXT_METADATA_KEY,
 )
 from xagent.core.agent.context.skill_tool import (
+    DURABLE_LOADED_SKILLS_METADATA_KEY,
     LOADED_SKILLS_METADATA_KEY,
     SKILL_INDEX_METADATA_KEY,
     LoadSkillTool,
@@ -128,6 +129,23 @@ async def test_load_skill_appends_second_skill_and_skips_reload() -> None:
     assert "Use short sentences." in skill_context
     assert "Prefer small functions." in skill_context
     assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+    assert context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == [
+        "writer",
+        "coder",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_load_skill_records_a_recovered_name_as_durable() -> None:
+    context = ExecutionContext()
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
+    manager = FakeSkillManager([WRITER_SKILL])
+    tool = LoadSkillTool(skill_manager=manager, context=context)
+
+    result = await tool.execute(skill_name="writer")
+
+    assert result["already_loaded"] is True
+    assert context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == ["writer"]
 
 
 @pytest.mark.asyncio

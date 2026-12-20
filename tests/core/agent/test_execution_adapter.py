@@ -22,7 +22,10 @@ from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
 from xagent.core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
-from xagent.core.agent.context.skill_tool import LOADED_SKILLS_METADATA_KEY
+from xagent.core.agent.context.skill_tool import (
+    DURABLE_LOADED_SKILLS_METADATA_KEY,
+    LOADED_SKILLS_METADATA_KEY,
+)
 from xagent.core.agent.execution_adapter import INTERRUPTED_USER_MESSAGE
 from xagent.core.agent.result import COMPLETION_OUTCOMES, NO_OUTPUT_PLACEHOLDER
 from xagent.core.agent.runner import UserMessageInjectionOutcome
@@ -407,7 +410,8 @@ def test_execution_metadata_marks_recovered_skills_loaded() -> None:
             pattern="react",
             llm=FakeLLM([]),
             recovered_skill_context=recovered,
-            recovered_loaded_skill_names=["writer", "coder"],
+            recovered_loaded_skill_names=["writer"],
+            recovered_durable_loaded_skill_names=["writer", "coder"],
         )
     )
 
@@ -418,9 +422,14 @@ def test_execution_metadata_marks_recovered_skills_loaded() -> None:
     runner, _ = adapter._build_runner()
     runner._merge_context_metadata(context, metadata)
 
-    assert metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+    assert metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
     assert metadata["selected_skill_context"] == recovered
-    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == [
+        "writer",
+        "coder",
+    ]
 
 
 def test_execution_metadata_omits_empty_runtime_modality_preferences() -> None:

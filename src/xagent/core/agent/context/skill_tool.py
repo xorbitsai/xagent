@@ -23,22 +23,30 @@ logger = logging.getLogger(__name__)
 LOAD_SKILL_TOOL_NAME = "load_skill"
 SKILL_INDEX_METADATA_KEY = "available_skills_index"
 LOADED_SKILLS_METADATA_KEY = "loaded_skills"
-# Cross-turn baseline seeded by the execution adapter. Request-scoped
-# enrichment clearing must restore these instead of dropping recovered
-# guidance that no retained tool result carries.
+# Durable success history, independent of prompt admission: a body omitted from
+# this turn's prompt budget still counts here so compaction cannot drop it.
+DURABLE_LOADED_SKILLS_METADATA_KEY = "durable_loaded_skill_names"
+# Cross-turn guidance seeded by the execution adapter; request-scoped clearing
+# restores it because no retained tool result carries it.
 RECOVERED_SKILL_CONTEXT_METADATA_KEY = "recovered_skill_context"
 RECOVERED_LOADED_SKILLS_METADATA_KEY = "recovered_loaded_skill_names"
 INDEX_ENTRY_MAX_CHARS = 600
 
 
 def normalize_loaded_skill_names(value: Any) -> list[str]:
-    names: list[str] = []
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            name = str(item).strip()
-            if name and name not in names:
-                names.append(name)
-    return names
+    if not isinstance(value, (list, tuple)):
+        return []
+    names = (str(item).strip() for item in value)
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def _record_durable_loaded_skill(metadata: dict[str, Any], skill_name: str) -> None:
+    names = normalize_loaded_skill_names(
+        metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY)
+    )
+    if skill_name not in names:
+        names.append(skill_name)
+    metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = names
 
 
 def loaded_skill_names_in_context(context: Any) -> list[str]:
@@ -105,6 +113,7 @@ class LoadSkillTool:
         loaded = loaded_skill_names_in_context(self.context)
         self.context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
         if skill_name in loaded:
+            _record_durable_loaded_skill(self.context.metadata, skill_name)
             return {
                 "success": True,
                 "skill_name": skill_name,
@@ -140,6 +149,7 @@ class LoadSkillTool:
             "when_to_use": skill.get("when_to_use"),
         }
         loaded.append(skill_name)
+        _record_durable_loaded_skill(self.context.metadata, skill_name)
         logger.info(
             "Loaded skill %s into execution %s",
             skill_name,

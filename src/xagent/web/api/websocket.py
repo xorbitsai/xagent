@@ -4767,6 +4767,9 @@ clarification questions as plain assistant text.
             agent_service.set_recovered_loaded_skill_names(
                 ["agent-builder"] if agent_builder_skill_context else []
             )
+            agent_service.set_recovered_durable_loaded_skill_names(
+                ["agent-builder"] if agent_builder_skill_context else []
+            )
             agent_service.set_outbound_message_handler(send_builder_outbound_message)
             websocket.state.builder_agent_service = agent_service
             logger.info(
@@ -4777,6 +4780,9 @@ clarification questions as plain assistant text.
             agent_service.set_allowed_skills(["agent-builder"])
             agent_service.set_recovered_skill_context(agent_builder_skill_context)
             agent_service.set_recovered_loaded_skill_names(
+                ["agent-builder"] if agent_builder_skill_context else []
+            )
+            agent_service.set_recovered_durable_loaded_skill_names(
                 ["agent-builder"] if agent_builder_skill_context else []
             )
             agent_service.set_outbound_message_handler(send_builder_outbound_message)

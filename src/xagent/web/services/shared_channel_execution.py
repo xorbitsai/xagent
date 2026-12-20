@@ -764,7 +764,7 @@ async def execute_channel_background(
     from .managed_task_lease import finalize_managed_task_lease_result_sync
     from .task_execution_context_service import (
         apply_task_execution_recovery_state,
-        materialize_task_execution_recovery_state,
+        materialize_task_execution_recovery_once,
     )
 
     facts = turn_facts
@@ -782,8 +782,8 @@ async def execute_channel_background(
             watermark=snapshot.conversation_watermark,
             event_watermark=snapshot.conversation_event_watermark,
         )
-        recovery = await materialize_task_execution_recovery_state(
-            snapshot.execution_recovery
+        recovery = await materialize_task_execution_recovery_once(
+            service, snapshot.execution_recovery
         )
         apply_task_execution_recovery_state(service, recovery)
         from .file_turn import resolve_turn_file_infos

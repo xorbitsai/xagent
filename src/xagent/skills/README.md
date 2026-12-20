@@ -69,7 +69,7 @@ Longer prose for after the skill is loaded. Ignored for routing when the
 frontmatter above defines the field.
 ```
 
-**Each field is capped at 200 characters in the index.** Whitespace is
+**Each field is capped at 600 characters in the index.** Whitespace is
 collapsed to single spaces first, and anything past the cap is dropped
 silently — trigger vocabulary and "use skill X instead" cross-references are
 what usually get lost, since they tend to sit at the end. Keep both fields

@@ -4606,6 +4606,21 @@ def test_compaction_commits_loaded_skill_names(tmp_path):
     assert result.metadata[COMPACT_LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
 
 
+def test_compaction_keeps_durable_loads_omitted_from_the_prompt(tmp_path):
+    from xagent.core.agent.context.skill_tool import (
+        DURABLE_LOADED_SKILLS_METADATA_KEY,
+        LOADED_SKILLS_METADATA_KEY,
+    )
+
+    ctx = _context_without_stored_results(tmp_path)
+    ctx.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = ["writer", "coder"]
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
+
+    result = _compact_by_summary(ctx)
+
+    assert result.metadata[COMPACT_LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+
+
 @pytest.mark.parametrize("registry", ["stored_results", "no_registry"])
 def test_drop_oldest_carries_spill_index(tmp_path, registry):
     names = [f"stored-{index:02d}" for index in range(12)]

@@ -143,7 +143,9 @@ from .release_hold import release_hold
 from .task_execution_context_service import (
     apply_task_execution_recovery_state,
     load_task_execution_recovery_snapshot_sync,
+    materialize_task_execution_recovery_once,
     materialize_task_execution_recovery_state,
+    recovered_guidance_token_budget,
 )
 from .task_lease_service import (
     TaskLease,
@@ -2115,6 +2117,7 @@ class AgentServiceManager:
             recovery_snapshot,
             skill_scope_context=getattr(agent, "skill_scope_context", None),
             allowed_skills=getattr(agent, "allowed_skills", None),
+            max_tokens=recovered_guidance_token_budget(agent),
         )
         apply_task_execution_recovery_state(agent, recovery_state)
         skill_context = recovery_state.get("skill_context")
@@ -3614,8 +3617,8 @@ class AgentServiceManager:
                         watermark=snapshot.conversation_watermark,
                         event_watermark=snapshot.conversation_event_watermark,
                     )
-                    recovery_state = await materialize_task_execution_recovery_state(
-                        snapshot.execution_recovery
+                    recovery_state = await materialize_task_execution_recovery_once(
+                        agent_service, snapshot.execution_recovery
                     )
                     apply_task_execution_recovery_state(agent_service, recovery_state)
                 elif task_exists and db is not None:
@@ -5268,8 +5271,8 @@ class AgentServiceManager:
                 watermark=snapshot.conversation_watermark,
                 event_watermark=snapshot.conversation_event_watermark,
             )
-            recovery_state = await materialize_task_execution_recovery_state(
-                snapshot.execution_recovery
+            recovery_state = await materialize_task_execution_recovery_once(
+                agent_service, snapshot.execution_recovery
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
             logger.info(

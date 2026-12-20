@@ -199,6 +199,7 @@ class AgentService:
         self._execution_context_messages: list[dict[str, Any]] = []
         self._recovered_skill_context: str | None = None
         self._recovered_loaded_skill_names: list[str] = []
+        self._recovered_durable_loaded_skill_names: list[str] = []
         self.allowed_skills = self._get_allowed_skills_from_config(tool_config)
         self.skill_scope_context = self._get_skill_scope_context_from_config(
             tool_config
@@ -656,10 +657,12 @@ class AgentService:
         self._recovered_skill_context = skill_context
         if skill_context is None:
             self._recovered_loaded_skill_names = []
+            self._recovered_durable_loaded_skill_names = []
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_skill_context = skill_context
             if skill_context is None:
                 self._execution_adapter.config.recovered_loaded_skill_names = []
+                self._execution_adapter.config.recovered_durable_loaded_skill_names = []
 
     def set_recovered_loaded_skill_names(self, names: list[str] | None) -> None:
         from .context.skill_tool import normalize_loaded_skill_names
@@ -668,6 +671,16 @@ class AgentService:
         self._recovered_loaded_skill_names = normalized
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_loaded_skill_names = list(
+                normalized
+            )
+
+    def set_recovered_durable_loaded_skill_names(self, names: list[str] | None) -> None:
+        from .context.skill_tool import normalize_loaded_skill_names
+
+        normalized = normalize_loaded_skill_names(names)
+        self._recovered_durable_loaded_skill_names = normalized
+        if self._execution_adapter is not None:
+            self._execution_adapter.config.recovered_durable_loaded_skill_names = list(
                 normalized
             )
 
@@ -743,6 +756,9 @@ class AgentService:
             )
             self._execution_adapter.config.recovered_loaded_skill_names = list(
                 self._recovered_loaded_skill_names
+            )
+            self._execution_adapter.config.recovered_durable_loaded_skill_names = list(
+                self._recovered_durable_loaded_skill_names
             )
             self._execution_adapter.config.memory_store = (
                 self.memory if self.memory_enabled else None
@@ -825,6 +841,9 @@ class AgentService:
                 execution_context_messages=self._execution_context_messages,
                 recovered_skill_context=self._recovered_skill_context,
                 recovered_loaded_skill_names=list(self._recovered_loaded_skill_names),
+                recovered_durable_loaded_skill_names=list(
+                    self._recovered_durable_loaded_skill_names
+                ),
                 memory_store=self.memory if self.memory_enabled else None,
                 memory_tools_factory=(
                     self.memory_tools_factory if self.memory_enabled else None

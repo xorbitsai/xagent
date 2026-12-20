@@ -616,6 +616,7 @@ def test_interrupted_final_redecision_keeps_recovered_skill_guidance() -> None:
         SKILL_CONTEXT_METADATA_KEY,
     )
     from xagent.core.agent.context.skill_tool import (
+        DURABLE_LOADED_SKILLS_METADATA_KEY,
         LOADED_SKILLS_METADATA_KEY,
         RECOVERED_LOADED_SKILLS_METADATA_KEY,
         RECOVERED_SKILL_CONTEXT_METADATA_KEY,
@@ -625,6 +626,7 @@ def test_interrupted_final_redecision_keeps_recovered_skill_guidance() -> None:
     context = ExecutionContext()
     context.metadata[SKILL_CONTEXT_METADATA_KEY] = "## Available Skill: writer"
     context.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
+    context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = ["writer", "coder"]
     context.metadata[RECOVERED_SKILL_CONTEXT_METADATA_KEY] = (
         "## Available Skill: writer"
     )
@@ -644,6 +646,10 @@ def test_interrupted_final_redecision_keeps_recovered_skill_guidance() -> None:
         "## Available Skill: writer"
     )
     assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == [
+        "writer",
+        "coder",
+    ]
 
 
 @pytest.mark.asyncio

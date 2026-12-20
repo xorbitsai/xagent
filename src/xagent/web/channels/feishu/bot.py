@@ -75,7 +75,7 @@ from ...services.shared_channel_execution import SharedChannelTurn
 from ...services.task_event_bridge import get_task_event_bridge
 from ...services.task_execution_context_service import (
     apply_task_execution_recovery_state,
-    materialize_task_execution_recovery_state,
+    materialize_task_execution_recovery_once,
 )
 from ...services.task_lease_service import TaskLeaseLostError
 from ...services.task_orchestrator import TaskTurnError, TaskTurnPayload
@@ -895,8 +895,8 @@ class FeishuBotInstance(BatchChannelControl[str]):
                 watermark=setup_snapshot.conversation_watermark,
                 event_watermark=setup_snapshot.conversation_event_watermark,
             )
-            recovery_state = await materialize_task_execution_recovery_state(
-                setup_snapshot.execution_recovery
+            recovery_state = await materialize_task_execution_recovery_once(
+                agent_service, setup_snapshot.execution_recovery
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
 

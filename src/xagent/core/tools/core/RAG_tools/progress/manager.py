@@ -51,6 +51,7 @@ class ProgressManager:
         self._active_tasks: Dict[str, TaskProgress] = {}
         self._lock = threading.RLock()
         self._last_persistence_cleanup: Optional[float] = None
+        self._persistence_cleanup_running: bool = False
         self._initialized: bool = True
 
         # For broadcasting from sync context to async broadcaster
@@ -125,11 +126,10 @@ class ProgressManager:
                 metadata=metadata or {},
             )
 
-            self._active_tasks[task_id] = task_progress
-
-            # Persist initial state
-            # Critical failure: if we can't save initial state, we should fail early
+            # Persist initial state before publishing in memory so a failed save
+            # cannot leave an orphaned PENDING task the caller has no id to close.
             self.persistence.save_task_progress(task_progress)
+            self._active_tasks[task_id] = task_progress
 
             logger.info(
                 "Created progress task: %s (%s) for user %s",
@@ -162,21 +162,40 @@ class ProgressManager:
                 logger.debug("Cleaned up stale task: %s", task_id)
 
             last_cleanup = getattr(self, "_last_persistence_cleanup", None)
-            if (
+            cleanup_running = getattr(self, "_persistence_cleanup_running", False)
+            if not cleanup_running and (
                 last_cleanup is None
                 or now < last_cleanup
                 or now - last_cleanup >= self.PERSISTENCE_CLEANUP_INTERVAL_SECONDS
             ):
                 self._last_persistence_cleanup = now
+                self._persistence_cleanup_running = True
                 run_persistence_cleanup = True
 
         if run_persistence_cleanup:
-            cleanup = getattr(self.persistence, "cleanup_old_tasks", None)
-            if callable(cleanup):
+            persistence = self.persistence
+
+            def _run_cleanup() -> None:
                 try:
-                    cleanup(max_age_hours=self.PERSISTENCE_CLEANUP_MAX_AGE_HOURS)
+                    cleanup = getattr(persistence, "cleanup_old_tasks", None)
+                    if callable(cleanup):
+                        cleanup(max_age_hours=self.PERSISTENCE_CLEANUP_MAX_AGE_HOURS)
                 except Exception as exc:
                     logger.debug("Failed to clean up old persisted tasks: %s", exc)
+                finally:
+                    with self._lock:
+                        self._persistence_cleanup_running = False
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                _run_cleanup()
+            else:
+                threading.Thread(
+                    target=_run_cleanup,
+                    name="rag-progress-cleanup",
+                    daemon=True,
+                ).start()
 
     def get_task_progress(self, task_id: str) -> Optional[TaskProgress]:
         """Get current progress for a task."""

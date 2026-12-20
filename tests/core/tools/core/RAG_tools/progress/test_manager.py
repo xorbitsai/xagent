@@ -341,7 +341,9 @@ class TestProgressManager:
         manager._last_persistence_cleanup = None
         manager._active_tasks.clear()
         try:
-            task_id = manager.create_task("search", task_id="search_expire_01", user_id=1)
+            task_id = manager.create_task(
+                "search", task_id="search_expire_01", user_id=1
+            )
             manager.complete_task(task_id, success=True)
             assert len(list(tmp_path.glob("*.json"))) == 1
 
@@ -359,3 +361,81 @@ class TestProgressManager:
             manager._active_tasks.clear()
             manager.persistence = orig_persistence
             manager._last_persistence_cleanup = orig_last_cleanup
+
+    def test_create_task_does_not_publish_in_memory_when_initial_save_fails(
+        self, monkeypatch
+    ):
+        """A failed initial persistence save must not leave an orphan PENDING task."""
+        from xagent.core.tools.core.RAG_tools.core.exceptions import (
+            ProgressPersistenceError,
+        )
+
+        manager = ProgressManager()
+        orig_persistence = manager.persistence
+        orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
+        manager._active_tasks.clear()
+        manager._last_persistence_cleanup = time.time()
+
+        def fail_save(_task):
+            raise ProgressPersistenceError("disk unavailable")
+
+        monkeypatch.setattr(manager.persistence, "save_task_progress", fail_save)
+        try:
+            for idx in range(5):
+                try:
+                    manager.create_task(
+                        "search",
+                        task_id=f"search_fail_{idx}",
+                        user_id=1,
+                    )
+                except ProgressPersistenceError:
+                    pass
+                else:
+                    raise AssertionError("Expected ProgressPersistenceError")
+
+            assert manager._active_tasks == {}
+        finally:
+            manager._active_tasks.clear()
+            manager.persistence = orig_persistence
+            manager._last_persistence_cleanup = orig_last_cleanup
+
+    def test_cleanup_stale_tasks_runs_off_running_event_loop(
+        self, monkeypatch, tmp_path
+    ):
+        """Periodic disk cleanup runs on a worker thread inside an event loop."""
+        import asyncio
+        import threading
+
+        from xagent.core.tools.core.RAG_tools.progress.persistence import (
+            ProgressPersistence,
+        )
+
+        manager = ProgressManager()
+        orig_persistence = manager.persistence
+        orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
+        orig_running = getattr(manager, "_persistence_cleanup_running", False)
+        manager.persistence = ProgressPersistence(storage_dir=str(tmp_path))
+        manager._last_persistence_cleanup = None
+        manager._persistence_cleanup_running = False
+        finished = threading.Event()
+        caller_thread = threading.current_thread()
+        worker_threads = []
+
+        def fake_cleanup(max_age_hours=24):
+            worker_threads.append(threading.current_thread())
+            finished.set()
+            return 0
+
+        monkeypatch.setattr(manager.persistence, "cleanup_old_tasks", fake_cleanup)
+        try:
+
+            async def trigger():
+                manager._cleanup_stale_tasks()
+
+            asyncio.run(trigger())
+            assert finished.wait(timeout=2.0)
+            assert worker_threads and worker_threads[0] is not caller_thread
+        finally:
+            manager.persistence = orig_persistence
+            manager._last_persistence_cleanup = orig_last_cleanup
+            manager._persistence_cleanup_running = orig_running

@@ -65,10 +65,78 @@ def is_retryable_http_status(status: int) -> bool:
     return status in _TRANSIENT_HTTP_STATUSES or 500 <= status < 600
 
 
+# The Xinference Model API opens the upstream connection after it has sent the
+# SSE headers, so an upstream failure arrives as an ``error`` event on an HTTP
+# 200 stream, and the openai SDK raises an ``APIError`` with no status for it.
+# The frame's ``type`` is always ``upstream_error`` and its ``code`` says what
+# failed (xinference-saas docs/inference-api-errors.md, "Streaming
+# responses"). Each code stands for the status the gateway answers the same
+# failure with when its headers are not out yet: ``upstream_error`` is a
+# backend 5xx, a transport failure or a backend status it does not pass on,
+# which it answers with a 502; ``upstream_rate_limited`` is the backend's 429;
+# ``upstream_rejected`` carries in ``status`` a backend 4xx the gateway passes
+# on, one of the statuses below.
+_XINFERENCE_STREAM_FRAME_STATUSES = {
+    "upstream_error": 502,
+    "upstream_rate_limited": 429,
+}
+# The backend statuses the gateway passes on as a rejection: its
+# ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
+# backend/app/api/inference_errors.py) without 429, which has its own code. It
+# turns any other backend status, 401, 402 and 403 included, into
+# ``upstream_error``, so a rejection naming one says nothing about the caller's
+# credential or quota.
+_XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
+
+
+def xinference_stream_frame_status(exc: BaseException) -> int | None:
+    """The status a Xinference stream error frame stands for, if ``exc`` is one."""
+    if getattr(exc, "type", None) != "upstream_error":
+        return None
+    code = getattr(exc, "code", None)
+    if code == "upstream_rejected":
+        body = getattr(exc, "body", None)
+        status = body.get("status") if isinstance(body, dict) else None
+        # A bool is an int, and unhashable statuses would raise on the set test.
+        if (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and status in _XINFERENCE_STREAM_REJECTION_STATUSES
+        ):
+            return status
+        return None
+    if not isinstance(code, str):
+        return None
+    return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
+
+
 def _status_code_of(error: BaseException) -> int | None:
     """Read a provider status error's HTTP status, or ``None`` if unusable."""
     status = getattr(error, "status_code", None)
     return status if isinstance(status, int) else None
+
+
+_RETRY_VETOED_ATTR = "_xagent_retry_vetoed"
+
+
+def mark_provider_retry_vetoed(error: BaseException) -> None:
+    """Record a provider retry veto seen outside the exception's own headers."""
+    try:
+        setattr(error, _RETRY_VETOED_ATTR, True)
+    except Exception:  # noqa: BLE001 - a veto marker must not replace the error
+        pass
+
+
+def is_stream_retry_vetoed(error: BaseException) -> bool:
+    """Whether ``error`` or its cause chain carries a live-stream retry veto."""
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, _RETRY_VETOED_ATTR, False):
+            return True
+        current = current.__cause__
+    return False
 
 
 def _provider_vetoed_retry(error: BaseException) -> bool:
@@ -78,6 +146,8 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     of its own status classification. Disabling the SDK's retries took that
     precedence with it, so this layer has to apply it.
     """
+    if is_stream_retry_vetoed(error):
+        return True
     response = getattr(error, "response", None)
     getter = getattr(getattr(response, "headers", None), "get", None)
     if not callable(getter):
@@ -85,7 +155,33 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
-def retry_on(e: Exception) -> bool:
+def is_transient_stream_error_frame(error: BaseException) -> bool:
+    """Whether ``error`` is an intrinsically transient gateway SSE error frame.
+
+    The replay veto is deliberately not read here: a vetoed frame still names
+    the provider's transient failure, which checkpoint recovery must see.
+    """
+    if isinstance(error, openai.APIStatusError):
+        return False
+    status = xinference_stream_frame_status(error)
+    return status is not None and is_retryable_http_status(status)
+
+
+def is_retryable_stream_error_frame(error: BaseException) -> bool:
+    """Whether ``error`` is a transient gateway frame the provider lets us replay."""
+    if _provider_vetoed_retry(error):
+        return False
+    return is_transient_stream_error_frame(error)
+
+
+def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
+    """Whether replaying the identical request may help.
+
+    ``honor_stream_veto=False`` classifies the failure's transient nature only:
+    a live-stream veto stops immediate replay, not checkpoint recovery.
+    """
+    if honor_stream_veto and is_stream_retry_vetoed(e):
+        return False
     if is_model_network_policy_error(e):
         return False
     if is_context_length_error(e):
@@ -135,20 +231,24 @@ def retry_on(e: Exception) -> bool:
         # rather than raising out of the predicate, which would turn a
         # retryable provider error into an unrelated crash.
         #
-        # The veto is checked here rather than around the whole predicate for
-        # the same reason: a vetoed 429 reaches the tuple test below and keeps
-        # retrying exactly as it did before this layer existed. Narrowing that
-        # is a behaviour change, not a repair of what this layer introduced.
-        if isinstance(exc, openai.APIStatusError) and not _provider_vetoed_retry(exc):
+        # A vetoed status error skips this branch, as before. A vetoed 429 still
+        # reaches the tuple test below: narrowing that is a separate change.
+        if isinstance(exc, openai.APIStatusError) and not (
+            honor_stream_veto and _provider_vetoed_retry(exc)
+        ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):
                 return True
+
+        # Gateway stream error frames arrive as a status-less ``APIError``.
+        if isinstance(exc, openai.APIError) and is_transient_stream_error_frame(exc):
+            return not (honor_stream_veto and _provider_vetoed_retry(exc))
 
         # Handle Zai/Zhipu SDK errors
         if (
             ZaiAPIStatusError is not None
             and isinstance(exc, ZaiAPIStatusError)
-            and not _provider_vetoed_retry(exc)
+            and not (honor_stream_veto and _provider_vetoed_retry(exc))
         ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):

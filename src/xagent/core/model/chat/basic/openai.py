@@ -22,6 +22,10 @@ from openai import AsyncOpenAI
 from ....runtime_performance import run_in_thread_with_telemetry
 from ....utils.security import redact_sensitive_text
 from ...public_http import create_owned_async_sdk_client
+from ..error import (
+    is_retryable_stream_error_frame,
+    mark_provider_retry_vetoed,
+)
 from ..exceptions import (
     LLMEmptyContentError,
     LLMRetryableError,
@@ -595,6 +599,19 @@ async def _close_stream(stream: Any) -> None:
             await result
     except Exception as exc:  # pragma: no cover - best effort
         logger.debug("Closing aborted OpenAI stream failed (%s)", type(exc).__name__)
+
+
+def _stream_response_vetoes_retry(stream: Any) -> bool:
+    """Whether the live HTTP response asked us not to replay its stream.
+
+    The SDK's SSE ``APIError`` carries no response, so the header has to be read
+    from the stream's own response before the error handlers see it.
+    """
+    headers = getattr(getattr(stream, "response", None), "headers", None)
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return False
+    return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
 def _is_retryable_stream_transport_error(error: BaseException) -> bool:
@@ -1254,7 +1271,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error("OpenAI API error", e) from e
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+            ) from e
 
         except Exception as e:
             # Handle any other unexpected errors
@@ -1548,11 +1567,22 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             # Handle OpenAI API errors
-            raise _model_provider_error("OpenAI API error", e) from e
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=is_retryable_stream_error_frame(e)
+            ) from e
 
         except Exception as e:
             # Handle any other unexpected errors
             raise RuntimeError(f"LLM vision chat failed: {str(e)}") from e
+
+    @staticmethod
+    def _stream_retryable(
+        error: BaseException, *, retryable: bool = True, vetoed: bool = False
+    ) -> bool:
+        if vetoed:
+            mark_provider_retry_vetoed(error)
+            return False
+        return retryable
 
     async def stream_chat(
         self,
@@ -1640,6 +1670,8 @@ class OpenAICompatibleLLM(BaseLLM):
             completion_params, thinking=thinking
         )
 
+        stream_retry_vetoed = False
+
         try:
             # Create streaming response
             client = self._client
@@ -1697,6 +1729,10 @@ class OpenAICompatibleLLM(BaseLLM):
                     # parameter per response. Bounded by construction: each
                     # degrade removes or renames a parameter and fires only
                     # while it is still in the request.
+
+            # The SDK's SSE ``APIError`` carries no response, so keep the live
+            # header's veto for the handlers below.
+            stream_retry_vetoed = _stream_response_vetoes_retry(stream)
 
             # Accumulate tool calls (across multiple chunks)
             accumulated_tool_calls: Dict[str, Dict] = {}
@@ -1899,20 +1935,27 @@ class OpenAICompatibleLLM(BaseLLM):
                             f"Extracted usage from last chunk: {input_tokens} + {output_tokens} tokens"
                         )
 
-        except LLMTimeoutError:
+        except LLMTimeoutError as e:
             # Re-raise timeout errors for retry
+            self._stream_retryable(e, vetoed=stream_retry_vetoed)
             raise
 
         except openai.APITimeoutError as e:
             logger.error(f"OpenAI API timeout: {e}")
-            raise _model_provider_error("OpenAI API timeout", e, retryable=True) from e
+            raise _model_provider_error(
+                "OpenAI API timeout",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
+            ) from e
 
         except openai.RateLimitError as e:
             logger.error(
                 "OpenAI rate limit exceeded: %s", redact_sensitive_text(str(e))
             )
             raise _model_provider_error(
-                "OpenAI rate limit exceeded", e, retryable=True
+                "OpenAI rate limit exceeded",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
             ) from e
 
         except openai.APIConnectionError as e:
@@ -1920,7 +1963,9 @@ class OpenAICompatibleLLM(BaseLLM):
                 "OpenAI stream connection failed: %s", redact_sensitive_text(str(e))
             )
             raise _model_provider_error(
-                "OpenAI stream connection failed", e, retryable=True
+                "OpenAI stream connection failed",
+                e,
+                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
             ) from e
 
         except openai.AuthenticationError as e:
@@ -1935,13 +1980,24 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
-            raise _model_provider_error("OpenAI API error", e) from e
+            retryable = self._stream_retryable(
+                e,
+                retryable=is_retryable_stream_error_frame(e),
+                vetoed=stream_retry_vetoed,
+            )
+            raise _model_provider_error(
+                "OpenAI API error", e, retryable=retryable
+            ) from e
 
         except TimeoutError:
             raise
 
         except Exception as e:
             logger.error("OpenAI stream chat failed: %s", redact_sensitive_text(str(e)))
+            # Keep the transport classification that checkpoint recovery reads;
+            # the veto only stops the retry predicate's immediate replay.
+            if stream_retry_vetoed:
+                mark_provider_retry_vetoed(e)
             if _is_retryable_stream_transport_error(e):
                 raise LLMRetryableError(
                     f"OpenAI stream connection failed: {str(e)}"

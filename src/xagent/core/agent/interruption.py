@@ -141,7 +141,7 @@ def is_database_unavailable(error: BaseException) -> bool:
 
 
 def _is_llm_unavailable(error: BaseException) -> bool:
-    if isinstance(error, Exception) and retry_on(error):
+    if isinstance(error, Exception) and retry_on(error, honor_stream_veto=False):
         return True
     return is_capacity_error(error)
 

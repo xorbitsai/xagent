@@ -423,7 +423,7 @@ def _budget_cannot_help(exc: Exception) -> bool:
     is deliberately not taught these: a host that wraps a guarded model in
     another retry layer would then retry every exhausted call again.
     """
-    if retry_on(exc):
+    if retry_on(exc, honor_stream_veto=False):
         return True
     return isinstance(exc, ProviderCallError) and (
         exc.code in BUDGET_INSENSITIVE_FAILURE_CODES or exc.transient

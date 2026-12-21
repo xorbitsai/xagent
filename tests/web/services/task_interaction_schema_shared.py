@@ -5,6 +5,12 @@ test_task_deletion_checkpoint_pointer.py, which import
 tables_excluding_interaction_requests() below to build the same
 filtered-schema shape those suites need.
 
+Also holds force_reclaim_to_match_nothing(), a stub of the staging module's
+reclaim statement shared by test_interaction_staging.py,
+test_interaction_staging_postgresql.py and test_interaction_handoff_surface.py.
+It imports the staging module only when called, so importing this file still
+loads no service module.
+
 Split across test_task_interaction_schema.py (SQLite, always runs) and
 test_task_interaction_schema_postgresql.py (PostgreSQL, skips without
 XAGENT_TEST_POSTGRES_URL), following the split used for
@@ -42,7 +48,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from itertools import count
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy import update
@@ -53,6 +59,9 @@ from xagent.web.models.database import Base
 from xagent.web.models.task import Task, TraceEvent
 from xagent.web.models.task_interaction import TaskInteractionRequest
 from xagent.web.models.user import User
+
+if TYPE_CHECKING:
+    import pytest
 
 _key_counter = count()
 _username_counter = count()
@@ -724,3 +733,18 @@ def diff_full_inventory(left: dict[str, Any], right: dict[str, Any]) -> dict[str
     if index_report:
         report["indexes"] = index_report
     return report
+
+
+def force_reclaim_to_match_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for a concurrent publisher whose uncommitted active row the
+    reclaim's snapshot cannot see: the reclaim matches nothing, so the INSERT
+    collides for real. Publishing retires every other active row, so this
+    collision no longer happens without a concurrent writer."""
+    from xagent.web.services import task_interaction_staging as staging
+
+    real = staging._reclaim_stale_slot_stmt
+    monkeypatch.setattr(
+        staging,
+        "_reclaim_stale_slot_stmt",
+        lambda **kwargs: real(**kwargs).where(sa.false()),
+    )

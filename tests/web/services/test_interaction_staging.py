@@ -30,6 +30,7 @@ from sqlalchemy.exc import DataError, IntegrityError, StatementError
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.web.services.task_interaction_schema_shared import (
+    force_reclaim_to_match_nothing,
     make_task,
     make_trace_event,
     make_user,
@@ -41,7 +42,6 @@ from xagent.web.models.database import Base
 from xagent.web.models.task import Task
 from xagent.web.models.task_interaction import TaskInteractionRequest
 from xagent.web.services import ops_signals
-from xagent.web.services import task_interaction_staging as staging
 from xagent.web.services.task_interaction_staging import (
     InteractionAnchor,
     InteractionAnchorCorrupt,
@@ -162,19 +162,6 @@ def _row_state(db: Session, staged_db_id: int):
             TaskInteractionRequest.terminated_at,
         ).where(TaskInteractionRequest.id == staged_db_id)
     ).one()
-
-
-def _force_reclaim_to_match_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for a concurrent publisher whose uncommitted active row the
-    reclaim's snapshot cannot see: the reclaim matches nothing, so the INSERT
-    collides for real. Publishing retires every other active row, so this
-    collision no longer happens without a concurrent writer."""
-    real = staging._reclaim_stale_slot_stmt
-    monkeypatch.setattr(
-        staging,
-        "_reclaim_stale_slot_stmt",
-        lambda **kwargs: real(**kwargs).where(sa.false()),
-    )
 
 
 def _force_next_identity_select_to_miss(
@@ -1395,7 +1382,7 @@ def test_p10_slot_taken_does_not_retry(
     db.commit()
 
     before = len(statements)
-    _force_reclaim_to_match_nothing(monkeypatch)
+    force_reclaim_to_match_nothing(monkeypatch)
     with pytest.raises(InteractionSlotTaken):
         stage_interaction_request(
             db,
@@ -1719,7 +1706,7 @@ def test_cm1_seven_cell_exit_matrix(
             **_stage_kwargs(anchor, request_idempotency_key=_next_key()),
         )
         db.commit()
-        _force_reclaim_to_match_nothing(monkeypatch)
+        force_reclaim_to_match_nothing(monkeypatch)
         expect_signal = ops_signals.INTERACTION_HANDOFF_DEGRADED
     elif case == "request-closed":
         r = stage_interaction_request(
@@ -2865,7 +2852,7 @@ def test_sp1_slot_taken_rolls_back_cleanly(
     ).scalar_one()
     assert before == 1
     _mark_caller_write(db, task_id, "sp1-write")
-    _force_reclaim_to_match_nothing(monkeypatch)
+    force_reclaim_to_match_nothing(monkeypatch)
 
     with interaction_handoff(db, lease, task=task, anchor=anchor, now=_now()) as h:
         h.stage(

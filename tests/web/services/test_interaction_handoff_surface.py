@@ -21,12 +21,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from tests.web.services.interaction_static_scan_shared import _scan_root
 from tests.web.services.task_interaction_schema_shared import (
+    force_reclaim_to_match_nothing,
     make_task,
     make_trace_event,
     make_user,
@@ -93,19 +93,6 @@ def _lease(task_id: int, *, run_id: str = "run-a") -> TaskLease:
 
 def _next_key() -> str:
     return f"key-{next(_key_counter)}"
-
-
-def _force_reclaim_to_match_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for a concurrent publisher whose uncommitted active row the
-    reclaim's snapshot cannot see: the reclaim matches nothing, so the INSERT
-    collides for real. Publishing retires every other active row, so this
-    collision no longer happens without a concurrent writer."""
-    real = staging._reclaim_stale_slot_stmt
-    monkeypatch.setattr(
-        staging,
-        "_reclaim_stale_slot_stmt",
-        lambda **kwargs: real(**kwargs).where(sa.false()),
-    )
 
 
 def _stage_kwargs(**overrides: Any) -> dict[str, Any]:
@@ -219,7 +206,7 @@ def test_th3_degraded_stage_leaves_staged_none(
             **_stage_kwargs(),
         )
         db.commit()
-        _force_reclaim_to_match_nothing(monkeypatch)
+        force_reclaim_to_match_nothing(monkeypatch)
     else:
         assert case == "run-partition-mismatch"
         anchor = _anchor(anchor_id, resume_run_partition="some-other-run")

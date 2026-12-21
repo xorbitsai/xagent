@@ -59,12 +59,20 @@ from xagent.web.models.task import Task, TaskStatus, TraceEvent
 from xagent.web.models.task_execution_event import TaskExecutionEvent
 from xagent.web.models.task_interaction import TaskInteractionRequest
 from xagent.web.models.user import User
-from xagent.web.services import chat_history_service
+from xagent.web.services import (
+    chat_history_service,
+)
 from xagent.web.services import interaction_rollout as ir
 from xagent.web.services import managed_task_lease as managed
-from xagent.web.services import ops_signals
+from xagent.web.services import (
+    ops_signals,
+    task_clarification_draft,
+)
 from xagent.web.services import task_execution as execution
-from xagent.web.services import task_execution_event_writer, task_interaction_service
+from xagent.web.services import (
+    task_execution_event_writer,
+    task_interaction_service,
+)
 from xagent.web.services.chat_history_service import (
     persist_assistant_message_no_commit,
 )
@@ -75,7 +83,10 @@ from xagent.web.services.task_execution_controller import (
 from xagent.web.services.task_interaction_close import (
     close_legacy_resume_interaction_sync,
 )
-from xagent.web.services.task_interaction_service import InteractionPrincipalKind
+from xagent.web.services.task_interaction_service import (
+    InteractionOwnerStateError,
+    InteractionPrincipalKind,
+)
 from xagent.web.services.task_lease_service import (
     TASK_RUN_ID_TRACE_FIELD,
     TaskLease,
@@ -630,6 +641,29 @@ def test_resume_requested_wait_is_not_published(
         assert observed.status == TaskStatus.WAITING_FOR_USER
 
 
+def test_a_channel_wait_after_a_resume_request_is_still_published(
+    database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The channel finalizer releases its lease before it publishes, and the
+    release rewrites ``control_state`` from the settled status, so a resume
+    requested before the settlement is not visible to the publication and
+    the wait is published. The two task-execution finalizers skip such a
+    wait (``test_resume_requested_wait_is_not_published``)."""
+    _native(monkeypatch)
+    round_ = _seed_round()
+    with get_session_local()() as db:
+        db.get(Task, round_.task_id).control_state = "resume_requested"
+        db.commit()
+
+    _finalize("channel", round_, _waiting_result())
+
+    observed = _observe(round_.task_id)
+    assert observed.rows == [(round_.lease.run_id, "active")]
+    assert observed.marker == 1
+    assert observed.control_state == "waiting_for_user"
+    assert observed.status == TaskStatus.WAITING_FOR_USER
+
+
 def _rows(task_id: int) -> list[tuple[int, str, str | None, str]]:
     with get_session_local()() as db:
         return [
@@ -821,6 +855,33 @@ def _lease_columns(task_id: int) -> tuple[Any, ...]:
         )
 
 
+def _commit_question_before_settlement(finalizer: str, round_: Round) -> None:
+    """A committed question row a failed settlement must leave a question:
+    an earlier round's for ``channel``, which writes this round's row in its
+    settlement transaction, and this round's for the other two."""
+    if finalizer == "channel":
+        _commit_earlier_question(round_)
+    else:
+        _prepare(finalizer, round_)
+
+
+def _assert_settlement_left_nothing(
+    finalizer: str, round_: Round, lease_before: tuple[Any, ...]
+) -> None:
+    """The finalizer committed nothing: no interaction row, no marker, the
+    committed question row still a question and the task still RUNNING.
+    Outside ``channel`` the lease columns are also as they were before it
+    ran; ``channel`` runs as the coordinator that owns its lease, and these
+    cells do not compare its lease columns."""
+    observed = _observe(round_.task_id)
+    assert observed.rows == []
+    assert observed.marker is None
+    assert observed.message_types == [chat_history_service.QUESTION_MESSAGE_TYPE]
+    assert observed.status == TaskStatus.RUNNING
+    if finalizer != "channel":
+        assert _lease_columns(round_.task_id) == lease_before
+
+
 @pytest.mark.parametrize("finalizer", FINALIZERS)
 def test_publication_failure_propagates_and_leaves_nothing(
     database, monkeypatch: pytest.MonkeyPatch, finalizer: str
@@ -839,10 +900,7 @@ def test_publication_failure_propagates_and_leaves_nothing(
     does not exist."""
     _native(monkeypatch)
     round_ = _seed_round()
-    if finalizer == "channel":
-        _commit_earlier_question(round_)
-    else:
-        _prepare(finalizer, round_)
+    _commit_question_before_settlement(finalizer, round_)
     lease_before = _lease_columns(round_.task_id)
     failure = _InjectedFailure()
 
@@ -857,13 +915,95 @@ def test_publication_failure_propagates_and_leaves_nothing(
         _finalize(finalizer, round_, _waiting_result())
 
     assert raised.value is failure
-    observed = _observe(round_.task_id)
-    assert observed.rows == []
-    assert observed.marker is None
-    assert observed.message_types == [chat_history_service.QUESTION_MESSAGE_TYPE]
-    assert observed.status == TaskStatus.RUNNING
-    if finalizer != "channel":
-        assert _lease_columns(round_.task_id) == lease_before
+    _assert_settlement_left_nothing(finalizer, round_, lease_before)
+
+
+@pytest.mark.parametrize("finalizer", FINALIZERS)
+def test_a_settlement_discarding_draft_takes_the_late_result_exit(
+    database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    finalizer: str,
+) -> None:
+    """Each finalizer's own fence rules the three settlement-discarding
+    reasons out, so the resolver is stubbed to return one. The finalizer
+    takes its late-result exit and commits nothing. One warning names the
+    task, run and reason."""
+    _native(monkeypatch)
+    round_ = _seed_round()
+    _commit_question_before_settlement(finalizer, round_)
+    lease_before = _lease_columns(round_.task_id)
+    monkeypatch.setattr(
+        task_clarification_draft,
+        "resolve_publishable_clarification",
+        lambda *_args, **_kwargs: task_clarification_draft.FailClosed(
+            "attempt_mismatch"
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        outcome = _finalize(finalizer, round_, _waiting_result())
+
+    if finalizer == "fresh":
+        assert outcome.late_result is True
+    elif finalizer == "resumed":
+        assert outcome["late_result"] is True
+    else:
+        assert outcome is False
+    _assert_settlement_left_nothing(finalizer, round_, lease_before)
+    expected = (
+        f"Discarding the result of task {round_.task_id} run "
+        f"{round_.lease.run_id}: clarification ownership check failed "
+        "(attempt_mismatch)"
+    )
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.getMessage().startswith("Discarding the result of task")
+    ] == [expected]
+
+
+@pytest.mark.parametrize("finalizer", FINALIZERS)
+def test_an_owner_state_error_from_create_is_logged_and_propagates(
+    database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    finalizer: str,
+) -> None:
+    """``create()`` raising ``InteractionOwnerStateError`` is logged with the
+    task and run and re-raised unchanged; the settlement is not committed.
+    ``channel`` passes through the commit witness driver, which re-raises an
+    error that is not a retryable database error unchanged."""
+    _native(monkeypatch)
+    round_ = _seed_round()
+    _commit_question_before_settlement(finalizer, round_)
+    lease_before = _lease_columns(round_.task_id)
+    failure = InteractionOwnerStateError("injected owner-state failure")
+
+    def create(_db, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(task_interaction_service, "create", create)
+
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(InteractionOwnerStateError) as raised,
+    ):
+        _finalize(finalizer, round_, _waiting_result())
+
+    assert raised.value is failure
+    _assert_settlement_left_nothing(finalizer, round_, lease_before)
+    expected = (
+        f"Task {round_.task_id} run {round_.lease.run_id}: the pending writes "
+        "of its waiting_for_user settlement failed to flush while publishing "
+        "its clarification"
+    )
+    matching = [r for r in caplog.records if r.getMessage() == expected]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.ERROR
+    assert matching[0].exc_info is not None
+    assert matching[0].exc_info[1] is failure
 
 
 @pytest.mark.parametrize("failure", ["insert_conflict", "later_statement"])

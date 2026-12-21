@@ -47,6 +47,7 @@ from sqlalchemy.exc import DataError, IntegrityError, InternalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.web.services.task_interaction_schema_shared import (
+    force_reclaim_to_match_nothing,
     make_row,
     make_task,
     make_trace_event,
@@ -56,7 +57,6 @@ from xagent.web.models.database import Base
 from xagent.web.models.task import Task
 from xagent.web.models.task_interaction import TaskInteractionRequest
 from xagent.web.services import ops_signals
-from xagent.web.services import task_interaction_staging as staging
 from xagent.web.services.task_interaction_staging import (
     InteractionAnchor,
     InteractionSlotTaken,
@@ -186,19 +186,6 @@ def _count_cursor_executions(engine: sa.Engine) -> list[str]:
         statements.append(statement)
 
     return statements
-
-
-def _force_reclaim_to_match_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for a concurrent publisher whose uncommitted active row the
-    reclaim's snapshot cannot see: the reclaim matches nothing, so the INSERT
-    collides for real. Publishing retires every other active row, so this
-    collision no longer happens without a concurrent writer."""
-    real = staging._reclaim_stale_slot_stmt
-    monkeypatch.setattr(
-        staging,
-        "_reclaim_stale_slot_stmt",
-        lambda **kwargs: real(**kwargs).where(sa.false()),
-    )
 
 
 def _force_next_identity_select_to_miss(
@@ -388,7 +375,7 @@ def test_sp1_slot_taken_rolls_back_cleanly(
     assert before == 1
     task = db.get(Task, task_id)
     _mark_caller_write(db, task_id, "pg-sp1-write")
-    _force_reclaim_to_match_nothing(monkeypatch)
+    force_reclaim_to_match_nothing(monkeypatch)
 
     with interaction_handoff(db, lease, task=task, anchor=anchor, now=_now()) as h:
         h.stage(
@@ -578,7 +565,7 @@ def test_sp4_all_three_cells_preserve_callers_pending_write(
                         **_stage_kwargs(anchor, request_idempotency_key=_next_key()),
                     )
                     db.commit()
-                    _force_reclaim_to_match_nothing(scoped)
+                    force_reclaim_to_match_nothing(scoped)
                 elif label == "replay":
                     stage_interaction_request(
                         db,
@@ -690,7 +677,7 @@ def test_sp5_integrity_error_poisons_transaction_until_savepoint_rollback(
     # holds the active slot) rolls back only to its own inner savepoint,
     # and the session is immediately usable again -- the failure this test
     # exists to contrast with.
-    _force_reclaim_to_match_nothing(monkeypatch)
+    force_reclaim_to_match_nothing(monkeypatch)
     with pytest.raises(InteractionSlotTaken):
         stage_interaction_request(
             db,

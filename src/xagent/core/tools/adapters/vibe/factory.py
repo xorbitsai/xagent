@@ -1279,6 +1279,7 @@ class ToolFactory:
         workspace: Any | None = None,
         actor_stdio_session_identities: "Mapping[str, ActorMCPStdioSessionIdentity] | None" = None,
         actor_stdio_session_consumer: "ActorMCPStdioSessionConsumer | None" = None,
+        actor_stdio_catalog_ids: Mapping[str, str] | None = None,
     ) -> list[Tool]:
         """Create MCP tools while keeping actor session identity host-only."""
         try:
@@ -1465,6 +1466,7 @@ class ToolFactory:
                     if connections:
                         load_result = await load_mcp_tools_as_agent_tools(
                             connections,
+                            catalog_app_ids=actor_stdio_catalog_ids,
                             connector_refs=ToolFactory._mcp_connector_refs(
                                 configs_by_name
                             ),

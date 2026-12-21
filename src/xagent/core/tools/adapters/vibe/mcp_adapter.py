@@ -6124,6 +6124,7 @@ async def load_mcp_tools_as_agent_tools(
     connection_map: Dict[str, Connection],
     *,
     connector_refs: Mapping[str, ConnectorRef] | None = None,
+    catalog_app_ids: Mapping[str, str] | None = None,
     account_identities: Mapping[str, str] | None = None,
     name_prefix: str = "mcp_",
     visibility: Optional[ToolVisibility] = None,
@@ -6136,6 +6137,8 @@ async def load_mcp_tools_as_agent_tools(
 
     Args:
         connection_map: Map of server names to connection configurations
+        catalog_app_ids: Host-resolved per-call stdio catalog IDs. Never read
+            from transport settings or inferred from a connection name.
         connector_refs: Trusted persisted connector identities keyed by server
             name. These stay outside transport mappings so sandbox guests never
             receive host authorization identity.
@@ -6311,6 +6314,7 @@ async def load_mcp_tools_as_agent_tools(
                     server_tools,
                     connection=connection,
                     connector_ref=(connector_refs or {}).get(server_name),
+                    catalog_app_id=(catalog_app_ids or {}).get(server_name),
                     account_identity=account_identity,
                 )
             )

@@ -2389,6 +2389,7 @@ class WebToolConfig(BaseToolConfig):
         # actor and lifecycle identity on every secret read.
         self._mcp_actor_stdio_connection_adapter = mcp_actor_stdio_connection_adapter
         self._mcp_actor_execution_identity = mcp_actor_execution_identity
+        self._mcp_actor_stdio_catalog_ids: dict[str, str] = {}
         self._mcp_actor_stdio_session_identities: dict[
             str, ActorMCPStdioSessionIdentity
         ] = {}
@@ -2832,6 +2833,10 @@ class WebToolConfig(BaseToolConfig):
             }
             for server_name in sorted(scoped)
         ]
+
+    def get_actor_mcp_stdio_catalog_ids(self) -> Dict[str, str]:
+        """Return resolver-verified catalog IDs outside transport data."""
+        return dict(self._mcp_actor_stdio_catalog_ids)
 
     def get_actor_mcp_stdio_session_identities(
         self,
@@ -6663,6 +6668,7 @@ class WebToolConfig(BaseToolConfig):
         connector outside a task (services/mcp_connector_session.py). Tasks
         never pass it."""
         self._mcp_oauth_diagnostics = []
+        self._mcp_actor_stdio_catalog_ids = {}
         self._mcp_actor_stdio_session_identities = {}
         self._reset_mcp_config_load_cache_state()
 
@@ -6855,6 +6861,7 @@ class WebToolConfig(BaseToolConfig):
             actor_stdio_block_reasons = dict(
                 actor_stdio_resolution.blocked_server_reasons
             )
+            self._mcp_actor_stdio_catalog_ids = dict(actor_stdio_resolution.catalog_ids)
             self._mcp_actor_stdio_session_identities = dict(
                 actor_stdio_resolution.session_identities
             )

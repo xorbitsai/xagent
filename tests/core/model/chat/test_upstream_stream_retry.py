@@ -23,6 +23,7 @@ from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.basic.call_boundary import (
     INVALID_REQUEST,
     PROVIDER_UNAVAILABLE,
+    RATE_LIMITED,
     TIMEOUT,
     ProviderCallError,
     classify_provider_failure,
@@ -72,16 +73,17 @@ def _api_error_from_frame(
 @pytest.mark.parametrize(
     "frame",
     [
-        {"code": "upstream_error"},
-        {"code": "upstream_rate_limited"},
+        {"code": "upstream_error", "financial_state": "not_charged"},
+        {"code": "upstream_rate_limited", "financial_state": "released"},
     ],
 )
-def test_retry_on_accepts_transient_gateway_stream_frames(
+def test_retry_on_accepts_affirmatively_safe_stream_frames(
     frame: dict[str, Any],
 ) -> None:
     error = _api_error_from_frame(frame)
 
     assert is_transient_stream_error_frame(error) is True
+    assert is_retryable_stream_error_frame(error) is True
     assert retry_on(error) is True
     retryable = _model_provider_error("OpenAI API error", error, retryable=True)
     assert isinstance(retryable, ModelProviderRetryableError)
@@ -89,6 +91,34 @@ def test_retry_on_accepts_transient_gateway_stream_frames(
     wrapped = _model_provider_error("OpenAI API error", error)
     wrapped.__cause__ = error
     assert retry_on(wrapped) is True
+
+
+def test_retry_on_accepts_a_header_affirmed_stream_frame() -> None:
+    error = _api_error_from_frame(
+        {"code": "upstream_error"}, headers={"x-should-retry": "true"}
+    )
+
+    assert is_retryable_stream_error_frame(error) is True
+    assert retry_on(error) is True
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"code": "upstream_error"},
+        {"code": "upstream_rate_limited"},
+        {"code": "upstream_error", "financial_state": "usage_unknown"},
+    ],
+)
+def test_retry_on_requires_affirmative_replay_safety(
+    frame: dict[str, Any],
+) -> None:
+    error = _api_error_from_frame(frame)
+
+    assert is_transient_stream_error_frame(error) is True
+    assert is_retryable_stream_error_frame(error) is False
+    assert retry_on(error) is False
+    assert retry_on(error, honor_stream_veto=False) is True
 
 
 @pytest.mark.parametrize(
@@ -320,7 +350,11 @@ async def test_gateway_stream_failure_before_any_delta_retries_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     failure_body = _sse_error(_gateway_frame("upstream_rate_limited", status=429))
-    requests = _install_sse_transport(monkeypatch, [failure_body, _SUCCESS_BODY])
+    requests = _install_sse_transport(
+        monkeypatch,
+        [failure_body, _SUCCESS_BODY],
+        headers={"x-should-retry": "true"},
+    )
 
     chunks = [chunk async for chunk in _model().stream_chat(messages=MESSAGES)]
 
@@ -328,6 +362,98 @@ async def test_gateway_stream_failure_before_any_delta_retries_and_recovers(
     assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
         "recovered"
     )
+
+
+@pytest.mark.parametrize(
+    ("frame", "headers"),
+    [
+        (
+            _gateway_frame("upstream_error", financial_state="not_charged"),
+            None,
+        ),
+        (
+            _gateway_frame("upstream_rate_limited", financial_state="released"),
+            None,
+        ),
+        (
+            _gateway_frame("upstream_error", financial_state="not_charged"),
+            {"x-should-retry": "true"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_affirmatively_safe_gateway_frame_before_any_delta_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    frame: dict[str, Any],
+    headers: dict[str, str] | None,
+) -> None:
+    requests = _install_sse_transport(
+        monkeypatch, [_sse_error(frame), _SUCCESS_BODY], headers=headers
+    )
+
+    chunks = [
+        chunk async for chunk in _model(max_retries=3).stream_chat(messages=MESSAGES)
+    ]
+
+    assert len(requests) == 2
+    assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
+        "recovered"
+    )
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected_code"),
+    [
+        (_gateway_frame("upstream_error"), PROVIDER_UNAVAILABLE),
+        (_gateway_frame("upstream_rate_limited"), RATE_LIMITED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_unmarked_gateway_frame_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+    frame: dict[str, Any],
+    expected_code: str,
+) -> None:
+    requests = _install_sse_transport(monkeypatch, [_sse_error(frame), _SUCCESS_BODY])
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is True
+    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+    guarded = guard_llm_calls(
+        _FrameRaisingLLM(caught.value), call_scope=lambda: contextlib.nullcontext()
+    )
+
+    with pytest.raises(ProviderCallError) as service:
+        await guarded.chat(MESSAGES)
+
+    assert service.value.code == expected_code
+    assert service.value.transient is True
+
+
+@pytest.mark.asyncio
+async def test_an_affirmed_header_does_not_override_observed_upstream_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _install_sse_transport(
+        monkeypatch,
+        [_REASONING_THEN_FAILURE, _SUCCESS_BODY],
+        headers={"x-should-retry": "true"},
+    )
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is True
+    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -348,12 +474,31 @@ async def test_gateway_frame_after_hidden_upstream_work_is_not_replayed(
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
 
 
+@pytest.mark.parametrize(
+    ("frame", "expected_code"),
+    [
+        (
+            _gateway_frame("upstream_error", financial_state="usage_unknown"),
+            PROVIDER_UNAVAILABLE,
+        ),
+        (
+            _gateway_frame("upstream_rate_limited", financial_state="usage_unknown"),
+            RATE_LIMITED,
+        ),
+        (_gateway_frame("upstream_error", usage_unknown=True), PROVIDER_UNAVAILABLE),
+    ],
+)
 @pytest.mark.asyncio
 async def test_gateway_frame_reporting_unknown_usage_is_not_replayed(
     monkeypatch: pytest.MonkeyPatch,
+    frame: dict[str, Any],
+    expected_code: str,
 ) -> None:
-    failure_body = _sse_error(_gateway_frame("upstream_error", usage_unknown=True))
-    requests = _install_sse_transport(monkeypatch, [failure_body, _SUCCESS_BODY])
+    requests = _install_sse_transport(
+        monkeypatch,
+        [_sse_error(frame), _SUCCESS_BODY],
+        headers={"x-should-retry": "true"},
+    )
 
     with pytest.raises(ModelProviderError) as caught:
         async for _ in _model().stream_chat(messages=MESSAGES):
@@ -363,6 +508,16 @@ async def test_gateway_frame_reporting_unknown_usage_is_not_replayed(
     assert retry_on(caught.value) is False
     assert retry_on(caught.value, honor_stream_veto=False) is True
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+    guarded = guard_llm_calls(
+        _FrameRaisingLLM(caught.value), call_scope=lambda: contextlib.nullcontext()
+    )
+
+    with pytest.raises(ProviderCallError) as service:
+        await guarded.chat(MESSAGES)
+
+    assert service.value.code == expected_code
+    assert service.value.transient is True
 
 
 @pytest.mark.asyncio
@@ -375,14 +530,7 @@ async def test_live_stream_retry_veto_prevents_replay_without_masking_the_frame(
         [failure_body, _SUCCESS_BODY],
         headers={"x-should-retry": "false"},
     )
-    model = attach_chat_retry_wrapper(
-        OpenAILLM(
-            "gpt-4o-mini",
-            base_url="https://api.example.test/v1",
-            api_key="k",
-        ),
-        max_retries=3,
-    )
+    model = _model(max_retries=3)
 
     with pytest.raises(ModelProviderError) as caught:
         async for _ in model.stream_chat(messages=MESSAGES):
@@ -481,14 +629,7 @@ async def test_vetoed_midstream_body_read_timeout_still_pauses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests = _install_broken_stream(monkeypatch, _BodyReadTimeoutSSEStream())
-    model = attach_chat_retry_wrapper(
-        OpenAILLM(
-            "gpt-4o-mini",
-            base_url="https://api.example.test/v1",
-            api_key="k",
-        ),
-        max_retries=3,
-    )
+    model = _model(max_retries=3)
 
     with pytest.raises(Exception) as caught:
         async for _ in model.stream_chat(messages=MESSAGES):
@@ -506,14 +647,7 @@ async def test_vetoed_midstream_disconnect_keeps_retryable_classification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests = _install_broken_stream(monkeypatch, _DisconnectingSSEStream())
-    model = attach_chat_retry_wrapper(
-        OpenAILLM(
-            "gpt-4o-mini",
-            base_url="https://api.example.test/v1",
-            api_key="k",
-        ),
-        max_retries=3,
-    )
+    model = _model(max_retries=3)
 
     with pytest.raises(LLMRetryableError) as caught:
         async for _ in model.stream_chat(messages=MESSAGES):
@@ -550,14 +684,7 @@ async def test_a_midstream_disconnect_after_hidden_work_is_not_replayed(
     requests = _install_broken_stream(
         monkeypatch, _ReasoningThenDisconnectSSEStream(), veto_header=False
     )
-    model = attach_chat_retry_wrapper(
-        OpenAILLM(
-            "gpt-4o-mini",
-            base_url="https://api.example.test/v1",
-            api_key="k",
-        ),
-        max_retries=3,
-    )
+    model = _model(max_retries=3)
 
     with pytest.raises(LLMRetryableError) as caught:
         async for _ in model.stream_chat(messages=MESSAGES):

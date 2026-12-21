@@ -23,9 +23,11 @@ from ....runtime_performance import run_in_thread_with_telemetry
 from ....utils.security import redact_sensitive_text
 from ...public_http import create_owned_async_sdk_client
 from ..error import (
-    is_retryable_stream_error_frame,
+    is_transient_stream_error_frame,
     mark_provider_retry_vetoed,
+    response_header_allows_retry,
     response_header_retry_vetoed,
+    stream_frame_confirms_no_charge,
     stream_frame_reports_unknown_usage,
 )
 from ..exceptions import (
@@ -1678,8 +1680,8 @@ class OpenAICompatibleLLM(BaseLLM):
             completion_params, thinking=thinking
         )
 
-        stream_retry_vetoed = False
-        upstream_work_started = False
+        replay_vetoed = False
+        stream_retry_affirmed = False
 
         try:
             # Create streaming response
@@ -1740,8 +1742,9 @@ class OpenAICompatibleLLM(BaseLLM):
                     # while it is still in the request.
 
             # The SDK's SSE ``APIError`` carries no response, so keep the live
-            # header's veto for the handlers below.
-            stream_retry_vetoed = response_header_retry_vetoed(stream)
+            # header's evidence for the handlers below.
+            replay_vetoed = response_header_retry_vetoed(stream)
+            stream_retry_affirmed = response_header_allows_retry(stream)
 
             # Accumulate tool calls (across multiple chunks)
             accumulated_tool_calls: Dict[str, Dict] = {}
@@ -1790,10 +1793,8 @@ class OpenAICompatibleLLM(BaseLLM):
 
                 # Store last raw chunk for potential usage extraction
                 last_raw_chunk = raw_chunk
-                if not upstream_work_started and _raw_chunk_shows_upstream_work(
-                    raw_chunk
-                ):
-                    upstream_work_started = True
+                if not replay_vetoed and _raw_chunk_shows_upstream_work(raw_chunk):
+                    replay_vetoed = True
 
                 # Parse chunk
                 reasoning_texts: list[str] = []
@@ -1950,9 +1951,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except LLMTimeoutError as e:
             # Re-raise timeout errors for retry
-            self._stream_retryable(
-                e, vetoed=stream_retry_vetoed or upstream_work_started
-            )
+            self._stream_retryable(e, vetoed=replay_vetoed)
             raise
 
         except openai.APITimeoutError as e:
@@ -1960,9 +1959,7 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI API timeout",
                 e,
-                retryable=self._stream_retryable(
-                    e, vetoed=stream_retry_vetoed or upstream_work_started
-                ),
+                retryable=self._stream_retryable(e, vetoed=replay_vetoed),
             ) from e
 
         except openai.RateLimitError as e:
@@ -1972,9 +1969,7 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI rate limit exceeded",
                 e,
-                retryable=self._stream_retryable(
-                    e, vetoed=stream_retry_vetoed or upstream_work_started
-                ),
+                retryable=self._stream_retryable(e, vetoed=replay_vetoed),
             ) from e
 
         except openai.APIConnectionError as e:
@@ -1984,9 +1979,7 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI stream connection failed",
                 e,
-                retryable=self._stream_retryable(
-                    e, vetoed=stream_retry_vetoed or upstream_work_started
-                ),
+                retryable=self._stream_retryable(e, vetoed=replay_vetoed),
             ) from e
 
         except openai.AuthenticationError as e:
@@ -2001,14 +1994,19 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
-            # Upstream work or an unknown-usage frame may hold a pending
-            # reservation; don't replay, but keep the frame for recovery.
+            # A statusless gateway frame may still hold a pending reservation.
+            # Replay only on affirmative safety evidence; keep the frame for
+            # checkpoint recovery either way.
+            transient_frame = is_transient_stream_error_frame(e)
             retryable = self._stream_retryable(
                 e,
-                retryable=is_retryable_stream_error_frame(e),
-                vetoed=stream_retry_vetoed
-                or upstream_work_started
-                or stream_frame_reports_unknown_usage(e),
+                retryable=transient_frame,
+                vetoed=transient_frame
+                and (
+                    replay_vetoed
+                    or stream_frame_reports_unknown_usage(e)
+                    or not (stream_retry_affirmed or stream_frame_confirms_no_charge(e))
+                ),
             )
             raise _model_provider_error(
                 "OpenAI API error", e, retryable=retryable
@@ -2021,7 +2019,7 @@ class OpenAICompatibleLLM(BaseLLM):
             logger.error("OpenAI stream chat failed: %s", redact_sensitive_text(str(e)))
             # Keep the transport classification that checkpoint recovery reads;
             # the veto only stops the retry predicate's immediate replay.
-            if stream_retry_vetoed or upstream_work_started:
+            if replay_vetoed:
                 mark_provider_retry_vetoed(e)
             if _is_retryable_stream_transport_error(e):
                 raise LLMRetryableError(

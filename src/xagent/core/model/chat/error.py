@@ -114,6 +114,20 @@ def xinference_stream_frame_status(exc: BaseException) -> int | None:
 
 _UNKNOWN_USAGE_FLAGS = ("usage_unknown", "unknown_usage")
 _UNKNOWN_USAGE_CODES = frozenset({"usage_unknown", "unknown_usage"})
+_UNKNOWN_FINANCIAL_STATES = frozenset({"usage_unknown"})
+_NO_CHARGE_FINANCIAL_STATES = frozenset({"released", "not_charged"})
+
+
+def _stream_frame_payloads(error: BaseException) -> list[dict[str, Any]]:
+    """The frame body and its nested ``error`` object, as dicts."""
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        return []
+    payloads = [body]
+    nested = body.get("error")
+    if isinstance(nested, dict):
+        payloads.append(nested)
+    return payloads
 
 
 def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
@@ -123,21 +137,32 @@ def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
     measure, so it must not be replayed even if no caller-visible chunk was
     produced. An absent financial marker is not the same as an explicit one.
     """
-    body = getattr(error, "body", None)
-    payloads = [body] if isinstance(body, dict) else []
-    nested = body.get("error") if isinstance(body, dict) else None
-    if isinstance(nested, dict):
-        payloads.append(nested)
-    for payload in payloads:
+    for payload in _stream_frame_payloads(error):
         if any(payload.get(flag) is True for flag in _UNKNOWN_USAGE_FLAGS):
             return True
         if payload.get("usage_status") == "unknown":
+            return True
+        state = payload.get("financial_state")
+        if isinstance(state, str) and state in _UNKNOWN_FINANCIAL_STATES:
             return True
     for field in ("code", "type"):
         value = getattr(error, field, None)
         if isinstance(value, str) and value in _UNKNOWN_USAGE_CODES:
             return True
     return False
+
+
+def stream_frame_confirms_no_charge(error: BaseException) -> bool:
+    """Whether a gateway stream error frame says the request was not charged.
+
+    Only an explicit financial state counts: an unmarked frame cannot show
+    that the first request's prepaid hold was released.
+    """
+    return any(
+        isinstance(payload.get("financial_state"), str)
+        and payload.get("financial_state") in _NO_CHARGE_FINANCIAL_STATES
+        for payload in _stream_frame_payloads(error)
+    )
 
 
 def _status_code_of(error: BaseException) -> int | None:
@@ -184,6 +209,19 @@ def response_header_retry_vetoed(subject: Any) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
+def response_header_allows_retry(subject: Any) -> bool:
+    """Whether ``subject``'s response headers affirmatively allow a replay.
+
+    Only an explicit ``x-should-retry: true`` counts: an absent header says
+    nothing about whether replaying would charge a second prepaid request.
+    """
+    headers = getattr(getattr(subject, "response", None), "headers", None)
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return False
+    return str(getter("x-should-retry") or "").strip().lower() == "true"
+
+
 def _retry_vetoed(error: BaseException, *, honor_stream_veto: bool = True) -> bool:
     """Whether the provider told us not to replay this response.
 
@@ -212,10 +250,16 @@ def is_transient_stream_error_frame(error: BaseException) -> bool:
 
 
 def is_retryable_stream_error_frame(error: BaseException) -> bool:
-    """Whether ``error`` is a transient gateway frame the provider lets us replay."""
-    if _retry_vetoed(error):
+    """Whether ``error`` is a transient gateway frame the provider lets us replay.
+
+    Replay needs affirmative safety evidence: an unmarked frame may still have
+    left the first request's prepaid hold open.
+    """
+    if _retry_vetoed(error) or stream_frame_reports_unknown_usage(error):
         return False
-    return is_transient_stream_error_frame(error)
+    if not is_transient_stream_error_frame(error):
+        return False
+    return response_header_allows_retry(error) or stream_frame_confirms_no_charge(error)
 
 
 def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
@@ -285,8 +329,9 @@ def retry_on(e: Exception, *, honor_stream_veto: bool = True) -> bool:
                 return True
 
         # Gateway stream error frames arrive as a status-less ``APIError``.
+        # Recovery classification stays independent of replay safety.
         if isinstance(exc, openai.APIError) and is_transient_stream_error_frame(exc):
-            return not (honor_stream_veto and _retry_vetoed(exc))
+            return is_retryable_stream_error_frame(exc) if honor_stream_veto else True
 
         # Handle Zai/Zhipu SDK errors
         if (

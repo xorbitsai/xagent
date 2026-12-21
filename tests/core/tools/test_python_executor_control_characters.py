@@ -385,6 +385,26 @@ class TestReActNormalization:
         assert call["args"]["code"] == "print(7)"
 
 
+async def _assert_restored_rejection(restored, call_id, sentinel):
+    context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
+    context.add_user_message("Continue.")
+    result = await restored.run(
+        context=context,
+        tools=[PythonExecutorTool()],
+        llm=FakeLLM([final_answer_response("done")]),
+        runtime=PatternRuntime(execution_id="t"),
+    )
+    assert result["success"] is True
+    [message] = [
+        m for m in context.messages if m.role == "tool" and m.tool_call_id == call_id
+    ]
+    content = str(message.content)
+    assert "raw c0 control character" in content.lower()
+    assert "escape sequence" in content
+    assert sentinel not in content
+    assert "\x19" not in content
+
+
 class TestReActSnapshotAndExecution:
     def test_last_response_snapshot_drops_rejected_source(self):
         payload = "CUSTOMER_SNAPSHOT"
@@ -414,7 +434,8 @@ class TestReActSnapshotAndExecution:
         assert "print('clean', 7)" in snapshot
         assert len(normalized["raw_tool_calls"]) == 2
 
-    def test_pending_rejection_survives_checkpoint_and_still_rejects(self):
+    @pytest.mark.asyncio
+    async def test_pending_rejection_survives_checkpoint_and_still_rejects(self):
         payload = "CUSTOMER_RESUME"
         response = _tool_call_response(
             "python_executor", {"code": f"print('{payload}\x197')"}
@@ -440,14 +461,7 @@ class TestReActSnapshotAndExecution:
         assert call["args"] == {}
         assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
 
-        context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
-        with pytest.raises(RawPythonControlCharacterError) as excinfo:
-            asyncio.run(
-                restored._execute_tool(call, [PythonExecutorTool()], context=context)
-            )
-
-        _assert_not_leaked(excinfo.value, payload)
-        assert "escape sequence" in str(excinfo.value)
+        await _assert_restored_rejection(restored, call["id"], payload)
 
     @pytest.mark.asyncio
     async def test_real_same_name_function_tool_preserves_control_character(self):
@@ -567,12 +581,11 @@ class TestReActSnapshotAndExecution:
 
         restored = ReActPattern()
         restored.load_state(json.loads(persisted))
-        with pytest.raises(RawPythonControlCharacterError):
-            await restored._execute_tool(
-                restored.pending_tool_calls[0],
-                [],
-                context=ExecutionContext(execution_id="t"),
-            )
+        assert any(
+            c["id"] == "call_bad" and c.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is True
+            for c in restored.pending_tool_calls
+        )
+        await _assert_restored_rejection(restored, "call_bad", sentinel)
 
     def test_mixed_malformed_batch_rejection(self, caplog):
         raw = [

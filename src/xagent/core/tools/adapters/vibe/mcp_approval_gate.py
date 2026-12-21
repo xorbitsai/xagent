@@ -1197,6 +1197,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # the MCP path (arguments reach it as parsed JSON), and would not
             # help with NaN/Infinity: ``from_arguments`` rejects those at
             # snapshot time, before this branch is reached.
+            # The host may have awaited approval while the rule changed.
+            if (denial := await self._check_policy()) is not None:
+                return denial
             return await self._target.run_json_async(call.arguments)
         if decision.decision == "deny":
             return {

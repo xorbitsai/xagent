@@ -2025,3 +2025,26 @@ async def test_policy_rechecked_on_approval_replay(registrations: list[Any]) -> 
         assert not target.calls
     finally:
         policy.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_revoked_while_waiting_for_allow(registrations: list[Any]) -> None:
+    reason = None
+
+    async def gate(_: GatedCall) -> GateDecision:
+        nonlocal reason
+        reason = "Blocked by your admin"
+        return GateDecision.allow()
+
+    _register(registrations, gate, _unused_resume)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(lambda *_: reason)
+    try:
+        with bind_tool_call_execution_context(_context()):
+            result = await tool.run_json_async({"text": "publish"})
+        assert not target.calls
+        assert result["error"] == reason
+    finally:
+        policy.reset(token)

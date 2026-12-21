@@ -7,8 +7,9 @@ import logging
 import time
 from collections import Counter
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Callable
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -452,19 +453,59 @@ async def test_connection_test_caps_concurrent_loads(monkeypatch, timeout):
         await _wait_until_connection_test_loads_empty()
 
 
+async def _run_connection_test_with_deadline(
+    monkeypatch: pytest.MonkeyPatch, *, queued: bool = False
+) -> MCPConnectionTestResponse:
+    """Check the endpoint's one-second budget independently of runner latency."""
+    # Keep the real semaphore (including any blockers) and real asyncio timers.
+    # Only the endpoint's deadline calculation sees a 250 ms cost for the slot.
+    gate = mcp_module._mcp_connection_test_gate()
+    clock = 10.0
+    loop = SimpleNamespace(time=lambda: clock)
+
+    async def wait_for_slot(awaitable, timeout):
+        nonlocal clock
+        acquired = await asyncio.wait_for(awaitable, timeout)
+        clock += 0.25
+        return acquired
+
+    waits = SimpleNamespace(
+        get_running_loop=lambda: loop,
+        wait_for=AsyncMock(side_effect=wait_for_slot),
+        wait=AsyncMock(wraps=asyncio.wait),
+        ensure_future=asyncio.ensure_future,
+        CancelledError=asyncio.CancelledError,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_module, "_mcp_connection_test_gate", lambda: gate)
+        patch.setattr(mcp_module, "asyncio", waits)
+        response = await run_mcp_connection_test(
+            MCPConnectionTest(
+                name="mail",
+                transport="streamable_http",
+                config={"url": "https://mcp.example.test"},
+            )
+        )
+
+    waits.wait_for.assert_awaited_once_with(ANY, 1.0)
+    if queued:
+        waits.wait.assert_not_awaited()
+    else:
+        waits.wait.assert_awaited_once_with(ANY, timeout=0.75)
+    return response
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("where", ["queued", "loading"])
 async def test_connection_test_deadline_matches_loader_timeout(
     monkeypatch, caplog, where
 ):
-    """A request that hits the deadline, whether still queued for a slot or
-    already loading, gets exactly the response the real adapter loader's own
-    per-server timeout would produce for that same server, within the
-    deadline plus a margin, and that response is built from a load result
-    whose un-projected ``failures``/``tools`` also match the loader's own —
-    the interface response's projection drops ``error_type``, so comparing
-    only the response would miss a mismatch there."""
+    """Both deadline paths must match the real adapter's timeout response.
+
+    Compare the original load result too, since the projection drops
+    ``error_type`` and could hide a mismatch.
+    """
     # Computed by running the real adapter loader, with only the per-server
     # direct load stubbed to never answer, so the loader's own per-server
     # timeout mechanism is what produces the failure — rather than
@@ -500,9 +541,6 @@ async def test_connection_test_deadline_matches_loader_timeout(
         details=expected_details,
     )
 
-    # A deadline of 1 second, comfortably above scheduling jitter under a
-    # loaded CI runner, with a 1.3-second upper bound on the request's own
-    # elapsed time.
     monkeypatch.setattr(mcp_module, "get_mcp_tool_init_timeout_seconds", lambda: 1.0)
 
     release_event = asyncio.Event()
@@ -547,18 +585,12 @@ async def test_connection_test_deadline_matches_loader_timeout(
 
     try:
         with caplog.at_level(logging.ERROR, logger="xagent.web.api.mcp"):
-            start = time.monotonic()
-            response = await run_mcp_connection_test(
-                MCPConnectionTest(
-                    name="mail",
-                    transport="streamable_http",
-                    config={"url": "https://mcp.example.test"},
-                )
+            response = await _run_connection_test_with_deadline(
+                monkeypatch, queued=where == "queued"
             )
-            elapsed = time.monotonic() - start
+            await asyncio.gather(*blockers)
 
         assert response.model_dump() == expected.model_dump()
-        assert elapsed < 1.3
 
         assert len(seen_load_results) == 1
         assert seen_load_results[0].failures == real_timeout_result.failures
@@ -591,10 +623,8 @@ async def test_connection_test_deadline_matches_loader_timeout(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_connection_test_real_loader_timeout_error_lines(monkeypatch, caplog):
-    """With the real adapter loader under the endpoint (only its per-server
-    direct load stubbed to never answer), a timed-out test returns within the
-    deadline plus a margin. The request does not cancel its load; the
-    loader's own per-server timeout ends it and cancels the per-server load.
+    """The endpoint times out without cancelling the real adapter load.
+    The loader's own per-server timeout ends it and cancels the per-server load.
     The request logs one ERROR line from this endpoint, and the load that ran
     into the loader's own timeout logs the adapter's one ERROR line."""
     from xagent.config import MCP_TOOL_INIT_TIMEOUT_SECONDS
@@ -614,15 +644,7 @@ async def test_connection_test_real_loader_timeout_error_lines(monkeypatch, capl
     loop = asyncio.get_running_loop()
 
     with caplog.at_level(logging.ERROR):
-        start = time.monotonic()
-        response = await run_mcp_connection_test(
-            MCPConnectionTest(
-                name="mail",
-                transport="streamable_http",
-                config={"url": "https://mcp.example.test"},
-            )
-        )
-        elapsed = time.monotonic() - start
+        response = await _run_connection_test_with_deadline(monkeypatch)
         await _wait_until(direct_load_cancelled.is_set)
         await _wait_until_connection_test_loads_empty()
         await _wait_until(
@@ -636,7 +658,6 @@ async def test_connection_test_real_loader_timeout_error_lines(monkeypatch, capl
         )
 
     assert response.success is False
-    assert elapsed < 1.3
     assert [
         (r.name, r.getMessage()) for r in caplog.records if r.levelno >= logging.ERROR
     ] == [

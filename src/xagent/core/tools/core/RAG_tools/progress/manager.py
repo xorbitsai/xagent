@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
+from .....utils.blocking import run_blocking
 from ..core.schemas import DocumentProcessingStatus, TaskProgress
 from ..utils import validate_and_convert_user_id
 from .persistence import ProgressPersistence
@@ -52,6 +53,7 @@ class ProgressManager:
         self._lock = threading.RLock()
         self._last_persistence_cleanup: Optional[float] = None
         self._persistence_cleanup_running: bool = False
+        self._persistence_cleanup_task: Optional[asyncio.Task[None]] = None
         self._initialized: bool = True
 
         # For broadcasting from sync context to async broadcaster
@@ -174,8 +176,14 @@ class ProgressManager:
 
         if run_persistence_cleanup:
             persistence = self.persistence
+            pending = True
 
             def _run_cleanup() -> None:
+                nonlocal pending
+                with self._lock:
+                    if not pending:
+                        return
+                    pending = False
                 try:
                     cleanup = getattr(persistence, "cleanup_old_tasks", None)
                     if callable(cleanup):
@@ -186,16 +194,30 @@ class ProgressManager:
                     with self._lock:
                         self._persistence_cleanup_running = False
 
+            def _cleanup_done(task: asyncio.Task[None]) -> None:
+                nonlocal pending
+                with self._lock:
+                    if self._persistence_cleanup_task is task:
+                        self._persistence_cleanup_task = None
+                    # Cancellation can beat executor dispatch. Only release a
+                    # queued sweep here. A running worker owns its own cleanup.
+                    if pending:
+                        pending = False
+                        self._persistence_cleanup_running = False
+                        self._last_persistence_cleanup = None
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    logger.debug("Failed to schedule progress cleanup: %s", error)
+
             try:
-                asyncio.get_running_loop()
+                loop = asyncio.get_running_loop()
             except RuntimeError:
                 _run_cleanup()
             else:
-                threading.Thread(
-                    target=_run_cleanup,
-                    name="rag-progress-cleanup",
-                    daemon=True,
-                ).start()
+                sweep = loop.create_task(
+                    run_blocking(_run_cleanup), name="rag-progress-cleanup"
+                )
+                self._persistence_cleanup_task = sweep
+                sweep.add_done_callback(_cleanup_done)
 
     def get_task_progress(self, task_id: str) -> Optional[TaskProgress]:
         """Get current progress for a task."""

@@ -402,40 +402,108 @@ class TestProgressManager:
     def test_cleanup_stale_tasks_runs_off_running_event_loop(
         self, monkeypatch, tmp_path
     ):
-        """Periodic disk cleanup runs on a worker thread inside an event loop."""
+        """The host tracks the sweep and it runs outside the caller's thread."""
         import asyncio
         import threading
 
         from xagent.core.tools.core.RAG_tools.progress.persistence import (
             ProgressPersistence,
         )
+        from xagent.core.utils import blocking
 
         manager = ProgressManager()
-        orig_persistence = manager.persistence
-        orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
-        orig_running = getattr(manager, "_persistence_cleanup_running", False)
-        manager.persistence = ProgressPersistence(storage_dir=str(tmp_path))
-        manager._last_persistence_cleanup = None
-        manager._persistence_cleanup_running = False
-        finished = threading.Event()
+        persistence = ProgressPersistence(storage_dir=str(tmp_path))
+        monkeypatch.setattr(manager, "persistence", persistence)
+        monkeypatch.setattr(manager, "_last_persistence_cleanup", None)
+        monkeypatch.setattr(manager, "_persistence_cleanup_running", False)
         caller_thread = threading.current_thread()
         worker_threads = []
+        tracked = []
 
-        def fake_cleanup(max_age_hours=24):
+        def fake_cleanup(max_age_hours):
             worker_threads.append(threading.current_thread())
-            finished.set()
             return 0
 
-        monkeypatch.setattr(manager.persistence, "cleanup_old_tasks", fake_cleanup)
-        try:
+        async def track(call):
+            tracked.append(call)
+            return await blocking.run_in_default_executor(call)
 
-            async def trigger():
+        monkeypatch.setattr(persistence, "cleanup_old_tasks", fake_cleanup)
+        monkeypatch.setattr(blocking, "_tracker", track)
+
+        async def trigger():
+            manager._cleanup_stale_tasks()
+            task = manager._persistence_cleanup_task
+            assert task is not None
+            await asyncio.wait_for(task, timeout=10)
+
+        asyncio.run(trigger())
+        assert len(tracked) == len(worker_threads) == 1
+        assert worker_threads[0] is not caller_thread
+        assert manager._persistence_cleanup_running is False
+        assert manager._persistence_cleanup_task is None
+
+    def test_cancelled_queued_sweep_can_be_rescheduled(self, monkeypatch):
+        import asyncio
+
+        manager = ProgressManager()
+        monkeypatch.setattr(manager, "_last_persistence_cleanup", None)
+        monkeypatch.setattr(manager, "_persistence_cleanup_running", False)
+        calls = []
+        monkeypatch.setattr(
+            manager.persistence, "cleanup_old_tasks", lambda **kw: calls.append(kw)
+        )
+
+        async def trigger():
+            manager._cleanup_stale_tasks()
+            queued = manager._persistence_cleanup_task
+            assert queued is not None
+            queued.cancel()
+            await asyncio.gather(queued, return_exceptions=True)
+            assert not calls
+            assert not manager._persistence_cleanup_running
+
+            manager._cleanup_stale_tasks()
+            retry = manager._persistence_cleanup_task
+            assert retry is not None
+            await asyncio.wait_for(retry, timeout=10)
+
+        asyncio.run(trigger())
+        assert calls == [{"max_age_hours": manager.PERSISTENCE_CLEANUP_MAX_AGE_HOURS}]
+
+    def test_cancelled_running_sweep_stays_busy_until_the_worker_exits(
+        self, monkeypatch
+    ):
+        import asyncio
+        import threading
+
+        manager = ProgressManager()
+        monkeypatch.setattr(manager, "_last_persistence_cleanup", None)
+        monkeypatch.setattr(manager, "_persistence_cleanup_running", False)
+        monkeypatch.setattr(manager, "PERSISTENCE_CLEANUP_INTERVAL_SECONDS", 0)
+        release = threading.Event()
+        started = asyncio.Event()
+
+        async def trigger():
+            loop = asyncio.get_running_loop()
+
+            def cleanup(**kwargs):
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=30)
+
+            monkeypatch.setattr(manager.persistence, "cleanup_old_tasks", cleanup)
+            manager._cleanup_stale_tasks()
+            sweep = manager._persistence_cleanup_task
+            assert sweep is not None
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                sweep.cancel()
+                await asyncio.gather(sweep, return_exceptions=True)
+                assert manager._persistence_cleanup_running
                 manager._cleanup_stale_tasks()
+                assert manager._persistence_cleanup_task is None
+            finally:
+                release.set()
 
-            asyncio.run(trigger())
-            assert finished.wait(timeout=2.0)
-            assert worker_threads and worker_threads[0] is not caller_thread
-        finally:
-            manager.persistence = orig_persistence
-            manager._last_persistence_cleanup = orig_last_cleanup
-            manager._persistence_cleanup_running = orig_running
+        asyncio.run(trigger())
+        assert not manager._persistence_cleanup_running

@@ -7,6 +7,7 @@ import concurrent.futures
 import logging
 import os
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1313,9 +1314,11 @@ def _process_document_impl(
     # Initialize progress tracking
     if progress_manager is None:
         progress_manager = ProgressManager()
-    task_id = f"ingest_{collection}_{source_path.replace('/', '_').replace('.', '_')}"
-    progress_tracker = ProgressTracker(progress_manager, task_id)
-    progress_manager.create_task(
+    task_id = (
+        f"ingest_{collection}_"
+        f"{source_path.replace('/', '_').replace('.', '_')}_{uuid.uuid4().hex[:8]}"
+    )
+    task_id = progress_manager.create_task(
         task_type="ingestion",
         task_id=task_id,
         user_id=user_id,
@@ -1324,6 +1327,7 @@ def _process_document_impl(
             "source_path": source_path,
         },
     )
+    progress_tracker = ProgressTracker(progress_manager, task_id)
 
     completed_steps: List[IngestionStepResult] = []
     warnings: List[str] = []
@@ -1704,6 +1708,7 @@ def _process_document_impl(
                 parse_hash=parse_hash,
                 user_id=user_id,
             )
+            progress_manager.complete_task(task_id, success=True)
             return IngestionResult(
                 status="success",
                 doc_id=doc_id,

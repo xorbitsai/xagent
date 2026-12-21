@@ -100,13 +100,15 @@ async def test_cua_driver_client_serializes_calls_on_owned_worker(
 
     monkeypatch.setattr(cua_driver, "stdio_client", fake_stdio)
     monkeypatch.setattr(cua_driver, "ClientSession", fake_session)
-    client = CuaDriverMCPClient(command="fake-driver", timeout_seconds=1)
-
-    first, second = await asyncio.gather(
-        client.call_tool("one", {"value": 1}),
-        client.call_tool("two", {"value": 2}),
-    )
-    await client.close()
+    # Exercise both calls on the owned worker with the normal RPC timeout.
+    client = CuaDriverMCPClient(command="fake-driver")
+    try:
+        first, second = await asyncio.gather(
+            client.call_tool("one", {"value": 1}),
+            client.call_tool("two", {"value": 2}),
+        )
+    finally:
+        await client.close()
 
     assert first.structured == {"name": "one"}
     assert first.image_bytes == b"png"

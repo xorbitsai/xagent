@@ -13,6 +13,15 @@ from xagent.db.config import create_alembic_config
 from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
 
 
+def test_alembic_config_preserves_encoded_connection_options():
+    engine = create_engine("postgresql://localhost/test?options=-csearch_path%3Dtenant")
+    try:
+        config = create_alembic_config(engine)
+        assert config.get_main_option("sqlalchemy.url") == str(engine.url)
+    finally:
+        engine.dispose()
+
+
 class TestTryUpgradeDb:
     def test_unsupported_dialect_fails_before_fresh_schema_or_migration(self):
         engine = MagicMock()

@@ -16,8 +16,9 @@ def create_alembic_config(engine: Engine) -> Any:
     cfg.set_main_option("version_path_separator", "os")
     cfg.set_main_option("output_encoding", "utf-8")
 
-    # Database URL from engine
-    cfg.set_main_option("sqlalchemy.url", str(engine.url))
+    # ConfigParser interpolates percent signs, including the ones in
+    # URL-encoded connection options such as PostgreSQL's search_path.
+    cfg.set_main_option("sqlalchemy.url", str(engine.url).replace("%", "%%"))
 
     # Logging configuration
     cfg.set_main_option("keys", "root,sqlalchemy,alembic")

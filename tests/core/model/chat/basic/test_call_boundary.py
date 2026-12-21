@@ -519,6 +519,30 @@ class TestClassification:
                 ),
                 PROVIDER_QUOTA,
             ),
+            # Nested body["error"]["type"] fallback when code is None or absent.
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "code": None,
+                            "type": "insufficient_quota",
+                            "message": "Quota exhausted",
+                        }
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
+            (
+                _rate_limit_error(
+                    {
+                        "error": {
+                            "type": "insufficient_balance",
+                            "message": "Balance exhausted",
+                        }
+                    }
+                ),
+                PROVIDER_QUOTA,
+            ),
         ],
         ids=[
             "token-budget-uppercase",
@@ -532,6 +556,8 @@ class TestClassification:
             "rate-limit-adapter-wrapped",
             "insufficient-quota-429",
             "insufficient-balance-nested-429",
+            "insufficient-quota-nested-type-code-none",
+            "insufficient-balance-nested-type-only",
         ],
     )
     def test_xinference_token_budget_and_quota_codes(self, error, code):

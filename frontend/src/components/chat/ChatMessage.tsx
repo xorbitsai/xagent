@@ -1,9 +1,10 @@
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { ChevronDown, ChevronUp, Copy, Check, Laptop } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import {
   TraceEventRenderer,
+  useTraceHasVisibleContent,
   getFriendlyToolName,
   getRawToolName,
   isAgentProgressEvent,
@@ -20,8 +21,12 @@ import {
 } from "@/lib/files-disabled-presentation";
 import { Button } from "@/components/ui/button";
 import { normalizeTimestampMs } from "@/lib/time-utils";
+import { copyToClipboard } from "@/lib/clipboard";
+import { toast } from "@/components/ui/sonner";
 import { FileChip } from "./FileChip";
 import { ClarificationForm } from "./clarification-form";
+import { ConnectorResultCard } from "./connector/ConnectorResultCard";
+import type { ResultCardData } from "./connector/types";
 import type { ClarificationOnSend } from "./clarification-delivery";
 import { isStoppedTraceProcessStatus, resolveTraceProcessStatus } from "@/lib/trace-process-status";
 import {
@@ -29,6 +34,8 @@ import {
   type TaskRuntimeMessageMetadataExtensionProps,
 } from "@/lib/task-runtime-ui-extension";
 import { getAgentTaskHref } from "@/lib/agent-ui-access";
+import { PersonaAvatar } from "@/components/templates/persona-avatar";
+import type { AvatarPersona } from "@/lib/page-extension-contracts";
 
 const MARKDOWN_FILE_REF_RE = /\[([^\]]+)\]\(file:(?:\/\/)?([^)]+)\)/g;
 const BACKTICK_FILE_REF_RE = /`([^`]+)`/g;
@@ -81,12 +88,45 @@ interface TraceEvent {
   result_type?: string;
 }
 
+const NO_TRACE_EVENTS: TraceEvent[] = [];
+
+function publicToolEvents(events: TraceEvent[] | undefined): TraceEvent[] {
+  if (!Array.isArray(events)) return [];
+
+  return events.flatMap((event) => {
+    const type = event?.event_type;
+    if (type !== "tool_execution_start" && type !== "tool_execution_end" && type !== "tool_execution_failed") {
+      return [];
+    }
+    const toolName = getRawToolName(event);
+    if (!toolName) return [];
+    return [{
+      event_type: type,
+      event_id: event.event_id,
+      step_id: event.step_id,
+      timestamp: event.timestamp,
+      data: {
+        tool_name: toolName,
+        tool_call_id: event.data?.tool_call_id,
+        invocation_id: event.data?.invocation_id,
+        success: event.data?.success,
+        interrupted: event.data?.interrupted,
+        outcome_unknown: event.data?.outcome_unknown,
+      },
+    }];
+  });
+}
+
 export interface ChatMessageProps {
   role: "user" | "assistant" | "system";
   content: React.ReactNode;
   rawContent?: string;
   traceEvents?: TraceEvent[];
   showProcessView?: boolean;
+  toolCallsOnly?: boolean;
+  // Handed to the trace renderer only: steps start folded. It takes no part in
+  // any other decision this message makes.
+  collapseProcessSteps?: boolean;
   // Whether an interrupted process draws its own "Interrupted" line. A caller
   // whose turn already shows the interruption elsewhere passes false; the
   // message row then has nothing left to draw, so only the trace renders (and
@@ -99,6 +139,8 @@ export interface ChatMessageProps {
   interactions?: any[];
   interactionRequestId?: string;
   interactionsActive?: boolean;
+  // Persisted connector result card (metadata.result_card), shown under the content.
+  resultCard?: ResultCardData;
   showEmptyStatus?: boolean;
   onOpenExecutionPlan?: () => void;
   onAgentExecutionClick?: (execution: AgentExecutionSummary) => void;
@@ -117,9 +159,12 @@ export interface ChatMessageProps {
   // use the app's chat socket passes it; the agent builder streams over its
   // own socket and leaves it unset.
   connectionNotice?: ConnectionNotice;
+  // The agent this conversation is with. When set, its avatar stands beside
+  // the status line of a turn that has no answer yet.
+  agent?: AvatarPersona;
 }
 
-function GeneratingIndicator({ latestTitle, taskStatus, connectionNotice }: { latestTitle?: string, taskStatus?: string, connectionNotice: ConnectionNotice }) {
+function GeneratingIndicator({ latestTitle, taskStatus, connectionNotice, agent }: { latestTitle?: string, taskStatus?: string, connectionNotice: ConnectionNotice, agent?: AvatarPersona }) {
   const { t } = useI18n();
 
   // Paused, waiting and completed turns show no activity, so a connection
@@ -133,11 +178,22 @@ function GeneratingIndicator({ latestTitle, taskStatus, connectionNotice }: { la
     : taskStatus === 'waiting_for_user'
       ? t("common.waitingForUser")
     : (latestTitle ? `${latestTitle} ` : t("common.planning"));
+  const isWorking = showsActivity && connectionNotice !== "lost";
 
   return (
     <div className="py-3 text-sm leading-relaxed text-muted-foreground flex items-center">
+      {agent && (
+        <PersonaAvatar
+          persona={agent}
+          thinking={isWorking}
+          sizeClassName="h-7 w-7"
+          textClassName="text-[10px]"
+          className="mr-2"
+          decorative
+        />
+      )}
       <span>{displayTitle}</span>
-      {showsActivity && connectionNotice !== "lost" && (
+      {isWorking && (
         <span className="ml-1 inline-flex items-end gap-1">
           <span className="dot" />
           <span className="dot" />
@@ -295,7 +351,7 @@ function ExpandableMessage({
       </div>
       {isOverflowing && !isExpanded && (
         <>
-          <div className="absolute bottom-0 left-0 right-0 h-16 bg-gradient-to-t from-secondary to-transparent pointer-events-none" />
+          <div className="agent-accent-fade absolute bottom-0 left-0 right-0 h-16 bg-gradient-to-t from-secondary to-transparent pointer-events-none" />
           <div className="absolute bottom-1 left-1/2 -translate-x-1/2">
             <Button
               variant="outline"
@@ -330,10 +386,12 @@ export function ChatMessage({
   role,
   content,
   rawContent,
-  traceEvents,
+  traceEvents: allTraceEvents,
   // Default matches TaskConversationPanelProps: an unwired caller gets the
   // internal-page behavior; public surfaces opt out explicitly.
   showProcessView = true,
+  toolCallsOnly = false,
+  collapseProcessSteps = false,
   showInterruptedStatus = true,
   taskStatus,
   processStatus,
@@ -341,6 +399,7 @@ export function ChatMessage({
   interactions,
   interactionRequestId,
   interactionsActive = true,
+  resultCard,
   showEmptyStatus = true,
   onOpenExecutionPlan,
   onAgentExecutionClick,
@@ -349,12 +408,19 @@ export function ChatMessage({
   taskRuntimeExtensionMetadata,
   failureTaskId,
   connectionNotice = null,
+  agent,
 }: ChatMessageProps) {
   const { t, tDynamic } = useI18n();
   const { filesDisabled, openFilePreview } = useApp();
   const router = useRouter();
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
+  // Memoized: the trace is processed both here (to tell whether it draws
+  // anything) and in TraceEventRenderer, each keyed on this array.
+  const traceEvents = useMemo(
+    () => toolCallsOnly ? publicToolEvents(allTraceEvents) : allTraceEvents,
+    [toolCallsOnly, allTraceEvents],
+  );
 
   const handleAgentClick = (agentId: string, agentName: string) => {
     router.push(getAgentTaskHref(agentId));
@@ -376,7 +442,7 @@ export function ChatMessage({
     : "";
 
   const hasTraceEvents = Array.isArray(traceEvents) && traceEvents.length > 0;
-  const shouldShowProcess = !!showProcessView && hasTraceEvents;
+  const shouldShowProcess = (showProcessView || toolCallsOnly) && hasTraceEvents;
 
   // traceEvents comes straight off an external WS/API payload, so validate
   // that each entry is actually an object here, once, rather than repeating
@@ -448,6 +514,16 @@ export function ChatMessage({
     traceEvents,
   });
 
+  // The status line below, then the answer, carry this turn's state, so the
+  // trace holds back a step that would only repeat it.
+  const traceHasVisibleContent = useTraceHasVisibleContent({
+    events: shouldShowProcess && !isUser ? traceEvents : NO_TRACE_EVENTS,
+    taskStatus: resolvedProcessStatus,
+    toolCallsOnly,
+    holdGenericStep: true,
+    hasExecutionPlanAction: Boolean(onOpenExecutionPlan),
+  });
+
   // Once the turn has actually finished, the terminal event's own title
   // ("Done") is what belongs here — not a mid-run narration that's still
   // sitting in the trace. Without this gate, a completed turn with no
@@ -482,6 +558,7 @@ export function ChatMessage({
     hasTraceEvents &&
     !isUser &&
     !content &&
+    !resultCard &&
     (
       hasSilencedInterruption ||
       (
@@ -533,11 +610,19 @@ export function ChatMessage({
     ? `${displayCopyableContent}\n${failureReference}`
     : displayCopyableContent;
 
-  const handleCopy = () => {
-    if (clipboardContent) {
-      navigator.clipboard.writeText(clipboardContent);
+  // The chat may render inside a cross-origin embed iframe, where the async
+  // Clipboard API is refused unless the host page opted in via the iframe's
+  // allow attribute. copyToClipboard falls back to execCommand there and
+  // reports the outcome, so the check mark only appears once text has
+  // actually landed on the clipboard. When both paths fail, say so: a
+  // click with no visible reaction reads as a missed click.
+  const handleCopy = async () => {
+    if (!clipboardContent) return;
+    if (await copyToClipboard(clipboardContent)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    } else {
+      toast.error(t("common.copyFailed"));
     }
   };
 
@@ -554,7 +639,8 @@ export function ChatMessage({
   // left to wrap. Bail out rather than emit an empty div: the timeline
   // separates children with space-y-*, so a childless wrapper still takes its
   // gap, and a stray rawContent would leave the copy button floating alone.
-  if (isProcessOnlyMessage && !shouldShowProcess) {
+  // A trace whose every step is still held back draws nothing either.
+  if (isProcessOnlyMessage && (!shouldShowProcess || !traceHasVisibleContent)) {
     return null;
   }
 
@@ -564,6 +650,9 @@ export function ChatMessage({
         <TraceEventRenderer
           events={traceEvents}
           taskStatus={resolvedProcessStatus}
+          toolCallsOnly={toolCallsOnly}
+          collapseSteps={collapseProcessSteps}
+          holdGenericStep
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}
         />
@@ -579,7 +668,7 @@ export function ChatMessage({
           <div
             className={cn(
               isUser
-                ? "max-w-[85%] bg-secondary text-secondary-foreground p-3 rounded-2xl"
+                ? "agent-accent-surface max-w-[85%] bg-secondary text-secondary-foreground p-3 rounded-2xl"
                 : "bg-transparent p-0 w-full max-w-full"
             )}
           >
@@ -611,8 +700,8 @@ export function ChatMessage({
               ) : (
                 // A past paused/waiting turn has showEmptyStatus=false, but with
                 // the trace hidden its status line is all that marks the turn.
-                !isUser && resolvedProcessStatus !== "interrupted" && (showEmptyStatus || (!showProcessView && isStoppedWithoutAnswer)) && (
-                  <GeneratingIndicator latestTitle={statusTitle} taskStatus={resolvedProcessStatus} connectionNotice={connectionNotice} />
+                !isUser && !resultCard && resolvedProcessStatus !== "interrupted" && (showEmptyStatus || (!showProcessView && isStoppedWithoutAnswer)) && (
+                  <GeneratingIndicator latestTitle={statusTitle} taskStatus={resolvedProcessStatus} connectionNotice={connectionNotice} agent={agent} />
                 )
               )}
               {failureReference && (
@@ -629,7 +718,7 @@ export function ChatMessage({
                     <div
                       key={`${badge.kind}:${badge.label}:${badge.detail}`}
                       role="note"
-                      className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg border border-border/80 bg-background/55 px-2 text-xs text-muted-foreground"
+                      className="agent-accent-inset inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg border border-border/80 bg-background/55 px-2 text-xs text-muted-foreground"
                       aria-label={`${badge.label} · ${badge.detail}`}
                     >
                       <Laptop className="h-3.5 w-3.5 shrink-0" />
@@ -645,8 +734,9 @@ export function ChatMessage({
                   {...taskRuntimeExtensionMetadata}
                 />
               )}
+              {!isUser && resultCard && <ConnectorResultCard card={resultCard} />}
               {!isUser && interactions && interactions.length > 0 && (
-                <div className="mt-4 border-t pt-4">
+                <div className={interactions.every((i) => i?.type === "connect_connector") ? "" : "mt-4 border-t pt-4"}>
                   <ClarificationForm
                     interactions={interactions}
                     requestId={interactionRequestId}

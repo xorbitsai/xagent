@@ -5,8 +5,8 @@ from datetime import datetime
 
 from sqlalchemy import JSON, Boolean, Column, DateTime
 from sqlalchemy import Enum as SQLEnum
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, text
-from sqlalchemy.orm import relationship
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, false, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
 
@@ -23,6 +23,23 @@ from .database import Base
 # this per-user index does not enforce - it only guarantees a single user
 # can't race a duplicate name past themselves, not across teammates.
 _NON_WORKFORCE_MANAGER_CLAUSE = text("origin != 'workforce_generated_manager'")
+
+
+class XinferenceWidgetBinding(Base):  # type: ignore[no-any-unimported]
+    """An administrator's signed visitor delegation for one owned Agent."""
+
+    __tablename__ = "xinference_widget_bindings"
+
+    agent_id: Mapped[int] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column()
+    connector_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="SET NULL")
+    )
+    mcp_url: Mapped[str] = mapped_column(String(500))
+    encrypted_secret: Mapped[str] = mapped_column(Text)
+
 
 # Shared with agent_management.py, which inspects a raised IntegrityError's
 # message for this name to distinguish this specific violation from any other
@@ -117,6 +134,12 @@ class Agent(Base):  # type: ignore
     # [{"name": str, "max_length": int, "description": str | null}]. Signed
     # values; signed grants carry their own field set.
     prompt_context_fields = Column(JSON, nullable=True, default=list)
+    # How the model is asked to call tools: "required", "auto", or NULL for no
+    # agent-level preference (the platform default, which forces a tool call).
+    tool_choice = Column(String(16), nullable=True)
+    # How much the model reasons: "off", "low", "medium", "high", or NULL for no
+    # agent-level preference. low/medium/high need tool_choice "auto".
+    reasoning_effort = Column(String(16), nullable=True)
 
     # Visual
     logo_url = Column(String(500), nullable=True)
@@ -133,6 +156,17 @@ class Agent(Base):  # type: ignore
     share_enabled = Column(Boolean, default=False, nullable=False)
     share_token = Column(String(255), nullable=True, index=True)
     share_updated_at = Column(DateTime(timezone=True), nullable=True)
+    # Whether widget guests of this agent may use voice. Written by the admin
+    # widget-voice API and by the owner widget-voice API (whoever may edit the
+    # agent); it does not appear in agent detail or ``/v1``
+    # responses, and it survives an ownership change.
+    widget_voice_enabled = Column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # Owner-set look of the embedded widget (launcher colors and icon, header
+    # color and logo, welcome message), validated by
+    # ``services.widget_appearance``. NULL means every default.
+    widget_appearance = Column(JSON, nullable=True)
 
     # Status
     origin = Column(

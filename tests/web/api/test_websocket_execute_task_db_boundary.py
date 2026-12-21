@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from sqlalchemy import event
@@ -18,7 +18,6 @@ from xagent.web.services import agent_service_manager as agent_runtime_service
 from xagent.web.services import task_command_execution as command_execution_service
 from xagent.web.services import task_orchestrator as orchestrator_module
 from xagent.web.services.task_orchestrator import (
-    TaskTurnOrchestrator,
     TaskTurnPayload,
 )
 
@@ -95,17 +94,12 @@ async def test_legacy_execute_uses_worker_snapshot_and_primitive_scheduler_bound
 
     scheduled_background = asyncio.create_task(completed_execution())
 
-    async def schedule_at_closed_session_boundary(**_kwargs: object) -> asyncio.Task:
+    def schedule_at_closed_session_boundary(**_kwargs: object) -> asyncio.Task:
         assert checked_out_connections == 0
         return scheduled_background
 
-    schedule = AsyncMock(side_effect=schedule_at_closed_session_boundary)
-    monkeypatch.setattr(
-        TaskTurnOrchestrator,
-        "schedule_existing_task_execution",
-        schedule,
-        raising=False,
-    )
+    schedule = Mock(side_effect=schedule_at_closed_session_boundary)
+    monkeypatch.setattr(orchestrator_module, "_schedule_bg", schedule)
 
     engine = get_engine()
     event.listen(engine, "before_cursor_execute", record_database_thread)
@@ -117,6 +111,13 @@ async def test_legacy_execute_uses_worker_snapshot_and_primitive_scheduler_bound
             task_id,
             {"user": SimpleNamespace(id=user_id, is_admin=False)},
         )
+        # The handler only accepts the command; the dispatcher schedules it.
+        # Wait here, with the listeners still attached, so the dispatcher's own
+        # database I/O is checked too.
+        for _ in range(100):
+            if schedule.call_count:
+                break
+            await asyncio.sleep(0.05)
     finally:
         event.remove(engine, "before_cursor_execute", record_database_thread)
         event.remove(engine, "checkout", record_checkout)
@@ -124,12 +125,11 @@ async def test_legacy_execute_uses_worker_snapshot_and_primitive_scheduler_bound
 
     assert database_thread_ids
     assert all(thread_id != main_thread_id for thread_id in database_thread_ids)
-    schedule.assert_awaited_once()
-    schedule_call = schedule.await_args
+    schedule.assert_called_once()
+    schedule_call = schedule.call_args
     assert schedule_call.kwargs["task_id"] == task_id
     assert schedule_call.kwargs["task_owner_user_id"] == user_id
     assert schedule_call.kwargs["task_source"] == "internal"
-    assert schedule_call.kwargs["actor_user_id"] == user_id
     assert schedule_call.kwargs["context"] == {
         "execution_mode": "balanced",
         "process_description": "Follow the saved process",
@@ -181,42 +181,3 @@ def test_websocket_task_info_exposes_persisted_runtime_extension_bindings(
         assert routing.task_info["runtime_extension_bindings"] == ["local_browser"]
     finally:
         db.close()
-
-
-@pytest.mark.asyncio
-async def test_existing_task_scheduler_reuses_shared_runtime_without_turn_claim(
-    _test_db: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The compatibility entry schedules runtime work without a new message."""
-
-    async def completed_execution() -> None:
-        return None
-
-    background_task = asyncio.create_task(completed_execution())
-    schedule = MagicMock(return_value=background_task)
-    monkeypatch.setattr(orchestrator_module, "_schedule_bg", schedule)
-
-    payload = TaskTurnPayload(
-        transcript_message="already stored description",
-        execution_message="already stored description",
-    )
-    returned = await TaskTurnOrchestrator.schedule_existing_task_execution(
-        task_id=23,
-        task_owner_user_id=9,
-        task_source="internal",
-        payload=payload,
-        context={"execution_mode": "balanced"},
-        actor_user_id=11,
-    )
-
-    assert returned is background_task
-    schedule.assert_called_once_with(
-        task_id=23,
-        task_owner_user_id=9,
-        task_source="internal",
-        payload=payload,
-        force_fresh=False,
-        context={"execution_mode": "balanced"},
-    )
-    await background_task

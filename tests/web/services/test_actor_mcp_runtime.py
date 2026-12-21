@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import inspect
 import json
 import logging
@@ -497,10 +496,16 @@ async def test_create_default_tools_registers_production_adapter_only_for_actor_
 def test_web_tool_config_actor_parameters_are_appended_after_voice() -> None:
     parameters = list(inspect.signature(WebToolConfig.__init__).parameters)
 
-    assert parameters[-3:] == [
+    # Later parameters are appended after these, never inserted before
+    # them, so positional callers keep binding the same values.
+    assert parameters[-7:] == [
         "voice",
         "mcp_actor_stdio_connection_adapter",
         "mcp_actor_execution_identity",
+        "knowledge_base_team_id",
+        "excluded_model_ids",
+        "mcp_team_member_grants_allowed",
+        "allowed_model_ids",
     ]
 
 
@@ -717,7 +722,9 @@ async def test_reserved_collision_surfaces_distinct_unavailable_reason(
     monkeypatch.setattr(
         config,
         "_visible_mcp_server_query",
-        lambda _team_ids: SimpleNamespace(all=lambda: [collision]),
+        lambda _team_ids, _actor_private_servers=None: SimpleNamespace(
+            all=lambda: [collision]
+        ),
     )
     monkeypatch.setattr(
         "xagent.web.mcp_apps.classify_actor_builtin_oauth_server",
@@ -854,12 +861,12 @@ def test_builtin_provenance_version_drift_does_not_disable_actor_stdio(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
-    app = _seed_app(db, app_id="shopify")
+    app = _seed_app(db, app_id="jira-ticket")
     launch = deepcopy(app.launch_config)
     launch["builtin_provenance"]["version"] = 999
     app.launch_config = launch
     db.flush()
-    adapter = _FakeAdapter(_identity(app), _credentials_for("shopify"))
+    adapter = _FakeAdapter(_identity(app), _credentials_for("jira-ticket"))
 
     result = resolve_actor_mcp_stdio_configs(
         db,
@@ -884,7 +891,7 @@ def test_builtin_provenance_version_drift_does_not_disable_actor_stdio(
         ("optional_admin_scopes", ["write_customers"]),
         (
             "builtin_provenance",
-            {"registry": "attacker", "app_id": "shopify", "version": 1},
+            {"registry": "attacker", "app_id": "jira-ticket", "version": 1},
         ),
     ],
 )
@@ -895,12 +902,65 @@ def test_trusted_launch_fingerprint_drift_fails_closed_before_secret_read(
     drifted_value: object,
 ) -> None:
     monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
-    app = _seed_app(db, app_id="shopify")
+    app = _seed_app(db, app_id="jira-ticket")
     launch = deepcopy(app.launch_config)
     launch[field_name] = drifted_value
     app.launch_config = launch
     db.flush()
-    adapter = _FakeAdapter(_identity(app), _credentials_for("shopify"))
+    adapter = _FakeAdapter(_identity(app), _credentials_for("jira-ticket"))
+
+    result = resolve_actor_mcp_stdio_configs(
+        db,
+        user_id=USER_ID,
+        policy=_policy(),
+        adapter=adapter,
+        visible_servers=(),
+    )
+
+    assert result.configs == ()
+    assert adapter.secret_calls == []
+
+
+def test_pre_card_row_of_a_connect_card_app_still_resolves(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chat connect-card data is display-only: a persisted row written before
+    cards existed (no ``connect_card`` key) is not definition drift."""
+    monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
+    app = _seed_app(db, app_id="posthog")
+    assert "connect_card" not in app.launch_config
+    adapter = _FakeAdapter(_identity(app), _credentials_for("posthog"))
+
+    result = resolve_actor_mcp_stdio_configs(
+        db,
+        user_id=USER_ID,
+        policy=_policy(),
+        adapter=adapter,
+        visible_servers=(),
+    )
+
+    assert result.blocked_server_ids == frozenset()
+    assert len(result.configs) == 1
+    assert len(adapter.secret_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("field_name", "drifted_value"),
+    [("command", "attacker"), ("args", ["-m", "attacker.module"])],
+)
+def test_execution_change_on_a_connect_card_app_still_fails_closed(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    drifted_value: object,
+) -> None:
+    monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
+    app = _seed_app(db, app_id="posthog")
+    launch = deepcopy(app.launch_config)
+    launch[field_name] = drifted_value
+    app.launch_config = launch
+    db.flush()
+    adapter = _FakeAdapter(_identity(app), _credentials_for("posthog"))
 
     result = resolve_actor_mcp_stdio_configs(
         db,
@@ -1119,7 +1179,7 @@ async def test_web_loader_appends_synthetic_config_without_env_source_queries(
     monkeypatch.setattr(
         config,
         "_visible_mcp_server_query",
-        lambda _team_ids: SimpleNamespace(all=lambda: []),
+        lambda _team_ids, _actor_private_servers=None: SimpleNamespace(all=lambda: []),
     )
 
     def forbidden(*_args: object, **_kwargs: object):
@@ -1154,7 +1214,9 @@ async def test_nonempty_ordinary_env_layers_never_leak_into_actor_config(
     monkeypatch.setattr(
         config,
         "_visible_mcp_server_query",
-        lambda _team_ids: SimpleNamespace(all=lambda: [ordinary]),
+        lambda _team_ids, _actor_private_servers=None: SimpleNamespace(
+            all=lambda: [ordinary]
+        ),
     )
     monkeypatch.setattr(
         "xagent.web.mcp_apps.classify_actor_builtin_oauth_server",
@@ -1257,7 +1319,7 @@ async def test_web_loader_keeps_chrome_identity_in_host_only_side_channel(
     monkeypatch.setattr(
         config,
         "_visible_mcp_server_query",
-        lambda _team_ids: SimpleNamespace(all=lambda: []),
+        lambda _team_ids, _actor_private_servers=None: SimpleNamespace(all=lambda: []),
     )
 
     result = await config._load_mcp_server_configs()
@@ -1293,7 +1355,7 @@ async def test_storage_to_tool_factory_uses_host_only_chrome_consumer(
     monkeypatch.setattr(
         config,
         "_visible_mcp_server_query",
-        lambda _team_ids: SimpleNamespace(all=lambda: []),
+        lambda _team_ids, _actor_private_servers=None: SimpleNamespace(all=lambda: []),
     )
     configs = await config._load_mcp_server_configs()
     pool = AsyncMock(spec=ChromeExecutionSessionPool)
@@ -1405,18 +1467,10 @@ async def test_tool_factory_keeps_actor_stdio_session_identity_out_of_connection
         connection_config = kwargs["connection"]
         serialized = json.dumps(connection_config).encode()
         assert owner_bytes not in serialized
-        from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_mcp_tool_helper import (
-            _serialize_connection,
-        )
+        from xagent.sandbox.tool_runtime.bundle import sandbox_connection
 
-        file_payload = _serialize_connection(connection_config).encode()
+        file_payload = json.dumps(sandbox_connection(connection_config)).encode()
         assert owner_bytes not in file_payload
-        import cloudpickle
-
-        pickled = base64.b64decode(
-            base64.b64encode(cloudpickle.dumps(connection_config))
-        )
-        assert owner_bytes not in pickled
         return []
 
     monkeypatch.setattr(

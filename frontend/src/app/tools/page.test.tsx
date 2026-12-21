@@ -1,5 +1,5 @@
 import React from "react"
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
@@ -15,6 +15,7 @@ const routerMock = vi.hoisted(() => ({ replace: routerReplaceMock, push: routerP
 const authValue = vi.hoisted(() => ({
   token: "token",
   inTeam: true,
+  teamRole: "admin",
   user: { is_admin: true },
 }))
 const mcpAppsValue = vi.hoisted(() => ({ getAppIcon: () => null, apps: [] }))
@@ -176,7 +177,226 @@ it("shows the migration reason for a retired SQL connection without hiding its r
   expect(dialog.getByText("sqlite:///old.db")).toBeInTheDocument()
 })
 
+describe("ToolsPage sharing status when the viewer's team is not known at first", () => {
+  // On a page opened directly, the auth context reports no team until the
+  // team has been read.
+  beforeEach(() => {
+    authValue.inTeam = false
+  })
+
+  afterEach(() => {
+    authValue.inTeam = true
+  })
+
+  const sharedStatus = { "mcp:9": { shared: true, is_owner: true, needs_config: false } }
+
+  function statusRequests() {
+    return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))
+  }
+
+  it("reads the status when the team becomes known after the connector list has loaded", async () => {
+    installApiMock(sharedStatus)
+    const { rerender } = render(<ToolsPage />)
+    expect(await screen.findByText("Records MCP")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(0)
+
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(1)
+  })
+
+  it("reads the status when the team becomes known while the connector list is loading", async () => {
+    installApiMock(sharedStatus)
+    const fallback = apiRequestMock.getMockImplementation()!
+    let finishList!: (response: Response) => void
+    const list = new Promise<Response>((resolve) => {
+      finishList = resolve
+    })
+    apiRequestMock.mockImplementation(async (url: string) =>
+      url.endsWith("/api/mcp/servers") ? list : fallback(url),
+    )
+    const { rerender } = render(<ToolsPage />)
+
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+    await act(async () => {
+      finishList(jsonResponse([officialMcpServer()]))
+    })
+
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(1)
+  })
+
+  it("keeps the labels while the status is read again after an access token refresh", async () => {
+    // A refresh resets the team in the auth context until it has been read again.
+    authValue.inTeam = true
+    installApiMock(sharedStatus)
+    const { rerender } = render(<ToolsPage />)
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    const fallback = apiRequestMock.getMockImplementation()!
+    apiRequestMock.mockImplementation((url: string) =>
+      url.endsWith("/api/connectors/status") ? new Promise<Response>(() => {}) : fallback(url),
+    )
+
+    authValue.inTeam = false
+    rerender(<ToolsPage />)
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+
+    await waitFor(() => expect(statusRequests()).toHaveLength(2))
+    expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+  })
+
+  describe("with a second connector", () => {
+    const entry = (shared: boolean, is_owner = true) => ({ shared, is_owner, needs_config: false })
+    const servers = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+
+    /** Answers each list and status read from a queue, in request order. */
+    function installQueues(lists: Promise<Response>[], statuses: Promise<Response>[]) {
+      installApiMock()
+      const fallback = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation(async (url: string) => {
+        if (url.endsWith("/api/mcp/servers")) return lists.shift() ?? jsonResponse(servers())
+        if (url.endsWith("/api/connectors/status")) return statuses.shift()
+        if (url.endsWith("/api/connectors/mcp/10/share")) return jsonResponse({})
+        return fallback(url)
+      })
+    }
+
+    const answer = async (body: unknown) => jsonResponse(body)
+    const noAnswer = () => new Promise<Response>(() => {})
+    function pendingAnswer() {
+      let finish!: (body: unknown) => Promise<void>
+      const response = new Promise<Response>((resolve) => {
+        finish = (body) => act(async () => resolve(jsonResponse(body)))
+      })
+      return { response, finish }
+    }
+
+    function card(name: string) {
+      return within(screen.getByRole("heading", { name }).parentElement!)
+    }
+
+    // A successful share makes the page read the connector list again.
+    async function shareMail() {
+      fireEvent.click(screen.getByText("Mail MCP"))
+      const dialog = within(await screen.findByRole("dialog"))
+      fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.sharing.share" }))
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    }
+
+    beforeEach(() => {
+      authValue.inTeam = true
+    })
+
+    it("ignores a read that started before a share and answers after the newer read", async () => {
+      const beforeShare = { "mcp:9": entry(true), "mcp:10": entry(false) }
+      const older = pendingAnswer()
+      installQueues([], [
+        answer(beforeShare),
+        older.response,
+        answer({ "mcp:9": entry(true), "mcp:10": entry(true) }),
+      ])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      authValue.inTeam = true
+      rerender(<ToolsPage />)
+      await waitFor(() => expect(statusRequests()).toHaveLength(2))
+      await shareMail()
+      await waitFor(() => expect(card("Mail MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      await older.finish(beforeShare)
+
+      expect(card("Mail MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    })
+
+    it("keeps the labels when the list is read again while the team is being read again", async () => {
+      const list = pendingAnswer()
+      installQueues([answer(servers()), list.response], [
+        answer({ "mcp:9": entry(true), "mcp:10": entry(false) }),
+        noAnswer(),
+      ])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      await shareMail()
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      await list.finish(servers())
+      expect(statusRequests()).toHaveLength(1)
+      authValue.inTeam = true
+      rerender(<ToolsPage />)
+
+      await waitFor(() => expect(statusRequests()).toHaveLength(2))
+      expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    })
+
+    it("keeps only the known team connectors closed once the list is read again without a team", async () => {
+      installQueues([], [answer({ "mcp:9": entry(true, false), "mcp:10": { ...entry(false), needs_config: true } })])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.teamTool")).toBeInTheDocument())
+      expect(card("Mail MCP").getByText("tools.mcp.sharing.needsConfig")).toBeInTheDocument()
+      const list = pendingAnswer()
+      installQueues([list.response], [])
+      await shareMail()
+
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      await list.finish(servers())
+
+      fireEvent.click(screen.getByText("Records MCP"))
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+      expect(card("Mail MCP").queryByText("tools.mcp.sharing.needsConfig")).not.toBeInTheDocument()
+    })
+
+    it("does not carry the labels over to another viewer", async () => {
+      const original = authValue.user
+      installQueues([], [answer({ "mcp:9": entry(true), "mcp:10": entry(false) }), noAnswer()])
+      try {
+        authValue.user = { ...original, id: "1" } as typeof original
+        const { rerender } = render(<ToolsPage />)
+        await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+        authValue.user = { ...original, id: "2" } as typeof original
+        authValue.inTeam = false
+        rerender(<ToolsPage />)
+        authValue.inTeam = true
+        rerender(<ToolsPage />)
+
+        await waitFor(() => expect(statusRequests()).toHaveLength(2))
+        expect(card("Records MCP").getByText("tools.mcp.sharing.private")).toBeInTheDocument()
+      } finally {
+        authValue.user = original
+      }
+    })
+  })
+
+  it("never asks for the status when the viewer has no team", async () => {
+    installApiMock(sharedStatus)
+    await renderPage()
+
+    expect(statusRequests()).toHaveLength(0)
+  })
+})
+
 describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
+  // Most tests open the dialog once the status read (sent after the list
+  // renders) has been answered and applied.
+  async function renderPageWithStatus() {
+    await renderPage()
+    await waitFor(() => {
+      expect(
+        apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/connectors/status")),
+      ).toBe(true)
+    })
+    await act(async () => {})
+  }
+
   it("shows the matching three-way label when the server carries a real sharing status", async () => {
     // is_owner: true, not false: the card's own (unrelated, untouched)
     // isNonOwnedTeamTool check reads a team-shared entry the viewer does not
@@ -185,7 +405,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // an unscoped query -- scoping to the dialog below is what would have
     // caught that.
     installApiMock({ "mcp:9": { shared: true, is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -202,9 +422,40 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     ).toBeInTheDocument()
   })
 
+  it("follows a status that arrives after the dialog was opened", async () => {
+    installApiMock()
+    const fallback = apiRequestMock.getMockImplementation()!
+    let answerStatus: (response: Response) => void = () => {}
+    apiRequestMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/connectors/status")) {
+        return new Promise<Response>((resolve) => { answerStatus = resolve })
+      }
+      return fallback(url, init)
+    })
+    await renderPage()
+    await waitFor(() => {
+      expect(
+        apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/connectors/status")),
+      ).toBe(true)
+    })
+
+    fireEvent.click(screen.getByText("Records MCP"))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryByText("tools.mcp.sharing.shared")).toBeNull()
+
+    await act(async () =>
+      answerStatus(jsonResponse({ "mcp:9": { shared: true, is_owner: true, needs_config: false } })),
+    )
+
+    expect(within(dialog).getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole("button", { name: "tools.mcp.sharing.unshare" }),
+    ).toBeInTheDocument()
+  })
+
   it("shows the private label and the share direction for an unshared server", async () => {
     installApiMock({ "mcp:9": { shared: false, is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -224,7 +475,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // this isolates the assertion to the dialog's sanitized lookup, which
     // must reject the whole entry and withhold its badge.
     installApiMock({ "mcp:9": { shared: "yes", is_owner: true, needs_config: false } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -252,7 +503,7 @@ describe("ToolsPage official settings dialog ownership badge (#1623)", () => {
     // whole entry when any one field fails its boolean check, so this pins
     // that field-level rejection is entry-wide, not per-field.
     installApiMock({ "mcp:9": { shared: true, is_owner: true, needs_config: "yes" } })
-    await renderPage()
+    await renderPageWithStatus()
 
     fireEvent.click(screen.getByText("Records MCP"))
 
@@ -434,6 +685,46 @@ describe("ToolsPage connector delete from the edit dialog", () => {
     expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
   })
 
+  it("keeps delete after an access token refresh whose status read fails", async () => {
+    let status = 200
+    installDeleteApiMock(customMcpServer(), undefined, () => jsonResponse({}, status))
+    const { rerender } = render(<ToolsPage />)
+    await screen.findByText("Records MCP")
+    fireEvent.click(screen.getByText("Records MCP"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(await dialog.findByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+
+    status = 503
+    try {
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+    } finally {
+      authValue.inTeam = true
+    }
+    await act(async () => rerender(<ToolsPage />))
+
+    expect(apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))).toHaveLength(2)
+    expect(dialog.getByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+  })
+
+  it("hides delete after a connector change whose status read fails", async () => {
+    let status = 200
+    installDeleteApiMock(customMcpServer({ name: "records" }), undefined, () => jsonResponse({}, status))
+    render(<ToolsPage />)
+    await screen.findByText("records")
+    fireEvent.click(screen.getByText("records"))
+    let dialog = within(await screen.findByRole("dialog"))
+    expect(await dialog.findByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+
+    status = 503
+    fireEvent.click(dialog.getByRole("button", { name: /tools\.mcp\.buttons\.save/ }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    fireEvent.click(screen.getByText("records"))
+    dialog = within(await screen.findByRole("dialog"))
+
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
+  })
+
   it("sends nothing when the confirmation is declined", async () => {
     vi.stubGlobal("confirm", vi.fn(() => false))
     installDeleteApiMock(customMcpServer())
@@ -502,6 +793,12 @@ describe("ToolsPage signed upload settings", () => {
   // A replacement entry whose issuing tool differs from ISSUER_ENTRY's.
   const REPLACEMENT_ENTRY = { ...SIGNED_UPLOADS[0], issuing_tool_name: "request_image_upload" }
   const BOTH_KINDS = [REPLACEMENT_ENTRY, ISSUER_ENTRY]
+  // A link entry: exactly tool_name and link_argument.
+  const LINK_ENTRY = { tool_name: "attach_picture", link_argument: "image_url" }
+  // An entry with a key the form does not know: the server rejects it, so the
+  // detail reports an error for it.
+  const UNRECOGNIZED_ENTRY = { ...ISSUER_ENTRY, note: "x" }
+  const UNRECOGNIZED_ERROR = "signed_uploads[1] must have exactly the documented keys"
 
   function uploadsServer(overrides: Partial<MCPServer> = {}): MCPServer {
     return officialMcpServer({
@@ -688,7 +985,7 @@ describe("ToolsPage signed upload settings", () => {
     fields.forEach((field) => expect(field).toBeDisabled())
     expect(dialog.getByText("attach_document", { selector: "span" })).toBeInTheDocument()
     const radios = within(block).getAllByRole("radio")
-    expect(radios).toHaveLength(stored.length * 2)
+    expect(radios).toHaveLength(stored.length * 3)
     radios.forEach((radio) => expect(radio).toBeDisabled())
     const lastRowOther = dialog.getAllByRole("radio", { name: otherMode })[stored.length - 1]
     fireEvent.click(lastRowOther)
@@ -788,7 +1085,7 @@ describe("ToolsPage signed upload settings", () => {
     ["the six replacement keys", SIGNED_UPLOADS[0], "replacement"],
     ["the issuer keys and tool_name", { ...ISSUER_ENTRY, tool_name: "attach_document" }, "replacement"],
     ["the issuer keys and file_argument", { ...ISSUER_ENTRY, file_argument: "document_file_id" }, "replacement"],
-    ["the issuer keys and an unknown key", { ...ISSUER_ENTRY, note: "x" }, "replacement"],
+    ["the issuer keys and an unknown key", { ...ISSUER_ENTRY, note: "x" }, "unrecognized"],
     ...ISSUER_KEY_NAMES.map((key): [string, unknown, SignedUploadMode] => {
       const entry: Record<string, unknown> = { ...ISSUER_ENTRY }
       delete entry[key]
@@ -820,6 +1117,39 @@ describe("ToolsPage signed upload settings", () => {
   it("keeps a stored issuer entry when the owner saves without touching uploads", async () => {
     const requests = installUploadsApiMock([uploadsServer()], { signed_uploads: BOTH_KINDS })
     const dialog = await openUploadsEditor()
+    fireEvent.change(dialog.getByLabelText("tools.mcp.form.descriptionLabel"), {
+      target: { value: "Updated" },
+    })
+    fireEvent.click(saveButton(dialog))
+    await waitFor(() => expect(requests.put).toHaveLength(1))
+    expect(requests.put[0]).toStrictEqual({ description: "Updated" })
+  })
+
+  it("saves an edited link row as exactly its two keys", async () => {
+    const requests = installUploadsApiMock([uploadsServer()], {
+      signed_uploads: [REPLACEMENT_ENTRY, LINK_ENTRY],
+    })
+    const dialog = await openUploadsEditor()
+    fireEvent.change(dialog.getByLabelText(`${KEY}.linkArgument`), {
+      target: { value: " picture_url " },
+    })
+    fireEvent.click(saveButton(dialog))
+    await waitFor(() => expect(requests.put).toHaveLength(1))
+    expect(requests.put[0]).toStrictEqual({
+      signed_uploads: [
+        REPLACEMENT_ENTRY,
+        { tool_name: "attach_picture", link_argument: "picture_url" },
+      ],
+    })
+  })
+
+  it("sends no upload settings when the owner saves an unrelated edit with an unrecognized entry stored", async () => {
+    const requests = installUploadsApiMock([uploadsServer()], {
+      signed_uploads: [LINK_ENTRY, UNRECOGNIZED_ENTRY],
+      signed_uploads_error: UNRECOGNIZED_ERROR,
+    })
+    const dialog = await openUploadsEditor()
+    expect(dialog.getByText(`${KEY}.unrecognizedEntry`)).toBeInTheDocument()
     fireEvent.change(dialog.getByLabelText("tools.mcp.form.descriptionLabel"), {
       target: { value: "Updated" },
     })
@@ -904,5 +1234,114 @@ describe("ToolsPage signed upload settings", () => {
     fireEvent.click(saveButton(dialog))
     await waitFor(() => expect(requests.put).toHaveLength(1))
     expect(requests.put[0]).toStrictEqual({ signed_uploads: expected })
+  })
+})
+
+it("groups search provider configuration with Web Tools rather than Basic Tools", async () => {
+  installApiMock()
+  const fallback = apiRequestMock.getMockImplementation()!
+  apiRequestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/api/tools/available")) return jsonResponse({ tools: [
+      { name: "ask_user_question", description: "Ask", type: "builtin", category: "basic_tools", enabled: true },
+      { name: "api_call", description: "HTTP", type: "builtin", category: "web_tools", enabled: true },
+    ] })
+    if (url.endsWith("/api/tools/configurable")) return jsonResponse({ tools: [
+      { tool_name: "tavily_web_search", display_name: "Tavily Search Configuration", category: "web_tools", configured: false, fields: {} },
+    ] })
+    return fallback(url, init)
+  })
+  await renderPage()
+  await screen.findByText("Tavily Search Configuration")
+  fireEvent.click(screen.getByRole("tab", { name: "Basic Tools" }))
+  expect(screen.getByText("ask_user_question")).toBeInTheDocument()
+  expect(screen.queryByText("Tavily Search Configuration")).not.toBeInTheDocument()
+  expect(screen.queryByText("api_call")).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("tab", { name: "Web Tools" }))
+  expect(screen.getByText("Tavily Search Configuration")).toBeInTheDocument()
+  expect(screen.getByText("api_call")).toBeInTheDocument()
+})
+
+describe("ToolsPage delete readiness follows the connector list it was read for", () => {
+  const entry = (shared: boolean, is_owner = true) => ({ shared, is_owner, needs_config: false })
+  function deferred() {
+    let resolve!: (r: Response) => void
+    const promise = new Promise<Response>((r) => { resolve = r })
+    return { promise, resolve }
+  }
+  function statusCalls() {
+    return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))
+  }
+  const teamOnly = () => officialMcpServer({ id: 11, name: "Team Stdio", transport: "stdio", transport_display: "stdio", can_edit_global: true })
+  function install(lists: Array<Promise<Response>>, statuses: Array<Promise<Response>>, defaultList: () => MCPServer[]) {
+    apiRequestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/tools/available")) return jsonResponse({ tools: [] })
+      if (url.endsWith("/api/mcp/servers")) return lists.shift() ?? jsonResponse(defaultList())
+      if (url.endsWith("/api/connectors/status")) return statuses.shift() ?? jsonResponse({}, 503)
+      if (url.endsWith("/api/connectors/mcp/10/share")) return jsonResponse({})
+      if (url.endsWith("/api/tools/configurable")) return jsonResponse({ tools: [] })
+      if (url.endsWith("/api/tools/sql-connections")) return jsonResponse({ connections: [] })
+      if (url.endsWith("/api/mcp/servers/11")) return jsonResponse({
+        id: 11, user_id: 2, name: "Team Stdio", transport: "stdio", description: "", config: { command: "run", args: [] },
+        user_env: null, runtime_input_schema: null, runtime_bindings: null, allow_delegated_authorization: false,
+        can_edit_global: true, signed_uploads: null, signed_uploads_error: null,
+      })
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? ""}`)
+    })
+  }
+  async function shareMail() {
+    fireEvent.click(screen.getByText("Mail MCP"))
+    const dialog = within(await screen.findByRole("dialog"))
+    fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.sharing.share" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  }
+  beforeEach(() => { authValue.inTeam = true })
+  afterEach(() => { authValue.inTeam = true })
+
+  // An older read can settle after a reload has queued the new list but
+  // before the effect for that list cleans the older read up.
+  it("does not mark an unchecked list ready from an older read that settles before cleanup", async () => {
+    const before = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+    const after = () => [...before(), teamOnly()]
+    const list2 = deferred()
+    const readA = deferred()
+    install([Promise.resolve(jsonResponse(before())), list2.promise],
+      [readA.promise, Promise.resolve(jsonResponse({}, 503))], after)
+    render(<ToolsPage />)
+    await waitFor(() => expect(statusCalls()).toHaveLength(1))
+    await shareMail()
+    await act(async () => {
+      list2.resolve(jsonResponse(after()))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      readA.resolve(jsonResponse({ "mcp:9": entry(true), "mcp:10": entry(false) }))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    })
+    await waitFor(() => expect(statusCalls()).toHaveLength(2))
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    fireEvent.click(screen.getByText("Team Stdio"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
+  })
+
+  it("hides delete when the older read settles before the list reload", async () => {
+    const before = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+    const after = () => [...before(), teamOnly()]
+    const list2 = deferred()
+    const readA = deferred()
+    install([Promise.resolve(jsonResponse(before())), list2.promise],
+      [readA.promise, Promise.resolve(jsonResponse({}, 503))], after)
+    render(<ToolsPage />)
+    await waitFor(() => expect(statusCalls()).toHaveLength(1))
+    await shareMail()
+    await act(async () => {
+      readA.resolve(jsonResponse({ "mcp:9": entry(true), "mcp:10": entry(false) }))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      list2.resolve(jsonResponse(after()))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    })
+    await waitFor(() => expect(statusCalls()).toHaveLength(2))
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    fireEvent.click(screen.getByText("Team Stdio"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
   })
 })

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -10,8 +11,11 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from ...core.file_ref import build_file_id_ref
+from ...core.utils.security import is_credential_key
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
+from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
+from .client_error_messages import mask_provider_secrets
 from .trace_event_types import (
     GENERAL_ERROR_EVENT_TYPES,
     STEP_GENERAL_ERROR_EVENT_TYPE,
@@ -194,15 +198,71 @@ def summarize_tool_event(data: Dict[str, Any]) -> Optional[str]:
 
     result = data.get("result")
     summary = _summarize_generic_result(result)
+    # Identifiers such as spreadsheet_id live only in the call arguments, so
+    # the next round cannot resume without them.
+    params_summary = _summarize_tool_params(data.get("tool_params"))
     if not summary:
-        return None
-    if "payload omitted" in summary:
-        params_summary = _summarize_generic_result(
-            data.get("tool_params"), max_length=120
+        if not params_summary:
+            return None
+        return (
+            f"- Tool {tool_name} previously returned no output "
+            f"(tool_params: {params_summary})"
         )
-        if params_summary:
-            summary = f"{summary} (tool_params: {params_summary})"
+    if params_summary:
+        summary = f"{summary} (tool_params: {params_summary})"
     return f"- Tool {tool_name} previously returned: {summary}"
+
+
+def _summarize_tool_params(
+    params: Any,
+    *,
+    max_length: int = 120,
+) -> Optional[str]:
+    """Render only identifier-like arguments as a JSON object.
+
+    The resumed round needs these to find the resource again; the credential
+    screens on key names and values are a backstop, not a guarantee.
+    """
+    if not isinstance(params, dict):
+        return None
+    candidates = [
+        (str(key), value)
+        for key, value in params.items()
+        if _is_identifier_param_name(str(key))
+        and not is_credential_key(str(key))
+        and _is_param_scalar(value)
+        and not _looks_like_secret_value(value)
+    ]
+    ordered = sorted(candidates, key=lambda item: len(str(item[1])))
+    summary: Dict[str, Any] = {}
+    for key, value in ordered:
+        candidate = {**summary, key: value}
+        # A field too long for the budget may still be followed by a shorter
+        # key that fits, so skip it instead of stopping.
+        if len(json.dumps(candidate, ensure_ascii=False)) > max_length:
+            continue
+        summary = candidate
+    return json.dumps(summary, ensure_ascii=False) if summary else None
+
+
+def _is_param_scalar(value: Any) -> bool:
+    if not isinstance(value, PROMPT_CONTEXT_PRIMITIVES):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return str(value).strip() != ""
+
+
+def _looks_like_secret_value(value: Any) -> bool:
+    text = str(value)
+    return mask_provider_secrets(text) != text
+
+
+_IDENTIFIER_PARAM_SUFFIXES = ("id", "key", "name", "range", "path", "url", "query")
+
+
+def _is_identifier_param_name(name: str) -> bool:
+    return name.strip().lower().endswith(_IDENTIFIER_PARAM_SUFFIXES)
 
 
 def load_latest_execution_failure_summary(

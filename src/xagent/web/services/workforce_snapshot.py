@@ -214,8 +214,10 @@ def build_agent_tool_overrides(
 # pinned version matches; a version bump therefore exempts runs pinned under an
 # older algorithm instead of spuriously rejecting them with
 # "workforce_config_changed" on deploy. Bump whenever the payload shape or
-# canonicalization below changes. History: 1 = unsorted list fields (never
-# released); 2 = list fields canonicalized via sort.
+# canonicalization below changes, except for an optional key that is put in
+# the payload only when its value is set: an agent without a value hashes
+# exactly as before, so the version stays. History: 1 = unsorted list fields
+# (never released); 2 = list fields canonicalized via sort.
 WORKFORCE_CONFIG_FINGERPRINT_VERSION = 2
 
 
@@ -226,7 +228,7 @@ def _fingerprint_agent_payload(agent: Agent) -> dict[str, Any]:
     # different array order doesn't change the fingerprint and force-reject
     # in-flight sessions. json.dumps(sort_keys=True) sorts dict keys only,
     # not list contents.
-    return {
+    payload: dict[str, Any] = {
         "instructions": agent.instructions,
         "execution_mode": agent.execution_mode,
         "models": agent.models or {},
@@ -234,6 +236,14 @@ def _fingerprint_agent_payload(agent: Agent) -> dict[str, Any]:
         "skills": sorted(agent.skills or [], key=str),
         "tool_categories": sorted(agent.tool_categories or [], key=str),
     }
+    # Optional key: present only when the agent sets it, so an agent without
+    # one keeps its pre-existing fingerprint and runs pinned before the key
+    # existed are not rejected.
+    if agent.tool_choice is not None:
+        payload["tool_choice"] = agent.tool_choice
+    if agent.reasoning_effort is not None:
+        payload["reasoning_effort"] = agent.reasoning_effort
+    return payload
 
 
 def compute_workforce_config_fingerprint(
@@ -245,7 +255,9 @@ def compute_workforce_config_fingerprint(
 
     The run snapshot only freezes prompt-building data; worker execution
     re-reads the live Agent per call (instructions, models, KBs, skills,
-    tool categories). A full deep-freeze is impossible — KB content, MCP
+    tool categories, and the tool-choice and reasoning-effort settings when the
+    agent has them). A
+    full deep-freeze is impossible — KB content, MCP
     config and model keys are inherently live — so instead this fingerprint
     is stored at run creation and re-checked at each new turn's entry:
     a mismatch rejects the turn ("config changed, start a new session")

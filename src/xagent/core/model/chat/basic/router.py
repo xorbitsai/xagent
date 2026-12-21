@@ -20,7 +20,9 @@ credential, missing model) is sent once more to the fallback, and -- except
 after a rate limit -- that configured candidate is skipped in favour of the
 fallback for a cooldown (``XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS``, per
 process). A stream fails over
-only before its first chunk. A failure the request itself caused (context
+only before its first chunk. While a configured Auto call can still move, it
+also runs against a wall-clock deadline (``auto_deadline``): a slow model is
+cancelled and the call moves on. A failure the request itself caused (context
 length, an invalid request, a tool-protocol violation, a refusal that names
 the output budget) never fails over.
 
@@ -33,15 +35,19 @@ accept those modalities; advisory modalities remain a preference within them.
 
 Every decision (prompt, candidate models with their predicted completion and
 cost, and the chosen slug) is logged to a SQLite call history via xrouter-llm's
-CallStore, defaulting to ``<storage_root>/xrouter/calls.db``. A configured Auto
-model with a single eligible candidate besides its fallback makes no decision
-and logs nothing.
+CallStore, defaulting to ``<storage_root>/xrouter/calls.db``, unless
+``XAGENT_XROUTER_CALL_HISTORY_ENABLED`` turns the history off, in which case
+nothing is written and no database is created. A configured Auto model with a
+single eligible candidate besides its fallback makes no decision and logs
+nothing.
 
 Env overrides (all optional; default to the bundled package data):
   XAGENT_XROUTER_MODEL          path to a trained predictor .joblib
   XAGENT_XROUTER_MODELS_DIR     model-profile registry dir/file
   XAGENT_XROUTER_ROUTERS_DIR    router configs dir/file
   XAGENT_XROUTER_DB             routing-decision SQLite history path
+  XAGENT_XROUTER_CALL_HISTORY_ENABLED  false keeps routing decisions (and their
+                                prompts) out of storage; on by default
   XAGENT_XROUTER_EXCLUDED_MODELS comma-separated candidate model slugs to omit
   XAGENT_ROUTER_FALLBACK_MODEL  slug to use if routing fails
 
@@ -69,11 +75,13 @@ three are read only when XROUTER_EMBEDDING_BACKEND is set):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
 import threading
 import time
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -87,14 +95,19 @@ from typing import (
 
 from .....config import (
     get_auto_candidate_cooldown_seconds,
+    get_xrouter_call_history_enabled,
     get_xrouter_excluded_models,
 )
 from ....context_ref import CONTEXT_REFS_KEY, normalize_context_references
 from ....model import ChatModelConfig
 from ....task_runtime import normalize_input_modalities
+from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
+from ..candidate_failure import CandidateFailure, report_candidate_failure
+from ..task_context import model_call_task_id
 from ..types import ChunkType, StreamChunk
-from .base import BaseLLM
+from .auto_deadline import AutoCallDeadline, AutoCallDeadlineExceeded
+from .base import BaseLLM, ChatRequestIdentity
 from .call_boundary import (
     CREDENTIAL_REJECTED,
     MODEL_NOT_AVAILABLE,
@@ -106,6 +119,7 @@ from .call_boundary import (
     classify_provider_failure,
     names_output_budget,
 )
+from .reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 
 logger = logging.getLogger(__name__)
 
@@ -168,21 +182,45 @@ _FAILOVER_FAILURE_CODES = frozenset(
 _COOLDOWN_FAILURE_CODES = _FAILOVER_FAILURE_CODES - {RATE_LIMITED}
 
 
+def _failure_code(error: BaseException) -> str | None:
+    """The failure code of a downstream failure, or ``None`` if it cannot be read."""
+    if isinstance(error, ProviderCallError):
+        # An inner call boundary already classified it and dropped the cause.
+        return error.code
+    if isinstance(error, AutoCallDeadlineExceeded):
+        # The cut is what failed. Its chain can hold the error a retry was
+        # backing off from when it came (a 429, say), which is not.
+        return TIMEOUT
+    try:
+        return classify_provider_failure(error)
+    except Exception:  # noqa: BLE001 - classification must not mask the failure
+        return None
+
+
 def _failover_code(error: BaseException) -> str | None:
     """The failure code of a downstream failure that moves the call, if any."""
     if not isinstance(error, Exception):
         return None
-    if isinstance(error, ProviderCallError):
-        # An inner call boundary already classified it and dropped the cause.
-        code = error.code
-    else:
-        try:
-            code = classify_provider_failure(error)
-        except Exception:  # noqa: BLE001 - classification must not mask the failure
-            return None
+    code = _failure_code(error)
     if code not in _FAILOVER_FAILURE_CODES or names_output_budget(error):
         return None
     return code
+
+
+# Enough of a provider's error to tell failures apart in a log line, without
+# repeating a long body the adapter has already logged.
+_LOGGED_ERROR_LIMIT = 500
+
+
+def _logged_error(error: BaseException) -> str:
+    """The error's text for a log line: redacted, then capped."""
+    # Redacted before it is cut, so a cut cannot hide a secret from the redactor.
+    return redact_log_text(str(error) or type(error).__name__)[:_LOGGED_ERROR_LIMIT]
+
+
+def _logged_task_id() -> str:
+    """The task the current model call is made for, or ``-`` outside a run."""
+    return model_call_task_id.get() or "-"
 
 
 def is_auto_failover_failure(error: BaseException) -> bool:
@@ -230,7 +268,11 @@ _CANDIDATE_COOLDOWNS = _CandidateCooldowns()
 
 
 class _NullStore:
-    """Duck-typed CallStore that drops the decision log (degradation fallback)."""
+    """Duck-typed CallStore that drops the decision log.
+
+    Used when the call history is turned off, and as the fallback when the
+    history database cannot be opened.
+    """
 
     def record(self, **_kwargs: Any) -> int:
         return 0
@@ -267,9 +309,9 @@ def _build_service(model_path: str, models_dir: str, routers_dir: str) -> Any:
         from xrouter_llm.store import CallStore
     except ImportError as exc:  # pragma: no cover - dependency missing or too old
         raise RuntimeError(
-            "The 'router' (auto) provider needs xrouter-llm>=0.3.6; it is not "
+            "The 'router' (auto) provider needs xrouter-llm>=0.3.7; it is not "
             "installed or the installed version is too old. Install it with "
-            "`pip install 'xagent[router]'` (or `pip install 'xrouter-llm>=0.3.6'`)."
+            "`pip install 'xagent[router]'` (or `pip install 'xrouter-llm>=0.3.7'`)."
         ) from exc
 
     # Resolve the backend selected by XROUTER_EMBEDDING_BACKEND (see the module
@@ -285,11 +327,16 @@ def _build_service(model_path: str, models_dir: str, routers_dir: str) -> Any:
         raise TypeError(f"{model_path} is not a fitted xrouter-llm predictor")
     profiles = load_benchmark_profiles(models_dir)
     configs = load_router_configs(routers_dir)
-    try:
-        store: Any = CallStore(_store_path())
-    except Exception as exc:  # noqa: BLE001 - history must not break routing
-        logger.warning("xrouter call history disabled (%s)", exc)
+    store: Any
+    if not get_xrouter_call_history_enabled():
+        logger.info("xrouter call history disabled by configuration")
         store = _NullStore()
+    else:
+        try:
+            store = CallStore(_store_path())
+        except Exception as exc:  # noqa: BLE001 - history must not break routing
+            logger.warning("xrouter call history disabled (%s)", exc)
+            store = _NullStore()
     if embedding_backend is not None:
         logger.info("xrouter embedding backend: %s", embedding_backend.name)
     return RoutingService(
@@ -454,6 +501,29 @@ class RouterLLM(BaseLLM):
         return self._candidate_models is not None
 
     @property
+    def accepts_image_input(self) -> bool:
+        """Whether a call with an image can be served by a configured Auto.
+
+        ``abilities`` never lists ``vision`` for a router, because which model
+        answers is decided per call. A call with an image only reaches
+        candidates that read images (the others are skipped), so one such
+        candidate is enough for an image-only tool to use the Auto. The check
+        runs over the candidates a call can actually reach: those left after
+        ``XAGENT_XROUTER_EXCLUDED_MODELS``, plus a fallback that reads images.
+        An Auto without configured candidates, or whose reachable models are
+        all text-only (or unchecked), makes this False.
+        """
+
+        if not self._candidate_models:
+            return False
+        reachable = self._eligible_candidates()
+        if reachable is None:
+            reachable = self._candidate_models
+        if any("image" in self._input_modalities(model) for model in reachable):
+            return True
+        return self._usable_fallback(("image",)) is not None
+
+    @property
     def uses_sequential_failover(self) -> bool:
         return self._mode == "sequential_failover"
 
@@ -595,6 +665,13 @@ class RouterLLM(BaseLLM):
             preferred_input_modalities=required_input_modalities,
             advisory_input_modalities=advisory_input_modalities,
         )
+        # Only a call that can move lets its candidate give up early: after
+        # fewer attempts, and (configured Auto) after its share of the deadline.
+        failover_available = await self._can_fail_over(
+            model_id, downstream, required_input_modalities
+        )
+        if failover_available:
+            downstream = self._resolve_downstream(model_id, failover_available=True)
         fallback_model = self._failover_model(model_id, required_input_modalities)
         if fallback_model is not None and self._cooling_down(downstream):
             logger.warning(
@@ -612,6 +689,7 @@ class RouterLLM(BaseLLM):
             else:
                 model_id = fallback_model
             fallback_model = None
+            failover_available = False
         context_window = await self._context_window_for(model_id, downstream)
         input_modalities = (
             await asyncio.to_thread(self._known_input_modalities, model_id)
@@ -625,6 +703,7 @@ class RouterLLM(BaseLLM):
             context_window=context_window,
             input_modalities=input_modalities,
             fallback_model=fallback_model,
+            failover_available=failover_available,
         )
 
     async def _prepare_sequential_failover(
@@ -676,6 +755,7 @@ class RouterLLM(BaseLLM):
             context_window=context_window,
             input_modalities=input_modalities,
             fallback_models=remaining,
+            failover_available=await self._any_fallback_fits(context_window, remaining),
         )
 
     async def _context_window_for(
@@ -748,10 +828,7 @@ class RouterLLM(BaseLLM):
                 select_kwargs["candidates"] = candidates
             model_id = await self._select_model(prompt, **select_kwargs)
             logger.info("xrouter selected routing profile %s", model_id)
-        downstream = self._resolve_downstream(model_id)
-        if await self._can_fail_over(model_id, downstream, preferred_input_modalities):
-            downstream = self._resolve_downstream(model_id, failover_available=True)
-        return model_id, downstream
+        return model_id, self._resolve_downstream(model_id)
 
     async def _can_fail_over(
         self,
@@ -769,17 +846,26 @@ class RouterLLM(BaseLLM):
         fallback_model = self._failover_model(model_id, required_input_modalities)
         if fallback_model is None:
             return False
-        try:
-            fallback = self._resolve_downstream(fallback_model)
-        except Exception:  # noqa: BLE001 - no fallback means no early give-up
-            return False
-        fallback_window = await self._context_window_for(fallback_model, fallback)
         window = await self._context_window_for(model_id, downstream)
-        return not (
-            fallback_window is not None
-            and window is not None
-            and fallback_window < window
-        )
+        return await self._any_fallback_fits(window, (fallback_model,))
+
+    async def _any_fallback_fits(
+        self, window: int | None, fallbacks: Sequence[str]
+    ) -> bool:
+        """Whether one of ``fallbacks`` would take a call sized for ``window``.
+
+        ``_ResolvedRouterLLM._fail_over``'s own checks: a fallback that does
+        not build, or whose known window is smaller, is passed over.
+        """
+        for fallback_model in fallbacks:
+            try:
+                fallback = self._resolve_downstream(fallback_model)
+            except Exception:  # noqa: BLE001 - one that does not build is passed over
+                continue
+            fallback_window = await self._context_window_for(fallback_model, fallback)
+            if window is None or fallback_window is None or fallback_window >= window:
+                return True
+        return False
 
     def _eligible_candidates(self) -> tuple[str, ...] | None:
         """Routed candidates left after ``XAGENT_XROUTER_EXCLUDED_MODELS``.
@@ -1158,15 +1244,24 @@ class _ResolvedRouterLLM(BaseLLM):
         input_modalities: tuple[str, ...],
         fallback_model: str | None = None,
         fallback_models: tuple[str, ...] = (),
+        failover_available: bool = False,
     ) -> None:
         self._router = router
         self._input_modalities = input_modalities
         self._fallback_models = (
             (fallback_model,) if fallback_model is not None else fallback_models
         )
+        # Whether a failure can move this call to a model that will take it:
+        # the routing decision that also limits the bound model's attempts,
+        # or, in sequential mode, whether a later candidate fits the call.
+        # Only then does the call deadline cut the bound model early.
+        self._failover_available = failover_available
         self._attempted_models = [selected_model]
         self.context_window = context_window
         self._forced_tool_choice_supported = True
+        # Whether the last downstream request carried ``agent_reasoning_effort``;
+        # None until a request has been sent.
+        self.reasoning_effort_forwarded: bool | None = None
         self._bind(downstream, selected_model)
 
     def _bind(self, downstream: BaseLLM, selected_model: str) -> None:
@@ -1190,40 +1285,144 @@ class _ResolvedRouterLLM(BaseLLM):
                     abilities.append(ability)
         self._abilities = abilities
 
-    def _record_failure(self, error: BaseException) -> str | None:
-        """Start the candidate's cooldown after an availability failure.
+    async def _record_failure(
+        self, error: BaseException, deadline: AutoCallDeadline | None = None
+    ) -> str | None:
+        """Log and report the failure; cool the candidate down if unavailable.
 
         Independent of whether this call moves: a failure after output has
         reached the caller cannot be retried elsewhere, but the next call
         should still go to the fallback. Returns the failure code, if any.
+
+        Every candidate failure that raises, or that a stream reports in an
+        error chunk carrying the exception, comes here, so each is logged and
+        reported once whether or not the call moves.
         """
-        if not self._fallback_models:
-            return None
-        failure_code = _failover_code(error)
+        failure = self._describe_failure(error)
+        if failure is not None:
+            # A failure to log must not skip the cooldown and the move either.
+            with contextlib.suppress(Exception):
+                logger.warning(
+                    "Auto candidate %s failed: task_id=%s model=%s code=%s error=%s",
+                    failure.candidate,
+                    _logged_task_id(),
+                    failure.model,
+                    failure.error_code,
+                    failure.error,
+                )
+        failure_code = _failover_code(error) if self._fallback_models else None
         if failure_code is not None:
             self._router._start_cooldown(self._downstream, failure_code)
+        # Last: other calls must not wait for the report to see the cooldown.
+        if failure is not None:
+            await self._report(failure, deadline)
         return failure_code
 
-    async def _fail_over(self, error: BaseException) -> bool:
-        """Move to the fallback after ``error``; whether the call may go again.
+    def _describe_failure(self, error: BaseException) -> CandidateFailure | None:
+        """The bound candidate's failure, for the log line and the report.
+
+        ``None`` when it cannot be described: that must not replace the
+        provider's error or skip the cooldown and the move that follow.
+        """
+        with contextlib.suppress(Exception):
+            return CandidateFailure(
+                candidate=self._selected_model,
+                model=self._downstream.model_name,
+                error_code=_failure_code(error) or "unclassified",
+                error=_logged_error(error),
+            )
+        return None
+
+    async def _report(
+        self, failure: CandidateFailure, deadline: AutoCallDeadline | None
+    ) -> None:
+        """Report ``failure`` off the call's clock.
+
+        A report can wait on the task's trace, and a slow one must not use up
+        the time the next model has to answer.
+        """
+        with contextlib.nullcontext() if deadline is None else deadline.paused():
+            await report_candidate_failure(failure)
+
+    async def _report_move(
+        self, failure: CandidateFailure | None, deadline: AutoCallDeadline | None
+    ) -> None:
+        """Report that the call moved from ``failure`` to the bound candidate."""
+        if failure is None:
+            return
+        # ``model_name`` is the adapter's own property. The call has moved, so a
+        # fault in reading it must not end the call.
+        with contextlib.suppress(Exception):
+            moved = replace(
+                failure,
+                next_candidate=self._selected_model,
+                next_model=self._downstream.model_name,
+            )
+            await self._report(moved, deadline)
+
+    async def _fail_over(
+        self, error: BaseException, deadline: AutoCallDeadline | None
+    ) -> bool | AutoCallDeadlineExceeded:
+        """Move to the fallback after ``error``: ``True`` once the call has
+        moved, ``False`` when it ends with ``error``, or the timeout it ends
+        with instead.
 
         A fallback with a known window smaller than the one this call was
         sized for is not used for it: the transcript may not fit, and a
         context-length failure ends the task where the original availability
         failure can be resumed. The cooldown still starts, so the next call
         goes to the fallback and is compacted for its window first.
+
+        The move also counts against ``deadline``: looking up a fallback's
+        window can wait on the shared executor. A call out of time before
+        another model can start ends with a timeout, or with the model's own
+        when it was the deadline that cut it. That timeout is returned rather
+        than raised: the caller raises it after its ``except`` block, so it
+        does not carry ``error`` in its chain (a refusal there would make the
+        task terminal), and re-raises ``error`` inside the block, so ``error``
+        keeps the context it was raised with. Check for the timeout first:
+        it is truthy.
         """
-        failure_code = self._record_failure(error)
+        # Described here, while the failed candidate is still the bound one.
+        failure = self._describe_failure(error)
+        failure_code = await self._record_failure(error, deadline)
         if failure_code is None:
             return False
+        if deadline is None:
+            moved = await self._move_to_fallback(failure_code)
+            if moved:
+                await self._report_move(failure, deadline)
+            return moved
+        failed_model = self._selected_model
+        try:
+            async with deadline.bound(failed_model, failover_available=False):
+                moved = await self._move_to_fallback(failure_code)
+            if not moved:
+                return False
+            if not deadline.expired():
+                await self._report_move(failure, deadline)
+                return True
+        except AutoCallDeadlineExceeded:
+            pass
+        if isinstance(error, AutoCallDeadlineExceeded):
+            return False
+        return deadline.ran_out_after(failed_model, failure_code)
+
+    async def _move_to_fallback(self, failure_code: str) -> bool:
+        """Bind the next fallback that takes the call; whether there was one.
+
+        Each fallback leaves the queue only after its last await, so a move
+        the deadline cuts short keeps the fallbacks it had not decided on for
+        a later call on this model.
+        """
         failed_model = self._selected_model
         while self._fallback_models:
             fallback_model = self._fallback_models[0]
-            self._fallback_models = self._fallback_models[1:]
+            rest = self._fallback_models[1:]
             try:
                 fallback = self._router._resolve_downstream(
                     fallback_model,
-                    failover_available=bool(self._fallback_models),
+                    failover_available=bool(rest),
                 )
             except Exception:  # noqa: BLE001 - report the provider failure
                 logger.exception(
@@ -1231,6 +1430,7 @@ class _ResolvedRouterLLM(BaseLLM):
                     fallback_model,
                     failed_model,
                 )
+                self._fallback_models = rest
                 continue
             fallback_window = await self._router._context_window_for(
                 fallback_model, fallback
@@ -1242,24 +1442,57 @@ class _ResolvedRouterLLM(BaseLLM):
             ):
                 logger.warning(
                     "Auto candidate %s failed (%s); fallback %s has a smaller "
-                    "context window, so this call skips it",
+                    "context window, so this call skips it (task_id=%s)",
                     failed_model,
                     failure_code,
                     fallback_model,
+                    _logged_task_id(),
                 )
+                self._fallback_models = rest
                 continue
+            if fallback_window is None:
+                fallback_window = self.context_window
+            failover_available = await self._router._any_fallback_fits(
+                fallback_window, rest
+            )
             logger.warning(
-                "Auto candidate %s failed (%s); sending the call to fallback %s",
+                "Auto candidate %s failed (%s); sending the call to fallback %s "
+                "(task_id=%s)",
                 failed_model,
                 failure_code,
                 fallback_model,
+                _logged_task_id(),
             )
+            self._fallback_models = rest
             self._attempted_models.append(fallback_model)
             self._bind(fallback, fallback_model)
-            if fallback_window is not None:
-                self.context_window = fallback_window
+            self.context_window = fallback_window
+            self._failover_available = failover_available
             return True
+        # Every fallback is used up: a later call on this model cannot move.
+        self._failover_available = False
         return False
+
+    def _call_deadline(self) -> AutoCallDeadline | None:
+        """Start the clock for one call, or ``None`` when it has no deadline.
+
+        Per call, not per object: a prepared model may serve several calls.
+        Only configured Auto, and only while the call can move: a call with
+        nowhere to move keeps running as before.
+        """
+        if not self._failover_available or not self._router.uses_configured_candidates:
+            return None
+        return AutoCallDeadline.start()
+
+    def _bounded(
+        self, deadline: AutoCallDeadline | None
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """Limit the current model's work to its share of ``deadline``."""
+        if deadline is None:
+            return contextlib.nullcontext()
+        return deadline.bound(
+            self._selected_model, failover_available=self._failover_available
+        )
 
     def _add_exhaustion_note(self, error: BaseException) -> None:
         if not self._router.uses_sequential_failover or len(self._attempted_models) < 2:
@@ -1274,6 +1507,12 @@ class _ResolvedRouterLLM(BaseLLM):
     @property
     def model_id(self) -> str:
         return self._downstream.model_id
+
+    @property
+    def request_identity(self) -> ChatRequestIdentity | None:
+        # A successful response may have come from a different downstream
+        # after failover. The selection label is not the request model name.
+        return self._downstream.request_identity
 
     @property
     def timeout(self) -> float:
@@ -1309,6 +1548,29 @@ class _ResolvedRouterLLM(BaseLLM):
     def supports_forced_tool_choice(self) -> bool:
         return self._forced_tool_choice_supported
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        # The effort is kept or dropped per downstream, see
+        # ``_kwargs_for_downstream``: callers can always send it.
+        return True
+
+    def _kwargs_for_downstream(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """A copy of ``kwargs`` fit for the downstream bound right now.
+
+        ``agent_reasoning_effort`` stays only when that downstream supports it,
+        so a failover between models that differ here never sends a model a
+        value it rejects. A caller's ``reasoning_effort`` is passed through.
+        ``kwargs`` itself is not changed: the next downstream decides again.
+        ``reasoning_effort_forwarded`` records the outcome.
+        """
+        downstream_kwargs = dict(kwargs)
+        if not getattr(self._downstream, "supports_reasoning_effort", False):
+            downstream_kwargs.pop(AGENT_REASONING_EFFORT_KWARG, None)
+        self.reasoning_effort_forwarded = (
+            AGENT_REASONING_EFFORT_KWARG in downstream_kwargs
+        )
+        return downstream_kwargs
+
     def _method(self, name: str) -> Callable[..., Awaitable[str | dict[str, Any]]]:
         if name == "vision_chat":
             return self._downstream.vision_chat
@@ -1321,18 +1583,26 @@ class _ResolvedRouterLLM(BaseLLM):
         tool_choice: str | dict[str, Any] | None,
         kwargs: dict[str, Any],
     ) -> str | dict[str, Any]:
+        deadline = self._call_deadline()
         while True:
             try:
-                return await self._method(method)(
-                    messages,
-                    tool_choice=self.compatible_tool_choice(tool_choice),
-                    **kwargs,
-                )
+                async with self._bounded(deadline):
+                    return await self._method(method)(
+                        messages,
+                        tool_choice=self.compatible_tool_choice(tool_choice),
+                        **self._kwargs_for_downstream(kwargs),
+                    )
             except Exception as exc:
-                if await self._fail_over(exc):
+                outcome = await self._fail_over(exc, deadline)
+                if isinstance(outcome, AutoCallDeadlineExceeded):
+                    ran_out = outcome
+                elif outcome:
                     continue
-                self._add_exhaustion_note(exc)
-                raise
+                else:
+                    self._add_exhaustion_note(exc)
+                    raise
+            # Raised outside the ``except`` block: see ``_fail_over``.
+            raise ran_out
 
     async def chat(
         self,
@@ -1409,36 +1679,56 @@ class _ResolvedRouterLLM(BaseLLM):
             output_config=output_config,
             **kwargs,
         )
+        deadline = self._call_deadline()
         while True:
             stream = self._downstream.stream_chat(
                 messages,
                 tool_choice=self.compatible_tool_choice(tool_choice),
-                **call_kwargs,
+                **self._kwargs_for_downstream(call_kwargs),
             )
             failed_over = False
+            ran_out: AutoCallDeadlineExceeded | None = None
             try:
                 started = False
                 try:
-                    async for chunk in stream:
+                    chunks = aiter(stream)
+                    while True:
+                        # Only the wait for the first chunk is bounded: a
+                        # stream can move only before it, and one that has
+                        # started is not cut.
+                        async with self._bounded(None if started else deadline):
+                            try:
+                                chunk = await anext(chunks)
+                            except StopAsyncIteration:
+                                break
                         raw = getattr(chunk, "raw", None)
                         if getattr(
                             chunk, "type", None
                         ) == ChunkType.ERROR and isinstance(raw, BaseException):
-                            if not started and await self._fail_over(raw):
-                                failed_over = True
-                                break
                             if started:
-                                self._record_failure(raw)
+                                await self._record_failure(raw)
+                            else:
+                                outcome = await self._fail_over(raw, deadline)
+                                if isinstance(outcome, AutoCallDeadlineExceeded):
+                                    ran_out = outcome
+                                    break
+                                if outcome:
+                                    failed_over = True
+                                    break
                         started = True
                         yield chunk
                 except Exception as exc:
                     if started:
-                        self._record_failure(exc)
+                        await self._record_failure(exc)
                         raise
-                    if not await self._fail_over(exc):
+                    outcome = await self._fail_over(exc, deadline)
+                    if isinstance(outcome, AutoCallDeadlineExceeded):
+                        ran_out = outcome
+                    elif outcome:
+                        failed_over = True
+                    else:
                         self._add_exhaustion_note(exc)
                         raise
-                    failed_over = True
             finally:
                 aclose = getattr(stream, "aclose", None)
                 if aclose is not None:
@@ -1448,5 +1738,8 @@ class _ResolvedRouterLLM(BaseLLM):
                         logger.warning(
                             "Could not close the Auto candidate stream", exc_info=True
                         )
+            if ran_out is not None:
+                # Raised outside the ``except`` block: see ``_fail_over``.
+                raise ran_out
             if not failed_over:
                 return

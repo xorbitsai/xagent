@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import openai
@@ -32,6 +33,8 @@ from xagent.core.agent.context.execution import (
     COMPACT_THRESHOLD_SOURCE_CONTEXT_WINDOW,
     COMPACT_THRESHOLD_SOURCE_DEFAULT,
     TOOL_EVIDENCE_REMOVED_METADATA_KEY,
+    TURN_CONTEXT_HEADER,
+    context_checkpoint_gate,
     tool_evidence_state,
 )
 from xagent.core.agent.context.memory_retrieval import (
@@ -48,13 +51,29 @@ from xagent.core.agent.language import (
 from xagent.core.agent.pattern.dag import dag as dag_module
 from xagent.core.agent.runner import AgentRunner, UserMessageInjectionOutcome
 from xagent.core.agent.runtime import LLMCallInterrupted
+from xagent.core.execution_scope import ExecutionScope, ExecutionScopeContext
+from xagent.core.guardrails import input as input_review
+from xagent.core.guardrails.output import bind_output_review_agent
+from xagent.core.model.chat.basic.xinference import XinferenceLLM
 from xagent.core.model.chat.exceptions import (
     LLMEmptyContentError,
     LLMTimeoutError,
     ModelProviderError,
     ModelProviderRetryableError,
 )
+from xagent.core.model.chat.routing_context import xinference_routing_key
+from xagent.core.model.chat.task_context import model_call_task_id
 from xagent.core.task_runtime import PREFERRED_INPUT_MODALITIES_METADATA_KEY
+from xagent.core.user_context import current_user_id
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
 
 
 @pytest.fixture(autouse=True)
@@ -537,6 +556,206 @@ async def test_inject_rejection_leaves_no_dedupe_residue() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["blocked", "unavailable", "delegated", "builtin", "workforce_builder"]
+)
+async def test_runner_reviews_input_before_building_context(monkeypatch, case) -> None:
+    unavailable = case == "unavailable"
+    hook = AsyncMock(
+        return_value=input_review.InputReviewResult(
+            refusal="Review refused.", unavailable=unavailable
+        )
+    )
+    monkeypatch.setattr(input_review, "_review", hook)
+    runner = AgentRunner(
+        agent=Agent(
+            name="reviewed", patterns=[], llm=None, metadata={"agent_type": case}
+        )
+    )
+    if case == "delegated":
+        with bind_output_review_agent(42):
+            result = await runner.run("Candidate", execution_id="reviewed")
+    else:
+        result = await runner.run("Candidate", execution_id="reviewed")
+    assert result["success"] is (case == "blocked")
+    assert result["output"] == "Review refused."
+    assert runner.context_manager.get_context("reviewed") is None
+    request = hook.await_args.args[0]
+    assert request.source == ("new_run" if case in {"blocked", "unavailable"} else case)
+    assert request.delegated_agent_id == (42 if case == "delegated" else None)
+
+
+@pytest.mark.asyncio
+async def test_rejected_reply_leaves_context_and_checkpoint_untouched(
+    monkeypatch,
+) -> None:
+    tracer = FlakyOnceCheckpointStore()
+    runner = AgentRunner(
+        agent=Agent(name="reviewed", patterns=[], llm=None), tracer=tracer
+    )
+    context = ExecutionContext(execution_id="reviewed")
+    runner.context_manager.set_context(context)
+    hook = AsyncMock(
+        return_value=input_review.InputReviewResult(
+            refusal="Try later.", unavailable=True
+        )
+    )
+    monkeypatch.setattr(input_review, "_review", hook)
+    with pytest.raises(input_review.InputReviewRejected, match="Try later") as exc:
+        await runner.inject_user_message(
+            "reviewed",
+            display_message="Candidate",
+            execution_message="Candidate with context",
+            turn_id="reply",
+        )
+    assert exc.value.unavailable
+    assert context.messages == []
+    assert tracer.load_calls == 0 and tracer.by_execution_id == {}
+    request = hook.await_args.args[0]
+    assert (request.source, request.text, request.execution_text) == (
+        "reply",
+        "Candidate",
+        "Candidate with context",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_input_review_contains_host_failure(monkeypatch, caplog, timeout) -> None:
+    async def hook(_request):
+        if timeout:
+            await asyncio.Event().wait()
+        raise RuntimeError("Private prompt content")
+
+    monkeypatch.setattr(input_review, "_review", hook)
+    monkeypatch.setattr(input_review, "get_input_review_timeout_seconds", lambda: 0)
+    result = await input_review.review_input(
+        "run", "Candidate", execution_text="Candidate"
+    )
+    assert result.unavailable and result.refusal == input_review.UNAVAILABLE_INPUT
+    assert "Private prompt content" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict", [None, input_review.InputReviewResult(unavailable=True)]
+)
+async def test_input_review_rejects_invalid_or_incomplete_verdict(
+    monkeypatch, verdict
+) -> None:
+    monkeypatch.setattr(input_review, "_review", AsyncMock(return_value=verdict))
+    result = await input_review.review_input(
+        "run", "Candidate", execution_text="Candidate"
+    )
+    assert result.unavailable and result.refusal == input_review.UNAVAILABLE_INPUT
+
+
+@pytest.mark.asyncio
+async def test_reply_review_refusal_survives_live_run_finishing(monkeypatch) -> None:
+    tracer = TracerCheckpointStore()
+    runner = AgentRunner(
+        agent=Agent(name="reviewed", patterns=[], llm=None), tracer=tracer
+    )
+    context = ExecutionContext(execution_id="reviewed")
+    runner.context_manager.set_context(context)
+
+    async def refuse(_request):
+        context_checkpoint_gate(context).run_finishing = True
+        return input_review.InputReviewResult(refusal="Reply refused.")
+
+    hook = AsyncMock(side_effect=refuse)
+    monkeypatch.setattr(input_review, "_review", hook)
+    with pytest.raises(input_review.InputReviewRejected, match="Reply refused"):
+        await runner.inject_user_message("reviewed", "Reply", turn_id="turn")
+    hook.assert_awaited_once()
+    assert context.messages == [] and tracer.by_execution_id == {}
+
+
+def test_input_history_filters_both_prompt_representations() -> None:
+    messages = [
+        {"role": "user", "content": " Candidate "},
+        {"role": "user", "content": "Candidate with context"},
+        {"role": "assistant", "content": "Candidate"},
+        {"role": "user", "content": "Other question"},
+    ]
+    excluded = frozenset(
+        map(input_review.input_fingerprint, ("Candidate", "Candidate with context"))
+    )
+    assert input_review.filter_input_history(messages, excluded) == messages[2:]
+
+
+@pytest.mark.asyncio
+async def test_allowed_turn_replays_only_approved_history(monkeypatch) -> None:
+    hook = AsyncMock(
+        return_value=input_review.InputReviewResult(
+            excluded_inputs=frozenset(
+                {input_review.input_fingerprint("Rejected earlier")}
+            )
+        )
+    )
+    monkeypatch.setattr(input_review, "_review", hook)
+    runner = AgentRunner(
+        agent=Agent(
+            name="reviewed",
+            patterns=[FakePattern({"success": True, "output": "Done"})],
+            llm=None,
+        )
+    )
+    result = await runner.run(
+        "New turn",
+        initial_messages=[
+            {"role": "user", "content": "Approved earlier"},
+            {"role": "user", "content": "Rejected earlier"},
+        ],
+    )
+    assert [
+        message.content
+        for message in result["context"].messages
+        if message.role == "user"
+    ] == ["Approved earlier", "New turn"]
+
+
+@pytest.mark.asyncio
+async def test_reply_review_does_not_hold_checkpoint_gate_and_replay_skips_review(
+    monkeypatch,
+) -> None:
+    review_started, finish_review = asyncio.Event(), asyncio.Event()
+
+    async def review(_request):
+        review_started.set()
+        await finish_review.wait()
+        return input_review.InputReviewResult()
+
+    hook = AsyncMock(side_effect=review)
+    monkeypatch.setattr(input_review, "_review", hook)
+    runner = AgentRunner(
+        agent=Agent(name="reviewed", patterns=[], llm=None),
+        tracer=TracerCheckpointStore(),
+    )
+    context = ExecutionContext(execution_id="reviewed")
+    runner.context_manager.set_context(context)
+    injection = asyncio.create_task(
+        runner.inject_user_message(
+            "reviewed", "Reply", turn_id="turn", request_interrupt=False
+        )
+    )
+    try:
+        async with asyncio.timeout(5):
+            await review_started.wait()
+            async with context_checkpoint_gate(context).shared():
+                assert not injection.done()
+    finally:
+        finish_review.set()
+        result = await injection
+    assert result.outcome is UserMessageInjectionOutcome.POSTED_FRESH
+    replay = await runner.inject_user_message(
+        "reviewed", "Reply", turn_id="turn", request_interrupt=False
+    )
+    assert replay.outcome is UserMessageInjectionOutcome.POSTED_REPLAY
+    hook.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_runner_builds_context_and_invokes_pattern(tmp_path: Path) -> None:
     event_loop_thread = threading.get_ident()
     workspace_manager = FakeWorkspaceManager(tmp_path)
@@ -841,9 +1060,11 @@ class CheckpointFailingPattern:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.routing_key: str | None = None
 
     async def run(self, **_: Any) -> dict[str, Any]:
         self.calls += 1
+        self.routing_key = xinference_routing_key.get()
         raise CheckpointPersistenceError("checkpoint writer unavailable")
 
 
@@ -882,6 +1103,57 @@ async def test_runner_aborts_the_run_on_a_checkpoint_durability_failure(
 
     assert first.calls == 1
     assert second.calls == []
+    assert first.routing_key is not None
+    assert xinference_routing_key.get() is None
+
+
+class TaskIdRecordingPattern(FakePattern):
+    """Records the task id a model call made during the run would be logged with."""
+
+    def __init__(self, *, raises: bool = False) -> None:
+        super().__init__({"success": True, "message": "done"})
+        self.raises = raises
+        self.task_id: str | None = None
+
+    async def run(self, **kwargs: Any) -> dict[str, Any]:
+        self.task_id = model_call_task_id.get()
+        if self.raises:
+            raise CheckpointPersistenceError("checkpoint writer unavailable")
+        return await super().run(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_runner_names_the_task_for_model_calls_during_the_run(
+    tmp_path: Path,
+) -> None:
+    pattern = TaskIdRecordingPattern()
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[pattern]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    result = await runner.run(task="Name the task", execution_id="exec-task-id")
+
+    assert result["success"] is True
+    assert pattern.task_id == "exec-task-id"
+    assert model_call_task_id.get() is None
+
+
+@pytest.mark.asyncio
+async def test_runner_stops_naming_the_task_when_the_run_raises(
+    tmp_path: Path,
+) -> None:
+    pattern = TaskIdRecordingPattern(raises=True)
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[pattern]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    with pytest.raises(CheckpointPersistenceError):
+        await runner.run(task="Name the task", execution_id="exec-task-raise")
+
+    assert pattern.task_id == "exec-task-raise"
+    assert model_call_task_id.get() is None
 
 
 @pytest.mark.asyncio
@@ -1563,6 +1835,92 @@ async def test_runner_restores_context_and_pattern_from_checkpoint(
     ]
     assert len(workspace_manager.thread_ids) == 1
     assert workspace_manager.thread_ids[0] != event_loop_thread
+
+
+@pytest.mark.asyncio
+async def test_xinference_routing_key_survives_checkpoint_resume(
+    tmp_path: Path,
+) -> None:
+    keys: list[str | None] = []
+    messages = [{"role": "user", "content": "Continue the task"}]
+
+    class ModelHandle:
+        async def chat(self, *, generate_config: dict[str, Any], **kwargs: Any) -> Any:
+            keys.append(generate_config.get("routing_key"))
+            if generate_config["stream"]:
+
+                async def chunks():
+                    yield {
+                        "choices": [
+                            {"delta": {"content": "ok"}, "finish_reason": "stop"}
+                        ]
+                    }
+
+                return chunks()
+            return {"content": "ok"}
+
+    class ModelPattern(FakePattern):
+        async def run(self, **kwargs: Any) -> dict[str, Any]:
+            llm = kwargs["llm"]
+            await llm.chat(messages=messages)
+            async for _ in llm.stream_chat(messages=messages):
+                pass
+            return await super().run(**kwargs)
+
+    llm = XinferenceLLM()
+    llm._client = MagicMock()
+    llm._model_handle = ModelHandle()
+    llm._supports_session_affinity = True
+    runner = AgentRunner(
+        agent=Agent(name="writer", llm=llm, patterns=[ModelPattern({"success": True})]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    scope_a = ExecutionScope(workspace_segments=("workspace-a",))
+    scope_b = ExecutionScope(workspace_segments=("workspace-b",))
+
+    def recorded_key() -> str:
+        nonstream_key, stream_key = keys
+        keys.clear()
+        assert nonstream_key is not None and nonstream_key == stream_key
+        return nonstream_key
+
+    token = current_user_id.set(42)
+    try:
+        with ExecutionScopeContext(scope_a):
+            first = await runner.run(task="Initial task", execution_id="task-1")
+            assert first["success"]
+            first_key = recorded_key()
+            restored = await runner.run(
+                task=None,
+                checkpoint={"context": first["context"].to_dict()},
+                resume=True,
+            )
+            assert restored["success"] and recorded_key() == first_key
+            other = await runner.run(task="Another task", execution_id="task-2")
+            assert other["success"]
+            other_task_key = recorded_key()
+        with ExecutionScopeContext(scope_b):
+            other_scope = await runner.run(
+                task="Different scope", execution_id="task-1"
+            )
+            assert other_scope["success"]
+            other_scope_key = recorded_key()
+    finally:
+        current_user_id.reset(token)
+
+    token = current_user_id.set(43)
+    try:
+        with ExecutionScopeContext(scope_a):
+            other_owner = await runner.run(
+                task="Different owner", execution_id="task-1"
+            )
+            assert other_owner["success"]
+            other_owner_key = recorded_key()
+    finally:
+        current_user_id.reset(token)
+    await llm.chat(messages=messages)
+    assert len({first_key, other_task_key, other_scope_key, other_owner_key}) == 4
+    assert keys == [None]
 
 
 @pytest.mark.asyncio
@@ -2894,9 +3252,14 @@ async def test_resume_drops_legacy_router_output_language(tmp_path: Path) -> Non
     restored_child = pattern.state["active_step_contexts"]["step_1"]["metadata"]
     assert OUTPUT_LANGUAGE_METADATA_KEY not in restored_child
     assert OUTPUT_LANGUAGE_SOURCE_METADATA_KEY not in restored_child
-    system_content = result["context"].get_messages_for_llm()[0]["content"]
+    sent = result["context"].get_messages_for_llm()
+    system_content = sent[0]["content"]
     assert "Output language: Simplified Chinese" not in system_content
-    assert "Summarize the release notes in one paragraph." in system_content
+    # The request is sent once, as the latest user message.
+    assert "Summarize the release notes in one paragraph." not in system_content
+    assert [
+        _without_turn_context(m["content"]) for m in sent if m["role"] == "user"
+    ] == ["Summarize the release notes in one paragraph."]
 
 
 @pytest.mark.asyncio
@@ -2936,9 +3299,14 @@ async def test_resume_drops_legacy_plan_output_language(tmp_path: Path) -> None:
     restored_child = pattern.state["active_step_contexts"]["step_1"]["metadata"]
     assert OUTPUT_LANGUAGE_METADATA_KEY not in restored_child
     assert OUTPUT_LANGUAGE_SOURCE_METADATA_KEY not in restored_child
-    system_content = result["context"].get_messages_for_llm()[0]["content"]
+    sent = result["context"].get_messages_for_llm()
+    system_content = sent[0]["content"]
     assert "Output language: Simplified Chinese" not in system_content
-    assert "Summarize the release notes in one paragraph." in system_content
+    # The request is sent once, as the latest user message.
+    assert "Summarize the release notes in one paragraph." not in system_content
+    assert [
+        _without_turn_context(m["content"]) for m in sent if m["role"] == "user"
+    ] == ["Summarize the release notes in one paragraph."]
 
 
 @pytest.mark.asyncio
@@ -3269,3 +3637,37 @@ def test_the_marker_is_stamped_before_any_client_metadata_is_merged(
     runner._apply_request_context = record  # type: ignore[method-assign]
     runner._merge_context_metadata(context, {"request_context": {"a": 1}})
     assert seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_runner_finishes_cache_when_pattern_exits_without_error_hook(
+    tmp_path: Path,
+) -> None:
+    from xagent.core.agent.runtime import ExecutionInterrupted
+
+    events = []
+    runtimes = []
+
+    async def notify(payload):
+        events.append(payload)
+
+    class InterruptedPattern:
+        async def run(self, **kwargs):
+            runtime = kwargs["runtime"]
+            runtimes.append(runtime)
+            await runtime.on_pattern_start(context=kwargs["context"], pattern=self)
+            runtime._cache_session.register(("runner-interrupt", "model"), notify)
+            raise ExecutionInterrupted("stopped without pattern error hook")
+
+    runner = AgentRunner(
+        agent=Agent(name="interrupted", patterns=[InterruptedPattern()]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    result = await runner.run(task="work", execution_id="cache-interrupted")
+    assert result["status"] == "interrupted"
+    runtime = runtimes[0]
+    if runtime._cache_session._publisher is not None:
+        await runtime._cache_session._publisher
+    assert not runtime.pattern_error_reported
+    assert runtime._cache_pattern_count == 0
+    assert [item["phase"] for item in events] == ["finished"]

@@ -25,6 +25,7 @@ from xagent.core.model.chat.basic.gemini import (
     _flatten_json_schema,
     _sanitize_schema_for_gemini,
 )
+from xagent.core.model.chat.token_context import TokenContextManager
 from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe.config import (
     MCPFailurePolicy,
@@ -64,6 +65,7 @@ from xagent.core.tools.adapters.vibe.tool_naming_limits import (
     MAX_AGENT_TOOL_NAME_LENGTH,
 )
 from xagent.core.tools.core.mcp import tools as mcp_tools_module
+from xagent.core.tools.core.mcp.composio_requests import COMPOSIO_REQUESTS_META_KEY
 from xagent.core.tools.core.mcp.tools import _tools_with_raw_annotations
 
 
@@ -266,7 +268,7 @@ async def test_mcp_loader_direct_retry_exhaustion_logs_debug_traceback(
 
     monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
     monkeypatch.setattr(mcp_adapter_module.asyncio, "sleep", AsyncMock())
-    caplog.set_level("DEBUG")
+    caplog.set_level("DEBUG", logger="xagent.core.tools.adapters.vibe.mcp_adapter")
 
     result = await load_mcp_tools_as_agent_tools(
         {"broken": {"transport": "stdio", "command": "python", "args": []}}
@@ -390,6 +392,11 @@ def test_hubspot_property_tools_direct_named_contact_lookups_to_record_search(
 
     assert "property definitions, not CRM record values" in adapter.description
     assert "call search_crm_objects" in adapter.description
+    assert "query_crm_data to count or group records" in adapter.description
+    if tool_name == "search_properties":
+        assert "call get_properties when you need its exact option values" in (
+            adapter.description
+        )
     assert adapter.metadata.description == adapter.description
 
 
@@ -406,6 +413,30 @@ def test_hubspot_record_search_guides_exact_email_and_requested_property_lookup(
     assert "no matching contact is visible to the connected user" in (
         adapter.description
     )
+    assert "use query_crm_data with COUNT(*) and GROUP BY" in adapter.description
+    assert "keep paging with the returned offset" in adapter.description
+    assert "check whether it is a list with query_segments" in adapter.description
+
+
+def test_hubspot_query_crm_data_guides_group_resolution_and_date_bounds():
+    adapter = _build_mcp_tool_adapter(
+        "HubSpot",
+        {"transport": "streamable_http", "url": "https://mcp.hubspot.com"},
+        _mcp_tool("query_crm_data"),
+    )
+
+    description = adapter.description
+    assert "once for each object type it could belong to" in description
+    assert "preferring a current one over one labelled old or deprecated" in (
+        description
+    )
+    assert "then call get_properties on that property" in description
+    assert "the exact option value it lists" in description
+    assert "check whether it is a list with query_segments" in description
+    assert "Count records with COUNT(*)" in description
+    assert "rewrite the bounds as date-only literals" in description
+    assert "never report yearly totals" in description
+    assert "LEAD records have hs_createdate, not createdate" in description
 
 
 @pytest.mark.parametrize("tool_name", ["get_user_details", "discover_hubspot_schema"])
@@ -425,9 +456,27 @@ def test_hubspot_access_tools_require_evidence_before_reporting_permissions(
     )
 
 
+def test_hubspot_organization_details_answers_account_identity_questions():
+    adapter = _build_mcp_tool_adapter(
+        "HubSpot",
+        {"transport": "streamable_http", "url": "https://mcp.hubspot.com"},
+        _mcp_tool("get_organization_details"),
+    )
+
+    description = adapter.description.casefold()
+    assert "which hubspot account or portal" in description
+    assert "such as the account name or hub/portal id" in description
+    assert "could not verify the account" in description
+
+
 @pytest.mark.parametrize(
     ("server_name", "tool_name"),
-    [("Custom CRM", "search_crm_objects"), ("HubSpot", "unrelated_tool")],
+    [
+        ("Custom CRM", "search_crm_objects"),
+        ("Custom CRM", "get_organization_details"),
+        ("Custom CRM", "query_crm_data"),
+        ("HubSpot", "unrelated_tool"),
+    ],
 )
 def test_hubspot_named_contact_guidance_is_scoped_to_known_hosted_tools(
     server_name,
@@ -584,6 +633,7 @@ def test_build_mcp_tool_adapter_marks_all_tools_safe_when_server_opts_in():
         ("Slack", "slack_upload_file", "file_path"),
         ("Jira", "jira_add_attachment", "file_path"),
         ("Facebook Pages", "facebook_publish_image_post", "file_path"),
+        ("LinkedIn", "create_post", "image_path"),
     ],
 )
 def test_durable_upload_mapping_covers_builtin_connectors(
@@ -591,6 +641,175 @@ def test_durable_upload_mapping_covers_builtin_connectors(
 ):
     assert _durable_upload_fields(server_name, tool_name) == (field_name,)
     assert _durable_upload_fields("Google_Drive", "google_drive_upload_file") == ()
+
+
+def test_durable_upload_mapping_covers_all_ticket_attachment_fields():
+    assert _durable_upload_fields("jira-ticket", "jira_ticket_create") == (
+        "attachment_path",
+        "attachment_path_2",
+        "attachment_path_3",
+    )
+
+
+def _ticket_create_adapter(workspace):
+    mcp_tool = SimpleNamespace(
+        name="jira_ticket_create",
+        description="Create a ticket",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "attachment_path": {"type": "string"},
+                "attachment_path_2": {"type": "string"},
+                "attachment_path_3": {"type": "string"},
+            },
+        },
+    )
+    return _build_mcp_tool_adapter(
+        "jira-ticket",
+        {"transport": "stdio", "command": "python", "args": []},
+        mcp_tool,
+        workspace=workspace,
+    )
+
+
+class _TicketWorkspace:
+    def __init__(self):
+        self.staged = []
+        self.discarded = []
+
+    def stage_file_for_external_upload(self, file_id):
+        self.staged.append(file_id)
+        return f"/task/temp/.xagent-internal/mcp-upload/staged/{file_id}.bin"
+
+    def discard_staged_external_upload(self, path):
+        self.discarded.append(path)
+
+
+_TICKET_REFS = {
+    "attachment_path": "file:11111111-1111-4111-8111-111111111111",
+    "attachment_path_2": "file:22222222-2222-4222-8222-222222222222",
+    "attachment_path_3": "file:33333333-3333-4333-8333-333333333333",
+}
+
+
+def _staged_path(field):
+    file_id = _TICKET_REFS[field].removeprefix("file:")
+    return f"/task/temp/.xagent-internal/mcp-upload/staged/{file_id}.bin"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ["attachment_path", "attachment_path_2", "attachment_path_3"],
+        ["attachment_path_3"],
+    ],
+)
+async def test_ticket_create_stages_and_cleans_every_attachment_field(
+    monkeypatch, fields
+):
+    workspace = _TicketWorkspace()
+    adapter = _ticket_create_adapter(workspace)
+    captured = {}
+
+    class FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            captured["name"] = name
+            captured["arguments"] = arguments
+            return CallToolResult(content=[], isError=False)
+
+    @asynccontextmanager
+    async def fake_create_session(_connection):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+
+    result = await adapter.run_json_async(
+        {"summary": "Login broken", **{f: _TICKET_REFS[f] for f in fields}}
+    )
+
+    assert result["is_error"] is False
+    assert captured["name"] == "jira_ticket_create"
+    assert captured["arguments"]["summary"] == "Login broken"
+    for field in fields:
+        assert captured["arguments"][field] == _staged_path(field)
+    for field in set(_TICKET_REFS) - set(fields):
+        assert field not in captured["arguments"]
+    assert workspace.staged == [_TICKET_REFS[f].removeprefix("file:") for f in fields]
+    assert workspace.discarded == [_staged_path(f) for f in fields]
+
+
+@pytest.mark.asyncio
+async def test_ticket_create_discards_every_staged_file_when_connector_raises(
+    monkeypatch,
+):
+    workspace = _TicketWorkspace()
+    adapter = _ticket_create_adapter(workspace)
+
+    class FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            raise RuntimeError("connector failed")
+
+    @asynccontextmanager
+    async def fake_create_session(_connection):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+
+    result = await adapter.run_json_async({"summary": "Login broken", **_TICKET_REFS})
+
+    assert result["is_error"] is True
+    assert workspace.discarded == [_staged_path(f) for f in _TICKET_REFS]
+
+
+@pytest.mark.asyncio
+async def test_ticket_create_partial_staging_failure_discards_and_never_calls_tool(
+    monkeypatch,
+):
+    missing_id = _TICKET_REFS["attachment_path_2"].removeprefix("file:")
+
+    class PartialWorkspace(_TicketWorkspace):
+        def stage_file_for_external_upload(self, file_id):
+            if file_id == missing_id:
+                raise FileNotFoundError(file_id)
+            return super().stage_file_for_external_upload(file_id)
+
+    workspace = PartialWorkspace()
+    adapter = _ticket_create_adapter(workspace)
+    called = []
+
+    class FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            called.append(name)
+            return CallToolResult(content=[], isError=False)
+
+    @asynccontextmanager
+    async def fake_create_session(_connection):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+
+    result = await adapter.run_json_async(
+        {
+            "summary": "Login broken",
+            "attachment_path": _TICKET_REFS["attachment_path"],
+            "attachment_path_2": _TICKET_REFS["attachment_path_2"],
+        }
+    )
+
+    assert result["is_error"] is True
+    assert called == []
+    assert workspace.discarded == [_staged_path("attachment_path")]
 
 
 def test_external_media_mapping_is_limited_to_builtin_instagram():
@@ -834,6 +1053,352 @@ async def test_instagram_registered_workspace_path_is_substituted():
         "image_url": temporary_url,
     }
     assert replacements[temporary_url] == f"file:{file_id}"
+
+
+def test_facebook_page_image_binding_falls_back_to_the_connector_upload():
+    # Why: the catalog name is "Facebook Pages"; a "facebook" key would never
+    # match, and native grants must keep their multipart upload as a fallback.
+    binding = _external_media_binding("Facebook Pages", "facebook_publish_image_post")
+
+    assert binding is not None
+    assert binding.purpose == "facebook-publish"
+    assert (binding.file_argument, binding.url_argument) == ("file_path", "image_url")
+    assert binding.upload_fallback is True
+    instagram = _external_media_binding("Instagram", "instagram_publish_image")
+    assert instagram.upload_fallback is False
+
+
+_FACEBOOK_FILE_ID = "5b0e2d4c-3a7f-4c11-9a54-0d2f6c1e8b21"
+_FACEBOOK_STAGED_PATH = "/task/temp/.xagent-internal/mcp-upload/staged/photo.png"
+
+
+class _FacebookWorkspace:
+    """Records which way a workspace image was handed to the connector."""
+
+    def __init__(self, *, issue, registered_paths=None):
+        self._issue = issue
+        self.registered_paths = registered_paths or {}
+        self.issued = []
+        self.staged = []
+        self.discarded = []
+
+    def issue_external_media_url_detached(self, file_id, purpose):
+        self.issued.append((file_id, purpose))
+        return self._issue(file_id)
+
+    def resolve_path(self, path):
+        return Path(path)
+
+    def get_file_id_from_path(self, path):
+        return self.registered_paths.get(path)
+
+    def stage_file_for_external_upload(self, file_id):
+        self.staged.append(file_id)
+        return _FACEBOOK_STAGED_PATH
+
+    def discard_staged_external_upload(self, path):
+        self.discarded.append(path)
+
+
+async def _run_facebook_publish(monkeypatch, workspace, file_path, reply="ok"):
+    adapter = _build_mcp_tool_adapter(
+        "Facebook Pages",
+        {"transport": "stdio", "command": "python", "args": []},
+        SimpleNamespace(
+            name="facebook_publish_image_post",
+            description="Publish an image post",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "page_id": {"type": "string"},
+                    "image_url": {"type": "string"},
+                    "file_path": {"type": "string"},
+                },
+                "required": ["page_id"],
+            },
+        ),
+        workspace=workspace,
+    )
+    captured = {}
+
+    class FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            captured["arguments"] = arguments
+            return CallToolResult(
+                content=[TextContent(type="text", text=reply)], isError=False
+            )
+
+    @asynccontextmanager
+    async def fake_create_session(_connection):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+    result = await adapter.run_json_async({"page_id": "p-1", "file_path": file_path})
+    return adapter, captured.get("arguments"), result
+
+
+@pytest.mark.asyncio
+async def test_facebook_workspace_image_is_sent_as_a_url_not_staged(monkeypatch):
+    # Why: a Composio-proxied grant cannot upload bytes (#3586); Meta must get
+    # a URL, nothing may be staged, and the URL must not reach the model.
+    temporary_url = "https://api.example.test/media?ticket=temporary-secret"
+    workspace = _FacebookWorkspace(issue=lambda _file_id: temporary_url)
+
+    adapter, arguments, result = await _run_facebook_publish(
+        monkeypatch,
+        workspace,
+        f"file:{_FACEBOOK_FILE_ID}",
+        reply=f"posted from {temporary_url}",
+    )
+
+    assert arguments == {"page_id": "p-1", "image_url": temporary_url}
+    assert workspace.issued == [(_FACEBOOK_FILE_ID, "facebook-publish")]
+    assert workspace.staged == []
+    assert temporary_url not in result["content"][0]["text"]
+    assert f"file:{_FACEBOOK_FILE_ID}" in result["content"][0]["text"]
+    assert "TTL-bound access" in adapter.description
+    assert "staged in the current task workspace" not in adapter.description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    ["no public base URL", "Only PNG or JPEG images can be delivered"],
+)
+async def test_facebook_image_falls_back_to_staging_when_no_url_can_be_issued(
+    monkeypatch, reason
+):
+    # Why: native grants upload today. Without a public base URL, or for a
+    # GIF/BMP/TIFF or oversized image the URL path refuses, they must keep the
+    # staged multipart upload rather than regress (#3586 review).
+    from xagent.core.workspace import ExternalMediaNotIssuableError
+
+    def not_issuable(_file_id):
+        raise ExternalMediaNotIssuableError(reason)
+
+    workspace = _FacebookWorkspace(issue=not_issuable)
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, f"file:{_FACEBOOK_FILE_ID}"
+    )
+
+    assert result["is_error"] is False
+    assert arguments == {"page_id": "p-1", "file_path": _FACEBOOK_STAGED_PATH}
+    assert workspace.staged == [_FACEBOOK_FILE_ID]
+    assert workspace.discarded == [_FACEBOOK_STAGED_PATH]
+
+
+@pytest.mark.asyncio
+async def test_facebook_unregistered_workspace_path_is_left_to_the_connector(
+    monkeypatch,
+):
+    # Why: native grants read a plain workspace path themselves today; a path
+    # with no registered file must not turn into a host error.
+    workspace = _FacebookWorkspace(issue=lambda _file_id: "unused")
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, "/task/output/chart.png"
+    )
+
+    assert result["is_error"] is False
+    assert arguments == {"page_id": "p-1", "file_path": "/task/output/chart.png"}
+    assert workspace.issued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_ref",
+    ["file:5b0e2d4c-3a7f-4c11-9a54-0d2f6c1e8b21", "file:internal-upload-7"],
+    ids=["task-less upload", "internal id"],
+)
+async def test_facebook_file_outside_issuance_scope_falls_back_to_staging(
+    monkeypatch, file_ref
+):
+    # Why: issuance only sees files of this exact task, but staging also takes
+    # task-less uploads and internal-* ids; native grants staged those before
+    # the binding and must keep doing so (#3588 review).
+    def outside_scope(_file_id):
+        raise FileNotFoundError("Registered image was not found")
+
+    workspace = _FacebookWorkspace(issue=outside_scope)
+
+    _, arguments, result = await _run_facebook_publish(monkeypatch, workspace, file_ref)
+
+    assert result["is_error"] is False
+    assert arguments == {"page_id": "p-1", "file_path": _FACEBOOK_STAGED_PATH}
+    assert workspace.staged == [file_ref.removeprefix("file:")]
+
+
+@pytest.mark.asyncio
+async def test_facebook_missing_file_still_errors_after_the_fallback(monkeypatch):
+    # Why: falling back on "not found" must not hide a file that is really
+    # missing; staging resolves it again and reports it, and nothing runs.
+    class Workspace(_FacebookWorkspace):
+        def stage_file_for_external_upload(self, file_id):
+            raise FileNotFoundError(file_id)
+
+    def missing(_file_id):
+        raise FileNotFoundError("Registered image was not found")
+
+    workspace = Workspace(issue=missing)
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, f"file:{_FACEBOOK_FILE_ID}"
+    )
+
+    assert result["is_error"] is True
+    assert "not found or not accessible" in result["content"][0]["text"]
+    assert arguments is None
+
+
+@pytest.mark.asyncio
+async def test_facebook_other_issuance_errors_do_not_fall_back(monkeypatch):
+    # Why: only "cannot issue" and "not in issuance scope" may fall back; any
+    # other failure must surface, with nothing staged and no connector call.
+    def broken(_file_id):
+        raise ValueError("Registered image could not be read for external delivery")
+
+    workspace = _FacebookWorkspace(issue=broken)
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, f"file:{_FACEBOOK_FILE_ID}"
+    )
+
+    assert result["is_error"] is True
+    assert result["content"][0]["text"] == (
+        "Registered image could not be read for external delivery"
+    )
+    assert workspace.staged == []
+    assert arguments is None
+
+
+@pytest.mark.asyncio
+async def test_facebook_rejects_both_image_url_and_file_path(monkeypatch):
+    # Why: the binding replaces file_path with image_url; with both supplied
+    # it must refuse rather than pick one or post twice.
+    workspace = _FacebookWorkspace(issue=lambda _file_id: "unused")
+    adapter = _build_mcp_tool_adapter(
+        "Facebook Pages",
+        {"transport": "stdio", "command": "python", "args": []},
+        SimpleNamespace(
+            name="facebook_publish_image_post",
+            description="Publish an image post",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "page_id": {"type": "string"},
+                    "image_url": {"type": "string"},
+                    "file_path": {"type": "string"},
+                },
+            },
+        ),
+        workspace=workspace,
+    )
+
+    result = await adapter.run_json_async(
+        {
+            "page_id": "p-1",
+            "image_url": "https://example.test/a.png",
+            "file_path": f"file:{_FACEBOOK_FILE_ID}",
+        }
+    )
+
+    assert result["is_error"] is True
+    assert (
+        result["content"][0]["text"] == "Provide exactly one of image_url or file_path."
+    )
+    assert workspace.issued == []
+    assert workspace.staged == []
+
+
+@pytest.mark.asyncio
+async def test_facebook_registered_workspace_path_becomes_a_url(monkeypatch):
+    # Why: the model often passes the workspace path of a generated image
+    # rather than file:<id>; a registered path must also go out as a URL.
+    temporary_url = "https://api.example.test/media?ticket=temporary-secret"
+    workspace = _FacebookWorkspace(
+        issue=lambda _file_id: temporary_url,
+        registered_paths={"/task/output/generated.png": _FACEBOOK_FILE_ID},
+    )
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, "/task/output/generated.png"
+    )
+
+    assert result["is_error"] is False
+    assert arguments == {"page_id": "p-1", "image_url": temporary_url}
+    assert workspace.issued == [(_FACEBOOK_FILE_ID, "facebook-publish")]
+    assert workspace.staged == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["not issuable", "not found"])
+async def test_facebook_registered_workspace_path_falls_back_when_no_url_is_issued(
+    monkeypatch, error
+):
+    # Why: a registered workspace path takes the same issuance step as
+    # file:<id>. When no URL is issued for it, a native grant must still post
+    # the image: the path goes to the connector unchanged, which reads it
+    # itself, rather than the call failing.
+    from xagent.core.workspace import ExternalMediaNotIssuableError
+
+    def no_url(_file_id):
+        if error == "not issuable":
+            raise ExternalMediaNotIssuableError("no public base URL")
+        raise FileNotFoundError("Registered image was not found")
+
+    workspace = _FacebookWorkspace(
+        issue=no_url,
+        registered_paths={"/task/output/generated.png": _FACEBOOK_FILE_ID},
+    )
+
+    _, arguments, result = await _run_facebook_publish(
+        monkeypatch, workspace, "/task/output/generated.png"
+    )
+
+    assert result["is_error"] is False
+    assert workspace.issued == [(_FACEBOOK_FILE_ID, "facebook-publish")]
+    assert arguments == {"page_id": "p-1", "file_path": "/task/output/generated.png"}
+    assert workspace.staged == []
+
+
+@pytest.mark.asyncio
+async def test_instagram_still_fails_without_a_public_base_url(monkeypatch):
+    # Why: only Facebook has an upload to fall back to; Instagram must keep
+    # reporting the missing base URL instead of passing file_path through.
+    from xagent.core.workspace import ExternalMediaNotIssuableError
+
+    class Workspace:
+        def issue_external_media_url_detached(self, file_id, purpose):
+            raise ExternalMediaNotIssuableError("no public base URL")
+
+    captured = {}
+
+    class FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            captured["called"] = True
+            return CallToolResult(content=[], isError=False)
+
+    @asynccontextmanager
+    async def fake_create_session(_connection):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+    adapter = _instagram_adapter_for_workspace(Workspace())
+
+    result = await adapter.run_json_async(
+        {"instagram_account_id": "ig-1", "file_path": f"file:{_FACEBOOK_FILE_ID}"}
+    )
+
+    assert result["is_error"] is True
+    assert result["content"][0]["text"] == "no public base URL"
+    assert "called" not in captured
 
 
 @pytest.mark.asyncio
@@ -1688,7 +2253,7 @@ def test_resolver_401_evidence_degrades_when_mcp_oauth_unimportable():
     which needs sqlalchemy (directly, and transitively through
     xagent.web.services.__init__'s other eager imports). That's fine on
     the backend host, but this function runs inside MCPToolAdapter.
-    run_json_async -- the exact class/method tool_runner.py reconstructs
+    run_json_async -- the host-owned adapter entrypoint
     and calls for every sandboxed npx/uvx MCP tool call (see PR #1710) --
     and the sandbox never installs sqlalchemy. A 401 from a sandboxed
     OAuth-protected connector (e.g. Xero, once its access token expires
@@ -3514,14 +4079,16 @@ async def test_real_mcp_session_retries_nested_resolver_401_once(monkeypatch, ca
     nested_failures = []
     retry = adapter._retry_after_authorization_failure
 
-    async def _observe_nested_failure(exc, attempted_args, attempted_meta):
+    async def _observe_nested_failure(
+        exc, attempted_args, attempted_meta, **retry_options
+    ):
         nested_failures.append(exc)
         responses = list(mcp_adapter_module._strict_http_401_responses(exc))
         assert len(responses) == 1
         assert responses[0].headers.get_list("WWW-Authenticate") == [
             'Bearer error="invalid_token", scope="records.read"'
         ]
-        return await retry(exc, attempted_args, attempted_meta)
+        return await retry(exc, attempted_args, attempted_meta, **retry_options)
 
     monkeypatch.setattr(
         adapter, "_retry_after_authorization_failure", _observe_nested_failure
@@ -7756,3 +8323,233 @@ def test_google_slides_thumbnail_download_registration(server_name, expected):
     )
     assert adapter._workspace_download_field == expected
     assert ("durable file_ref" in adapter.description) == (expected is not None)
+
+
+# --- Composio metering -------------------------------------------------------
+
+_COMPOSIO_CONNECTION = {
+    "transport": "stdio",
+    "command": "python",
+    "args": [],
+    # Set by the server config for a connector whose subprocess runs on a
+    # Composio grant; every other server's config omits it.
+    "composio": True,
+}
+
+
+def _composio_adapter(connection: Optional[dict[str, Any]] = None) -> MCPToolAdapter:
+    return MCPToolAdapter(
+        mcp_tool=_mcp_tool(),
+        connection=dict(connection or _COMPOSIO_CONNECTION),
+        name_prefix="mcp_Gmail_",
+        source_server="gmail",
+    )
+
+
+def _session_returning(text: str = "ok", *, meta: Any = None, is_error: bool = False):
+    class _FakeSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)],
+                isError=is_error,
+                _meta=meta,
+            )
+
+    @asynccontextmanager
+    async def _fake_create_session(_connection):
+        yield _FakeSession()
+
+    return _fake_create_session
+
+
+def _assert_composio_rows(details: list[dict[str, Any]], count: int) -> None:
+    assert len(details) == count
+    for row in details:
+        assert row["call_type"] == "composio"
+        assert row["unit"] == "requests"
+        assert row["quantity"] == 1.0
+        assert row["model_id"] == "platform/composio"
+
+
+@pytest.mark.asyncio
+async def test_a_composio_call_records_one_row_per_accepted_request(monkeypatch):
+    # A Gmail search on a Composio grant lists once and reads one message per
+    # request; the subprocess reports all eleven, and each is one row.
+    monkeypatch.setattr(
+        mcp_adapter_module,
+        "create_session",
+        _session_returning(meta={COMPOSIO_REQUESTS_META_KEY: 11}),
+    )
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is False
+    # The private count the adapter read is not part of the model's result.
+    assert "_composio_requests" not in result
+    _assert_composio_rows(details, 11)
+
+
+@pytest.mark.asyncio
+async def test_a_composio_call_without_a_reported_count_records_nothing(monkeypatch):
+    monkeypatch.setattr(mcp_adapter_module, "create_session", _session_returning())
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is False
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_a_native_connector_call_ignores_a_reported_count(monkeypatch):
+    # A connector holding its own provider token runs natively: it reaches the
+    # provider directly and is not billed to Composio. A `_meta` count on its
+    # result is not trusted.
+    monkeypatch.setattr(
+        mcp_adapter_module,
+        "create_session",
+        _session_returning(meta={COMPOSIO_REQUESTS_META_KEY: 11}),
+    )
+    native_connection = {
+        key: value for key, value in _COMPOSIO_CONNECTION.items() if key != "composio"
+    }
+    adapter = _composio_adapter(native_connection)
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is False
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_a_composio_call_that_raises_records_nothing(monkeypatch):
+    class _FailingSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            raise RuntimeError("connector failed")
+
+    @asynccontextmanager
+    async def _fake_create_session(_connection):
+        yield _FailingSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", _fake_create_session)
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is True
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_a_composio_error_result_still_records_the_accepted_requests(monkeypatch):
+    # A call that failed after Composio had accepted requests brings its count
+    # back on the error result; those requests were billed and are recorded.
+    monkeypatch.setattr(
+        mcp_adapter_module,
+        "create_session",
+        _session_returning(
+            "connector failed", meta={COMPOSIO_REQUESTS_META_KEY: 2}, is_error=True
+        ),
+    )
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is True
+    _assert_composio_rows(details, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_retried_composio_call_counts_only_the_retrys_requests(monkeypatch):
+    """A retry runs in a new subprocess, so its count is the whole bill.
+
+    The failed attempt's accepted requests were not brought back with the
+    exception, and the retry's requests must not be counted twice either.
+    """
+    calls: list[int] = []
+
+    async def _failing_then_retried(_self, connection, tool_args, tool_meta):
+        calls.append(1)
+        raise RuntimeError("first attempt failed")
+
+    monkeypatch.setattr(MCPToolAdapter, "_execute_mcp_call", _failing_then_retried)
+    monkeypatch.setattr(
+        MCPToolAdapter,
+        "_retry_after_authorization_failure",
+        AsyncMock(
+            return_value={
+                "content": [{"text": "ok"}],
+                "is_error": False,
+                "_composio_requests": 3,
+            }
+        ),
+    )
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is False
+    assert len(calls) == 1
+    _assert_composio_rows(details, 3)
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        None,
+        {},
+        {COMPOSIO_REQUESTS_META_KEY: None},
+        {COMPOSIO_REQUESTS_META_KEY: "3"},
+        {COMPOSIO_REQUESTS_META_KEY: 3.0},
+        {COMPOSIO_REQUESTS_META_KEY: -1},
+        {COMPOSIO_REQUESTS_META_KEY: True},
+        {COMPOSIO_REQUESTS_META_KEY: [3]},
+    ],
+    ids=["none", "empty", "null", "str", "float", "negative", "bool", "list"],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_reported_count_records_nothing(monkeypatch, meta):
+    monkeypatch.setattr(
+        mcp_adapter_module, "create_session", _session_returning(meta=meta)
+    )
+    adapter = _composio_adapter()
+
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async({})
+        details = manager.get_usage().details
+
+    assert result["is_error"] is False
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_composio_metering_without_a_run_context_does_not_raise(monkeypatch):
+    monkeypatch.setattr(
+        mcp_adapter_module,
+        "create_session",
+        _session_returning(meta={COMPOSIO_REQUESTS_META_KEY: 2}),
+    )
+    adapter = _composio_adapter()
+
+    result = await adapter.run_json_async({})
+
+    assert result["is_error"] is False

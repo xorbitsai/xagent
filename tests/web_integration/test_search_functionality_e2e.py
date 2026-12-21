@@ -367,7 +367,7 @@ class TestRealTimeSearch:
             data={"collection": collection_name, "query_text": "Python"},
             headers=auth_headers,
         )
-        assert before.status_code == 404, http_detail(before)
+        assert before.status_code == 403, http_detail(before)
 
         _ingest(client, auth_headers, files["python_tutorial.txt"], collection_name)
 
@@ -449,8 +449,8 @@ class TestSearchErrorHandling:
             headers=auth_headers,
         )
 
-        # Nonexistent collection returns 404
-        assert search_response.status_code == 404
+        # A name outside the caller's listing is denied, not disclosed as absent
+        assert search_response.status_code == 403
 
     @pytest.mark.e2e
     @pytest.mark.slow

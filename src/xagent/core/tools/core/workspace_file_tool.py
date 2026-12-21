@@ -11,11 +11,32 @@ import logging
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, TextIO, Union
 
 from pydantic import BaseModel
 
+from ....config import (
+    get_deepdoc_local_pdf_enabled,
+    get_read_file_pdf_remote_wait_seconds,
+    get_read_file_pdf_text_max_pages,
+    get_read_file_pdf_text_timeout_seconds,
+)
+from ....providers.pdf_parser.base import (
+    ParsedFigures,
+    ParsedTable,
+    ParseResult,
+)
+from ....providers.pdf_parser.deepdoc_remote import (
+    REASON_NO_TEXT,
+    REASON_PDF_NO_PAGES,
+    REASON_PDF_TOO_MANY_PAGES,
+    REASON_REJECTED,
+    REASON_TOO_MANY_PAGES,
+    RECOGNITION_MAX_PAGES,
+    DeepDocRemoteUnavailableError,
+)
 from ...file_ref import (
     build_workspace_file_ref,
     parse_file_id_ref,
@@ -32,6 +53,7 @@ from ..tool_result_spill import (
     spill_dir_for_workspace,
     spill_read_unavailable,
 )
+from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction_result
 from .document_parser import DocumentCapabilities, DocumentParseArgs, parse_document
 from .file_tool import (
     EditOperation,
@@ -40,8 +62,31 @@ from .file_tool import (
     _slice_lines,
     get_image_metadata,
 )
+from .pdf_text_layer import (
+    PdfTextLayer,
+    format_pdf_text_layer,
+    read_pdf_text_layer,
+    unread_pages_note,
+)
 
 logger = logging.getLogger(__name__)
+
+# How much of its wait budget extract_document keeps for the one retry a
+# capacity refusal earns. Below this the retry would most likely be abandoned
+# mid-parse, and a request the caller dropped may still be running -- and
+# billed -- on the service, so the text layer is the better answer than an
+# attempt that short.
+_CAPACITY_RETRY_MIN_SECONDS = 30.0
+
+# Both page-count refusals -- the client's ``pdf_too_many_pages`` wording and
+# the gateway's ``too_many_ocr_pages`` -- support advising a smaller PDF.
+_PAGE_COUNT_REFUSALS = frozenset({REASON_PDF_TOO_MANY_PAGES, REASON_TOO_MANY_PAGES})
+
+# The published limit as the model reads it: the number the service publishes,
+# never a claim about the endpoint this client talks to.
+_PUBLISHED_LIMIT_NOTE = (
+    f", and the published reference limit is {RECOGNITION_MAX_PAGES} pages per request"
+)
 
 
 def is_document_file(file_path: str) -> bool:
@@ -50,128 +95,440 @@ def is_document_file(file_path: str) -> bool:
     return Path(file_path).suffix.lower() in document_extensions
 
 
+@dataclass(frozen=True)
+class ExtractedDocument:
+    """Text taken from a document, and whether it is the whole document.
+
+    ``complete`` is False when the text came from the PDF's own text layer
+    because full recognition was unavailable: scanned pages carry no text
+    there, so the reader may want to ask again later instead of treating this
+    as final.
+    """
+
+    text: str
+    complete: bool
+
+
+def _read_text(handle: TextIO, start_line: int | None, end_line: int | None) -> str:
+    """Read an open text file whole, or the 1-based inclusive line range asked for."""
+    if start_line is not None or end_line is not None:
+        return _read_line_range(handle, start_line=start_line, end_line=end_line)
+    return handle.read()
+
+
 def extract_text_from_document(file_path: str) -> str:
     """Extract text content from a document file using document parser with fallback."""
+    return extract_document(file_path).text
+
+
+def extract_document(file_path: str) -> ExtractedDocument:
+    """Extract a document's text, preferring recognition over the text layer.
+
+    A PDF is read through its text layer only when the deployment has switched
+    DeepDoc's local models off, which makes the text layer the fallback for an
+    unavailable remote service rather than a first choice.
+    """
+    if Path(file_path).suffix.lower() == ".pdf" and not get_deepdoc_local_pdf_enabled():
+        return _extract_pdf_without_local_deepdoc(file_path)
+    return ExtractedDocument(
+        text=_extract_with_parser_fallbacks(file_path), complete=True
+    )
+
+
+def _extract_with_parser_fallbacks(file_path: str) -> str:
+    """Return DeepDoc's non-empty text, raising if it produced none.
+
+    DeepDoc is the only parser that meets the figure capability the parse asks
+    for, so there is no second parser to fall through to.
+    """
     file_ext = Path(file_path).suffix.lower()
-
-    # Try different parsers in order of preference
-    parsers_to_try = []
-
-    if file_ext == ".pdf":
-        parsers_to_try = ["deepdoc", "unstructured", "pypdf", "pdfplumber", "pymupdf"]
-    elif file_ext == ".docx":
-        parsers_to_try = ["deepdoc"]  # Only DeepDoc supports DOCX
-    elif file_ext in [".xlsx", ".xls", ".csv"]:
-        parsers_to_try = ["deepdoc"]
-    elif file_ext == ".md":
-        parsers_to_try = ["deepdoc"]
-    else:
-        parsers_to_try = ["deepdoc"]
-
     last_error: Exception | None = None
-    for parser_name in parsers_to_try:
+
+    for parser_name in ["deepdoc"]:
         try:
-            logger.debug(f"Trying to parse {file_path} with {parser_name}")
-
-            # Run the async document parser in sync context
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-            try:
-                parse_args = DocumentParseArgs(
-                    file_path=file_path,
-                    parser_name=parser_name,
-                    capabilities=DocumentCapabilities(
-                        capability_text=True,
-                        capability_figure=True,
-                        requires_full_text_result=True,
-                        requires_segmented_result=False,
-                        use_local_parser=True,
-                    ),
-                )
-
-                result = loop.run_until_complete(parse_document(parse_args))
-
-                # Extract text from all segments
-                text_parts = []
-                if result.text_segments:
-                    text_parts.extend(
-                        [segment.text for segment in result.text_segments]
-                    )
-
-                # Add table content if available
-                if result.tables:
-                    for table in result.tables:
-                        if table.html:
-                            text_parts.append(f"Table:\n{table.html}")
-
-                # Add figure captions if available
-                if result.figures:
-                    for figure in result.figures:
-                        if figure.text:
-                            text_parts.append(f"Figure: {figure.text}")
-
-                text_content = "\n\n".join(text_parts) if text_parts else ""
-
-                if text_content.strip():
-                    logger.info(f"Successfully parsed {file_path} with {parser_name}")
-                    return text_content
-                else:
-                    logger.warning(
-                        f"Parser {parser_name} returned empty content for {file_path}"
-                    )
-                    last_error = ValueError(
-                        f"Parser {parser_name} returned empty content"
-                    )
-                    continue
-
-            finally:
-                loop.close()
-
+            text_content = _parse_with_parser(file_path, parser_name)
         except Exception as e:
             logger.warning(f"Failed to parse {file_path} with {parser_name}: {e}")
             last_error = e
             continue
+        if text_content.strip():
+            logger.info(f"Successfully parsed {file_path} with {parser_name}")
+            return text_content
+        logger.warning(f"Parser {parser_name} returned empty content for {file_path}")
+        last_error = ValueError(f"Parser {parser_name} returned empty content")
 
     # All parsers failed, try basic python-docx fallback for DOCX
     if file_ext == ".docx":
-        try:
-            logger.info(f"Attempting python-docx fallback for {file_path}")
-            import docx
-
-            doc: Any = docx.Document(file_path)
-
-            # Extract all paragraphs and tables
-            text_parts = []
-            for paragraph in doc.paragraphs:
-                text_parts.append(paragraph.text)
-
-            # Extract tables
-            for table in doc.tables:
-                table_text = []
-                for row in table.rows:
-                    row_text = [cell.text for cell in row.cells]
-                    table_text.append(" | ".join(row_text))
-                if table_text:
-                    text_parts.append("Table:\n" + "\n".join(table_text))
-
-            content = "\n\n".join([text for text in text_parts if text.strip()])
-            if content.strip():
-                logger.info(
-                    f"Successfully extracted text from {file_path} using python-docx fallback"
-                )
-                return content
-
-        except Exception as docx_error:
-            logger.warning(
-                f"python-docx fallback also failed for {file_path}: {docx_error}"
-            )
+        docx_content = _extract_with_python_docx(file_path)
+        if docx_content:
+            return docx_content
 
     # All parsers and fallbacks failed, raise the last error
     logger.error(f"All parsers failed for {file_path}. Last error: {last_error}")
     raise ValueError(
         f"Unable to parse document {file_path} with any available parser. Last error: {last_error}"
     )
+
+
+def _parse_with_parser(file_path: str, parser_name: str) -> str:
+    """Run one parser over a document and return the text it produced."""
+    logger.debug(f"Trying to parse {file_path} with {parser_name}")
+    result = _run_parse(
+        DocumentParseArgs(
+            file_path=file_path,
+            parser_name=parser_name,
+            capabilities=DocumentCapabilities(
+                capability_text=True,
+                capability_figure=True,
+                requires_full_text_result=True,
+                requires_segmented_result=False,
+                use_local_parser=True,
+            ),
+        )
+    )
+    return _parse_result_text(result)
+
+
+def _run_parse(parse_args: DocumentParseArgs) -> ParseResult:
+    """Run one document parse to completion in an event loop of its own."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+        return loop.run_until_complete(parse_document(parse_args))
+    finally:
+        loop.close()
+
+
+def _parse_result_text(result: ParseResult) -> str:
+    """Join a parse result's segments, tables, and figure captions into text."""
+    text_parts = [segment.text for segment in result.text_segments]
+    text_parts.extend(_table_texts(result.tables))
+    text_parts.extend(_figure_texts(result.figures))
+    return "\n\n".join(text_parts)
+
+
+def _table_texts(tables: List[ParsedTable]) -> list[str]:
+    """Return the HTML of every parsed table that carries any."""
+    return [f"Table:\n{table.html}" for table in tables if table.html]
+
+
+def _figure_texts(figures: List[ParsedFigures]) -> list[str]:
+    """Return the caption of every parsed figure that carries a real one.
+
+    A figure the parser found no caption for goes on to chunking with a stand-in
+    text, which is not something the document says, so it is left out of what
+    the model reads.
+    """
+    return [
+        f"Figure: {figure.text}"
+        for figure in figures
+        if figure.text and not figure.metadata.get("caption_placeholder")
+    ]
+
+
+def _extract_with_python_docx(file_path: str) -> str | None:
+    """Return a DOCX read with python-docx, or None when it cannot be read."""
+    try:
+        logger.info(f"Attempting python-docx fallback for {file_path}")
+        import docx
+
+        document: Any = docx.Document(file_path)
+
+        text_parts = [paragraph.text for paragraph in document.paragraphs]
+        for table in document.tables:
+            rows = [" | ".join(cell.text for cell in row.cells) for row in table.rows]
+            if rows:
+                text_parts.append("Table:\n" + "\n".join(rows))
+
+        content = "\n\n".join(text for text in text_parts if text.strip())
+    except Exception as docx_error:
+        logger.warning(
+            f"python-docx fallback also failed for {file_path}: {docx_error}"
+        )
+        return None
+    if not content:
+        return None
+    logger.info(
+        f"Successfully extracted text from {file_path} using python-docx fallback"
+    )
+    return content
+
+
+def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
+    """Extract a PDF's text without ever running local DeepDoc.
+
+    The remote recognition service gets one bounded attempt, and one more when
+    the first was refused only because the service was out of concurrency
+    slots. When recognition is unavailable -- or not configured at all, or
+    answers without any text -- the PDF's own text layer is read instead:
+    seconds, no OCR, and every page it cannot read reported as such, which
+    beats minutes of local inference that stall the whole web process.
+    """
+    name = Path(file_path).name
+    try:
+        result = _recognize_pdf(file_path)
+    except Exception as exc:
+        failure = _remote_unavailable_error(exc)
+        # Any recognition failure falls back to the text layer, not only the
+        # ones classified as the service being unavailable: an unclassified
+        # error used to surface as "unable to parse" for a PDF whose text was
+        # readable (ITDEV-1572).
+        reason = (
+            failure.reason
+            if failure is not None
+            else f"document recognition failed ({type(exc).__name__})"
+        )
+    else:
+        text = _parse_result_text(result)
+        if text.strip():
+            return ExtractedDocument(text=text, complete=True)
+        # A successful response that carries no text is the same dead end as a
+        # failure: there is nothing to hand the model, and the text layer may
+        # still hold what recognition could not read.
+        reason = REASON_NO_TEXT
+
+    logger.warning(
+        "Recognition unavailable for %s (%s); reading the embedded text layer",
+        name,
+        reason,
+    )
+
+    try:
+        layer = read_pdf_text_layer(
+            file_path,
+            max_pages=get_read_file_pdf_text_max_pages(),
+            timeout_seconds=get_read_file_pdf_text_timeout_seconds(),
+        )
+    except Exception as exc:
+        raise _text_layer_error(name, reason, exc) from exc
+
+    if layer.total_pages == 0:
+        raise _no_pages_error(name, reason)
+    page_count_refused = reason in _PAGE_COUNT_REFUSALS
+    reason = _with_page_count(reason, layer.total_pages)
+    if not any(text is not None for _, text in layer.pages):
+        raise _no_readable_text_error(
+            name, reason, layer, page_count_refused=page_count_refused
+        )
+    return ExtractedDocument(
+        text=format_pdf_text_layer(
+            layer,
+            reason=reason,
+            over_recognition_limit=layer.total_pages > RECOGNITION_MAX_PAGES,
+        ),
+        complete=False,
+    )
+
+
+def _recognize_pdf(file_path: str) -> ParseResult:
+    """Recognize a PDF remotely, waiting out one capacity refusal.
+
+    ``get_read_file_pdf_remote_wait_seconds`` is the budget for both attempts
+    together, so the retry's HTTP read and write timeout is set to what the wait
+    left of it. That timeout bounds each wait for data, not the transfer as a
+    whole, so a transfer that keeps data moving can take longer than it. A
+    second refusal is reported as it came: one retry is what this reader can
+    afford, and the text layer answers instead of a third attempt.
+
+    The wait occupies the calling thread. Through ``read_file`` the cache takes a
+    lock for the entry it is about to write -- the workspace's cache directory
+    plus a key built from the file's content hash, the variant and the input
+    format -- and the wait happens inside it, so another reader of the same
+    content in this process waits for it too. No such lock is held when the cache
+    is not used: a direct ``extract_document`` call, a cache switched off, or a
+    snapshot that could not be prepared. The lock is per process, so readers in
+    different processes -- several workers, say -- that share a cache directory
+    do not wait for each other.
+    """
+    name = Path(file_path).name
+    budget = get_read_file_pdf_remote_wait_seconds()
+    started = time.monotonic()
+    try:
+        return _recognize_remotely(file_path, timeout_seconds=budget)
+    except Exception as exc:
+        failure = _remote_unavailable_error(exc)
+        if failure is None:
+            raise
+        wait = _capacity_wait_seconds(failure, budget - (time.monotonic() - started))
+        if wait is None:
+            raise
+        logger.info(
+            "Recognition is at capacity for %s; waiting %.0fs for one more attempt",
+            name,
+            wait,
+        )
+        time.sleep(wait)
+        # The wait was measured against the budget before it started, but the
+        # thread can wake later than asked -- a stop-the-world pause, a loaded
+        # host. Whatever the wait really cost is gone, so the room the retry
+        # needs is measured again here, and a retry too short to be worth
+        # starting leaves the first refusal standing. Leaving exactly the
+        # minimum is allowed before the wait, but a real ``time.sleep`` only
+        # ever takes longer than asked, so at that boundary the wake usually
+        # lands a fraction short and the retry is dropped; the price is the
+        # wait already spent, and the decision itself is not loosened to hide it.
+        remaining = budget - (time.monotonic() - started)
+        if remaining < _CAPACITY_RETRY_MIN_SECONDS:
+            logger.info(
+                "Recognition of %s: woke with less than %ds of the budget left; "
+                "not retrying",
+                name,
+                _CAPACITY_RETRY_MIN_SECONDS,
+            )
+            raise
+        return _recognize_remotely(file_path, timeout_seconds=remaining)
+
+
+def _recognize_remotely(file_path: str, *, timeout_seconds: float) -> ParseResult:
+    """Run one remote PDF recognition with the given HTTP read and write timeout.
+
+    It bounds each wait for data -- writing the document, then reading the
+    answer -- and not the transfer as a whole, so a large PDF that keeps moving
+    can take longer than that. The token exchange, connecting and waiting for a
+    pool slot keep their own budgets, as they do for every remote parse.
+    """
+    return _run_parse(
+        DocumentParseArgs(
+            file_path=file_path,
+            parser_name="deepdoc",
+            capabilities=DocumentCapabilities(
+                capability_text=True,
+                capability_figure=True,
+                requires_full_text_result=True,
+                requires_segmented_result=False,
+                use_local_parser=True,
+            ),
+            parser_kwargs={"remote_timeout_seconds": timeout_seconds},
+        )
+    )
+
+
+def _capacity_wait_seconds(
+    failure: DeepDocRemoteUnavailableError, remaining_seconds: float
+) -> float | None:
+    """Return how long to wait before one retry, or None to not retry at all.
+
+    Only a refusal that was about the service's concurrency slots, with a wait
+    to match, earns another attempt, and only when the retry would still get
+    ``_CAPACITY_RETRY_MIN_SECONDS`` or more of the caller's budget. Waiting for
+    a shorter one would start a request that is then abandoned mid-parse, and
+    the service may keep running -- and billing -- work the caller dropped.
+    """
+    if not failure.at_capacity or failure.retry_after_seconds is None:
+        return None
+    if remaining_seconds - failure.retry_after_seconds < _CAPACITY_RETRY_MIN_SECONDS:
+        return None
+    return failure.retry_after_seconds
+
+
+def _with_page_count(reason: str, total_pages: int) -> str:
+    """Put the measured page count beside the reason recognition gave.
+
+    The count is measured from this PDF's text layer; the limit quoted with it
+    is only the number the service publishes, which a self-hosted endpoint may
+    set differently. The count is background, never a cause of the failure, and
+    the limit is added only when the reason does not already state it.
+    """
+    over_reference = total_pages > RECOGNITION_MAX_PAGES
+    if reason == REASON_REJECTED:
+        pages = "1 page" if total_pages == 1 else f"{total_pages} pages"
+        counted = f"{reason} without saying why; the PDF has {pages}"
+    elif not over_reference:
+        return reason
+    elif reason in _PAGE_COUNT_REFUSALS:
+        # The service refused this document on its page count; this side adds
+        # only the count it measured, never a verdict of its own.
+        counted = f"{reason}. The text layer counted {total_pages} pages"
+    else:
+        counted = f"{reason}. Separately, the PDF has {total_pages} pages"
+    if over_reference and reason != REASON_PDF_TOO_MANY_PAGES:
+        counted += _PUBLISHED_LIMIT_NOTE
+    return counted
+
+
+def _no_pages_error(name: str, reason: str) -> ValueError:
+    """Return the error for a document the text layer found no pages in.
+
+    When the service said it found no pages and the text layer counted none
+    either, both sides agree and the count can be stated as a fact -- once, not
+    twice. Any other reason is only what the service said, and the text layer's
+    own finding is reported beside it.
+    """
+    if reason == REASON_PDF_NO_PAGES:
+        return ValueError(f"Could not read {name}: the PDF has no pages.")
+    return ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
+
+
+def _text_layer_error(name: str, reason: str, exc: Exception) -> ValueError:
+    """Return the error for a text layer that could not be read at all.
+
+    A missing PyMuPDF deserves its own answer: it is an optional package, so
+    the reader has to know the text layer itself was never attempted rather
+    than that this PDF's text could not be extracted.
+    """
+    if isinstance(exc, ImportError):
+        return ValueError(
+            f"Could not read {name}: {reason}, and reading the PDF's embedded "
+            "text needs the optional PyMuPDF package, which is not installed."
+        )
+    return ValueError(
+        f"Could not read {name}: {reason}, "
+        "and the PDF's embedded text could not be extracted."
+    )
+
+
+def _no_readable_text_error(
+    name: str,
+    reason: str,
+    layer: PdfTextLayer,
+    *,
+    page_count_refused: bool = False,
+) -> ValueError:
+    """Return the error for a text layer in which nothing was readable.
+
+    When a cap ended reading early, only the pages that were read are known to
+    be blank: the rest were never looked at, so calling the whole document
+    scanned would be a conclusion the text layer cannot support.
+
+    A smaller PDF is the answer only when the service itself refused this one on
+    its page count -- the one reason that says the same file will be refused
+    again. Every other failure is reported with the reason it failed for, and
+    with the measured count beside it when the PDF is over the published limit,
+    so advising a split here would turn a guess into a requirement.
+    """
+    if layer.stopped_by is None:
+        detail = "the PDF has no readable embedded text (it is probably scanned)."
+    else:
+        read = len(layer.pages)
+        read_pages = (
+            "the only page read has no readable embedded text"
+            if read == 1
+            else f"the first {read} pages have no readable embedded text"
+        )
+        detail = f"{read_pages}. {unread_pages_note(layer)}"
+    if page_count_refused:
+        detail += (
+            " Retrying the same PDF will not bypass the page limit."
+            " Ask for a smaller PDF containing the requested pages."
+        )
+    return ValueError(f"Could not read {name}: {reason}, and {detail}")
+
+
+def _remote_unavailable_error(
+    exc: BaseException | None,
+) -> DeepDocRemoteUnavailableError | None:
+    """Return the remote-unavailability error at the root of an exception chain.
+
+    ``parse_document`` re-raises whatever the parser raised wrapped in a
+    ``RuntimeError``, so the exception that carries the reason sits one
+    ``__cause__`` link further down.
+    """
+    while exc is not None:
+        if isinstance(exc, DeepDocRemoteUnavailableError):
+            return exc
+        exc = exc.__cause__
+    return None
 
 
 class FileInfo(BaseModel):
@@ -221,6 +578,9 @@ class WorkspaceFileOperations:
                 spill_read_page_chars and exposes only path, start, end and
                 offset. read_spilled_result rejects a value outside 1 to
                 SPILL_READ_MAX_CHARS with ValueError on every read.
+                read_file here returns a file whole, or the lines asked for;
+                the model-facing read_file pages long documents at a limit of
+                its own (see WorkspaceFileTools in adapters/vibe).
         """
         self.workspace = workspace
         self.read_page_chars = page_chars
@@ -245,6 +605,73 @@ class WorkspaceFileOperations:
             )
             raise ValueError("File Operation unavailable") from exc
 
+    def resolve_read_path(self, file_path: str) -> Path:
+        """Resolve a read selector, waiting briefly for the file to appear.
+
+        The search looks in the input directory first and then the output
+        directory. A file another call has just written may take a moment to
+        materialize, so a path that is still absent on the last attempt raises
+        with the directories that were searched instead of being returned.
+        """
+        resolved_path = self._resolve_path_with_search(file_path)
+        logger.debug("Resolved path: %s", resolved_path)
+
+        # Simple retry mechanism for potential timing issues
+        max_retries = 3
+        retry_delay = 0.1  # 100ms
+
+        for attempt in range(1, max_retries + 1):
+            if resolved_path.exists():
+                logger.debug("File found on attempt %d", attempt)
+                return resolved_path
+
+            logger.debug(
+                "File not found on attempt %d, retrying in %.3fs",
+                attempt,
+                retry_delay,
+            )
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+
+        workspace_dirs = [
+            str(self.workspace.input_dir),
+            str(self.workspace.output_dir),
+            str(self.workspace.temp_dir),
+        ]
+        error_msg = (
+            f"File not found: {file_path} "
+            f"(search path: {resolved_path}, "
+            f"workspace directories: {workspace_dirs}, "
+            f"retry attempts: {max_retries})"
+        )
+        logger.error("FileNotFoundError: %s", error_msg)
+        raise FileNotFoundError(error_msg)
+
+    def document_text(self, resolved_path: Path) -> str:
+        """Return a document's extracted text, cached per workspace."""
+        return self.document_extraction(resolved_path).text
+
+    def document_extraction(self, resolved_path: Path) -> ExtractedDocument:
+        """Return a document's extracted text and whether it is complete.
+
+        The text is cached per workspace: the cache hides a recognition pass
+        from the next read of the same bytes, so this is what every caller uses
+        instead of extracting the document itself. ``complete`` is the one the
+        extraction reported, kept with a cached entry too.
+        """
+        text, complete = cached_extraction_result(
+            self.workspace,
+            resolved_path,
+            READ_FILE_CACHE_VARIANT,
+            extract_document,
+        )
+        logger.debug(
+            "Successfully extracted %d characters from document %s",
+            len(text),
+            resolved_path,
+        )
+        return ExtractedDocument(text=text, complete=complete)
+
     def read_file(
         self,
         file_path: str,
@@ -259,54 +686,24 @@ class WorkspaceFileOperations:
             self.workspace.id,
         )
 
-        # Smart search: first look in input directory, then in output directory
-        resolved_path = self._resolve_path_with_search(file_path)
-        logger.debug("Resolved path: %s", resolved_path)
+        resolved_path = self.resolve_read_path(file_path)
+        return self.read_resolved_file(resolved_path, encoding, start_line, end_line)
 
-        # Simple retry mechanism for potential timing issues
-        max_retries = 3
-        retry_delay = 0.1  # 100ms
-
-        for attempt in range(max_retries):
-            if resolved_path.exists():
-                logger.debug("File found on attempt %d", attempt + 1)
-                break
-
-            logger.debug(
-                "File not found on attempt %d, retrying in %.3fs",
-                attempt + 1,
-                retry_delay,
-            )
-
-            if attempt == max_retries - 1:
-                # Last attempt failed, raise detailed error
-                workspace_dirs = [
-                    str(self.workspace.input_dir),
-                    str(self.workspace.output_dir),
-                    str(self.workspace.temp_dir),
-                ]
-                error_msg = (
-                    f"File not found: {file_path} "
-                    f"(search path: {resolved_path}, "
-                    f"workspace directories: {workspace_dirs}, "
-                    f"retry attempts: {max_retries})"
-                )
-                logger.error("FileNotFoundError: %s", error_msg)
-                raise FileNotFoundError(error_msg)
-
-            time.sleep(retry_delay)
-
+    def read_resolved_file(
+        self,
+        resolved_path: Path,
+        encoding: str = "utf-8",
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a path that :meth:`resolve_read_path` returned, without resolving
+        it again."""
         logger.debug("Reading file: %s", resolved_path)
 
         # Check if this is a document file that requires special parsing
         if is_document_file(str(resolved_path)):
             logger.debug("Detected document file, using document parser")
-            content = extract_text_from_document(str(resolved_path))
-            logger.debug(
-                "Successfully extracted %d characters from document %s",
-                len(content),
-                resolved_path,
-            )
+            content = self.document_text(resolved_path)
             if start_line is not None or end_line is not None:
                 return _slice_lines(
                     content,
@@ -318,14 +715,7 @@ class WorkspaceFileOperations:
         # Try to read as regular text file
         try:
             with open(resolved_path, "r", encoding=encoding) as f:
-                if start_line is not None or end_line is not None:
-                    content = _read_line_range(
-                        f,
-                        start_line=start_line,
-                        end_line=end_line,
-                    )
-                else:
-                    content = f.read()
+                content = _read_text(f, start_line, end_line)
                 logger.debug(
                     "Successfully read %d bytes from %s", len(content), resolved_path
                 )
@@ -335,14 +725,7 @@ class WorkspaceFileOperations:
             for fallback_encoding in ["utf-8-sig", "latin-1", "cp1252"]:
                 try:
                     with open(resolved_path, "r", encoding=fallback_encoding) as f:
-                        if start_line is not None or end_line is not None:
-                            content = _read_line_range(
-                                f,
-                                start_line=start_line,
-                                end_line=end_line,
-                            )
-                        else:
-                            content = f.read()
+                        content = _read_text(f, start_line, end_line)
                         logger.debug(
                             "Successfully read %d bytes from %s using %s encoding",
                             len(content),

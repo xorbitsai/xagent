@@ -14,18 +14,28 @@ vi.mock("@/contexts/auth-context", () => ({
 
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
+  uploadWithCollectionMigrationRetry: apiRequestMock,
   parseApiResponse: async (response: { json: () => Promise<unknown> }) => ({
     data: await response.json(),
     text: null,
     isHtml: false,
   }),
-  // Mirrors api-wrapper.ts: detail wins over message. Getting this backwards
-  // silently drops the backend sentence and makes assertions about it vacuous.
+  // Mirrors api-wrapper.ts: a string detail, then detail.message, then message.
+  // Getting this backwards silently drops the backend sentence and makes
+  // assertions about it vacuous.
   getUploadErrorMessage: (
     _response: unknown,
-    parsed: { data?: { detail?: string; message?: string } | null },
+    parsed: { data?: { detail?: unknown; message?: string } | null },
     messages: { generic: string }
-  ) => parsed?.data?.detail || parsed?.data?.message || messages.generic,
+  ) => {
+    const detail = parsed?.data?.detail
+    if (typeof detail === "string" && detail) return detail
+    if (typeof detail === "object" && detail !== null
+      && typeof (detail as { message?: unknown }).message === "string") {
+      return (detail as { message: string }).message
+    }
+    return parsed?.data?.message || messages.generic
+  },
   isJsonRecord: (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value),
   UPLOAD_ERROR_MESSAGES: {},
 }))
@@ -621,6 +631,8 @@ describe("KnowledgeBaseCreationDialog collection naming", () => {
       expect(apiRequestMock).toHaveBeenCalledWith(
         "http://api.local/api/kb/ingest-cloud",
         expect.any(Object),
+        expect.any(Function),
+        expect.any(Object),
       )
     })
     const cloudCall = apiRequestMock.mock.calls.find(
@@ -706,6 +718,100 @@ describe("KnowledgeBaseCreationDialog collection naming", () => {
     } finally {
       consoleErrorSpy.mockRestore()
     }
+  })
+
+  it("shows the backend message, not rename advice, when the knowledge base is already importing", async () => {
+    const busy = "This knowledge base is already importing from a website; try again after it finishes."
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url === "http://api.local/api/models/?category=embedding") {
+        return Promise.resolve(createJsonResponse([]))
+      }
+      if (url === "http://api.local/api/models/user-default") {
+        return Promise.resolve(createJsonResponse({}))
+      }
+      if (url === "http://api.local/api/jobs/capabilities") {
+        return Promise.resolve(createJsonResponse({ kb_ingest_mode: "celery" }))
+      }
+      if (url === "http://api.local/api/kb/ingest-web/jobs") {
+        return Promise.resolve(
+          createJsonResponse(
+            { detail: { code: "kb_collection_importing", message: busy } },
+            false,
+            409
+          )
+        )
+      }
+      throw new Error(`Unhandled apiRequest: ${url}`)
+    })
+
+    const { container } = render(
+      <KnowledgeBaseCreationDialog open={true} onOpenChange={vi.fn()} onSuccess={vi.fn()} />
+    )
+    fireEvent.change(container.querySelector("#collection_name") as HTMLInputElement, {
+      target: { value: "web_collection" },
+    })
+    await goToStep3(container, "web")
+    fireEvent.click(screen.getByText("kb.dialog.createButton"))
+
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith(
+        "kb.errors.webIngestFailed",
+        expect.objectContaining({ description: busy })
+      )
+    })
+    expect(toastErrorMock).not.toHaveBeenCalledWith("kb.errors.nameUnavailable", expect.anything())
+    // The result panel shows the same sentence.
+    expect(await screen.findByText(busy)).toBeInTheDocument()
+  })
+
+  it("clears the upgrading notice once a retried web import is accepted", async () => {
+    const base = apiRequestMock.getMockImplementation()!
+    apiRequestMock.mockImplementation(
+      (url: string, options?: RequestInit, onUpgrading?: () => void) => {
+        if (url === "http://api.local/api/kb/ingest-web/jobs") {
+          onUpgrading?.()
+          return Promise.resolve(
+            createJsonResponse({
+              id: "job-2",
+              user_id: 1,
+              job_type: "kb.ingest.web",
+              queue: "kb",
+              status: "running",
+              progress: { message: "Crawling", completed: 0, total: 1 },
+              result: null,
+              error_message: null,
+              celery_task_id: "task-2",
+              attempts: 1,
+              max_attempts: 3,
+            })
+          )
+        }
+        if (url === "http://api.local/api/jobs/job-2") {
+          return new Promise(() => {})
+        }
+        return base(url, options)
+      }
+    )
+
+    const { container } = render(
+      <KnowledgeBaseCreationDialog open={true} onOpenChange={vi.fn()} onSuccess={vi.fn()} />
+    )
+
+    fireEvent.change(container.querySelector("#collection_name") as HTMLInputElement, {
+      target: { value: "web_collection" },
+    })
+
+    await goToStep3(container, "web")
+    fireEvent.click(screen.getByText("kb.dialog.createButton"))
+
+    await waitFor(() => {
+      expect(
+        apiRequestMock.mock.calls.some(
+          ([url]) => url === "http://api.local/api/jobs/job-2"
+        )
+      ).toBe(true)
+    }, { timeout: 5000 })
+    expect(screen.queryByText(/kb\.migration\.upgrading/)).toBeNull()
   })
 })
 

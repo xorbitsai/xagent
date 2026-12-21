@@ -1,37 +1,66 @@
 """Agent Builder API endpoints for creating and managing custom AI agents."""
 
+import base64
 import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Dict, List, Literal, Optional, cast
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
-from sqlalchemy import String
-from sqlalchemy import cast as sql_cast
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    UploadFile,
+)
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ...config import get_agent_pattern_for_execution_mode, get_uploads_dir
+from ...config import (
+    get_agent_pattern_for_execution_mode,
+    get_sandbox_enabled,
+    get_uploads_dir,
+)
 from ...core.agent.language import (
     detect_prose_script_mismatch,
     render_structured_request_language_policy,
 )
+from ...core.agent.llm_settings import (
+    AgentLLMSettingsConflictError,
+    check_agent_llm_combination,
+    normalize_agent_llm_field,
+    read_agent_llm_field,
+)
 from ...core.agent.service import AgentService
 from ...core.agent.voice_policy import _VOICE_INSTRUCTIONS as _core_voice_instructions
 from ...core.memory.in_memory import InMemoryMemoryStore
-from ...core.tools.core.document_search import find_missing_knowledge_bases
 from ...core.tracing import create_agent_tracer
 from ..auth_dependencies import get_current_user, is_admin_user
 from ..models.agent import Agent, AgentOrigin, AgentStatus
 from ..models.chat_message import TaskChatMessage
 from ..models.database import get_db, release_db_connection_if_clean
 from ..models.model import Model as DBModel
-from ..models.task import Task
+from ..models.task import Task, preview_task_agent_matches, preview_task_flag
 from ..models.user import User
-from ..schemas.agent import PromptContextFieldDeclaration, PromptContextFieldList
+from ..schemas.agent import (
+    AGENT_VERSION_NO_MAX,
+    AgentRollbackPreview,
+    AgentRollbackRequest,
+    AgentRollbackResult,
+    AgentVersionDetail,
+    AgentVersionList,
+    PromptContextFieldDeclaration,
+    PromptContextFieldList,
+    UtcDatetime,
+)
 from ..schemas.agent_api_key import (
     APIKeyGenerateResponse,
     APIKeyMetadataResponse,
@@ -39,21 +68,27 @@ from ..schemas.agent_api_key import (
 )
 from ..schemas.widget import WidgetAllowedDomain
 from ..services import agent_prompt as agent_prompt_service
+from ..services import agent_rollback, agent_versions, config_operations
 from ..services.agent_access import (
     AccessibleAgent,
     accessible_agent_permissions,
     list_accessible_agents,
     query_accessible_agents,
 )
+from ..services.agent_host_settings import stage_agent_host_settings
 from ..services.agent_management import (
     AgentManagementRuntime,
     AgentManagementService,
     AgentWorkforceConflictError,
     DuplicateAgentNameError,
+    KnowledgeBasesNotVisibleError,
+    KnowledgeToolNotEnabledError,
     TemplateNotFoundError,
     TemplateQuickAccessRaceError,
     WorkforceTemplateNotSupportedError,
     is_agent_name_unique_violation,
+    require_knowledge_tool,
+    require_visible_knowledge_bases,
 )
 from ..services.agent_store import (
     AgentStore,
@@ -65,11 +100,31 @@ from ..services.agent_team_scope import (
     get_agent_team_scope,
     owned_agent_clause,
     owns_agent,
+    team_id_of,
 )
+from ..services.agent_versions import VERSIONED_FIELDS, ConfigActor, VersionConflict
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
+from ..services.hot_path_cache import drop_cached_agent_detail
 from ..services.llm_utils import AutoModelUnavailableError, UserAwareModelStorage
+from ..services.message_metadata import displayed_message_clause
+from ..services.widget_appearance import (
+    WidgetAppearance,
+    WidgetAppearanceImageResponse,
+    delete_image_files,
+    get_agent_appearance,
+    put_agent_appearance,
+    read_image_upload,
+    upload_agent_appearance_image,
+)
+from ..services.widget_voice_switch import (
+    OwnerCaller,
+    OwnerWidgetVoiceResponse,
+    WidgetVoiceSwitchRequest,
+    get_agent_voice,
+    put_agent_voice,
+)
 from ..services.workforce_access import get_visible_agent_ids
 from ..tools.config import WebToolConfig
 from ..user_isolated_memory import UserContext
@@ -79,6 +134,7 @@ from .templates import get_or_create_template_stats, increment_template_used_cou
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+operations_router = APIRouter(prefix="/api/agent-operations", tags=["agents"])
 
 
 # ===== Pydantic Models =====
@@ -113,10 +169,31 @@ class AgentCreateRequest(BaseModel):
             "may pass to prompt context"
         ),
     )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "How the model calls tools: 'required' forces a tool call every "
+            "turn, 'auto' lets the model decide. Omit or 'default' keeps the "
+            "platform default."
+        ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "How much the model reasons: 'off', 'low', 'medium' or 'high'. "
+                "'low', 'medium' and 'high' need tool_choice 'auto' (422 "
+                "otherwise). Omit or 'default' keeps the model's own behavior."
+            ),
+        )
+    )
     logo_base64: Optional[str] = Field(
         None, description="Logo image as base64 data URL"
     )
     visibility: Optional[Literal["team", "admins"]] = None
+    host_settings: dict[str, Any] | None = Field(
+        None, description="Non-empty settings require a registered host writer."
+    )
 
 
 class AgentUpdateRequest(BaseModel):
@@ -138,11 +215,52 @@ class AgentUpdateRequest(BaseModel):
     prompt_context_fields: Optional[PromptContextFieldList] = Field(
         None, description="None leaves the current declarations unchanged"
     )
-    logo_base64: Optional[str] = None
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "None leaves the setting unchanged; 'default' restores the "
+            "platform default."
+        ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "None leaves the setting unchanged; 'default' restores the "
+                "model's own behavior. 'low', 'medium' and 'high' need "
+                "tool_choice 'auto' (422 otherwise)."
+            ),
+        )
+    )
+    logo_base64: Optional[str] = Field(
+        None,
+        description=(
+            "Logo image as base64 data URL. Omitted or null keeps the current "
+            "logo; empty or unreadable input clears it; a readable image that "
+            "cannot be written fails the request with 500."
+        ),
+    )
     widget_enabled: Optional[bool] = None
     allowed_domains: Optional[List[WidgetAllowedDomain]] = None
     visibility: Optional[Literal["team", "admins"]] = Field(
         None, description="Team visibility: 'team' or 'admins' (team admins only)"
+    )
+    host_settings: dict[str, Any] | None = Field(
+        None, description="Non-empty settings require a registered host writer."
+    )
+    base_version_no: Optional[StrictInt] = Field(
+        None,
+        ge=0,
+        le=AGENT_VERSION_NO_MAX,
+        description=(
+            "The newest version number the editor saw; a newer version other "
+            "than an initial one refuses the save with 409 version_conflict, "
+            "unless the base version with this request applied to it is the "
+            "agent's current content. A base above the newest version is always "
+            "refused. Only versioned fields are compared: an accepted save can "
+            "still replace someone else's change to a field outside versions, "
+            "such as the name, description or visibility."
+        ),
     )
 
 
@@ -163,6 +281,10 @@ class AgentResponse(BaseModel):
     tool_categories: List[str]
     suggested_prompts: List[str]
     prompt_context_fields: List[PromptContextFieldDeclaration]
+    # "required", "auto", or null for the platform default.
+    tool_choice: Optional[str] = None
+    # "off", "low", "medium", "high", or null for the model's own behavior.
+    reasoning_effort: Optional[str] = None
     logo_url: Optional[str]
     status: str
     visibility: str
@@ -173,6 +295,8 @@ class AgentResponse(BaseModel):
     allowed_domains: List[str]
     share_enabled: bool
     share_updated_at: Optional[str]
+    # Largest version number of the agent's history; 0 when it has none.
+    current_version_no: int
     # False when an admin is viewing another user's agent read-only (#783 follow-up):
     # writes stay owner-only, so the builder disables editing instead of letting a
     # save fail with "Agent not found".
@@ -288,8 +412,6 @@ class OptimizeInstructionsRequest(BaseModel):
     )
 
 
-KNOWLEDGE_TOOL_CATEGORY = "knowledge"
-
 KB_PRIORITY_PROMPT = (
     "\n\n[Knowledge Base Instructions]\n"
     "You have access to the following knowledge base(s). "
@@ -351,30 +473,24 @@ def _validate_knowledge_base_tools(
     knowledge_bases: List[str], tool_categories: List[str]
 ) -> None:
     """Raise HTTPException if knowledge bases are selected without the knowledge tool category."""
-    if knowledge_bases and KNOWLEDGE_TOOL_CATEGORY not in tool_categories:
-        raise HTTPException(
-            status_code=400,
-            detail="Knowledge bases are selected but the Knowledge tool category is not enabled. Please enable the Knowledge tools before saving.",
-        )
+    try:
+        require_knowledge_tool(knowledge_bases, tool_categories)
+    except KnowledgeToolNotEnabledError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 async def _validate_knowledge_bases_exist(
     knowledge_bases: List[str], current_user: User
 ) -> None:
     """Raise HTTPException if any selected knowledge base is not visible to the user."""
-    missing = await find_missing_knowledge_bases(
-        knowledge_bases,
-        user_id=int(current_user.id),
-        is_admin=bool(current_user.is_admin),
-    )
-    if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Knowledge base(s) not found or not visible to this user: "
-                + ", ".join(missing)
-            ),
+    try:
+        await require_visible_knowledge_bases(
+            knowledge_bases,
+            user_id=int(current_user.id),
+            is_admin=bool(current_user.is_admin),
         )
+    except KnowledgeBasesNotVisibleError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 def _serialize_agent_list_item(
@@ -386,51 +502,86 @@ def _serialize_agent_list_item(
     return item
 
 
-def _save_logo(base64_data: Optional[str], agent_id: int) -> Optional[str]:
-    """Save logo image and return URL."""
+def _version_conflict_error(e: VersionConflict) -> HTTPException:
+    """The 409 for a save or rollback whose base version is stale."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "version_conflict",
+            "message": "The agent's latest version is not base_version_no.",
+            "current_version_no": e.current_version_no,
+        },
+    )
+
+
+def _decode_logo(base64_data: str, agent_id: int) -> Optional[tuple[bytes, str]]:
+    """Return the image bytes and file extension of a logo data URL.
+
+    ``None`` means the input is empty or not a readable image data URL.
+    """
     if not base64_data:
         return None
 
+    # Parse data URL
+    if not base64_data.startswith("data:image"):
+        logger.warning(f"Invalid image data URL for agent {agent_id}")
+        return None
+
+    # Extract the base64 part
     try:
-        import base64
-
-        # Parse data URL
-        if not base64_data.startswith("data:image"):
-            logger.warning(f"Invalid image data URL for agent {agent_id}")
-            return None
-
-        # Extract the base64 part
         header, encoded = base64_data.split(",", 1)
         image_data = base64.b64decode(encoded)
+    except ValueError as e:
+        logger.error(f"Failed to decode logo for agent {agent_id}: {e}")
+        return None
 
-        # Determine file extension from data URL
-        if "png" in header:
-            ext = "png"
-        elif "jpeg" in header or "jpg" in header:
-            ext = "jpg"
-        elif "webp" in header:
-            ext = "webp"
-        else:
-            ext = "png"
+    # Determine file extension from data URL
+    if "png" in header:
+        ext = "png"
+    elif "jpeg" in header or "jpg" in header:
+        ext = "jpg"
+    elif "webp" in header:
+        ext = "webp"
+    else:
+        ext = "png"
+    return image_data, ext
 
-        # Create uploads directory if needed
-        upload_dir = get_uploads_dir() / "agent_logos"
-        upload_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save file. The filename includes a unique suffix (rather than just
-        # the agent id) so replacing a logo yields a new URL - browsers cache
-        # images by URL, and a deterministic name kept serving the stale
-        # cached image after a re-upload even though the file on disk had
-        # changed.
-        filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
-        filepath = upload_dir / filename
-        with open(filepath, "wb") as f:
+def _write_logo(image_data: bytes, ext: str, agent_id: int) -> str:
+    """Write a logo to a new file and return its URL.
+
+    Raises ``OSError`` when the file cannot be written, including when the
+    chosen name is already taken; an existing file is never overwritten.
+    """
+    # Create uploads directory if needed
+    upload_dir = get_uploads_dir() / "agent_logos"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    # The filename includes a unique suffix (rather than just the agent id) so
+    # replacing a logo yields a new URL - browsers cache images by URL, and a
+    # deterministic name kept serving the stale cached image after a re-upload
+    # even though the file on disk had changed.
+    filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    filepath = upload_dir / filename
+    f = open(filepath, "xb")
+    try:
+        with f:
             f.write(image_data)
+    except OSError:
+        filepath.unlink(missing_ok=True)
+        raise
 
-        # Return URL
-        return f"/uploads/agent_logos/{filename}"
+    return f"/uploads/agent_logos/{filename}"
 
-    except Exception as e:
+
+def _save_logo(base64_data: str, agent_id: int) -> Optional[str]:
+    """Save a logo data URL and return its URL, or ``None`` if that failed."""
+    logo = _decode_logo(base64_data, agent_id)
+    if logo is None:
+        return None
+    try:
+        return _write_logo(*logo, agent_id)
+    except OSError as e:
         logger.error(f"Failed to save logo for agent {agent_id}: {e}")
         return None
 
@@ -632,6 +783,7 @@ async def resolve_agent_from_template(
             is_admin=is_admin,
             template_id=data.template_id,
             name=data.name,
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if created:
             # This endpoint is the entry point for two frontend flows that
@@ -711,6 +863,7 @@ async def create_agent_from_template(
         ).create_agent_from_template(
             user_id=user_id,
             is_admin=is_admin,
+            actor=ConfigActor.user(user_id, entry_point="web"),
             template_id=data.template_id,
             name=data.name,
             description=None,
@@ -735,6 +888,20 @@ async def create_agent_from_template(
     except Exception as e:
         logger.error(f"Failed to create agent from template: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _check_llm_settings_pair(
+    *, reasoning_effort: str | None, tool_choice: str | None
+) -> None:
+    """Refuse a reasoning effort and tool choice that cannot run together
+    with 422. Values may still be spelled ``"default"``."""
+    try:
+        check_agent_llm_combination(
+            normalize_agent_llm_field("reasoning_effort", reasoning_effort),
+            normalize_agent_llm_field("tool_choice", tool_choice),
+        )
+    except AgentLLMSettingsConflictError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("", response_model=AgentResponse)
@@ -762,6 +929,8 @@ async def create_agent(
         # truth: uq_agents_user_id_name_active is what actually prevents a
         # concurrent-request race, so the insert itself can still raise
         # IntegrityError here.
+        host_settings = agent_data.host_settings
+
         try:
             agent = store.create_agent(
                 user_id=user_id,
@@ -778,7 +947,20 @@ async def create_agent(
                     declaration.model_dump()
                     for declaration in agent_data.prompt_context_fields
                 ],
+                tool_choice=agent_data.tool_choice,
+                reasoning_effort=agent_data.reasoning_effort,
                 visibility=agent_data.visibility,
+                actor=ConfigActor.user(user_id, entry_point="web"),
+                before_commit=(
+                    partial(
+                        stage_agent_host_settings,
+                        db,
+                        user=current_user,
+                        settings=host_settings,
+                    )
+                    if host_settings
+                    else None
+                ),
             )
         except IntegrityError as exc:
             db.rollback()
@@ -787,6 +969,9 @@ async def create_agent(
             raise HTTPException(
                 status_code=400, detail="Agent with this name already exists"
             ) from exc
+        except AgentLLMSettingsConflictError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         # Save logo if provided
         if agent_data.logo_base64:
@@ -794,7 +979,10 @@ async def create_agent(
             if logo_url:
                 agent = (
                     store.update_agent_fields(
-                        user_id, int(agent.id), {"logo_url": logo_url}
+                        user_id,
+                        int(agent.id),
+                        {"logo_url": logo_url},
+                        actor=ConfigActor.user(user_id, entry_point="web"),
                     )
                     or agent
                 )
@@ -803,6 +991,7 @@ async def create_agent(
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
 
     except HTTPException:
+        db.rollback()
         raise
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
@@ -974,6 +1163,35 @@ async def list_agents(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def read_agent_detail(
+    db: Session, current_user: User, agent_id: int
+) -> tuple[dict[str, Any] | None, bool]:
+    """The agent's detail as ``current_user`` may read it, and whether
+    read-only.
+
+    ``(None, False)`` when the user may not read it or it does not exist.
+    The web endpoints that show an agent's detail or history decide access
+    with this function; ``/v1`` reads use ``AgentStore.get_owned_agent``.
+    """
+    store = AgentStore(db)
+    response = store.get_agent_response(int(current_user.id), agent_id)
+    readonly = False
+    if response is None:
+        # Owner path missed. Admins may read any agent; other users may read
+        # agents shared to them read-only via policy (e.g. workforce policies)
+        # — the same agents the list endpoint now links to. Check the policy
+        # id set directly instead of materializing every accessible agent.
+        if is_admin_user(current_user):
+            response = store.get_agent_response_for_admin(agent_id)
+            readonly = response is not None
+        else:
+            visible_ids = get_visible_agent_ids(db, current_user, "agent_list")
+            if visible_ids and agent_id in visible_ids:
+                response = store.get_agent_response_for_admin(agent_id)
+                readonly = response is not None
+    return response, readonly
+
+
 @router.get("/{agent_id}", response_model=AgentResponse)
 async def get_agent(
     agent_id: int,
@@ -982,22 +1200,7 @@ async def get_agent(
 ) -> AgentResponse:
     """Get agent details."""
     try:
-        store = AgentStore(db)
-        response = store.get_agent_response(int(current_user.id), agent_id)
-        readonly = False
-        if response is None:
-            # Owner path missed. Admins may read any agent; other users may read
-            # agents shared to them read-only via policy (e.g. workforce policies)
-            # — the same agents the list endpoint now links to. Check the policy
-            # id set directly instead of materializing every accessible agent.
-            if is_admin_user(current_user):
-                response = store.get_agent_response_for_admin(agent_id)
-                readonly = response is not None
-            else:
-                visible_ids = get_visible_agent_ids(db, current_user, "agent_list")
-                if visible_ids and agent_id in visible_ids:
-                    response = store.get_agent_response_for_admin(agent_id)
-                    readonly = response is not None
+        response, readonly = read_agent_detail(db, current_user, agent_id)
         if response is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         result = AgentResponse.model_validate(response)
@@ -1013,6 +1216,246 @@ async def get_agent(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class AgentOperationResponse(BaseModel):
+    """One ``config_operations`` row; ``changed_fields`` holds names only.
+
+    ``actor_key_prefix`` is stored but not returned: read-only readers of an
+    agent's detail do not see its owner's key prefixes there either.
+    """
+
+    id: int
+    created_at: UtcDatetime
+    action: str
+    target_type: str
+    agent_id: int | None
+    skill_id: int | None
+    target_name: str
+    previous_name: str | None
+    owner_user_id: int | None
+    team_id: int | None
+    version_no: int | None
+    changed_fields: list[str] | None
+    actor_kind: str
+    actor_user_id: int | None
+    actor_source: str | None
+
+
+# Keeps the offset ((page - 1) * size) within every database's integer range.
+OPERATIONS_MAX_PAGE = 10000
+
+
+@router.get("/{agent_id}/operations", response_model=List[AgentOperationResponse])
+async def list_agent_operations(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> List[AgentOperationResponse]:
+    """Operations recorded for an agent, newest first.
+
+    Readable by whoever may read the agent's detail (``read_agent_detail``);
+    anyone else gets the same 404 as the detail endpoint. Whoever may read
+    the agent now reads all of its operations, including rows recorded while
+    it was personal, ``admins``-only, or in another team. The rows do not
+    record the visibility in force when they were written.
+    """
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        rows = config_operations.list_agent_operations(
+            db, agent_id, page=page, size=size
+        )
+        return [AgentOperationResponse.model_validate(row) for row in rows]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list operations of agent %s", agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent operations"
+        ) from None
+
+
+@router.get("/{agent_id}/versions", response_model=AgentVersionList)
+def list_agent_versions(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> AgentVersionList:
+    """Versions of an agent, newest first; empty for an agent without any.
+
+    Readable by whoever may read the agent's detail (``read_agent_detail``);
+    anyone else gets the same 404 as the detail endpoint.
+    """
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return AgentVersionList.model_validate(
+            agent_versions.version_page(db, agent_id, page=page, size=size)
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list versions of agent %s", agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent versions"
+        ) from None
+
+
+@router.get("/{agent_id}/versions/{version_no}", response_model=AgentVersionDetail)
+def get_agent_version(
+    agent_id: int,
+    version_no: int = Path(gt=0, le=AGENT_VERSION_NO_MAX),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentVersionDetail:
+    """One version of an agent with its content; access as for the list."""
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        version = agent_versions.get_agent_version(db, agent_id, version_no)
+        if version is None:
+            raise HTTPException(status_code=404, detail="Version not found")
+        return AgentVersionDetail.model_validate(version)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to read version %s of agent %s", version_no, agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to read agent version"
+        ) from None
+
+
+@router.get("/{agent_id}/rollback-preview", response_model=AgentRollbackPreview)
+async def preview_agent_rollback(
+    agent_id: int,
+    version: int = Query(gt=0, le=AGENT_VERSION_NO_MAX),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentRollbackPreview:
+    """What rolling the agent back to ``version`` would change; reads only.
+
+    Allowed for whoever may roll back, which is whoever may save it;
+    everyone else gets the same 404 as a save.
+    """
+    user_id = int(current_user.id)
+    is_admin = bool(current_user.is_admin)
+    if not release_db_connection_if_clean(db):
+        raise HTTPException(
+            status_code=500,
+            detail="Agent rollback requires a clean request database transaction",
+        )
+    try:
+        plan = await agent_rollback.preview_rollback(
+            agent_rollback.run_in_worker_session,
+            user_id=user_id,
+            is_admin=is_admin,
+            agent_id=agent_id,
+            version_no=version,
+        )
+        return plan.preview()
+    except agent_rollback.RollbackAgentNotFound:
+        raise HTTPException(status_code=404, detail="Agent not found") from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise HTTPException(status_code=404, detail="Version not found") from None
+    except Exception:
+        logger.exception(
+            "Failed to preview rollback of agent %s to version %s", agent_id, version
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to preview agent rollback"
+        ) from None
+
+
+@router.post("/{agent_id}/rollback", response_model=AgentRollbackResult)
+async def rollback_agent(
+    agent_id: int,
+    request: AgentRollbackRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentRollbackResult:
+    """Restore version ``version_no`` of the agent as a new ``rollback``
+    version; allowed for whoever may save the agent."""
+    user_id = int(current_user.id)
+    is_admin = bool(current_user.is_admin)
+    if not release_db_connection_if_clean(db):
+        raise HTTPException(
+            status_code=500,
+            detail="Agent rollback requires a clean request database transaction",
+        )
+    try:
+        result = await agent_rollback.rollback_agent(
+            agent_rollback.run_in_worker_session,
+            user_id=user_id,
+            is_admin=is_admin,
+            agent_id=agent_id,
+            version_no=request.version_no,
+            actor=ConfigActor.user(user_id, entry_point="web"),
+            base_version_no=request.base_version_no,
+        )
+    except agent_rollback.RollbackAgentNotFound:
+        raise HTTPException(status_code=404, detail="Agent not found") from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise HTTPException(status_code=404, detail="Version not found") from None
+    except agent_rollback.RollbackRefused as e:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "This version cannot be restored",
+                "problems": [problem.model_dump() for problem in e.problems],
+            },
+        ) from None
+    except VersionConflict as e:
+        raise _version_conflict_error(e) from None
+    except Exception:
+        logger.exception(
+            "Failed to roll back agent %s to version %s",
+            agent_id,
+            request.version_no,
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to roll back agent"
+        ) from None
+    return result
+
+
+@operations_router.get("", response_model=List[AgentOperationResponse])
+async def list_team_agent_operations(
+    scope: Literal["team"],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> List[AgentOperationResponse]:
+    """Agent operations of the caller's team, newest first; team admins only.
+
+    Lists every agent row recorded under the admin's current team: the
+    team's agents, including ones since deleted or made personal (up to
+    and including the move out of the team).
+    """
+    try:
+        user_id = int(current_user.id)
+        team_scope = get_agent_team_scope(db, user_id)
+        if team_scope is None or not team_scope.is_team_admin:
+            raise HTTPException(status_code=403, detail="Team admins only")
+        rows = config_operations.list_team_agent_operations(
+            db, team_scope, page=page, size=size
+        )
+        return [AgentOperationResponse.model_validate(row) for row in rows]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list team agent operations")
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent operations"
+        ) from None
+
+
 class AgentPreviewTaskResponse(BaseModel):
     task_id: int
     config_key: str | None
@@ -1025,15 +1468,18 @@ class AgentPreviewTaskBinding(BaseModel):
 
 
 @router.get("/{agent_id}/preview-task", response_model=AgentPreviewTaskResponse | None)
-async def get_agent_preview_task(
+def get_agent_preview_task(
     agent_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AgentPreviewTaskResponse | None:
     """Find this editor's latest preview, without exposing teammates' transcripts."""
+    # FastAPI runs this sync endpoint in its worker pool so DB I/O cannot
+    # block the web event loop.
     user_id = int(current_user.id)
     if AgentStore(db).get_owned_agent(user_id, agent_id) is None:
         raise HTTPException(status_code=404, detail="Agent not found")
+    postgresql = db.get_bind().dialect.name == "postgresql"
     task = (
         db.query(Task)
         .filter(
@@ -1051,12 +1497,14 @@ async def get_agent_preview_task(
             # Compare serialized JSON scalars, never cast client JSON to an
             # integer/bool: malformed legacy values must not break PostgreSQL
             # history reads. SQLite serializes JSON true as 1.
-            sql_cast(Task.agent_config["is_preview"], String).in_(("true", "1")),
+            preview_task_flag(postgresql=postgresql),
             or_(
-                sql_cast(Task.agent_config["preview_agent_id"], String)
-                == str(agent_id),
-                sql_cast(Task.agent_config["preview_history_agent_id"], String)
-                == str(agent_id),
+                preview_task_agent_matches(
+                    "preview_agent_id", agent_id, postgresql=postgresql
+                ),
+                preview_task_agent_matches(
+                    "preview_history_agent_id", agent_id, postgresql=postgresql
+                ),
             ),
         )
         .order_by(Task.id.desc())
@@ -1066,7 +1514,12 @@ async def get_agent_preview_task(
         return None
     sample = (
         db.query(TaskChatMessage)
-        .filter(TaskChatMessage.task_id == task.id, TaskChatMessage.role == "user")
+        .filter(
+            TaskChatMessage.task_id == task.id,
+            TaskChatMessage.role == "user",
+            # A not-displayed settle message is never the sample the user submitted.
+            displayed_message_clause(TaskChatMessage.message_metadata),
+        )
         .order_by(TaskChatMessage.id.asc())
         .first()
     )
@@ -1113,7 +1566,20 @@ async def bind_agent_preview_task(
     db.commit()
 
 
-@router.put("/{agent_id}", response_model=AgentResponse)
+@router.put(
+    "/{agent_id}",
+    response_model=AgentResponse,
+    responses={
+        500: {
+            "description": (
+                "With detail `Failed to save logo`: the new logo could not be "
+                "written, nothing in the request was applied and the current "
+                "logo is kept. Any other 500 is an unexpected error and does "
+                "not say whether the update was applied."
+            )
+        }
+    },
+)
 async def update_agent(
     agent_id: int,
     agent_data: AgentUpdateRequest,
@@ -1125,13 +1591,23 @@ async def update_agent(
         store = AgentStore(db)
         user_id = int(current_user.id)
         # Resolve team scope once and reuse it for the read, the name check,
-        # and the write, instead of re-resolving (extra TeamMember query) and
-        # re-SELECTing the agent inside each store call.
+        # and the write instead of re-resolving it (extra TeamMember query).
+        # The write still re-reads the agent under its row lock.
         team_scope = get_agent_team_scope(db, user_id)
         agent = store.get_owned_agent(user_id, agent_id, team_scope)
 
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
+
+        checked_version_no: int | None = None
+        if agent_data.base_version_no is not None:
+            # Early answer, before the checks and the logo file below; the
+            # write decides again under the row lock.
+            checked_version_no = store.check_save_base(
+                agent_id,
+                agent_data.base_version_no,
+                agent_data.model_dump(include=set(VERSIONED_FIELDS), exclude_none=True),
+            )
 
         # Validate knowledge base + tool category consistency
         effective_kb = (
@@ -1183,6 +1659,32 @@ async def update_agent(
                 declaration.model_dump()
                 for declaration in agent_data.prompt_context_fields
             ]
+        if agent_data.tool_choice is not None:
+            updates["tool_choice"] = agent_data.tool_choice
+        if agent_data.reasoning_effort is not None:
+            updates["reasoning_effort"] = agent_data.reasoning_effort
+        if (
+            agent_data.tool_choice is not None
+            or agent_data.reasoning_effort is not None
+        ):
+            # The pair the agent would end with, checked before any logo is
+            # deleted or saved. The write re-checks it under the row lock.
+            _check_llm_settings_pair(
+                reasoning_effort=(
+                    agent_data.reasoning_effort
+                    if agent_data.reasoning_effort is not None
+                    else read_agent_llm_field(
+                        "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
+                    )
+                ),
+                tool_choice=(
+                    agent_data.tool_choice
+                    if agent_data.tool_choice is not None
+                    else read_agent_llm_field(
+                        "tool_choice", agent.tool_choice, agent_id=agent.id
+                    )
+                ),
+            )
         if agent_data.widget_enabled is not None:
             updates["widget_enabled"] = agent_data.widget_enabled
             # Widget-enabled agents always carry an embed credential; heal
@@ -1194,32 +1696,45 @@ async def update_agent(
         if agent_data.visibility is not None:
             updates["visibility"] = agent_data.visibility
 
-        # Handle logo
+        if agent_data.host_settings:
+            stage_agent_host_settings(db, agent, current_user, agent_data.host_settings)
+
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay, since the change may have been
+        # committed; a version conflict is always raised before the commit.
+        old_logo_url = cast("str | None", agent.logo_url)
+        new_logo_url: str | None = None
         if agent_data.logo_base64 is not None:
-            # Delete old logo
-            if agent.logo_url:
-                _delete_logo(agent.logo_url)  # type: ignore[arg-type]
+            # Empty input or an invalid data URL clears the logo. A decoded
+            # image that cannot be written must not: the request fails instead.
+            logo = _decode_logo(agent_data.logo_base64, agent_id)
+            if logo is not None:
+                try:
+                    new_logo_url = _write_logo(*logo, agent_id)
+                except OSError as exc:
+                    logger.error(f"Failed to save logo for agent {agent_id}: {exc}")
+                    raise HTTPException(
+                        status_code=500, detail="Failed to save logo"
+                    ) from exc
+            updates["logo_url"] = new_logo_url
 
-            # Save new logo
-            logo_url = _save_logo(agent_data.logo_base64, agent.id)  # type: ignore[arg-type]
-            updates["logo_url"] = logo_url
-
-        if updates:
+        written_version_no: int | None = None
+        if updates or agent_data.host_settings:
             # agent_name_exists above is a fast-path pre-check, not the source
             # of truth: uq_agents_user_id_name_active is what actually
             # prevents a concurrent-rename race, so the write itself can
             # still raise IntegrityError here (see the matching handling in
             # create_agent above).
             try:
-                agent = (
-                    store.update_agent_fields(
-                        user_id,
-                        agent_id,
-                        updates,
-                        team_scope=team_scope,
-                        agent=agent,
-                    )
-                    or agent
+                saved = store.save_agent_fields(
+                    user_id,
+                    agent_id,
+                    updates,
+                    team_scope=team_scope,
+                    agent=agent,
+                    actor=ConfigActor.user(user_id, entry_point="web"),
+                    base_version_no=agent_data.base_version_no,
                 )
             except IntegrityError as exc:
                 db.rollback()
@@ -1228,12 +1743,50 @@ async def update_agent(
                 raise HTTPException(
                     status_code=400, detail="Agent with this name already exists"
                 ) from exc
+            except AgentLLMSettingsConflictError as exc:
+                db.rollback()
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except VersionConflict:
+                # Nothing was committed, so no row points at the new file.
+                db.rollback()
+                if new_logo_url:
+                    _delete_logo(new_logo_url)
+                raise
+            if saved is None:
+                # Deleted, or no longer manageable by this user, since the
+                # read above; no row points at the new file.
+                if new_logo_url:
+                    _delete_logo(new_logo_url)
+                raise HTTPException(status_code=404, detail="Agent not found")
+            agent = saved.agent
+            written_version_no = saved.version_no
+            if agent_data.logo_base64 is not None and old_logo_url:
+                _delete_logo(old_logo_url)
+        elif checked_version_no is not None:
+            # Nothing to write. The row was read before the number, so read it
+            # again: an older row must not be answered with a newer number.
+            db.expire(agent)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                raise HTTPException(status_code=404, detail="Agent not found")
 
         logger.info(f"Updated agent {agent_id} for user {current_user.id}")
-        return AgentResponse.model_validate(store.agent_to_response_dict(agent))
+        response_version_no = (
+            written_version_no if written_version_no is not None else checked_version_no
+        )
+        return AgentResponse.model_validate(
+            store.agent_to_response_dict(agent, version_no=response_version_no)
+        )
 
     except HTTPException:
+        db.rollback()
         raise
+    except VersionConflict as e:
+        db.rollback()
+        # Instances of an earlier release may still cache agent details; drop
+        # the caller's entry so a reload they answer reads the database.
+        drop_cached_agent_detail(user_id, agent_id, team_id_of(team_scope))
+        raise _version_conflict_error(e) from None
     except (UnsharedConnectorsError, UnsharedKnowledgeBasesError) as e:
         db.rollback()
         raise _unshared_error_response(e) from e
@@ -1272,7 +1825,11 @@ async def promote_agent_to_team(
             raise HTTPException(status_code=400, detail="No team to promote into")
         visibility = (body or PromoteTeamRequest()).visibility
         agent = store.promote_agent_to_team(
-            user_id, agent_id, scope, visibility=visibility
+            user_id,
+            agent_id,
+            scope,
+            visibility=visibility,
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1299,7 +1856,10 @@ async def demote_agent_to_personal(
     """Revert a team agent back to personal ownership."""
     try:
         store = AgentStore(db)
-        agent = store.demote_agent_to_personal(int(current_user.id), agent_id)
+        user_id = int(current_user.id)
+        agent = store.demote_agent_to_personal(
+            user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+        )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
@@ -1324,6 +1884,7 @@ def delete_agent(
         result = AgentManagementService(db).delete_agent(
             actor=current_user,
             agent_id=agent_id,
+            config_actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if result is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1337,6 +1898,7 @@ def delete_agent(
                     agent_id,
                     exc_info=True,
                 )
+        delete_image_files(result.appearance_images)
         logger.info(f"Deleted agent {agent_id} for user {current_user.id}")
         return {"message": "Agent deleted successfully"}
 
@@ -1394,7 +1956,13 @@ async def publish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.publish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.publish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Published agent {agent_id} for user {current_user.id}")
         return PublishResponse(
@@ -1430,7 +1998,13 @@ async def unpublish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.unpublish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.unpublish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Unpublished agent {agent_id} for user {current_user.id}")
         return PublishResponse(
@@ -1486,7 +2060,10 @@ async def enable_agent_share_link(
         if not agent.share_token:
             updates["share_token"] = _new_share_token()
         updated_agent = store.update_agent_fields(
-            int(current_user.id), agent_id, updates
+            int(current_user.id),
+            agent_id,
+            updates,
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if updated_agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1517,6 +2094,7 @@ async def rotate_agent_share_link(
                 "share_token": _new_share_token(),
                 "share_updated_at": datetime.now(timezone.utc),
             },
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1549,6 +2127,7 @@ async def disable_agent_share_link(
                 "share_token": None,
                 "share_updated_at": datetime.now(timezone.utc),
             },
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1576,7 +2155,10 @@ async def get_agent_widget_key(
             raise HTTPException(status_code=404, detail="Agent not found")
         if not agent.widget_key:
             agent = store.update_agent_fields(
-                user_id, agent_id, {"widget_key": new_widget_key()}
+                user_id,
+                agent_id,
+                {"widget_key": new_widget_key()},
+                actor=ConfigActor.user(user_id, entry_point="web"),
             )
             if agent is None:
                 raise HTTPException(status_code=404, detail="Agent not found")
@@ -1606,7 +2188,10 @@ async def rotate_agent_widget_key(
         if store.get_owned_agent(user_id, agent_id) is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         agent = store.update_agent_fields(
-            user_id, agent_id, {"widget_key": new_widget_key()}
+            user_id,
+            agent_id,
+            {"widget_key": new_widget_key()},
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1621,6 +2206,74 @@ async def rotate_agent_widget_key(
         logger.error(f"Failed to rotate widget key for agent {agent_id}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/{agent_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def get_agent_widget_voice(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OwnerWidgetVoiceResponse:
+    """Whether widget voice is on for this agent, and whether it can work.
+
+    Gated like agent editing. The voice provider is asked only while the switch
+    is on; ``available`` is ``None`` otherwise.
+    """
+    # Plain values first: the request session returns its connection next.
+    caller = OwnerCaller.of(current_user)
+    return await get_agent_voice(db, caller, agent_id)
+
+
+@router.put("/{agent_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def put_agent_widget_voice(
+    agent_id: int,
+    request: WidgetVoiceSwitchRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OwnerWidgetVoiceResponse:
+    """Turn widget voice on or off for this agent."""
+    caller = OwnerCaller.of(current_user)
+    return await put_agent_voice(db, caller, agent_id, request.enabled)
+
+
+@router.get("/{agent_id}/widget-appearance", response_model=WidgetAppearance)
+async def get_agent_widget_appearance(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearance:
+    """The look of this agent's embedded widget. Gated like agent editing."""
+    return get_agent_appearance(db, current_user, agent_id)
+
+
+@router.put("/{agent_id}/widget-appearance", response_model=WidgetAppearance)
+async def put_agent_widget_appearance(
+    agent_id: int,
+    request: WidgetAppearance,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearance:
+    """Replace the look of this agent's embedded widget.
+
+    Fields left out or ``null`` return to the widget's defaults. Images must
+    first be uploaded through ``POST .../widget-appearance/images``.
+    """
+    return await put_agent_appearance(db, current_user, agent_id, request)
+
+
+@router.post(
+    "/{agent_id}/widget-appearance/images",
+    response_model=WidgetAppearanceImageResponse,
+)
+async def upload_agent_widget_appearance_image(
+    agent_id: int,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearanceImageResponse:
+    """Upload a PNG, JPEG or WebP image (at most 1 MB) for this agent's widget."""
+    data = await read_image_upload(file)
+    return await upload_agent_appearance_image(db, current_user, agent_id, data)
 
 
 @router.post("/{agent_id}/logo", response_model=dict)
@@ -1639,16 +2292,27 @@ async def upload_agent_logo(
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
 
-        # Delete old logo
-        if agent.logo_url:
-            _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-        # Save new logo
-        logo_url = _save_logo(logo_base64, agent.id)  # type: ignore[arg-type]
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay: the change may have been committed.
+        old_logo_url = cast("str | None", agent.logo_url)
+        logo_url = _save_logo(logo_base64, agent_id)
         if not logo_url:
             raise HTTPException(status_code=400, detail="Failed to save logo")
 
-        store.update_agent_fields(user_id, agent_id, {"logo_url": logo_url})
+        updated = store.update_agent_fields(
+            user_id,
+            agent_id,
+            {"logo_url": logo_url},
+            actor=ConfigActor.user(user_id, entry_point="web"),
+        )
+        if updated is None:
+            # Deleted, or no longer manageable by this user, since the read
+            # above; no row points at the new file.
+            _delete_logo(logo_url)
+            raise HTTPException(status_code=404, detail="Agent not found")
+        if old_logo_url:
+            _delete_logo(old_logo_url)
 
         logger.info(f"Updated logo for agent {agent_id}")
         return {"logo_url": logo_url}
@@ -1870,6 +2534,24 @@ class AgentPreviewRequest(BaseModel):
     tool_categories: Optional[List[str]] = Field(
         None, description="Tool category names"
     )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "How the model calls tools: 'required' forces a tool call every "
+            "turn, 'auto' lets the model decide. Omit or 'default' keeps the "
+            "platform default."
+        ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "How much the model reasons: 'off', 'low', 'medium' or 'high'. "
+                "'low', 'medium' and 'high' need tool_choice 'auto' (422 "
+                "otherwise). Omit or 'default' keeps the model's own behavior."
+            ),
+        )
+    )
     message: str = Field(..., description="User message to preview")
 
 
@@ -1890,7 +2572,18 @@ async def preview_agent(
     db: Session = Depends(get_db),
 ) -> AgentPreviewResponse:
     """Preview agent response without saving to database."""
+    preview_sandbox_manager = None
+    preview_task_id = None
     try:
+        agent_tool_choice = normalize_agent_llm_field(
+            "tool_choice", request.tool_choice
+        )
+        agent_reasoning_effort = normalize_agent_llm_field(
+            "reasoning_effort", request.reasoning_effort
+        )
+        _check_llm_settings_pair(
+            reasoning_effort=agent_reasoning_effort, tool_choice=agent_tool_choice
+        )
         # Resolve LLMs from model IDs
         default_llm = None
         fast_llm = None
@@ -2003,6 +2696,28 @@ async def preview_agent(
             voice=current_user_voice,
         )
 
+        if get_sandbox_enabled() and (
+            tool_selection_spec.includes_category("basic")
+            or tool_selection_spec.includes_category("code_execution")
+            or tool_selection_spec.includes_category("browser")
+            or tool_selection_spec.includes_published_agent()
+            or tool_selection_spec.includes_mcp()
+        ):
+            from ...sandbox.base import SandboxMountIntent
+            from ..sandbox_manager import get_sandbox_manager
+
+            release_db_connection_if_clean(db)
+            preview_sandbox_manager = get_sandbox_manager()
+            if preview_sandbox_manager is not None:
+                provider = await preview_sandbox_manager.get_or_create_lease_provider(
+                    "task",
+                    preview_task_id,
+                    mount_intent=SandboxMountIntent(
+                        mount_root=str(get_uploads_dir() / "preview" / preview_task_id)
+                    ),
+                )
+                tool_config.set_sandbox(provider)
+
         # Determine execution mode (default to "think")
         execution_mode = request.execution_mode or "think"
 
@@ -2051,6 +2766,8 @@ async def preview_agent(
             tracer=tracer,
             system_prompt=enhanced_system_prompt,
             memory_enabled=False,
+            agent_tool_choice=agent_tool_choice,
+            agent_reasoning_effort=agent_reasoning_effort,
         )
 
         # Execute task with system prompt in context
@@ -2075,3 +2792,9 @@ async def preview_agent(
     except Exception as e:
         logger.error(f"Failed to preview agent: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if preview_sandbox_manager is not None and preview_task_id is not None:
+            try:
+                await preview_sandbox_manager.delete_sandbox("task", preview_task_id)
+            except Exception:
+                logger.warning("Could not remove preview sandbox", exc_info=True)

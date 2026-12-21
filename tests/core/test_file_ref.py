@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -254,8 +255,16 @@ def test_internal_workspace_file_ref_fails_closed(tmp_path: Path) -> None:
     assert workspace.register_calls == 0
 
 
+@pytest.mark.parametrize(
+    ("purpose", "expected"),
+    [
+        ("instagram-publish", "INSTAGRAM_PUBLISH"),
+        ("facebook-publish", "FACEBOOK_PUBLISH"),
+        ("connector-image", "CONNECTOR_IMAGE"),
+    ],
+)
 def test_workspace_issues_scoped_instagram_media_url(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, purpose: str, expected: str
 ) -> None:
     from xagent.core.storage import manager
     from xagent.web.services import external_media
@@ -286,7 +295,7 @@ def test_workspace_issues_scoped_instagram_media_url(
 
     result = workspace.issue_external_media_url_detached(
         "31218a9f-1497-4216-9f75-1fc8d51368c4",
-        "instagram-publish",
+        purpose,
     )
 
     assert result == "https://api.example.test/media?ticket=short-lived"
@@ -294,7 +303,7 @@ def test_workspace_issues_scoped_instagram_media_url(
         "file_id": "31218a9f-1497-4216-9f75-1fc8d51368c4",
         "user_id": 7,
         "task_id": 11,
-        "purpose": external_media.ExternalMediaPurpose.INSTAGRAM_PUBLISH,
+        "purpose": external_media.ExternalMediaPurpose[expected],
     }
     assert db.closed is True
 
@@ -335,13 +344,60 @@ def test_workspace_maps_external_media_errors(
     monkeypatch.setattr(manager, "create_db_session", lambda: db)
     monkeypatch.setattr(external_media, "issue_external_media_url", issue)
 
-    with pytest.raises(expected_error, match=message):
+    with pytest.raises(expected_error, match=message) as raised:
         workspace.issue_external_media_url_detached(
             "31218a9f-1497-4216-9f75-1fc8d51368c4",
             "instagram-publish",
         )
 
+    from xagent.core.workspace import ExternalMediaNotIssuableError
+
+    # Neither is "cannot be issued": not found stays FileNotFoundError, which
+    # the adapter handles on its own, and a base ExternalMediaUnavailable (a
+    # read, integrity or storage failure) stays a ValueError, which does not
+    # fall back.
+    assert not isinstance(raised.value, ExternalMediaNotIssuableError)
     assert db.closed is True
+
+
+@pytest.mark.parametrize(
+    "service_error", ["not_configured", "unsupported_image", "out_of_scope"]
+)
+def test_workspace_marks_external_media_that_cannot_be_issued(
+    monkeypatch, tmp_path: Path, service_error: str
+) -> None:
+    # Why: this error tells the adapter that the file exists in this task but
+    # gets no URL, so it falls back to a connector upload. A missing base URL,
+    # an unsupported image (wrong type, too large, or bytes that do not
+    # decode) and bytes out of external media's scope must all map to it; a
+    # base ExternalMediaUnavailable must not (see
+    # test_workspace_maps_external_media_errors).
+    # The adapter also falls back on FileNotFoundError and on a path that is
+    # not a registered file.
+    from xagent.core.storage import manager
+    from xagent.core.workspace import ExternalMediaNotIssuableError
+    from xagent.web.services import external_media
+
+    workspace = TaskWorkspace("web_task_11", str(tmp_path), db_task_id=11)
+    workspace.owner_user_id = 7
+    error = {
+        "not_configured": external_media.ExternalMediaNotConfigured,
+        "unsupported_image": external_media.ExternalMediaUnsupportedImage,
+        "out_of_scope": external_media.ExternalMediaOutOfScope,
+    }[service_error]
+
+    def issue(*args, **kwargs):
+        raise error("cannot be issued")
+
+    monkeypatch.setattr(
+        manager, "create_db_session", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(external_media, "issue_external_media_url", issue)
+
+    with pytest.raises(ExternalMediaNotIssuableError, match="cannot be issued"):
+        workspace.issue_external_media_url_detached(
+            "31218a9f-1497-4216-9f75-1fc8d51368c4", "facebook-publish"
+        )
 
 
 def test_workspace_external_media_requires_database_scope(tmp_path: Path) -> None:

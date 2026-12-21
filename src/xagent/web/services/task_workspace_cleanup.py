@@ -4,17 +4,26 @@ Two halves on purpose, because they have to happen at different times:
 
 ``capture_workspace_cleanup_target`` reads everything that depends on the
 task **row** -- today that is the execution scope, which decides the
-workspace's base directory. ``remove_task_workspace`` then does the
-filesystem work, and needs no row at all.
+workspace's base directory and the parsed-document cache directory.
+``remove_task_workspace`` and ``remove_task_document_cache`` then do the
+filesystem work, and need no row at all.
 
 Deletion runs the two in that order around the row delete. Doing the whole
-thing afterwards, the way the cache-eviction path used to, resolves the
+thing afterwards, the way the agent-eviction path used to, resolves the
 scope of a task that no longer exists: the snapshot loader returns ``None``
 for a missing row (``execution_scope_snapshot.load_task_execution_scope_
 snapshot``), the segment list comes back empty, and a workspace written
 under a scoped base is no longer named by any probed candidate. The
 directory then survives the task that owned it, with nothing left to find
 it by.
+
+The parsed-document cache is not cleared from the generic "delete this
+workspace" exit (``remove_agent``, ``TaskWorkspace.cleanup``): it is keyed
+per owner and scope rather than per task, so clearing it there would throw
+away every other task's entries too, and ``remove_agent`` -- which does
+remove the workspace, that being how a deletion finishes the workspace half --
+also runs at the end of a turn, not only on a deletion. Only the explicit
+deletion services call :func:`remove_task_document_cache`.
 """
 
 from __future__ import annotations
@@ -30,6 +39,7 @@ from ...core.execution_scope import (
     get_execution_scope,
     resolve_execution_scope_off_turn,
 )
+from ...core.tools.core.document_cache import remove_cached_documents
 from .workspace_binding import canonical_workspace_base
 
 logger = logging.getLogger(__name__)
@@ -48,11 +58,20 @@ class WorkspaceCleanupTarget:
     Frozen and made of plain values so it can be captured before the task
     row is deleted, handed across a thread boundary, and still name the same
     directory afterwards.
+
+    ``scope_segments`` is the execution scope the workspace was written
+    under; the parsed-document cache is named from the same segments, with the
+    trailing per-task segment dropped the way ``document_cache`` drops it.
+    ``None`` means *unknown*: only a workspace obligation recorded before its
+    locator carried the scope reads back that way (see
+    ``task_cleanup_obligations.workspace_target_from_obligation``). An
+    unscoped workspace is ``()``, not ``None``.
     """
 
     task_id: int
     owner_id: Optional[int]
     base_dirs: tuple[str, ...]
+    scope_segments: tuple[str, ...] | None
 
 
 def capture_workspace_cleanup_target(
@@ -111,8 +130,8 @@ def _target_for(
     """Assemble the candidate list for an already-decided scope."""
 
     base_dirs: list[str] = []
+    segments = scope.workspace_segments if scope is not None else ()
     if owner_id:
-        segments = scope.workspace_segments if scope is not None else ()
         for base_dir in (
             canonical_workspace_base(owner_id, segments),
             canonical_workspace_base(owner_id),
@@ -127,6 +146,7 @@ def _target_for(
         task_id=int(task_id),
         owner_id=owner_id,
         base_dirs=tuple(base_dirs),
+        scope_segments=tuple(segments),
     )
 
 
@@ -244,3 +264,34 @@ def remove_task_workspace(target: WorkspaceCleanupTarget) -> None:
         target.task_id,
         target.owner_id,
     )
+
+
+def remove_task_document_cache(target: WorkspaceCleanupTarget) -> None:
+    """Delete the parsed-document cache one task's reads wrote.
+
+    The cache lives outside the workspace and is shared by every task of one
+    owner and execution scope, so what goes is that whole directory, named
+    from the scope this target captured -- the same scope the workspace was
+    captured with.
+
+    A target whose ``scope_segments`` is ``None`` was read back from a
+    workspace obligation recorded before its locator carried a scope. That
+    directory cannot be named from here, so this does nothing: the entries are
+    left to their lifetime and the periodic sweep, and a cleanup must not
+    report a failure for something it never knew. Every other target carries
+    the scope, including the unscoped fallback (``()``), which names the
+    owner's unscoped directory exactly as the fallback names the owner's
+    unscoped workspaces.
+
+    ``document_cache.remove_cached_documents`` documents the concurrency this
+    shares with a sibling task reading in the same scope, and why a removal
+    that fails there is the caller's to report and retry.
+    """
+    scope_segments = target.scope_segments
+    if scope_segments is None:
+        return
+    # Every deletion path builds its target from the task row's NOT NULL
+    # ``user_id``; an ownerless target never reaches a deletion, and the cache
+    # directory is derived from nothing else.
+    assert target.owner_id is not None
+    remove_cached_documents(target.owner_id, scope_segments)

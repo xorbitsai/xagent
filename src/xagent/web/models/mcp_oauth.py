@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -18,6 +19,7 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.schema import Index, UniqueConstraint
 from sqlalchemy.sql import func
 
+from ...config import DEFAULT_MCP_OAUTH_CLIENT_NAME
 from .database import Base
 
 
@@ -45,17 +47,30 @@ def mcp_oauth_client_registration_lookup_hash(
     mcp_server_id: object,
     issuer: object,
     redirect_uri: object,
+    *,
+    client_name: str | None,
 ) -> str:
-    """Identify one reusable public-client registration profile."""
+    """Identify one reusable public-client registration profile.
 
-    return _lookup_hash(
-        (
-            mcp_server_id,
-            issuer,
-            redirect_uri,
-            "public-auth-code-pkce-v1",
-        )
+    For an existing row, pass the row's own ``registration_client_name``
+    (``None`` when the column is NULL), never the current configuration; only
+    a new registration passes the name it is about to send. A caller that
+    copies a row to another database must copy that column too and recompute
+    from it.
+    ``client_name`` is required so formerly valid three-argument calls fail
+    instead of labelling a row with the default name. A ``None`` or default
+    name keeps the historical four-part hash.
+    """
+
+    parts: tuple[object, ...] = (
+        mcp_server_id,
+        issuer,
+        redirect_uri,
+        "public-auth-code-pkce-v1",
     )
+    if client_name is not None and client_name != DEFAULT_MCP_OAUTH_CLIENT_NAME:
+        parts += (client_name,)
+    return _lookup_hash(parts)
 
 
 def mcp_oauth_grant_lookup_hash(
@@ -104,6 +119,10 @@ class MCPOAuthClient(Base):  # type: ignore
     )
     lookup_hash = Column(String(64), nullable=False)
     registration_lookup_hash = Column(String(64), nullable=True)
+    # The client_name sent when this row was dynamically registered. NULL for a
+    # static client and for a row registered before this column existed, when
+    # every registration sent the default name.
+    registration_client_name = Column(String(255), nullable=True)
     issuer = Column(String(1000), nullable=False)
     authorization_endpoint = Column(String(1000), nullable=False)
     token_endpoint = Column(String(1000), nullable=False)
@@ -163,6 +182,9 @@ class MCPOAuthGrant(Base):  # type: ignore
     token_type = Column(String(50), nullable=False, default="Bearer")
     status = Column(String(50), nullable=False, default="active")
     metadata_json = Column("metadata", JSON, nullable=True)
+    # Host-resolved identity of the external account this grant authorizes.
+    # Kept apart from metadata_json, which token responses replace wholesale.
+    account_identity = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -237,7 +259,8 @@ class MCPOAuthFlowState(Base):  # type: ignore
     # Snapshot of the exact UserMCPServer lifecycle that created this flow.
     # NULL is reserved for flows created before the lifecycle fence migration;
     # callbacks for those rows fail closed because their association identity
-    # cannot be proven after a delete-and-recreate race.
+    # cannot be proven after a delete-and-recreate race. It is also NULL on a
+    # "team_member" flow, where the flow row itself is the lifecycle anchor.
     association_lifecycle_generation = Column(Uuid, nullable=True)
     mcp_oauth_client_id = Column(
         Integer,
@@ -250,10 +273,33 @@ class MCPOAuthFlowState(Base):  # type: ignore
     resource = Column(String(1000), nullable=False)
     scope = Column(Text, nullable=False, default="")
     code_verifier = Column(Text, nullable=False)
+    # The URI included in the authorization request that issued this code.
+    redirect_uri = Column(String(1000), nullable=True)
     redirect_after = Column(String(1000), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
     consumed_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # Which access the flow was started through. "association": the caller
+    # held a UserMCPServer row and association_lifecycle_generation pins it
+    # (NULL there still means a pre-fence legacy row, which fails closed).
+    # "team_member": the caller held no UserMCPServer row and reached the
+    # server through the team overlay; association_lifecycle_generation is NULL
+    # and the flow row itself is the lifecycle anchor. The CHECK also requires
+    # the owner key of a "team_member" flow to be the caller's own default,
+    # xagent:user:{user_id}. It is attached to this column, so SQLite can drop
+    # the column together with it.
+    access_path = Column(
+        String(16),
+        CheckConstraint(
+            "(access_path = 'association') OR "
+            "(access_path = 'team_member' AND association_lifecycle_generation IS NULL "
+            "AND resource_owner_key = 'xagent:user:' || CAST(user_id AS VARCHAR))",
+            name="ck_mcp_oauth_flow_states_access_path",
+        ),
+        nullable=False,
+        default="association",
+        server_default="association",
+    )
 
     mcp_server = relationship("MCPServer")
     oauth_client = relationship("MCPOAuthClient")

@@ -56,6 +56,7 @@ from typing import (
     Literal,
     Optional,
     Union,
+    assert_never,
     cast,
     get_args,
     overload,
@@ -73,12 +74,22 @@ from ...core.agent.checkpoint import (
     CheckpointUnavailableError,
 )
 from ...core.agent.interruption import InterruptionReason
+from ...core.agent.result_card import (
+    RESULT_CARD_MESSAGE_TYPE,
+    result_card_metadata,
+)
 from ...core.agent.runner import (
     InjectionDisposition,
     UserMessageInjectionOutcome,
     classify_injection,
     track_user_message_injection,
 )
+from ...core.agent.structured_output import (
+    STRUCTURED_OUTPUT_RESULT_KEY,
+    StructuredOutputFormat,
+    output_requirement_block,
+)
+from ...core.agent.turn_stop import TurnStopSignal
 from ...core.execution_scope import (
     EXECUTION_SCOPE_NOT_PROVIDED,
     ExecutionScope,
@@ -87,6 +98,7 @@ from ...core.execution_scope import (
     resolve_execution_scope,
 )
 from ...core.file_ref import build_file_ref
+from ...core.guardrails.input import InputReviewRejected
 from ...core.workspace import _is_sandbox_prepared
 from ..models.database import (
     get_db,
@@ -96,10 +108,12 @@ from ..models.task import Task, TaskStatus, task_status_predicate
 from ..models.uploaded_file import UploadedFile
 from .llm_utils import AutoModelUnavailableError
 from .release_hold import release_hold
+from .response_format import RESPONSE_FORMAT_CONFIG_KEY, parse_stored_response_format
 from .routine_history_provenance import (
     load_routine_history_turn_id,
     routine_history_turn_id,
 )
+from .structured_output_projection import build_record, response_format_configured
 from .task_auto_recovery import (
     InterruptionDecision,
     InterruptionOutcome,
@@ -129,8 +143,16 @@ from .task_lease_service import (
     task_lease_attempt_predicate,
 )
 from .task_settlement_report import RecordedInterruption, SettlementReport
+from .turn_settlement import (
+    TurnFacts,
+    TurnUsage,
+    bind_settlement_turn,
+    report_turn_settled,
+    settled_outcome,
+)
 
 if TYPE_CHECKING:
+    from .task_actor_resume import AgentServiceConfigurator
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -140,10 +162,12 @@ from ..user_isolated_memory import UserContext
 from ..utils.json_payload_sanitizer import sanitize_json_payload
 from .assistant_history_safety import (
     ASSISTANT_RESPONSE_MESSAGE_TYPE,
+    INPUT_REVIEW_REJECTED_MESSAGE_TYPE,
     TASK_FAILURE_MESSAGE_TYPE,
     assistant_history_values_for_persistence,
     safe_str,
 )
+from .channel_runtime import ChannelTaskMode
 from .chat_history_service import (
     DELIVERY_COMPLETED,
     DELIVERY_DISPATCHED,
@@ -158,9 +182,11 @@ from .client_error_messages import (
     CONNECTOR_RUNTIME_CLIENT_ERROR_CODES,
     ClientErrorCode,
     client_error_message,
+    input_review_delivery_failure,
 )
 from .db_runtime import (
     await_task_settlement,
+    cancel_and_drain_async_task,
     drain_async_task_cancellation_safe,
     is_database_pool_timeout,
     propagate_deferred_cancellation,
@@ -184,14 +210,17 @@ from .file_reference_output_service import (
 from .file_turn import (
     append_prompt_context_block,
     build_prompt_context_block,
+    insert_before_prompt_context_block,
     normalize_filename,
     prompt_context_from_agent_config,
     resolve_turn_file_infos,
 )
 from .mcp_runtime import (
+    MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
+from .task_actor_resume import policy_within_persisted_authority
 from .task_execution_controller import (
     NON_RESUMABLE_STATUSES,
     TaskControlSnapshot,
@@ -200,6 +229,10 @@ from .task_execution_controller import (
     task_execution_controller,
 )
 from .task_interaction_close import (
+    ActiveInteractionAbsent,
+    ActiveInteractionFound,
+    ActiveInteractionUnavailable,
+    active_interaction_id_sync,
     clear_interaction_marker_if_unpaired,
     close_legacy_resume_interaction_sync,
 )
@@ -214,6 +247,10 @@ from .task_lease_service import (
     run_task_lease_heartbeat,
     run_while_task_lease_owned,
     stop_task_lease_heartbeat,
+)
+from .task_runtime import (
+    MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
+    mcp_runtime_authorization_policy_identity,
 )
 from .uploaded_file_store import (
     StagedUploadedFile,
@@ -524,24 +561,32 @@ class _DeferredInjectionRejectedRetryableError(RuntimeError):
         self.fenced = fenced
 
 
-def _resume_cancel_settlement_error(task_source: str | None) -> str:
+def _resume_cancel_settlement_error(
+    task_source: str | None, *, explicit_cancel: bool
+) -> str:
     """Settlement text for a cancelled resume, matching a cancelled run.
 
     An external visitor reads this text in the transcript, and the external
-    cancel command recognizes it as its own settled outcome.
+    cancel command recognizes it as its own settled outcome. An SDK resume
+    stopped by an explicit cancel (``explicit_cancel``) settles with the
+    text the SDK cancel command recognizes.
     """
     from .external_task_cancel import (
         EXTERNAL_TASK_SOURCE,
         EXTERNAL_TURN_INTERRUPTED_MESSAGE,
     )
+    from .sdk_task_cancel import sdk_cancel_settlement_text
 
     if task_source == EXTERNAL_TASK_SOURCE:
         return EXTERNAL_TURN_INTERRUPTED_MESSAGE
-    return "resume execution cancelled"
+    return (
+        sdk_cancel_settlement_text(task_source, explicit_cancel=explicit_cancel)
+        or "resume execution cancelled"
+    )
 
 
 def client_safe_error_message(
-    error: BaseException,
+    error: BaseException | None,
     *,
     fallback: str = CLIENT_SAFE_VALIDATION_ERROR,
 ) -> str:
@@ -563,7 +608,7 @@ def client_safe_error_message(
     """
     if isinstance(error, AutoModelUnavailableError):
         return client_error_message(ClientErrorCode.AUTO_MODEL_UNAVAILABLE)
-    if not isinstance(error, ClientVisibleError):
+    if not isinstance(error, (ClientVisibleError, InputReviewRejected)):
         return fallback
     message = str(error)
     return message if message.strip() else fallback
@@ -1016,6 +1061,22 @@ def _persist_agent_outbound_event(
                     turn_id=turn_id,
                 )
 
+        elif (card_metadata := result_card_metadata(data)) is not None:
+            task = db.query(DatabaseTask).filter(DatabaseTask.id == task_id).first()
+            task_user_id = _task_user_id(task) if task else None
+            if task and task_user_id is not None:
+                persist_assistant_message_no_commit(
+                    db,
+                    task_id=task_id,
+                    user_id=task_user_id,
+                    content=data["message"],
+                    message_type=RESULT_CARD_MESSAGE_TYPE,
+                    message_metadata=card_metadata,
+                    source_event_id=str(trace_event.event_id),
+                    execution_event_id=execution_event_id,
+                    turn_id=turn_id,
+                )
+
         if authoritative:
             from .task_event_display import convert_display_event
 
@@ -1043,7 +1104,11 @@ def _persist_agent_outbound_event(
 
 def _agent_outbound_event_type(payload: Dict[str, Any]) -> str:
     message_type = str(payload.get("message_type") or "info")
-    if bool(payload.get("expect_response")) or message_type == "question":
+    if (
+        bool(payload.get("expect_response"))
+        or message_type == "question"
+        or result_card_metadata(payload) is not None
+    ):
         return "agent_message"
     return "agent_progress"
 
@@ -1968,6 +2033,7 @@ class _TaskExecutionFinalization:
     final_task_status: str
     broadcast_meta: dict[str, Any]
     late_result: bool = False
+    legacy_input_refusal_message_id: int | None = None
     # The committed control identity, plus the recorded reason when an
     # interruption paused the run.
     report: SettlementReport = field(default_factory=SettlementReport)
@@ -2169,9 +2235,20 @@ def _finalize_task_execution_result_isolated(
     resolved_scope_segments: tuple[str, ...],
     prepared_outputs: _PreparedTaskFileOutputs | None = None,
     turn_id: str | None = None,
+    input_message_id: int | None = None,
+    run_usage: TurnUsage | None = None,
 ) -> _TaskExecutionFinalization:
-    """Persist one task result in a worker-owned, ownership-fenced session."""
-    from .chat_history_service import persist_assistant_message_no_commit
+    """Persist one task result in a worker-owned, ownership-fenced session.
+
+    ``run_usage`` is the usage of the run that produced ``result``; when given,
+    the answer or failure row stores it in its ``message_metadata``. It is
+    stored for the embedding application and never sent to clients.
+    """
+    from ..models.chat_message import TaskChatMessage
+    from .chat_history_service import (
+        persist_assistant_message_no_commit,
+        run_usage_message_metadata,
+    )
 
     if prepared_outputs is None:
         resolved_output_user_id = task_user_id
@@ -2195,6 +2272,7 @@ def _finalize_task_execution_result_isolated(
     SessionLocal = get_session_local()
     finalize_db = SessionLocal()
     metadata_committed = False
+    legacy_input_refusal_message_id: int | None = None
     cleanup_claims: tuple[SupersededObjectCleanupClaim, ...] = ()
     try:
         default_response = "Task completed" if result.get("success", False) else ""
@@ -2261,6 +2339,25 @@ def _finalize_task_execution_result_isolated(
                 task_lease.run_id if task_lease is not None else expected_run_id
             ),
         )
+        # V2 history only replays inputs with an application fact. Legacy
+        # history needs a marker on this exact row, independent of delivery.
+        input_review_rejected = result.get("input_review_rejected") is True
+        if (
+            input_review_rejected
+            and task_updated is not None
+            and task_updated.conversation_storage_version != 2
+            and (input_message_id is not None or turn_id is not None)
+        ):
+            identity = (
+                TaskChatMessage.id == input_message_id
+                if input_message_id is not None
+                else TaskChatMessage.turn_id == turn_id
+            )
+            finalize_db.query(TaskChatMessage).filter(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.role == "user",
+                identity,
+            ).update({TaskChatMessage.message_type: INPUT_REVIEW_REJECTED_MESSAGE_TYPE})
 
         (
             normalized_outputs,
@@ -2549,6 +2646,17 @@ def _finalize_task_execution_result_isolated(
                         "completion_outcome",
                         completion_outcome_for_status(result, final_status),
                     )
+                    if final_status == TaskStatus.COMPLETED:
+                        # Replaced on every completed run: a run that
+                        # produced no structured result clears the column.
+                        setattr(
+                            task_updated,
+                            "structured_output_record",
+                            build_record(
+                                cast(str | None, task_updated.run_id),
+                                result.get("structured_output"),
+                            ),
+                        )
                     if final_status == TaskStatus.FAILED:
                         presentation = present_failed_result(result)
                         setattr(
@@ -2597,7 +2705,11 @@ def _finalize_task_execution_result_isolated(
                 history_content, history_message_type = (
                     assistant_history_values_for_persistence(
                         content=safe_str(ai_response),
-                        message_type=ASSISTANT_RESPONSE_MESSAGE_TYPE,
+                        message_type=(
+                            INPUT_REVIEW_REJECTED_MESSAGE_TYPE
+                            if input_review_rejected
+                            else ASSISTANT_RESPONSE_MESSAGE_TYPE
+                        ),
                         is_failure=task_updated.status == TaskStatus.FAILED,
                     )
                 )
@@ -2628,6 +2740,7 @@ def _finalize_task_execution_result_isolated(
                     ),
                     turn_id=turn_id,
                     content_is_reconciled=True,
+                    message_metadata=run_usage_message_metadata(run_usage),
                 )
                 if (
                     assistant_message is not None
@@ -2641,6 +2754,8 @@ def _finalize_task_execution_result_isolated(
                         message_type=str(assistant_message.message_type),
                         content=str(assistant_message.content),
                     )
+                    if input_review_rejected and result.get("success") is True:
+                        legacy_input_refusal_message_id = legacy_witness.message_id
                 result_commit_pending = True
 
             if result_commit_pending:
@@ -2649,7 +2764,7 @@ def _finalize_task_execution_result_isolated(
                     task_updated,
                     interruption_pause_result()
                     if interruption_pause_reason is not None
-                    else result,
+                    else _settlement_result(result),
                     turn_id=turn_id,
                 )
                 finalize_db.flush()
@@ -2702,6 +2817,7 @@ def _finalize_task_execution_result_isolated(
             terminal_state_committed=terminal_state_committed,
             final_task_status=final_task_status,
             broadcast_meta=broadcast_meta,
+            legacy_input_refusal_message_id=legacy_input_refusal_message_id,
             report=SettlementReport(
                 control_state=(
                     final_control_snapshot.as_dict()
@@ -2743,6 +2859,106 @@ def _has_display_message_override(context: Dict[str, Any]) -> bool:
     )
 
 
+def _settlement_result(result: dict[str, Any]) -> dict[str, Any]:
+    """The run result as stored in the ``execution_settled`` fact.
+
+    The structured output is persisted once, in
+    ``tasks.structured_output_record``; no reader of the settlement needs it,
+    and every next turn reads the settlement history back. A result without it
+    is returned as it is; otherwise a copy without it is returned and ``result``
+    is not modified.
+    """
+    if STRUCTURED_OUTPUT_RESULT_KEY not in result:
+        return result
+    return {k: v for k, v in result.items() if k != STRUCTURED_OUTPUT_RESULT_KEY}
+
+
+def _format_kwargs(fmt: StructuredOutputFormat | None) -> dict[str, Any]:
+    """The keyword that hands ``fmt`` to the agent, empty when there is no
+    format so a task without one calls the agent exactly as before."""
+    return {} if fmt is None else {"structured_output_format": fmt}
+
+
+def _read_resumed_task_agent_config_sync(task_id: int, run_id: str) -> tuple[bool, Any]:
+    """Read ``agent_config`` of the task row that still belongs to ``run_id``.
+
+    Returns ``(found, agent_config)``; ``found`` is false when no row matches,
+    for example because the task has moved on to another run. Uses its own
+    short session and returns only detached data.
+    """
+    with get_session_local()() as db:
+        row = (
+            db.query(Task.agent_config)
+            .filter(Task.id == task_id, Task.run_id == run_id)
+            .first()
+        )
+    if row is None:
+        return False, None
+    return True, row[0]
+
+
+def _pause_task_info_fields_sync(
+    task_id: int, control_state: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Read the task fields a settled pause's ``task_info`` carries.
+
+    A client applies ``task_info`` over the task it holds, so the frame
+    carries what the history replay's ``task_info`` carries for the same
+    task: its models, and while the task still waits at this pause's state
+    version, the pending question and its interactions, from the source the
+    replay and the stream snapshot read. The question row is committed by
+    the outbound handler before the run returns, so this read after the
+    settlement commit sees it. A task that has moved on gets no waiting
+    fields: its own later frames say what it waits for. Neither does a read
+    that found no question at all: explicit nulls would clear the question
+    the client already holds from the live ask.
+
+    Uses its own short session and returns only detached data. Best effort:
+    the pause is already committed, so a failed read is logged and leaves
+    the fields out of the frame.
+    """
+    from .task_command_execution import _resolve_task_llm_ids
+    from .task_interaction_read import get_pending_interaction_question
+
+    try:
+        with get_session_local()() as db:
+            task = db.query(Task).filter(Task.id == task_id).first()
+            if task is None:
+                return {}
+            (
+                model_id,
+                small_fast_model_id,
+                visual_model_id,
+                compact_model_id,
+            ) = _resolve_task_llm_ids(task, db)
+            fields: dict[str, Any] = {
+                "model_id": model_id,
+                "small_fast_model_id": small_fast_model_id,
+                "visual_model_id": visual_model_id,
+                "compact_model_id": compact_model_id,
+                "model_name": task.model_name,
+                "small_fast_model_name": task.small_fast_model_name,
+                "visual_model_name": task.visual_model_name,
+                "compact_model_name": task.compact_model_name,
+            }
+            state_version = control_state.get("state_version")
+            if task.status == TaskStatus.WAITING_FOR_USER and (
+                state_version is None or task.state_version == state_version
+            ):
+                question, interactions = get_pending_interaction_question(db, task)
+                if question is not None or interactions is not None:
+                    fields["waiting_question"] = question
+                    fields["waiting_interactions"] = interactions
+            return fields
+    except Exception:
+        logger.warning(
+            "Reading the pause task_info fields of task %s failed",
+            task_id,
+            exc_info=True,
+        )
+        return {}
+
+
 async def execute_task_background(
     task_id: int,
     user_message: str,
@@ -2758,11 +2974,16 @@ async def execute_task_background(
         ExecutionScope, None, ExecutionScopeNotProvided
     ] = EXECUTION_SCOPE_NOT_PROVIDED,
     mcp_runtime_authorization_policy: MCPBuiltinOAuthActorPolicy | None = None,
+    turn_facts: TurnFacts | None = None,
 ) -> None:
     """Execute one task without checking out a DB connection on the event loop.
 
     Setup and finalization use worker-owned short Sessions. The long-running
     agent await receives only detached runtime state and primitive identifiers.
+
+    ``turn_facts``, when given, receives this run's usage and, once its result
+    finalizer ran, the outcome it settled (committed, or a terminal status it
+    found and kept); the caller reports the settlement.
     """
     from .task_execution_context_service import (
         materialize_task_execution_recovery_state,
@@ -2908,13 +3129,29 @@ async def execute_task_background(
 
             # Execute the next turn under the same task/thread id.
             actual_task_id = str(task_id)
-            prompt_context = prompt_context_from_agent_config(
-                getattr(snapshot.task, "agent_config", None)
-            )
+            stored_agent_config: Any = getattr(snapshot.task, "agent_config", None)
+            output_format: StructuredOutputFormat | None = None
+            if response_format_configured(stored_agent_config):
+                output_format = await asyncio.to_thread(
+                    parse_stored_response_format,
+                    stored_agent_config[RESPONSE_FORMAT_CONFIG_KEY],
+                    task_id=task_id,
+                )
+            prompt_context = prompt_context_from_agent_config(stored_agent_config)
             prompt_context_block = build_prompt_context_block(prompt_context)
-            task_for_agent = append_prompt_context_block(
-                llm_user_message or user_message, prompt_context
-            )
+            if output_format is None or output_format is StructuredOutputFormat.INVALID:
+                task_for_agent = append_prompt_context_block(
+                    llm_user_message or user_message, prompt_context
+                )
+            else:
+                requirement_block = await asyncio.to_thread(
+                    output_requirement_block, output_format
+                )
+                task_for_agent = insert_before_prompt_context_block(
+                    llm_user_message or user_message,
+                    requirement_block,
+                    prompt_context,
+                )
             if prompt_context_block is not None:
                 # Field names and trust level only; values stay out of logs.
                 logger.info(
@@ -2947,9 +3184,10 @@ async def execute_task_background(
                 agent_context.pop("task_source", None)
                 agent_context.pop("run_id", None)
             # The model text may carry server-added context (uploaded files, the
-            # prompt-context block). Whenever it differs from the transcript text,
-            # record the transcript text as the display message for the
-            # user_message trace event; a display message the caller set wins.
+            # output requirement block, the prompt-context block). Whenever it
+            # differs from the transcript text, record the transcript text as the
+            # display message for the user_message trace event; a display message
+            # the caller set wins.
             if task_for_agent != user_message and not _has_display_message_override(
                 agent_context
             ):
@@ -2963,6 +3201,10 @@ async def execute_task_background(
                 db_session=None,
                 manage_task_lease=False,
                 task_lease=task_lease,
+                turn_usage_sink=(
+                    turn_facts.record_usage if turn_facts is not None else None
+                ),
+                **_format_kwargs(output_format),
             )
 
         finalize_run_id = (
@@ -2983,6 +3225,8 @@ async def execute_task_background(
                         else ()
                     ),
                     turn_id=history_turn_id,
+                    input_message_id=before_message_id,
+                    run_usage=(turn_facts.usage if turn_facts is not None else None),
                 )
             )
         )
@@ -2992,6 +3236,18 @@ async def execute_task_background(
         with propagate_deferred_cancellation(finalization_cancellation):
             if finalized.late_result:
                 return
+            if turn_facts is not None:
+                turn_facts.absorb_result(result)
+                turn_facts.outcome = settled_outcome(
+                    finalized.final_task_status,
+                    failure_code=finalized.error_code,
+                    visible_text=safe_str(finalized.ai_response),
+                    output_missing=turn_facts.output_missing,
+                    ignored_result=not finalized.terminal_state_committed,
+                )
+                turn_facts.completion_outcome = finalized.broadcast_meta.get(
+                    "completion_outcome"
+                )
 
             normalized_outputs = finalized.normalized_outputs
             if normalized_outputs:
@@ -3015,6 +3271,9 @@ async def execute_task_background(
             control_event_state = finalized.report.control_state
 
             if waiting_for_control:
+                pause_fields = await run_db_io_cancellation_safe(
+                    lambda: _pause_task_info_fields_sync(task_id, control_event_state)
+                )
                 await publish_task_event(
                     create_stream_event(
                         "task_info",
@@ -3031,6 +3290,7 @@ async def execute_task_background(
                             "agent_id": broadcast_agent_meta["agent_id"],
                             "agent_name": broadcast_agent_meta["agent_name"],
                             "agent_logo_url": broadcast_agent_meta["agent_logo_url"],
+                            **pause_fields,
                             **control_event_state,
                         },
                         broadcast_meta["updated_at"] or None,
@@ -3046,6 +3306,36 @@ async def execute_task_background(
                     final_task_status,
                 )
                 return
+
+            # Rejected inputs never reach the agent pattern that emits the
+            # live answer. V2 publishes its committed transcript row below.
+            if (
+                result.get("input_review_rejected") is True
+                and (refusal_message_id := finalized.legacy_input_refusal_message_id)
+                is not None
+            ):
+                try:
+                    await publish_task_event(
+                        create_stream_event(
+                            "agent_message",
+                            task_id,
+                            {
+                                "message": safe_str(ai_response),
+                                "message_type": INPUT_REVIEW_REJECTED_MESSAGE_TYPE,
+                                "display": "chat",
+                                "role": "assistant",
+                                "status": "completed",
+                            },
+                            event_id=f"chat_message_{refusal_message_id}",
+                        ),
+                        task_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to publish input review refusal for task %s",
+                        task_id,
+                        exc_info=True,
+                    )
 
             # Send task completion event (includes agent response info)
             from .task_event_display import publish_task_result
@@ -3255,6 +3545,7 @@ def _acquire_resume_task_lease(
     run_not_resumable_out: list[bool] | None = None,
     ended_status_out: list[TaskStatus] | None = None,
     history_turn_id_out: list[str | None] | None = None,
+    run_mismatch_out: list[bool] | None = None,
 ) -> TaskLease | None:
     """Validate and claim a resume lease in one worker transaction.
 
@@ -3276,6 +3567,8 @@ def _acquire_resume_task_lease(
     additionally receives the row's status when the refusal found it in one
     of those statuses, whatever its run: the one case where a message that
     was never injected can be withdrawn and delivered as a new turn instead.
+    ``run_mismatch_out`` receives ``True`` when the refused claim found the
+    row on a run other than ``expected_run_id``.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:
@@ -3313,11 +3606,20 @@ def _acquire_resume_task_lease(
         )
         if lease is None:
             if refuse_terminal_status and (
-                run_not_resumable_out is not None or ended_status_out is not None
+                run_not_resumable_out is not None
+                or ended_status_out is not None
+                or run_mismatch_out is not None
             ):
                 current = db.execute(
                     select(Task.status, Task.run_id).where(Task.id == task_id)
                 ).first()
+                if (
+                    run_mismatch_out is not None
+                    and current is not None
+                    and expected_run_id is not None
+                    and current.run_id != expected_run_id
+                ):
+                    run_mismatch_out.append(True)
                 if (
                     run_not_resumable_out is not None
                     and current is not None
@@ -3394,10 +3696,19 @@ def _finalize_resumed_task(
     result: Dict[str, Any],
     task_lease: TaskLease,
     prepared_outputs: _PreparedTaskFileOutputs,
+    run_usage: TurnUsage | None = None,
 ) -> dict[str, Any]:
-    """Persist one fenced resumed result in a single worker transaction."""
+    """Persist one fenced resumed result in a single worker transaction.
+
+    ``run_usage`` is the usage of the resumed run that produced ``result``;
+    when given, the answer or failure row stores it in its ``message_metadata``.
+    """
     from ..models.agent import Agent
-    from .chat_history_service import persist_assistant_message_no_commit
+    from ..models.chat_message import TaskChatMessage
+    from .chat_history_service import (
+        persist_assistant_message_no_commit,
+        run_usage_message_metadata,
+    )
     from .task_orchestrator import sync_trigger_run_status
 
     finalized: dict[str, Any] = {
@@ -3417,6 +3728,10 @@ def _finalize_resumed_task(
         "error_code": result.get("error_code"),
         "error_details": result.get("error_details"),
         "late_result": False,
+        # Set when the task was already terminal and this run's lease release
+        # committed: the status kept, as read under the row lock; this run's
+        # result discarded.
+        "kept_terminal_status": None,
     }
     if task_lease.run_id is None:
         _settle_prepared_task_file_outputs(
@@ -3461,11 +3776,16 @@ def _finalize_resumed_task(
             # discarded, so "applied" is not proven. DISPATCHED already means
             # "do not resend"; a still-PENDING row is advanced to that by the
             # orphan sweep once the task is quiescent.
-            if not release_task_lease_no_commit(db, task_lease, status=task.status):
+            # Read while the row is still locked: the commit below expires
+            # ``task`` and ends the lock, so a read after it would be a fresh
+            # query returning whatever the row says by then.
+            kept_status = task.status
+            if not release_task_lease_no_commit(db, task_lease, status=kept_status):
                 db.rollback()
                 finalized["late_result"] = True
                 return finalized
             db.commit()
+            finalized["kept_terminal_status"] = kept_status.value
             finalized["late_result"] = True
             return finalized
 
@@ -3537,9 +3857,22 @@ def _finalize_resumed_task(
             completion_outcome_for_status(result, final_task_status),
         )
         finalized["completion_outcome"] = task.completion_outcome
+        if final_task_status == TaskStatus.COMPLETED:
+            # Replaced on every completed run: a run that produced no
+            # structured result clears the column.
+            setattr(
+                task,
+                "structured_output_record",
+                build_record(
+                    cast(str | None, task.run_id), result.get("structured_output")
+                ),
+            )
 
+        # A legacy row inserted by this transaction; V2 uses its result fact
+        # instead. Only a successful answer or a failure inserts one.
+        assistant_message: TaskChatMessage | None = None
         if success and output.strip() and task_owner_user_id is not None:
-            persist_assistant_message_no_commit(
+            assistant_message = persist_assistant_message_no_commit(
                 db,
                 task_id=task_id,
                 user_id=task_owner_user_id,
@@ -3547,6 +3880,7 @@ def _finalize_resumed_task(
                 message_type=ASSISTANT_RESPONSE_MESSAGE_TYPE,
                 turn_id=result_turn_id,
                 content_is_reconciled=True,
+                message_metadata=run_usage_message_metadata(run_usage),
             )
             orm_task = cast(Any, task)
             orm_task.output = output
@@ -3554,7 +3888,7 @@ def _finalize_resumed_task(
         elif final_task_status == TaskStatus.FAILED:
             presentation = present_failed_result(result)
             if task_owner_user_id is not None:
-                persist_assistant_message_no_commit(
+                assistant_message = persist_assistant_message_no_commit(
                     db,
                     task_id=task_id,
                     user_id=task_owner_user_id,
@@ -3562,6 +3896,7 @@ def _finalize_resumed_task(
                     message_type=TASK_FAILURE_MESSAGE_TYPE,
                     turn_id=result_turn_id,
                     content_is_reconciled=True,
+                    message_metadata=run_usage_message_metadata(run_usage),
                 )
             orm_task = cast(Any, task)
             orm_task.output = None
@@ -3714,12 +4049,24 @@ def _finalize_resumed_task(
             db.rollback()
             finalized["late_result"] = True
             return finalized
-        stage_result_fact_no_commit(
+        fact_witness = stage_result_fact_no_commit(
             db,
             task,
-            interruption_pause_result() if pause_reason is not None else result,
+            interruption_pause_result()
+            if pause_reason is not None
+            else _settlement_result(result),
             turn_id=result_turn_id,
         )
+        legacy_witness: _ChatMessageWitness | None = None
+        if assistant_message is not None and task.conversation_storage_version != 2:
+            db.flush()
+            legacy_witness = _ChatMessageWitness(
+                task_id=task_id,
+                message_id=int(assistant_message.id),
+                role=str(assistant_message.role),
+                message_type=str(assistant_message.message_type),
+                content=str(assistant_message.content),
+            )
         if task.channel_id is not None and final_task_status in {
             TaskStatus.COMPLETED,
             TaskStatus.FAILED,
@@ -3761,25 +4108,22 @@ def _finalize_resumed_task(
                     "its channel reads the task row instead",
                     task_id,
                 )
-        # A lost acknowledgement here is not reconciled yet: the lease is
-        # released in this transaction, so only the result fact's witness
-        # (returned above) can prove the commit. That belongs with the
-        # same-identity retry work. Until then a COMMIT that fails on a
-        # dropped connection may have applied, so it is reported as an
-        # unreconciled outcome; any other commit error did not apply.
+        # The lease is released in this transaction, so a lost acknowledgement
+        # can only be proven applied by a row it inserted: the result fact
+        # (V2) or the legacy transcript row. Without one (a legacy wait or
+        # pause with no answer, a legacy completion with an empty answer, an
+        # ownerless legacy task, a replayed fact)
+        # the commit error is re-raised, reported as unresolved when the
+        # connection dropped.
         # Read before COMMIT: the row's attributes expire on a failed one.
         resume_storage = "v2" if task.conversation_storage_version == 2 else "v1"
-        try:
-            db.commit()
-        except Exception as commit_error:
-            if connection_was_lost(commit_error):
-                report_unknown_outcome(
-                    "resume_finalize_unreconciled",
-                    task_id=task_id,
-                    run_id=task_lease.run_id,
-                    storage=resume_storage,
-                )
-            raise
+        _commit_finalization_or_reconcile(
+            db,
+            task_id=task_id,
+            witness=fact_witness or legacy_witness,
+            run_id=task_lease.run_id,
+            storage=resume_storage,
+        )
         metadata_committed = True
         if (
             interruption is not None
@@ -3815,8 +4159,16 @@ def _settle_resumed_task_lease(
     turn_id: str | None = None,
     interruption: InterruptionReason | None = None,
     report: SettlementReport | None = None,
+    classify_unknown_tool_effect: bool = False,
+    run_usage: TurnUsage | None = None,
 ) -> bool:
-    """Delegate resume cleanup to the shared run/runner-fenced lifecycle."""
+    """Delegate resume cleanup to the shared run/runner-fenced lifecycle.
+
+    ``classify_unknown_tool_effect`` is for a resumed run that raised, as
+    for a new run (see ``settle_task_lease_isolated``). ``run_usage`` is the
+    usage of the resumed run being cleaned up; it is stored on the failure
+    row the settlement writes.
+    """
     from .assistant_history_safety import CLIENT_SAFE_FAILURE_MESSAGE_TYPE
     from .external_task_cancel import EXTERNAL_TURN_INTERRUPTED_MESSAGE
     from .task_orchestrator import settle_task_lease_isolated
@@ -3830,13 +4182,16 @@ def _settle_resumed_task_lease(
             client_message_type=CLIENT_SAFE_FAILURE_MESSAGE_TYPE,
             turn_id=turn_id,
             report=report,
+            run_usage=run_usage,
         )
     return settle_task_lease_isolated(
         lease,
         error_message=error_message,
         turn_id=turn_id,
+        classify_unknown_tool_effect=classify_unknown_tool_effect,
         interruption=interruption,
         report=report,
+        run_usage=run_usage,
     )
 
 
@@ -3868,6 +4223,90 @@ async def publish_message_outcome_unknown_notice(task_id: int, turn_id: str) -> 
             turn_id,
             exc_info=True,
         )
+
+
+class ActorResumeIdentityUnavailable(RuntimeError):
+    """A resumed actor run cannot be given an exact execution identity.
+
+    Retryable: the task is restored to its resting status, not failed.
+    """
+
+
+class ActorResumeSetupFailed(RuntimeError):
+    """The host's agent configurator failed on a resumed actor run.
+
+    Retryable: the task is restored to its resting status, not failed.
+    """
+
+
+def _load_actor_resume_turn_id(task_id: int) -> str | None:
+    """The turn the interrupted actor run belongs to: the latest user turn."""
+
+    from ..models.chat_message import TaskChatMessage
+    from ..models.database import get_session_local
+
+    with get_session_local()() as db:
+        row = (
+            db.query(TaskChatMessage.turn_id)
+            .filter(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.role == "user",
+                TaskChatMessage.turn_id.is_not(None),
+            )
+            .order_by(TaskChatMessage.id.desc())
+            .first()
+        )
+    return str(row[0]) if row is not None and row[0] else None
+
+
+def _bind_actor_resume_execution_identity(
+    agent_service: Any,
+    *,
+    task_id: int,
+    lease: TaskLease,
+    turn_id: str | None,
+    policy: MCPActorAuthorizationPolicy,
+) -> None:
+    """Bind the validated policy and this run's exact identity to the agent.
+
+    The policy is one the caller already checked against the persisted
+    identity and stdio capability; the identity is built only from
+    this run's lease and turn. Anything incomplete raises so the run never
+    continues without an identity.
+    """
+
+    from .agent_service_manager import get_agent_manager
+
+    try:
+        identity = MCPActorExecutionIdentity(
+            task_id=task_id,
+            run_id=lease.run_id,  # type: ignore[arg-type]
+            turn_id=turn_id,  # type: ignore[arg-type]
+            lease_attempt_id=lease.attempt_id,  # type: ignore[arg-type]
+        )
+    except ValueError as exc:
+        raise ActorResumeIdentityUnavailable(
+            f"Task {task_id} resume has no exact actor execution identity"
+        ) from exc
+    get_agent_manager().rebind_actor_policy(task_id, policy)
+    tool_config = getattr(agent_service, "tool_config", None)
+    if tool_config is not None and tool_config.set_mcp_actor_execution_identity(
+        identity
+    ):
+        agent_service.invalidate_tools()
+
+
+class _ResumeCheckpointMissingError(RuntimeError):
+    """The resume found no checkpoint to continue from."""
+
+
+@dataclass
+class ResumeRunOutcome:
+    """What ``execute_resume_background`` ended with, for a caller awaiting it."""
+
+    result: Dict[str, Any] | None = None
+    error: Exception | None = None
+    restored: bool = False
 
 
 async def execute_resume_background(
@@ -3917,11 +4356,39 @@ async def execute_resume_background(
     # never injected, so the message can be accepted as a new turn; any other
     # refusal keeps the ordinary failed-delivery answer.
     delivery_claimed_fresh: bool = False,
+    # Appended for the same reason. The facts bag this resume's settlement
+    # report is built from; None means this function creates its own.
+    turn_facts: TurnFacts | None = None,
+    # Appended for the same reason. Set by ``resume_task`` and by
+    # ``resume_task_with_reply`` for an actor-marked task; both check the host
+    # policy against the persisted identity first. It makes this run mint the exact execution identity
+    # for its own lease and turn and bind it to the agent; without a complete
+    # identity the run fails instead of continuing without one.
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
+    # Appended for the same reason. Filled with the settled result or the
+    # error that ended the run, for a caller that awaits this function.
+    outcome_out: "ResumeRunOutcome | None" = None,
+    # Appended for the same reason. A missing checkpoint then restores the
+    # task's prior resting status instead of failing it.
+    restore_on_missing_checkpoint: bool = False,
+    # Appended for the same reason. Set only together with
+    # ``actor_resume_policy``: the host's agent configurator, run once per
+    # actual run after the identity bind (which may rebuild the agent's tools),
+    # so what it adds is what the run executes with.
+    actor_resume_configurator: "AgentServiceConfigurator | None" = None,
+    # Given, a claim refused for a changed run writes nothing and appends
+    # ``True``: the delivery row stays PENDING for the caller to settle.
+    run_mismatch_out: list[bool] | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
     ``task_owner_user_id`` is the task OWNER's id -- the runtime identity the
     resume executes as (``UserContext``), not the acting principal.
+
+    Once the resume's outcome is settled -- by the result finalizer (including
+    one that found the task already terminal), or by the failure/pause
+    settlement in its cleanup -- this function reports the settlement once
+    through ``report_turn_settled``.
     """
     from .agent_service_manager import caller_facing_execution_metadata
 
@@ -3929,13 +4396,28 @@ async def execute_resume_background(
     if resume_owner_task is None:
         raise RuntimeError(f"Task {task_id} resume has no asyncio task")
 
+    facts = (
+        turn_facts
+        if turn_facts is not None
+        else TurnFacts(started_at=datetime.now(timezone.utc))
+    )
+    # Set by the cleanup when its own settlement committed (a failure or a
+    # pause); the result finalizer's outcome (its commit, or the terminal
+    # status it kept) is recorded on ``facts``.
+    resume_settled_by_cleanup = False
+    resume_settled_paused = False
+
     lease_stop_event = preacquired_heartbeat_stop
     lease_heartbeat_task = preacquired_heartbeat_task
     lease: TaskLease | None = preacquired_lease
     lease_was_preacquired = preacquired_lease is not None
     lease_released = False
+    restore_reported_to_caller = False
     settlement_error: str | None = None
     settlement_interruption: InterruptionReason | None = None
+    # As for a new run that raised: a started tool attempt with no committed
+    # outcome settles as an unknown tool effect, automatic resume on or off.
+    settlement_classifies_unknown_tool_effect = False
     broadcast_error_message: str | None = None
     defer_db_cleanup_to_ttl_recovery = False
     # A fenced rejection keeps the uncertain run paused instead of failing it.
@@ -4152,6 +4634,8 @@ async def execute_resume_background(
             )
 
         if lease is None:
+            from .sdk_task_cancel import sdk_cancel_settlement_text
+
             prior_status_box: list[TaskStatus] = []
             run_not_resumable_box: list[bool] = []
             ended_status_box: list[TaskStatus] = []
@@ -4166,10 +4650,27 @@ async def execute_resume_background(
                     run_not_resumable_out=run_not_resumable_box,
                     ended_status_out=ended_status_box,
                     history_turn_id_out=history_turn_id_box,
+                    **(
+                        {"run_mismatch_out": run_mismatch_out}
+                        if run_mismatch_out is not None
+                        else {}
+                    ),
                 ),
+                # Evaluated when the cleanup runs, after the cancellation
+                # that triggers it has been recorded as explicit or not.
                 lambda acquired: _settle_resumed_task_lease(
                     acquired,
-                    error_message="resume cancelled during lease acquisition",
+                    error_message=(
+                        sdk_cancel_settlement_text(
+                            trusted_task_source,
+                            explicit_cancel=(
+                                background_task_manager.cancel_was_requested(
+                                    resume_owner_task
+                                )
+                            ),
+                        )
+                        or "resume cancelled during lease acquisition"
+                    ),
                     turn_id=delivery_turn_id,
                 ),
             )
@@ -4177,6 +4678,10 @@ async def execute_resume_background(
                 resume_prior_status = prior_status_box[0]
             if history_turn_id_box:
                 history_turn_id = history_turn_id_box[0] or delivery_turn_id
+            if lease is None and run_mismatch_out:
+                # The run changed after the caller's check: the delivery row
+                # is keyed by task and turn, so it is not this run's to settle.
+                return
             if (
                 lease is None
                 and refuse_terminal_status
@@ -4380,6 +4885,30 @@ async def execute_resume_background(
                 )
             )
 
+        if actor_resume_policy is not None:
+            # Before the resume is announced, so a failure here leaves the task
+            # in its resting status rather than failing it.
+            assert lease is not None
+            actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
+                lambda: _load_actor_resume_turn_id(task_id)
+            )
+            _bind_actor_resume_execution_identity(
+                agent_service,
+                task_id=task_id,
+                lease=lease,
+                turn_id=actor_turn_id,
+                policy=actor_resume_policy,
+            )
+            if actor_resume_configurator is not None:
+                try:
+                    await actor_resume_configurator(
+                        agent_service, task_id, ChannelTaskMode.ACTOR_RESUME
+                    )
+                except Exception as configure_error:
+                    raise ActorResumeSetupFailed(
+                        f"Actor resume configuration failed for task {task_id}"
+                    ) from configure_error
+
         # The resumed agent may have been rebuilt from history with no
         # outbound message handler, in which case the runtime drops the
         # next question with only a warning (#1328). Install the
@@ -4415,7 +4944,10 @@ async def execute_resume_background(
             assert lease_heartbeat_task is not None
             with track_user_message_injection() as attempt:
                 try:
-                    with bind_task_lease_context(lease):
+                    with (
+                        bind_task_lease_context(lease),
+                        UserContext(task_owner_user_id),
+                    ):
                         posted = await run_while_task_lease_owned(
                             agent_service.post_user_message(
                                 str(task_id),
@@ -4426,6 +4958,9 @@ async def execute_resume_background(
                                     "display_message"
                                 ),
                                 files=pending_user_message.get("files"),
+                                message_metadata=pending_user_message.get(
+                                    "message_metadata"
+                                ),
                                 turn_id=pending_user_message.get("turn_id"),
                                 request_interrupt=False,
                                 reason="deferred websocket user message",
@@ -4479,7 +5014,7 @@ async def execute_resume_background(
             if disposition is InjectionDisposition.UNKNOWN:
                 raise RuntimeError("The user message injection outcome is unknown")
             if disposition is InjectionDisposition.DEFER:
-                raise RuntimeError(
+                raise _ResumeCheckpointMissingError(
                     "The user message was saved, but no resumable execution "
                     "checkpoint became available."
                 )
@@ -4607,6 +5142,9 @@ async def execute_resume_background(
                 expected_runner_id=lease.runner_id,
                 expected_attempt_id=lease.attempt_id,
             )
+            # Both completion points below (the normal one and the cleanup's)
+            # report this run's usage through the tracker.
+            resume_tracker.turn_usage_sink = facts.record_usage
             await resume_tracker.start_tracking()
             agent_service.set_interrupt_checker(
                 resume_tracker.interrupt_reason_for_quota
@@ -4618,11 +5156,56 @@ async def execute_resume_background(
             )
             resume_tracker = None
 
+        # This function holds no task row, so it reads the stored format itself
+        # and none of its callers, including callers in a downstream embedder,
+        # need to change. ``lease.run_id`` is checked here because a ``None``
+        # would query ``run_id IS NULL``.
+        format_run_id = lease.run_id
+        assert format_run_id is not None
+        resumed_format: StructuredOutputFormat | None = None
+        try:
+            format_found, resumed_agent_config = await run_db_io_cancellation_safe(
+                lambda: _read_resumed_task_agent_config_sync(task_id, format_run_id)
+            )
+        except Exception as read_error:
+            if is_database_pool_timeout(read_error):
+                raise
+            # A format that cannot be read is treated as no format: the run
+            # carries on and stores no structured result. If it completes
+            # while the task has a format, GET and SSE report it as
+            # ``incomplete`` / ``not_produced``, the same as any completed run
+            # without a record; the cause is only in this WARNING.
+            logger.warning(
+                "task_id=%s run_id=%s could not read the stored response_format "
+                "(%s); continuing without one",
+                task_id,
+                format_run_id,
+                type(read_error).__name__,
+                exc_info=True,
+            )
+        else:
+            if not format_found:
+                logger.warning(
+                    "task_id=%s run_id=%s no task row matches this run; "
+                    "continuing without a stored response_format",
+                    task_id,
+                    format_run_id,
+                )
+            elif response_format_configured(resumed_agent_config):
+                resumed_format = await asyncio.to_thread(
+                    parse_stored_response_format,
+                    resumed_agent_config[RESPONSE_FORMAT_CONFIG_KEY],
+                    task_id=task_id,
+                )
+
         assert lease_heartbeat_task is not None
         with (
             UserContext(task_owner_user_id),
             ExecutionScopeContext(execution_scope),
             bind_task_lease_context(lease),
+            # While this run executes, live input is told the turn this run's
+            # settlement reports.
+            bind_settlement_turn(task_id, lease.run_id, history_turn_id or None),
         ):
             result = await run_while_task_lease_owned(
                 agent_service.resume_execution_by_id(
@@ -4631,12 +5214,13 @@ async def execute_resume_background(
                         "task_source": trusted_task_source,
                         "run_id": lease.run_id,
                     },
+                    **_format_kwargs(resumed_format),
                 ),
                 lease_heartbeat_task,
             )
 
         if result is None:
-            raise RuntimeError(
+            raise _ResumeCheckpointMissingError(
                 f"No resumable execution checkpoint was found for task {task_id}."
             )
 
@@ -4707,26 +5291,56 @@ async def execute_resume_background(
                 raise heartbeat_outcome.pool_timeout
             # A replacement owner already holds the task. Do not persist or
             # broadcast this stale runner's result.
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} lost its lease before the result was recorded"
+                )
             return
 
         outputs_for_finalizer = prepared_outputs
         try:
-            finalized = await run_db_io_cancellation_safe(
-                lambda: _finalize_resumed_task(
-                    task_id,
-                    status=status,
-                    success=success,
-                    output=output,
-                    task_owner_user_id=task_owner_user_id,
-                    result=result,
-                    task_lease=lease,
-                    prepared_outputs=outputs_for_finalizer,
+            finalization_worker = asyncio.get_running_loop().create_task(
+                asyncio.to_thread(
+                    lambda: _finalize_resumed_task(
+                        task_id,
+                        status=status,
+                        success=success,
+                        output=output,
+                        task_owner_user_id=task_owner_user_id,
+                        result=result,
+                        task_lease=lease,
+                        prepared_outputs=outputs_for_finalizer,
+                        run_usage=facts.usage,
+                    )
                 )
+            )
+            finalized, finalization_cancellation = await await_task_settlement(
+                finalization_worker
             )
         finally:
             # Once invoked, the fenced finalizer owns success cleanup or
             # compensation, including cancellation-safe late completion.
             prepared_outputs = None
+        # A cancellation that arrived while the result was written is raised
+        # only after the settled outcome is recorded for the cleanup's report.
+        with propagate_deferred_cancellation(finalization_cancellation):
+            if not finalized["late_result"]:
+                facts.absorb_result(result)
+                facts.outcome = settled_outcome(
+                    finalized["final_status"],
+                    failure_code=finalized.get("error_code"),
+                    visible_text=str(finalized["output"] or ""),
+                    output_missing=facts.output_missing,
+                )
+                facts.completion_outcome = finalized.get("completion_outcome")
+            elif finalized.get("kept_terminal_status") is not None:
+                # The task was already terminal: report the status it kept.
+                facts.absorb_result(result)
+                facts.outcome = settled_outcome(
+                    finalized["kept_terminal_status"],
+                    output_missing=facts.output_missing,
+                    ignored_result=True,
+                )
         if finalized["late_result"]:
             logger.info(
                 "Ignoring late resume result for task %s run %s; ownership changed",
@@ -4737,11 +5351,17 @@ async def execute_resume_background(
             # is no lease from this run left to settle, and another checkout
             # would only race the replacement run.
             lease_released = True
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} changed owner before the result was recorded"
+                )
             return
         normalized_outputs = finalized["normalized_outputs"]
         output = finalized["output"]
         if normalized_outputs:
             result["file_outputs"] = normalized_outputs
+        if outcome_out is not None:
+            outcome_out.result = result
         task_title = finalized["task_title"]
         task_description = finalized["task_description"]
         task_execution_mode = finalized["task_execution_mode"]
@@ -4762,6 +5382,9 @@ async def execute_resume_background(
             )
 
         if final_status in {TaskStatus.PAUSED.value, TaskStatus.WAITING_FOR_USER.value}:
+            pause_fields = await run_db_io_cancellation_safe(
+                lambda: _pause_task_info_fields_sync(task_id, report.control_state)
+            )
             await publish_task_event(
                 create_stream_event(
                     "task_info",
@@ -4775,6 +5398,7 @@ async def execute_resume_background(
                         "agent_id": task_agent_id,
                         "agent_name": agent_name,
                         "agent_logo_url": agent_logo_url,
+                        **pause_fields,
                         **report.control_state,
                     },
                 ),
@@ -4816,7 +5440,9 @@ async def execute_resume_background(
             },
             task_id,
         )
-    except TaskLeaseLostError:
+    except TaskLeaseLostError as lease_lost:
+        if outcome_out is not None:
+            outcome_out.error = lease_lost
         if delivery_outcome_unknown:
             await fail_deferred_delivery()
         await record_accepted_delivery()
@@ -4827,7 +5453,12 @@ async def execute_resume_background(
         )
         return
     except asyncio.CancelledError:
-        settlement_error = _resume_cancel_settlement_error(trusted_task_source)
+        settlement_error = _resume_cancel_settlement_error(
+            trusted_task_source,
+            explicit_cancel=background_task_manager.cancel_was_requested(
+                resume_owner_task
+            ),
+        )
         logger.info(f"V2 resume background task {task_id} cancelled")
         await record_accepted_delivery()
         if delivery_turn_id is not None and not delivery_was_dispatched:
@@ -4840,6 +5471,8 @@ async def execute_resume_background(
         raise
     except Exception as e:
         error_message = str(e)
+        if outcome_out is not None:
+            outcome_out.error = e
         if is_database_pool_timeout(e):
             # The failed operation already waited on an exhausted checkout.
             # Any delivery/status/settlement write here would immediately
@@ -4884,7 +5517,12 @@ async def execute_resume_background(
             return
         elif delivery_outcome_unknown:
             await fail_deferred_delivery()
-        elif isinstance(e, _DeferredInjectionRejectedRetryableError):
+        elif isinstance(
+            e, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)
+        ):
+            fenced = (
+                isinstance(e, _DeferredInjectionRejectedRetryableError) and e.fenced
+            )
             # Nothing was written for this message, so it is never failed or
             # resumed for. A fence left by an earlier uncertain input keeps the
             # task paused for the user. Without one (a read-back proved this
@@ -4892,7 +5530,7 @@ async def execute_resume_background(
             # prior status that cannot be restored without re-running or
             # re-announcing a result is paused instead.
             if (
-                not e.fenced
+                not fenced
                 and lease is not None
                 and not lease_released
                 and resume_prior_status
@@ -4904,17 +5542,36 @@ async def execute_resume_background(
             logger.warning(
                 "Task %s deferred message was not accepted (fenced=%s)",
                 task_id,
-                e.fenced,
+                fenced,
             )
             if delivery_turn_id is not None and not delivery_was_dispatched:
+                error_code, retry_with_new_id = input_review_delivery_failure(
+                    e if isinstance(e, InputReviewRejected) else None
+                )
                 await fail_deferred_delivery(
-                    client_error_message(ClientErrorCode.MESSAGE_DELIVERY_FAILED),
-                    error_code=ClientErrorCode.MESSAGE_DELIVERY_FAILED,
-                    retry_with_new_id=True,
+                    client_safe_error_message(
+                        e, fallback=client_error_message(error_code)
+                    ),
+                    error_code=error_code,
+                    retry_with_new_id=retry_with_new_id,
                     rejection_outcome="not_accepted",
                 )
         elif (
-            isinstance(e, (CheckpointUnavailableError, CheckpointAccessRefusedError))
+            (
+                isinstance(
+                    e,
+                    (
+                        CheckpointUnavailableError,
+                        CheckpointAccessRefusedError,
+                        ActorResumeIdentityUnavailable,
+                        ActorResumeSetupFailed,
+                    ),
+                )
+                or (
+                    restore_on_missing_checkpoint
+                    and isinstance(e, _ResumeCheckpointMissingError)
+                )
+            )
             and lease is not None
             and not lease_released
             and resume_prior_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}
@@ -4931,6 +5588,7 @@ async def execute_resume_background(
             # lease this attempt stole via TTL expiry) falls through to the
             # settle/FAILED branch below instead of dead-ending here.
             restore_lease_to_prior_status = resume_prior_status
+            restore_reported_to_caller = outcome_out is not None
             logger.error(
                 "task_id=%s component=resume checkpoint could not be read; "
                 "restoring prior status %s: %s",
@@ -4960,6 +5618,9 @@ async def execute_resume_background(
             # non-LLM transport error escaping setup code (say an HTTP
             # timeout) can also match the LLM classifier here.
             settlement_interruption = settlement_interruption_for_failure(e)
+            # E.g. a tool ran but its result commit failed: the settlement
+            # must say the effect is unknown, not only when it pauses.
+            settlement_classifies_unknown_tool_effect = True
             broadcast_error_message = client_safe_error_message(
                 e,
                 fallback=CLIENT_SAFE_TASK_FAILURE,
@@ -5012,6 +5673,7 @@ async def execute_resume_background(
             nonlocal defer_db_cleanup_to_ttl_recovery, lease_released
             nonlocal settlement_error
             nonlocal prepared_outputs
+            nonlocal resume_settled_by_cleanup, resume_settled_paused
             settlement_returned = False
 
             try:
@@ -5099,6 +5761,9 @@ async def execute_resume_background(
                         )
                         if restored:
                             lease_released = True
+                            if restore_reported_to_caller:
+                                assert outcome_out is not None
+                                outcome_out.restored = True
                     except Exception:
                         logger.error(
                             "resume lease restore-to-prior-status failed for "
@@ -5175,7 +5840,10 @@ async def execute_resume_background(
                             # one is never resendable).
                             settlement_error = (
                                 settlement_error
-                                or _resume_cancel_settlement_error(trusted_task_source)
+                                or _resume_cancel_settlement_error(
+                                    trusted_task_source,
+                                    explicit_cancel=explicit_cancel,
+                                )
                             )
                         settlement_report = SettlementReport()
                         if pause_for_input and not explicit_cancel:
@@ -5202,7 +5870,13 @@ async def execute_resume_background(
                                         if explicit_cancel
                                         else settlement_interruption
                                     ),
+                                    # A cancel does not undo a tool that
+                                    # ran: classified as for a new run.
+                                    classify_unknown_tool_effect=(
+                                        settlement_classifies_unknown_tool_effect
+                                    ),
                                     report=settlement_report,
+                                    run_usage=facts.usage,
                                 )
                             )
                         # Returned, not raised: no retention to record, even
@@ -5214,6 +5888,13 @@ async def execute_resume_background(
                         settlement_returned = True
                         if settled:
                             lease_released = True
+                            resume_settled_by_cleanup = True
+                            # ``pause_unknown_task_lease`` pauses without
+                            # filling the report.
+                            resume_settled_paused = bool(
+                                settlement_report.paused
+                                or (pause_for_input and not explicit_cancel)
+                            )
                             if settlement_report.paused:
                                 from .task_orchestrator import (
                                     publish_settlement_pause,
@@ -5287,9 +5968,233 @@ async def execute_resume_background(
                         task_id,
                         exc_info=True,
                     )
+                # Report the settled run last, after every broadcast. The
+                # finalizer's commit and the cleanup settlement are exclusive:
+                # the cleanup only settles a lease the finalizer did not
+                # release.
+                try:
+                    if not facts.notified and (
+                        facts.outcome is not None or resume_settled_by_cleanup
+                    ):
+                        outcome = facts.outcome
+                        if outcome is None:
+                            from .external_task_cancel import (
+                                EXTERNAL_TURN_INTERRUPTED_MESSAGE,
+                            )
+
+                            # This cleanup's own settlement committed the
+                            # outcome; an interrupted external run carries the
+                            # code the scheduler reports for it.
+                            outcome = settled_outcome(
+                                TaskStatus.PAUSED.value
+                                if resume_settled_paused
+                                else TaskStatus.FAILED.value,
+                                failure_code=(
+                                    ClientErrorCode.EXTERNAL_TURN_INTERRUPTED.value
+                                    if settlement_error
+                                    == EXTERNAL_TURN_INTERRUPTED_MESSAGE
+                                    else None
+                                ),
+                            )
+                        report_turn_settled(
+                            facts,
+                            task_id=task_id,
+                            run_id=(
+                                lease.run_id if lease is not None else expected_run_id
+                            ),
+                            turn_id=(
+                                history_turn_id
+                                or (
+                                    _latest_result_user_turn_id(result)
+                                    if isinstance(result, dict)
+                                    else None
+                                )
+                                or None
+                            ),
+                            task_source=trusted_task_source,
+                            outcome=outcome,
+                            ended_at=datetime.now(timezone.utc),
+                        )
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "turn settlement notification failed for task %s",
+                        task_id,
+                        exc_info=True,
+                    )
 
         cleanup_task = asyncio.create_task(finalize_resume_resources())
         await drain_async_task_cancellation_safe(cleanup_task)
+
+
+def _read_resume_identity_sync(
+    task_id: int,
+) -> tuple[int, str | None, str | None, Any] | None:
+    with get_session_local()() as db:
+        row = (
+            db.query(Task.user_id, Task.source, Task.run_id, Task.agent_config)
+            .filter(Task.id == task_id)
+            .first()
+        )
+    if row is None:
+        return None
+    return (
+        int(row[0]),
+        (str(row[1]) if row[1] is not None else None),
+        row[2],
+        row[3],
+    )
+
+
+async def resume_task_with_reply(
+    task_id: int,
+    agent_service: Any,
+    reply: Dict[str, Any],
+    *,
+    delivery_claimed_fresh: bool = False,
+    expected_run_id: str | None = None,
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
+) -> Dict[str, Any]:
+    """Record a user's reply on a waiting task and return the resumed run's result.
+
+    Runs ``execute_resume_background`` as the task's resume coordinator, so the
+    lease, terminal-status refusal, interaction close, delivery marks, events,
+    settlement and status restore are the ones every resume has. ``reply``
+    holds ``execution_message``, ``display_message``, ``files``,
+    ``message_metadata`` and ``turn_id``. ``delivery_claimed_fresh`` is
+    forwarded as ``execute_resume_background`` takes it. ``expected_run_id``
+    refuses a task whose run changed, and ``actor_resume_policy``, checked
+    against the task's persisted authority, makes the resumed run bind its own
+    execution identity. The task is settled by the time this returns. Cancelling the caller does not cancel the resume.
+
+    Raises:
+        ResumeReplyNotAcceptedError: the reply was not recorded, the run was
+            not resumable, the injection was fenced, the policy is outside the
+            task's persisted authority or no actor identity could be bound
+            (only once the task was restored; otherwise that error propagates
+            as is), or the run was cancelled (a cancelled run may already have
+            recorded the reply). ``delivery_left_pending`` is True for every
+            refusal that wrote nothing to the delivery row, including a run
+            replaced after the ``expected_run_id`` check; without
+            ``expected_run_id`` that replacement settles the row as for any
+            refused resume.
+        ResumeCheckpointMissingError: no checkpoint to resume from; the task
+            was restored and not started over.
+        TaskLeaseLostError: the task changed owner after the reply was accepted.
+    """
+    from .agent_service_manager import (
+        ResumeCheckpointMissingError,
+        ResumeReplyNotAcceptedError,
+    )
+
+    identity = await run_db_io_cancellation_safe(
+        lambda: _read_resume_identity_sync(task_id)
+    )
+    if identity is None or identity[2] is None:
+        raise ResumeReplyNotAcceptedError(
+            "the task has no run to resume", delivery_left_pending=True
+        )
+    owner_id, source, run_id, agent_config = identity
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ResumeReplyNotAcceptedError(
+            "the task's run is no longer this one", delivery_left_pending=True
+        )
+    if actor_resume_policy is not None and not policy_within_persisted_authority(
+        actor_resume_policy,
+        persisted_identity=mcp_runtime_authorization_policy_identity(agent_config),
+        persisted_allow_builtin_stdio=(
+            isinstance(agent_config, Mapping)
+            and agent_config.get(MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY) is True
+        ),
+    ):
+        raise ResumeReplyNotAcceptedError(
+            "the actor policy is outside the task's persisted authority",
+            delivery_left_pending=True,
+        )
+    interaction_read = await run_db_io_cancellation_safe(
+        lambda: active_interaction_id_sync(task_id)
+    )
+    if isinstance(interaction_read, ActiveInteractionFound):
+        interaction_id: int | None = interaction_read.interaction_id
+    elif isinstance(interaction_read, ActiveInteractionAbsent):
+        interaction_id = None
+    elif isinstance(interaction_read, ActiveInteractionUnavailable):
+        interaction_id = None
+        logger.info(
+            "active interaction read unavailable (reason=%s) for task_id=%s; "
+            "the legacy resume close will match no row",
+            interaction_read.reason,
+            task_id,
+        )
+    else:
+        assert_never(interaction_read)
+    if not background_task_manager.reserve_resume(task_id):
+        raise ResumeReplyNotAcceptedError(
+            "the task already has a resume in progress", delivery_left_pending=True
+        )
+    outcome = ResumeRunOutcome()
+    run_mismatch: list[bool] = []
+    bg_task: asyncio.Task[None] | None = None
+    previous_task = background_task_manager.running_tasks.get(task_id)
+    if previous_task is asyncio.current_task():
+        previous_task = None
+    try:
+        bg_task = asyncio.create_task(
+            execute_resume_background(
+                task_id=task_id,
+                agent_service=agent_service,
+                task_owner_user_id=owner_id,
+                expected_run_id=run_id,
+                trusted_task_source=source,
+                previous_task=previous_task,
+                refuse_terminal_status=True,
+                delivery_claimed_fresh=delivery_claimed_fresh,
+                actor_resume_policy=actor_resume_policy,
+                pending_user_message={
+                    **reply,
+                    "interaction_id": interaction_id,
+                },
+                delivery_turn_id=reply.get("turn_id"),
+                outcome_out=outcome,
+                restore_on_missing_checkpoint=True,
+                run_mismatch_out=run_mismatch if expected_run_id is not None else None,
+            )
+        )
+        background_task_manager.register_reserved_resume(
+            task_id, bg_task, run_id=run_id
+        )
+    except BaseException:
+        if bg_task is not None:
+            await cancel_and_drain_async_task(bg_task)
+        background_task_manager.release_resume_reservation(task_id)
+        raise
+    await asyncio.wait({bg_task})
+    if bg_task.cancelled():
+        raise ResumeReplyNotAcceptedError("the run was cancelled")
+    unexpected = bg_task.exception()
+    if outcome.result is not None:
+        return outcome.result
+    if run_mismatch:
+        raise ResumeReplyNotAcceptedError(
+            "the task's run changed during the resume; the reply's delivery "
+            "is left pending for the caller",
+            delivery_left_pending=True,
+        )
+    error = outcome.error or (unexpected if isinstance(unexpected, Exception) else None)
+    if isinstance(error, _ResumeCheckpointMissingError) and outcome.restored:
+        raise ResumeCheckpointMissingError(str(error)) from error
+    if isinstance(
+        error, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)
+    ):
+        raise ResumeReplyNotAcceptedError(str(error)) from error
+    if (
+        isinstance(error, ActorResumeIdentityUnavailable)
+        and actor_resume_policy
+        and outcome.restored
+    ):
+        raise ResumeReplyNotAcceptedError(str(error)) from error
+    if error is not None:
+        raise error
+    raise ResumeReplyNotAcceptedError("the run was not resumable")
 
 
 @dataclass(frozen=True)
@@ -5361,6 +6266,10 @@ class BackgroundTaskManager:
         # as opposed to shutdown or lease-loss cancellation. Recorded before
         # ``Task.cancel()`` so the cancelled task's own cleanup can read it.
         self._explicitly_cancelled: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+        # The stop signal of each fresh turn this process runs, so that an
+        # external cancel can mark the stop before it cancels the run. The run
+        # attaches its own and detaches it when it ends.
+        self._stop_signals: dict[int, TurnStopSignal] = {}
         self._shutting_down = False
         self._shutdown_lock = asyncio.Lock()
         # Every execution task this process started, by identity: one object
@@ -5923,6 +6832,21 @@ class BackgroundTaskManager:
         from .task_command_transport import notify_dispatcher_slot_freed
 
         notify_dispatcher_slot_freed()
+
+    def attach_stop_signal(self, task_id: int, signal: TurnStopSignal) -> None:
+        self._stop_signals[task_id] = signal
+
+    def detach_stop_signal(self, task_id: int, signal: TurnStopSignal) -> None:
+        """Drop ``signal``, unless a newer run already attached its own."""
+        if self._stop_signals.get(task_id) is signal:
+            del self._stop_signals[task_id]
+
+    def stop_signal(self, task_id: int) -> TurnStopSignal | None:
+        """The signal of the run this process executes for ``task_id``, if any.
+
+        A run resumed after a question or a pause has none.
+        """
+        return self._stop_signals.get(task_id)
 
     async def cancel_task(
         self,

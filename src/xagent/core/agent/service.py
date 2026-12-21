@@ -32,9 +32,10 @@ from .context.execution import (
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
     TRANSCRIPT_WATERMARK_METADATA_KEY,
 )
-from .context.memory_retrieval import (
-    MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
-)
+from .context.memory_retrieval import MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY
+from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
+from .live_input import LiveInputAdmission, LiveInputOffer
+from .structured_output import StructuredOutputFormat, _attach_structured_output
 from .trace import Tracer
 from .transcript import normalize_transcript_messages
 
@@ -42,6 +43,10 @@ if TYPE_CHECKING:
     from .runner import UserMessageInjectionOutcome
 
 logger = logging.getLogger(__name__)
+
+# The most builds one call makes (the first and up to two repeats) when the
+# tools are invalidated while they are being built.
+_MAX_TOOL_BUILD_PASSES = 3
 
 _UNSET = object()
 
@@ -91,8 +96,13 @@ class AgentService:
         enable_default_tools: bool = True,
         skills_enabled: bool = True,
         user_interaction_enabled: bool = True,
+        defer_connector_schemas: bool = False,
+        deferred_preload_token_budget: int = DEFAULT_PRELOAD_TOKEN_BUDGET,
+        defer_builtin_tool_categories: tuple[str, ...] | list[str] = (),
         execution_metadata: dict[str, Any] | None = None,
         budget_policy_provider: BudgetPolicyProvider | None = None,
+        agent_tool_choice: str | None = None,
+        agent_reasoning_effort: str | None = None,
         **agent_kwargs: Any,
     ) -> None:
         self.name = name
@@ -124,8 +134,17 @@ class AgentService:
         self.enable_default_tools = enable_default_tools
         self.skills_enabled = skills_enabled
         self.user_interaction_enabled = user_interaction_enabled
+        self.defer_connector_schemas = defer_connector_schemas
+        # Per newly scanned user message, not a session cap; see
+        # ``AgentExecutionConfig.deferred_preload_token_budget``.
+        self.deferred_preload_token_budget = deferred_preload_token_budget
+        self.defer_builtin_tool_categories = tuple(defer_builtin_tool_categories or ())
         self.execution_metadata = dict(execution_metadata or {})
         self.budget_policy_provider = budget_policy_provider
+        # ``agents.tool_choice`` of the agent this service runs for.
+        self.agent_tool_choice = agent_tool_choice
+        # ``agents.reasoning_effort`` of the agent this service runs for.
+        self.agent_reasoning_effort = agent_reasoning_effort
         if tools is not None and tool_config is not None:
             handoff_factory_runtime = getattr(
                 tool_config, "handoff_factory_runtime", None
@@ -155,6 +174,9 @@ class AgentService:
         # cheap; the signature naturally invalidates when policy
         # changes later, restoring upstream's rebuild semantics.
         self._tool_policy_signature: Any | None = None
+        # Bumped by ``invalidate_tools`` so a build that was awaiting when the
+        # invalidation arrived does not mark its result as current.
+        self._tool_invalidation_generation = 0
         if self._tools_initialized and self.tool_config:
             try:
                 has_async_policy_refresh = callable(
@@ -261,6 +283,7 @@ class AgentService:
 
         self._tools_initialized = False
         self._tool_policy_signature = None
+        self._tool_invalidation_generation += 1
 
     def _refresh_task_runtime_context(self) -> None:
         """Refresh prompt and model preferences from the current tool contribution."""
@@ -292,6 +315,8 @@ class AgentService:
         task: str,
         context: dict[str, Any] | None = None,
         task_id: str | None = None,
+        *,
+        structured_output_format: StructuredOutputFormat | None = None,
     ) -> dict[str, Any]:
         has_files = bool(
             context and (context.get("uploaded_files") or context.get("file_info"))
@@ -301,9 +326,19 @@ class AgentService:
                 raise ValueError("Task cannot be empty or whitespace-only")
         await self._ensure_tools_initialized()
         result = await self._execute_agent_task(task, context, task_id)
+        # Hosts control publication of these workspace files separately from
+        # text output review.
         file_outputs = self.get_output_files()
         if file_outputs:
             result["file_outputs"] = file_outputs
+        await _attach_structured_output(
+            result,
+            structured_output_format,
+            llm=self.llm,
+            task_id=task_id or self._current_task_id,
+            run_id=(context or {}).get("run_id"),
+            tracer=self.tracer,
+        )
         return result
 
     async def pause_execution(self) -> bool:
@@ -359,9 +394,36 @@ class AgentService:
         self.allowed_skills = allowed_skills
         if self._execution_adapter is not None:
             self._execution_adapter.config.allowed_skills = allowed_skills
+        # Tools built from tool_config are reused across turns; keep the
+        # allowlist their skill doc tools read in sync.
+        setter = getattr(self.tool_config, "set_allowed_skills", None)
+        if callable(setter):
+            setter(allowed_skills)
 
     def supports_live_control(self) -> bool:
         return True
+
+    def offer_live_user_message(
+        self,
+        execution_id: str,
+        *,
+        execution_message: str,
+        display_message: str,
+        turn_id: str,
+        admission: LiveInputAdmission,
+    ) -> LiveInputOffer:
+        if self._execution_adapter is None:
+            return LiveInputOffer.NO_LIVE_RUN
+        return cast(
+            LiveInputOffer,
+            self._execution_adapter.offer_live_user_message(
+                execution_id,
+                execution_message=execution_message,
+                display_message=display_message,
+                turn_id=turn_id,
+                admission=admission,
+            ),
+        )
 
     async def post_user_message(
         self,
@@ -371,6 +433,7 @@ class AgentService:
         execution_message: str | None = None,
         display_message: str | None = None,
         files: list[dict[str, Any]] | None = None,
+        message_metadata: dict[str, Any] | None = None,
         turn_id: str | None = None,
         request_interrupt: bool = True,
         reason: str | None = None,
@@ -385,6 +448,7 @@ class AgentService:
                 execution_message=execution_message,
                 display_message=display_message,
                 files=files,
+                message_metadata=message_metadata,
                 turn_id=turn_id,
                 request_interrupt=request_interrupt,
                 reason=reason,
@@ -394,6 +458,8 @@ class AgentService:
     async def resume_execution_by_id(
         self,
         execution_id: str,
+        *,
+        structured_output_format: StructuredOutputFormat | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | None:
         await self._ensure_tools_initialized()
@@ -401,9 +467,27 @@ class AgentService:
             self._execution_adapter = self._build_execution_adapter()
         else:
             self._execution_adapter.config.tools = self.tools
-        return cast(
+        adapter = self._execution_adapter
+        llm = None
+        if structured_output_format is not None:
+            # A run that finishes in the resume is unregistered before it
+            # returns, so the model of the live handle is taken first.
+            handle = adapter.registry.get(execution_id)
+            runner = getattr(handle, "runner", None)
+            llm = getattr(getattr(runner, "agent", None), "llm", None)
+            if llm is None:
+                llm = adapter.config.llm
+        result = cast(
             dict[str, Any] | None,
-            await self._execution_adapter.resume(execution_id, **kwargs),
+            await adapter.resume(execution_id, **kwargs),
+        )
+        return await _attach_structured_output(
+            result,
+            structured_output_format,
+            llm=llm,
+            task_id=execution_id,
+            run_id=(kwargs.get("metadata") or {}).get("run_id"),
+            tracer=self.tracer,
         )
 
     def pause_execution_by_id(
@@ -651,6 +735,15 @@ class AgentService:
             self._execution_adapter.config.user_interaction_enabled = (
                 self.user_interaction_enabled
             )
+            self._execution_adapter.config.defer_connector_schemas = (
+                self.defer_connector_schemas
+            )
+            self._execution_adapter.config.deferred_preload_token_budget = (
+                self.deferred_preload_token_budget
+            )
+            self._execution_adapter.config.defer_builtin_tool_categories = (
+                self.defer_builtin_tool_categories
+            )
             self._execution_adapter.config.skill_scope_context = (
                 self.skill_scope_context
             )
@@ -658,6 +751,10 @@ class AgentService:
                 self.execution_metadata
             )
             self._execution_adapter.config.system_prompt = self.system_prompt
+            self._execution_adapter.config.agent_tool_choice = self.agent_tool_choice
+            self._execution_adapter.config.agent_reasoning_effort = (
+                self.agent_reasoning_effort
+            )
             self._execution_adapter.config.preferred_input_modalities = (
                 self.preferred_input_modalities
             )
@@ -718,8 +815,13 @@ class AgentService:
                 allowed_skills=self.allowed_skills,
                 skills_enabled=self.skills_enabled,
                 user_interaction_enabled=self.user_interaction_enabled,
+                defer_connector_schemas=self.defer_connector_schemas,
+                deferred_preload_token_budget=self.deferred_preload_token_budget,
+                defer_builtin_tool_categories=self.defer_builtin_tool_categories,
                 preferred_input_modalities=self.preferred_input_modalities,
                 execution_metadata=dict(self.execution_metadata),
+                agent_tool_choice=self.agent_tool_choice,
+                agent_reasoning_effort=self.agent_reasoning_effort,
             )
         )
 
@@ -830,14 +932,12 @@ class AgentService:
                 def get_allowed_collections(self) -> list[Any] | None:
                     return None
 
-                # get_agent_creator_user_id / get_declared_knowledge_bases are
-                # not overridden here: ToolConfig already gives both a
-                # fail-closed ``None`` default (see config.py), which is
+                # get_knowledge_base_team_id / get_agent_creator_user_id /
+                # get_declared_knowledge_bases are not overridden here:
+                # ToolConfig already gives all three a fail-closed ``None``
+                # default (see config.py), which is
                 # exactly what this default, non-team-governed tool config
                 # needs.
-
-                def get_allowed_skills(self) -> list[Any] | None:
-                    return None
 
                 def get_allowed_tools(self) -> list[Any] | None:
                     return None
@@ -860,6 +960,30 @@ class AgentService:
             return None
 
     async def _ensure_tools_initialized(self) -> None:
+        """Build the tools unless they are current, from the config as it is now.
+
+        ``invalidate_tools`` can be called while a build is awaiting: a
+        lookup for the same task that changed the tool config (a new connector
+        turn, a changed tool selection). That build read part of the old
+        config, so its result must not be kept as current; the build is
+        repeated. After ``_MAX_TOOL_BUILD_PASSES`` the tools stay marked for a
+        rebuild and the next turn builds them again.
+        """
+        for _ in range(_MAX_TOOL_BUILD_PASSES):
+            generation = self._tool_invalidation_generation
+            await self._initialize_tools_once()
+            if generation == self._tool_invalidation_generation:
+                return
+            self._tools_initialized = False
+            self._tool_policy_signature = None
+        logger.warning(
+            "Tools of %s were invalidated during each of %d builds; this turn runs on "
+            "the last build and the next turn builds again",
+            self.id,
+            _MAX_TOOL_BUILD_PASSES,
+        )
+
+    async def _initialize_tools_once(self) -> None:
         if self.tool_config:
             try:
                 from ..tools.adapters.vibe.factory import ToolFactory

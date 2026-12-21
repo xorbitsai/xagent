@@ -264,6 +264,8 @@ def _call(route: str, task_id: int, full_key: str, owner: dict):
         )
     if route == "cancel":
         return client.post(f"/v1/chat/tasks/{task_id}/cancel-question", headers=headers)
+    if route == "cancel_task":
+        return client.post(f"/v1/chat/tasks/{task_id}/cancel", headers=headers)
     if route == "delete":
         return client.delete(f"/v1/chat/tasks/{task_id}", headers=headers)
     raise AssertionError(route)
@@ -388,12 +390,21 @@ def test_credential_kind_column_mapping(world) -> None:
 
 
 # The write routes that start work on the task re-check that the holder can
-# still run its agent; reading, cancelling a question and deleting do not.
-ALLOWED = {"append": 202, "reply": 409, "cancel": 409, "delete": 200, "get": 200}
+# still run its agent; reading, cancelling a question, cancelling the task and
+# deleting do not.
+ALLOWED = {
+    "append": 202,
+    "reply": 409,
+    "cancel": 409,
+    "cancel_task": 409,
+    "delete": 200,
+    "get": 200,
+}
 
 
 @pytest.mark.parametrize("reachable", [True, False], ids=["in_team", "removed"])
 @pytest.mark.parametrize("route", list(ALLOWED))
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_personal_key_write_routes_recheck_agent_visibility(
     world, route, reachable
 ) -> None:
@@ -655,6 +666,7 @@ def _agent_key_usage(prefix: str) -> tuple:
         db.close()
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_personal_key_usage_never_touches_agent_key_counters(world, caplog) -> None:
     agent_id = world.agents["own"]
     agent_key = _agent_key(world.headers["admin"], agent_id)

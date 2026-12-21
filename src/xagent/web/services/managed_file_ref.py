@@ -301,7 +301,8 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _checksum_to_sha256_hex(checksum: str) -> str | None:
+def checksum_to_sha256_hex(checksum: str) -> str | None:
+    """Return the lowercase hex sha256 a stored checksum names, or None."""
     normalized = checksum.strip()
     if normalized.lower().startswith("sha256:"):
         normalized = normalized.split(":", 1)[1]
@@ -322,8 +323,8 @@ def _checksum_to_sha256_hex(checksum: str) -> str | None:
 
 
 def _checksum_matches(expected_checksum: str, actual_checksum: str) -> bool:
-    expected_sha256 = _checksum_to_sha256_hex(expected_checksum)
-    actual_sha256 = _checksum_to_sha256_hex(actual_checksum)
+    expected_sha256 = checksum_to_sha256_hex(expected_checksum)
+    actual_sha256 = checksum_to_sha256_hex(actual_checksum)
     return (
         expected_sha256 is not None
         and actual_sha256 is not None

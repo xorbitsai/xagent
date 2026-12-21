@@ -202,13 +202,18 @@ def _resolve_accessible_model(
     2. If not, check if any visible user shares this model.
     """
 
-    from ..services.model_service import _get_visible_user_ids
+    from ..services.model_service import (
+        _get_visible_user_ids,
+        _passes_model_visibility_hook,
+    )
 
     decoded_model_id = _decode_model_identifier(model_id)
     model_storage = CoreStorage(db, DBModel)
     db_model = model_storage.get_db_model(decoded_model_id)
     if not db_model:
         raise HTTPException(status_code=404, detail="Model not found")
+    if not _passes_model_visibility_hook(db, int(user.id), db_model):
+        raise HTTPException(status_code=404, detail="Model not found or access denied")
 
     # Step 1: own UserModel
     user_model = (
@@ -421,6 +426,29 @@ async def _read_transcribe_upload_with_size_limit(file: UploadFile) -> bytes:
     return audio_bytes
 
 
+def _validate_ark_video_base_url(
+    category: Optional[str], provider: str, base_url: Optional[str]
+) -> None:
+    """Reject an Ark video endpoint at save time with a 4xx.
+
+    The client refuses the same URL before any request; this only moves the
+    error to where the user can fix it. An empty base_url uses the default.
+    """
+    from xagent.core.model.video.ark import (
+        ARK_VIDEO_PROVIDERS,
+        validate_ark_base_url,
+    )
+
+    # A stored row may still carry a provider alias such as "ark".
+    provider = canonical_provider_name(provider)
+    if category != "video" or provider not in ARK_VIDEO_PROVIDERS or not base_url:
+        return
+    try:
+        validate_ark_base_url(base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _validate_provider_model_name(provider: str, model_name: str) -> None:
     """Validate provider-specific curated model names before saving."""
 
@@ -591,6 +619,7 @@ async def create_model(
 
         base_url = ARK_BYTEPLUS_BASE_URL
     _validate_provider_model_name(model_provider, model.model_name)
+    _validate_ark_video_base_url(model.category, model_provider, base_url)
     bedrock_api_key = model.api_key or ""
     if model_provider == "bedrock":
         if model.category != "llm":
@@ -625,6 +654,9 @@ async def create_model(
             api_key=bedrock_api_key,
             default_temperature=model.temperature,
             context_window=model.context_window,
+            openrouter_provider_only=model.openrouter_provider_only,
+            openrouter_zdr=model.openrouter_zdr,
+            openrouter_data_collection=model.openrouter_data_collection,
             timeout=180.0,
             abilities=model.abilities,
             description=model.description,
@@ -762,6 +794,9 @@ async def create_model(
         "sample_rate": db_model.sample_rate,
         "temperature": db_model.temperature,
         "context_window": db_model.context_window,
+        "openrouter_provider_only": db_model.openrouter_provider_only,
+        "openrouter_zdr": bool(db_model.openrouter_zdr),
+        "openrouter_data_collection": db_model.openrouter_data_collection,
         "dimension": db_model.dimension,
         "abilities": db_model.abilities,
         "description": db_model.description,
@@ -861,7 +896,10 @@ async def get_user_default_models(
     try:
         return ModelStore(db).get_user_default_models(user)
     except Exception as e:
-        logger.error(f"Error getting user default models: {e}")
+        # Log the exception itself: the record factory masks its credential
+        # shapes with the full [REDACTED] marker. safe_error is for the
+        # response only.
+        logger.error("Error getting user default models: %s", e)
         # Return an empty list even if an error occurs, instead of 404
         return []
 
@@ -947,6 +985,9 @@ async def test_model_connection(
                 "base_url": base_url,
                 "bedrock_region": request.bedrock_region,
                 "bedrock_auth_mode": request.bedrock_auth_mode,
+                "openrouter_provider_only": request.openrouter_provider_only,
+                "openrouter_zdr": request.openrouter_zdr,
+                "openrouter_data_collection": request.openrouter_data_collection,
             }
 
             if provider == "bedrock":
@@ -1003,6 +1044,7 @@ async def test_model_connection(
                     run_in_usage_scope,
                     int(user.id),
                     "model_probe",
+                    (),
                     embedding_model.encode,
                     "hello",
                 ),
@@ -1185,7 +1227,7 @@ async def test_model_connection(
 
             await asyncio.wait_for(
                 asyncio.to_thread(
-                    run_in_usage_scope, int(user.id), "model_probe", _probe_rerank
+                    run_in_usage_scope, int(user.id), "model_probe", (), _probe_rerank
                 ),
                 timeout=timeout_seconds,
             )
@@ -1219,9 +1261,11 @@ async def test_model_connection(
             ),
         )
     except Exception as e:
-        logger.error(f"Model connection test failed: {e}")
-        response_time = time.time() - start_time
+        # The response keeps the short ***suffix mask; the log line goes
+        # through the record factory, which writes [REDACTED].
         safe_error = redact_sensitive_text(str(e))
+        logger.error("Model connection test failed: %s", e)
+        response_time = time.time() - start_time
         return ModelTestResponse(
             model_id=request.model_name,
             status="failed",
@@ -1313,7 +1357,11 @@ async def transcribe_speech_input(
     try:
         # The provider records the transcription; this delivers it for the
         # requesting user, since no agent run is tracking it.
-        async with usage_scope(int(user.id), usage_source="speech_transcribe"):
+        async with usage_scope(
+            int(user.id),
+            usage_source="speech_transcribe",
+            model_ids=(str(db_model.model_id),),
+        ):
             result = await asyncio.wait_for(
                 asr_model.transcribe(
                     audio_bytes,
@@ -1329,9 +1377,7 @@ async def transcribe_speech_input(
     except Exception as exc:
         safe_error = redact_sensitive_text(str(exc))
         logger.error(
-            "Speech transcription failed for model %s: %s",
-            db_model.model_id,
-            safe_error,
+            "Speech transcription failed for model %s: %s", db_model.model_id, exc
         )
         raise HTTPException(
             status_code=500,
@@ -1362,6 +1408,7 @@ async def test_models(
 
     from ..services.model_service import (
         _get_visible_user_ids,
+        _passes_model_visibility_hook,
         build_user_model_visibility_filter,
     )
 
@@ -1394,6 +1441,12 @@ async def test_models(
             .all()
         )
 
+    # A model the visibility hook hides from this user is never called on their behalf.
+    models = [
+        model
+        for model in models
+        if _passes_model_visibility_hook(db, int(user.id), model)
+    ]
     if not models:
         return []
 
@@ -1440,11 +1493,7 @@ async def test_models(
         except Exception as e:
             response_time = time.time() - start_time
             safe_error = redact_sensitive_text(str(e))
-            logger.error(
-                "Error testing model %s: %s",
-                model.model_id,
-                safe_error,
-            )
+            logger.error("Error testing model %s: %s", model.model_id, e)
             test_results.append(
                 ModelTestResponse(
                     model_id=model.model_id,
@@ -2081,11 +2130,35 @@ async def update_model(
         )
     effective_provider = update_data.get("model_provider", db_model.model_provider)
     provider_changed = effective_provider != db_model.model_provider
+    if effective_provider != "openrouter":
+        if (
+            update_data.get("openrouter_provider_only") is not None
+            or update_data.get("openrouter_zdr") is True
+            or update_data.get("openrouter_data_collection") is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="OpenRouter routing policy requires the openrouter provider",
+            )
+        if provider_changed:
+            update_data["openrouter_provider_only"] = None
+            update_data["openrouter_zdr"] = False
+            update_data["openrouter_data_collection"] = None
     if effective_provider != "bedrock":
         update_data.pop("bedrock_region", None)
         update_data.pop("bedrock_auth_mode", None)
     effective_model_name = update_data.get("model_name", db_model.model_name)
     _validate_provider_model_name(effective_provider, effective_model_name)
+    # Check the merged row whenever the endpoint identity changes: changing
+    # only the category or the provider can turn a stored endpoint into an Ark
+    # video endpoint. Other edits stay allowed, so a row saved before this
+    # check can still be disabled or fixed; the client refuses it at use time.
+    if {"base_url", "category", "model_provider"} & update_data.keys():
+        _validate_ark_video_base_url(
+            update_data.get("category", db_model.category),
+            effective_provider,
+            update_data.get("base_url", db_model.base_url),
+        )
     clear_bedrock_api_key = False
     if effective_provider == "bedrock":
         effective_category = update_data.get("category", db_model.category)
@@ -2141,6 +2214,14 @@ async def update_model(
                 update_data["api_key"] = ""
     effective_category = update_data.get("category", db_model.category)
     identity_fields = ["model_provider", "model_name", "base_url"]
+    if effective_provider == "openrouter":
+        identity_fields.extend(
+            (
+                "openrouter_provider_only",
+                "openrouter_zdr",
+                "openrouter_data_collection",
+            )
+        )
     if effective_provider == "bedrock":
         identity_fields.extend(("bedrock_region", "bedrock_auth_mode"))
     identity_changed = any(
@@ -2542,9 +2623,7 @@ async def fetch_provider_models(
             }
         if isinstance(e, AnthropicAuthenticationError):
             safe_error = redact_sensitive_text(str(e))
-            logger.warning(
-                "Provider %s rejected its credentials: %s", provider, safe_error
-            )
+            logger.warning("Provider %s rejected its credentials: %s", provider, e)
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -2554,11 +2633,7 @@ async def fetch_provider_models(
                 },
             ) from e
         safe_error = redact_sensitive_text(str(e))
-        logger.error(
-            "Error fetching models from %s: %s",
-            provider,
-            safe_error,
-        )
+        logger.error("Error fetching models from %s: %s", provider, e)
         raise HTTPException(
             status_code=502,
             detail=f"Failed to fetch models from {provider}: {safe_error}",
@@ -2636,11 +2711,7 @@ async def fetch_multiple_providers_models(
             }
         except Exception as e:
             safe_error = redact_sensitive_text(str(e))
-            logger.error(
-                "Error fetching from %s: %s",
-                provider,
-                safe_error,
-            )
+            logger.error("Error fetching from %s: %s", provider, e)
             results[provider] = {
                 "error": safe_error,
                 "models": [],

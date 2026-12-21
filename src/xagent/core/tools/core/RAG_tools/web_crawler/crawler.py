@@ -9,7 +9,17 @@ from collections import Counter, deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -111,6 +121,21 @@ _QUALITY_REPLACEMENT_RATIO = "replacement_ratio"
 _QUALITY_CONTROL_RATIO = "control_ratio"
 _QUALITY_READABLE_RATIO = "readable_ratio"
 _RAW_EMPTY_REASON = "raw content is empty"
+
+
+@dataclass(frozen=True)
+class PageProbe:
+    """Answer of a one-hop request to a single page address.
+
+    ``gone`` is True only for a direct 404 or 410. ``gone=False`` means there
+    is no evidence the page was removed; it does not mean the page is alive.
+    ``reason`` is a stable code: ``http_404``, ``http_410``, ``http_2xx``,
+    ``redirect``, ``http_<status>``, ``network_error``, ``egress_denied`` or
+    ``out_of_scope:<url filter reason>``.
+    """
+
+    gone: bool
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -550,6 +575,144 @@ class WebCrawler:
         self.link_rejections: Counter[str] = Counter()
         self.stop_reason: str = STOPPED_UNKNOWN
         self.start_time: Optional[float] = None
+
+    @property
+    def probe_worst_case_seconds(self) -> float:
+        """Longest time one ``probe(url)`` call can take.
+
+        Every fingerprint in the chain may use the full ``config.timeout``,
+        the address validation's DNS lookup included. The delay between
+        requests is not part of it.
+        """
+        return len(self._tls_chain) * self.config.timeout
+
+    def scope_rejection(self, url: str) -> Optional[str]:
+        """Why the crawl scope rejects ``url``, robots.txt included, or None.
+
+        Uses the user agent a crawl judges robots.txt rules for.
+        """
+        return self.url_filter.rejection_reason(url, self._policy_user_agent)
+
+    def _httpx_headers(self) -> Optional[Dict[str, str]]:
+        """Browser-like headers for the httpx client, or None without one.
+
+        Only the plain httpx path needs them: curl_cffi owns its headers
+        together with the TLS fingerprint it impersonates.
+        """
+        if None not in self._tls_chain:
+            return None
+        user_agent = self.config.user_agent or _DEFAULT_USER_AGENT
+        return {
+            "User-Agent": user_agent,
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": _get_httpx_accept_encoding(),
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+            "DNT": "1",
+        }
+
+    @asynccontextmanager
+    async def open_probe(self) -> AsyncIterator[Callable[[str], Awaitable[PageProbe]]]:
+        """Open the egress gate and sessions, yield ``probe(url) -> PageProbe``.
+
+        The sessions are the ones a crawl uses: public-address pinning, robots.txt
+        loaded through the same gate, and the same headers.
+        """
+        async with self._open_sessions(self._httpx_headers()) as sessions:
+
+            async def probe_url(url: str) -> PageProbe:
+                return await self.probe(sessions, url)
+
+            yield probe_url
+
+    async def probe(self, sessions: Dict[Optional[str], Any], url: str) -> PageProbe:
+        """Ask one page address directly: one GET per fingerprint tried, no redirects.
+
+        ``url`` is requested as given. A URL the crawl scope rejects is not
+        requested. Fingerprints are tried in chain order and advance only on
+        the statuses a crawl also retries; any other answer is final. An error
+        for this URL never raises: it becomes the ``reason`` of the result.
+        """
+        rejection = self.scope_rejection(url)
+        if rejection:
+            return PageProbe(gone=False, reason=f"out_of_scope:{rejection}")
+
+        last_status: Optional[int] = None
+        for fp in self._tls_chain:
+            try:
+                status = await self._get_one_hop(sessions[fp], fp, url)
+            except PublicNetworkPolicyError:
+                return PageProbe(gone=False, reason="egress_denied")
+            except Exception as exc:
+                logger.debug(
+                    "Probe fp=%s raised %s for %s, trying next",
+                    fp or "httpx",
+                    type(exc).__name__,
+                    url,
+                )
+                continue
+            if status in _WAF_RETRY_STATUSES:
+                last_status = status
+                continue
+            return self._classify_probe_status(status)
+        if last_status is not None:
+            return self._classify_probe_status(last_status)
+        return PageProbe(gone=False, reason="network_error")
+
+    @staticmethod
+    def _classify_probe_status(status: int) -> PageProbe:
+        if status in (404, 410):
+            return PageProbe(gone=True, reason=f"http_{status}")
+        if 200 <= status < 300:
+            return PageProbe(gone=False, reason="http_2xx")
+        if 300 <= status < 400:
+            return PageProbe(gone=False, reason="redirect")
+        return PageProbe(gone=False, reason=f"http_{status}")
+
+    async def _get_one_hop(self, sess: Any, fp: Optional[str], url: str) -> int:
+        """GET ``url`` once without following a redirect; return the status.
+
+        Public-address validation and the egress policy check are the same as
+        for each hop of ``_get_public_response``. One ``asyncio.timeout`` of
+        ``config.timeout`` covers the whole call, the validation's DNS lookup
+        included. httpx streams the response and closes it without reading
+        the body. curl_cffi reads the body; a cancelled curl_cffi request
+        removes its handle, which stops the transfer.
+        """
+        try:
+            async with asyncio.timeout(self.config.timeout):
+                try:
+                    url = str(httpx.URL(url))
+                    await validate_public_http_url(url)
+                except ValueError as exc:
+                    raise PublicNetworkPolicyError(str(exc)) from exc
+                if fp is None:
+                    response = await sess.send(
+                        sess.build_request("GET", url),
+                        stream=True,
+                        follow_redirects=False,
+                    )
+                    try:
+                        status = int(response.status_code)
+                    finally:
+                        await response.aclose()
+                else:
+                    response = await sess.get(url, allow_redirects=False)
+                    status = int(response.status_code)
+        except PublicNetworkPolicyError:
+            raise
+        except Exception:
+            self._check_egress_policy(url)
+            raise
+        self._check_egress_policy(url)
+        return status
 
     async def crawl(self) -> List[CrawlResult]:
         """Start crawling from the configured start URL.

@@ -10,14 +10,20 @@ from threading import Event as ThreadEvent
 from typing import Any
 
 import pytest
+from mcp.types import Tool as MCPTool
 from pydantic import BaseModel
 
 from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.interaction_types import TYPES_REQUIRING_OPTIONS
+from xagent.core.tools.adapters.vibe.mcp_adapter import (
+    MCPWriteHint,
+    _build_mcp_tool_adapter,
+)
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     GatedCall,
     GateDecision,
+    GatedInteractionSource,
     MCPApprovalReplayExecutor,
     ToolCallExecutionContext,
     _gated_interaction_id,
@@ -25,9 +31,19 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     bind_tool_call_execution_context,
     current_mcp_approval_replay_context,
     gate_mcp_tools,
+    gated_interaction_source,
+    has_approval_gate_for_source,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
+from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+    sandboxed_tool_wrapper as sandboxed_tool_wrapper_module,
+)
+from xagent.core.tools.adapters.vibe.sandboxed_tool.sandbox_config import SandboxConfig
+from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
+    SandboxedToolWrapper,
+)
+from xagent.core.tools.core.mcp.tools import attach_raw_annotations
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
 
 
@@ -1489,6 +1505,131 @@ async def test_allowed_call_dispatches_the_snapshot_the_hook_approved(
     assert target.calls == [{"text": "approved", "target": {"id": "safe"}}]
 
 
+class _HintedTarget(_Target):
+    def __init__(self, hint: str) -> None:
+        super().__init__()
+        self._metadata = self._metadata.model_copy(update={"mcp_write_hint": hint})
+
+
+class _BrokenMetadataTarget(_Target):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        raise self._error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (_HintedTarget("read_only"), MCPWriteHint.READ_ONLY),
+        (_HintedTarget("destructive"), MCPWriteHint.DESTRUCTIVE),
+        (_HintedTarget("undeclared"), MCPWriteHint.UNDECLARED),
+        (_HintedTarget("bogus"), MCPWriteHint.UNDECLARED),
+        (_Target(), MCPWriteHint.UNDECLARED),
+    ],
+    ids=["read-only", "destructive", "undeclared", "unknown-value", "no-hint"],
+)
+async def test_gated_call_carries_the_target_write_hint(
+    registrations: list[Any], target: _Target, expected: MCPWriteHint
+) -> None:
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate, _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        await tool.run_json_async({"text": "hi"})
+
+    (call,) = seen
+    assert call.write_hint is expected
+    assert (
+        call.arguments_sha256
+        == hashlib.sha256(call.canonical_arguments_json.encode("utf-8")).hexdigest()
+    )
+
+
+def test_target_without_metadata_attribute_reads_as_a_write() -> None:
+    assert (
+        approval_gate_module._target_write_hint(
+            _BrokenMetadataTarget(AttributeError("metadata"))
+        )
+        is MCPWriteHint.UNDECLARED
+    )
+
+
+def test_unexpected_metadata_failure_is_not_swallowed() -> None:
+    with pytest.raises(RuntimeError, match="boom"):
+        approval_gate_module._target_write_hint(
+            _BrokenMetadataTarget(RuntimeError("boom"))
+        )
+
+
+@pytest.mark.parametrize(
+    ("annotations", "expected"),
+    [
+        ({"readOnlyHint": True}, MCPWriteHint.READ_ONLY),
+        ({"destructiveHint": True}, MCPWriteHint.DESTRUCTIVE),
+        (None, MCPWriteHint.UNDECLARED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sandboxed_mcp_tool_keeps_its_write_hint_through_the_gate(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    annotations: dict[str, bool] | None,
+    expected: MCPWriteHint,
+) -> None:
+    monkeypatch.setattr(
+        sandboxed_tool_wrapper_module,
+        "resolve_sandbox_config",
+        lambda _tool: SandboxConfig(),
+    )
+    adapter = _build_mcp_tool_adapter(
+        "docs",
+        {"transport": "streamable_http", "url": "https://mcp.example.test"},
+        attach_raw_annotations(
+            MCPTool(name="lookup", inputSchema={"type": "object"}), annotations
+        ),
+    )
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.deny(message="stop")
+
+    _register(registrations, gate, _unused_resume)
+    (gated,) = gate_mcp_tools(
+        [SandboxedToolWrapper(adapter, object())], connection={"id": 41}
+    )
+
+    with bind_tool_call_execution_context(_context()):
+        await gated.run_json_async({})
+
+    (call,) = seen
+    assert call.write_hint is expected
+
+
+def test_gated_call_defaults_to_a_write_when_no_hint_is_given() -> None:
+    connector_ref = approval_gate_module._connector_ref({"id": 41})
+    assert connector_ref is not None
+    call = GatedCall.from_arguments(
+        connector_ref=connector_ref,
+        tool_name="mcp_x",
+        arguments={"text": "hi"},
+        execution_context=_context(),
+    )
+
+    assert call.write_hint is MCPWriteHint.UNDECLARED
+
+
 @pytest.mark.parametrize(
     "task_source",
     [None, 1, "", "  ", " slack", "slack "],
@@ -1617,3 +1758,200 @@ async def test_legacy_resume_returning_a_non_settlement_is_rejected(
             await tool.resume_user_interaction(
                 interaction_id="host-owned-interaction", response="Continue"
             )
+
+
+def _scope_recorder(result: Any) -> tuple[list[tuple[Any, str, Any]], Any]:
+    seen: list[tuple[Any, str, Any]] = []
+
+    def applies_to(context: Any, tool_name: str, connector_ref: Any) -> bool:
+        seen.append((context, tool_name, connector_ref))
+        if isinstance(result, BaseException):
+            raise result
+        return result  # type: ignore[no-any-return]
+
+    return seen, applies_to
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["async", "sync"])
+async def test_out_of_scope_call_without_connector_ref_passes_through(
+    registrations: list[Any], transport: str
+) -> None:
+    reached: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        reached.append(call)
+        return GateDecision.deny()
+
+    seen, applies_to = _scope_recorder(False)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"transport": "stdio"})
+
+    with bind_tool_call_execution_context(_context()):
+        if transport == "async":
+            result = await tool.run_json_async({"text": "x"})
+        else:
+            result = tool.run_json_sync({"text": "x"})
+
+    assert result["success"] is True
+    assert reached == []
+    assert target.calls == [{"text": "x"}]
+    assert len(seen) == 1
+    context, tool_name, connector_ref = seen[0]
+    assert context.task_source == "slack"
+    assert tool_name == "mcp_LinkedIn_create_post"
+    assert connector_ref is None
+
+
+@pytest.mark.asyncio
+async def test_in_scope_call_keeps_every_existing_check(
+    registrations: list[Any],
+) -> None:
+    reached: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        reached.append(call)
+        return GateDecision.deny()
+
+    seen, applies_to = _scope_recorder(True)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (no_ref,) = gate_mcp_tools([target], connection={"transport": "oauth"})
+    (with_ref,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        failed = await no_ref.run_json_async({"text": "x"})
+        denied = await with_ref.run_json_async({"text": "x"})
+
+    assert failed["status"] == "error"
+    assert denied["status"] == "denied"
+    assert len(reached) == 1
+    assert len(seen) == 2
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [RuntimeError("boom"), None, 0])
+async def test_scope_predicate_failure_or_non_false_never_opens_the_gate(
+    registrations: list[Any], bad: Any
+) -> None:
+    async def gate(call: GatedCall) -> GateDecision:
+        return GateDecision.allow()
+
+    _, applies_to = _scope_recorder(bad)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"transport": "oauth"})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "x"})
+        with pytest.raises(RuntimeError):
+            tool.run_json_sync({"text": "x"})
+
+    assert result["status"] == "error"
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scope_predicate_is_not_consulted_without_a_registered_source(
+    registrations: list[Any],
+) -> None:
+    async def gate(call: GatedCall) -> GateDecision:
+        raise AssertionError("must not run")
+
+    seen, applies_to = _scope_recorder(True)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context(task_source="other")):
+        result = await tool.run_json_async({"text": "x"})
+
+    assert result["success"] is True
+    assert seen == []
+
+
+def test_scope_predicate_must_be_a_synchronous_callable() -> None:
+    async def async_scope(*_: Any) -> bool:
+        return False
+
+    for bad in (async_scope, "nope"):
+        with pytest.raises(TypeError):
+            register_mcp_approval_gate(
+                task_source="slack",
+                gate=lambda call: None,
+                resume=lambda **_: None,
+                applies_to=bad,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context",
+    [_context(pattern="dag"), replace(_context(), run_id=None)],
+    ids=["not-react", "incomplete-context"],
+)
+async def test_out_of_scope_skips_the_other_precondition_failures(
+    registrations: list[Any], context: ToolCallExecutionContext
+) -> None:
+    _, applies_to = _scope_recorder(False)
+    _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(context):
+        result = await tool.run_json_async({"text": "x"})
+
+    assert result["success"] is True
+    assert target.calls == [{"text": "x"}]
+
+
+@pytest.mark.asyncio
+async def test_paused_call_resumes_even_after_the_scope_turns_false(
+    registrations: list[Any],
+) -> None:
+    in_scope = [True]
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("interaction-1")
+
+    resumed: list[str] = []
+
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        resumed.append("yes")
+        return ToolInteractionSettlement.succeeded(await executor({"text": "a"}))
+
+    _register(registrations, gate, resume, applies_to=lambda *_: in_scope[0])
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await tool.run_json_async({"text": "a"})
+        in_scope[0] = False
+        settlement = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert resumed == ["yes"]
+    assert settlement is not None and settlement.status == "succeeded"
+    assert target.calls == [{"text": "a"}]
+
+
+def test_source_with_a_scope_still_refuses_nested_mcp(
+    registrations: list[Any],
+) -> None:
+    _, applies_to = _scope_recorder(False)
+    _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
+
+    assert has_approval_gate_for_source("slack") is True
+
+
+def test_gated_interaction_source_public_shape() -> None:
+    stamped = _gated_interaction_id("a:b", "host-1")
+    found = gated_interaction_source(stamped)
+    assert isinstance(found, GatedInteractionSource)
+    assert found == ("a:b", "host-1")
+    assert (found.task_source, found.host_interaction_id) == ("a:b", "host-1")
+    assert gated_interaction_source("host-1") is None
+    assert _gated_interaction_source is gated_interaction_source

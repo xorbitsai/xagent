@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from sqlalchemy import and_, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from ...config import (
     get_background_job_max_retries,
@@ -40,6 +40,35 @@ TERMINAL_JOB_STATUSES = frozenset(
         BackgroundJobStatus.CANCELLED.value,
     }
 )
+KB_INGEST_JOB_TYPES = (
+    BackgroundJobType.KB_INGEST_WEB.value,
+    BackgroundJobType.KB_INGEST_DOCUMENT.value,
+)
+
+
+def _non_terminal_kb_ingest_query(
+    db: Session, job_types: tuple[str, ...]
+) -> Query[BackgroundJob]:
+    """The status and job-type filters that define an unfinished KB ingest live
+    here so a new ingest type is added once."""
+    return (
+        db.query(BackgroundJob)
+        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
+        .filter(BackgroundJob.job_type.in_(job_types))
+    )
+
+
+def iter_non_terminal_kb_ingest_payloads(
+    db: Session, *, job_types: tuple[str, ...] = KB_INGEST_JOB_TYPES
+) -> Iterator[Any]:
+    """Yield payloads of unfinished KB ingest jobs without loading full rows."""
+    rows = (
+        _non_terminal_kb_ingest_query(db, job_types)
+        .with_entities(BackgroundJob.payload)
+        .all()
+    )
+    for (payload,) in rows:
+        yield payload
 
 
 def _is_redis_broker_reachable(broker_url: str) -> bool:
@@ -85,7 +114,28 @@ def is_background_job_enqueue_available(*, check_worker: bool = False) -> bool:
 
         if celery_app.conf.task_always_eager:
             return True
-        return bool(celery_app.control.ping(timeout=0.5))
+        # With the Redis transport a ping polls for replies with a BRPOP that
+        # stays open on the server for polling_interval seconds. A ping that
+        # returns while that poll is open leaves it on the connection, and the
+        # next ping on the same pooled connection waits for it to end before
+        # polling its own reply list, so a short timeout reads a live worker
+        # as none. Each check therefore collects the reply on a connection of
+        # its own, closed here, and stops at the first reply; the ping request
+        # itself still goes out through the app's producer pool. Closing waits
+        # for the open poll to end, so with polling_interval pinned to 1 and a
+        # timeout of 1 s a check nobody answers takes about one second.
+        # socket_timeout must exceed polling_interval, or reading a poll's
+        # normal empty answer would time out. It bounds every read on this
+        # connection, so a stalled network ends the check after about 10 s
+        # (three reads of up to 3 s each plus one poll) instead of hanging.
+        # Being new, the connection also runs kombu's restore_visible once in
+        # each check nobody answers, not once every ten empty polls.
+        with celery_app.connection_for_write(
+            transport_options={"polling_interval": 1, "socket_timeout": 3}
+        ) as connection:
+            return bool(
+                celery_app.control.ping(timeout=1.0, limit=1, connection=connection)
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Celery worker health check failed: %s", exc)
         return False
@@ -154,6 +204,34 @@ def get_non_terminal_background_job_by_idempotency_key(
         .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
         .first()
     )
+
+
+def find_active_kb_ingest_job(
+    db: Session,
+    collection: str,
+    *,
+    job_types: tuple[str, ...] = KB_INGEST_JOB_TYPES,
+) -> BackgroundJob | None:
+    """Return an unfinished ingest job that writes to ``collection``, if any.
+
+    Matching is by collection name only, never by account: an administrator
+    acting on another account's knowledge base resolves to a different storage
+    account than the one recorded on the job, so an account comparison would
+    miss it.
+
+    The collection name lives in the JSON payload and is compared in Python,
+    not in SQL, so the lookup does not depend on the database's JSON dialect.
+    Jobs whose payload is not a dict are skipped. Query errors propagate; they
+    are never treated as "no active job".
+    """
+    jobs = _non_terminal_kb_ingest_query(db, job_types).all()
+    for job in jobs:
+        payload = job.payload
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("collection") or "") == collection:
+            return job
+    return None
 
 
 def release_terminal_background_job_idempotency_key(

@@ -5,21 +5,32 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 from ....core.utils import public_requests as requests
+from . import composio_proxy
+from .composio_proxy import (
+    COMPOSIO_API_KEY_ENV,
+    COMPOSIO_CONNECTED_ACCOUNT_ID_ENV,
+    COMPOSIO_PROXY_URL,
+    COMPOSIO_USER_ID_ENV,
+    _required_env,
+)
 
 GRAPH_BASE_URL = "https://graph.facebook.com/v25.0"
+# Instagram Login (Composio's Instagram toolkit, #3533). Its tokens are not
+# valid on graph.facebook.com.
+INSTAGRAM_GRAPH_BASE_URL = "https://graph.instagram.com/v25.0"
+# graph_request never sends a token anywhere else.
+ALLOWED_GRAPH_BASE_URLS = frozenset({GRAPH_BASE_URL, INSTAGRAM_GRAPH_BASE_URL})
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_ERROR_RESPONSE_TEXT_CHARS = 1000
 
-# A Composio-backed grant (#3531) launches with these instead of
-# META_ACCESS_TOKEN. Composio keeps the user token and injects it itself, so
-# every Graph call goes through Proxy Execute.
-COMPOSIO_PROXY_URL = "https://backend.composio.dev/api/v3.1/tools/execute/proxy"
-COMPOSIO_API_KEY_ENV = "COMPOSIO_API_KEY"
-COMPOSIO_CONNECTED_ACCOUNT_ID_ENV = "COMPOSIO_CONNECTED_ACCOUNT_ID"
-COMPOSIO_USER_ID_ENV = "COMPOSIO_USER_ID"
+# A Composio-backed grant (#3531) launches with the COMPOSIO_* variables
+# (composio_proxy) instead of META_ACCESS_TOKEN. Composio keeps the user token
+# and injects it itself, so every Graph call goes through Proxy Execute.
 PROXY_FILE_UPLOAD_UNSUPPORTED = (
-    "Uploading a local file is not supported for this connection; "
-    "use a public image_url instead"
+    "Uploading a local file is not supported for this connection. A workspace "
+    "image works when it is a registered file of this task, a complete PNG or "
+    "JPEG named .png, .jpg or .jpeg, of at most 10 MB, and this deployment has "
+    "a public HTTPS base URL; otherwise use a public image_url"
 )
 # Proxy responses carry Page tokens in plaintext (/me/accounts). They are
 # redacted from everything this process reports afterwards.
@@ -138,8 +149,12 @@ def graph_request(
     json_body: dict[str, Any] | None = None,
     files: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    base_url: str = GRAPH_BASE_URL,
 ) -> Any:
     """Issue a Graph API request and return the decoded JSON body.
+
+    ``base_url`` is one of ``ALLOWED_GRAPH_BASE_URLS``; Instagram Login calls
+    use ``INSTAGRAM_GRAPH_BASE_URL``.
 
     ``data`` is sent form-encoded (the shape the Pages/Instagram endpoints
     take). ``json_body`` is sent as an ``application/json`` body instead --
@@ -154,10 +169,13 @@ def graph_request(
         raise ValueError(
             "graph_request takes either json_body or form/multipart data, not both"
         )
+    if base_url not in ALLOWED_GRAPH_BASE_URLS:
+        raise ValueError("graph_request base_url is not an allowed Graph host")
     if uses_composio_proxy():
         return _composio_proxy_request(
             method,
             path,
+            base_url=base_url,
             token=token,
             params=params,
             data=data,
@@ -183,7 +201,7 @@ def graph_request(
         body_kwargs["files"] = files
     response = requests.request(
         method=method,
-        url=f"{GRAPH_BASE_URL}{path}",
+        url=f"{base_url}{path}",
         headers=graph_headers(request_token, content_type=content_type),
         params=params,
         timeout=timeout,
@@ -210,14 +228,7 @@ def graph_request(
 
 def uses_composio_proxy() -> bool:
     """Whether this process serves a Composio-backed grant (#3531)."""
-    return bool(os.environ.get(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV))
-
-
-def _required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise ValueError(f"{name} environment variable is missing")
-    return value
+    return composio_proxy.serves_composio_grant()
 
 
 def _remember_proxy_response_secrets(value: Any) -> None:
@@ -279,6 +290,8 @@ def _composio_proxy_request(
     json_body: dict[str, Any] | None,
     files: dict[str, Any] | None,
     timeout: float,
+    # Required: ``graph_request`` has already checked it against the allowlist.
+    base_url: str,
 ) -> Any:
     """Send one Graph call through Composio's Proxy Execute endpoint.
 
@@ -305,7 +318,7 @@ def _composio_proxy_request(
     if token:
         parameters.append({"name": "access_token", "value": token, "type": "query"})
     payload: dict[str, Any] = {
-        "endpoint": f"{GRAPH_BASE_URL}{path}",
+        "endpoint": f"{base_url}{path}",
         "method": method.upper(),
         "connected_account_id": connected_account_id,
         # Required: the Composio project enforces 2FA on private connections.
@@ -360,12 +373,22 @@ def _composio_proxy_request(
             "Composio proxy returned a response that is not a JSON object",
             sensitive_values=sensitive_values,
         )
+    upstream_status = body.get("status")
+    # Same rule as ``composio_proxy.proxy_request``: exactly an int, so a bool
+    # or a numeric string is not read as Graph's status.
+    if type(upstream_status) is not int:
+        raise ComposioProxyError(
+            "Composio proxy returned an answer without the provider's status",
+            sensitive_values=sensitive_values,
+        )
+    # Composio accepted this call; a Graph error in the body is the provider's
+    # answer, not a refusal, so the request is billed either way.
+    composio_proxy.record_accepted_request()
 
     upstream_data = body.get("data")
     _remember_proxy_response_secrets(upstream_data)
     _strip_tokens_from_paging_links(upstream_data)
-    upstream_status = body.get("status")
-    if isinstance(upstream_status, int) and upstream_status >= 400:
+    if upstream_status >= 400:
         message = f"Graph API returned HTTP {upstream_status} through Composio"
         if upstream_data is not None:
             message = f"{message} - {json.dumps(upstream_data)}"

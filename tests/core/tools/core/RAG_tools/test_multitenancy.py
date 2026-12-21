@@ -51,6 +51,8 @@ from xagent.web.api.kb import (
     rename_collection_api,
 )
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 class _FakeEmbeddingAdapter(BaseEmbedding):
     """Local embedding adapter for testing."""
@@ -937,7 +939,9 @@ class TestAPIMultiTenancy:
             "test_collection", _user=mock_user, db=mock_db
         )
 
-        mock_delete_collection.assert_called_once_with("test_collection", 123, False)
+        mock_delete_collection.assert_called_once_with(
+            "test_collection", 123, False, require_writable=True
+        )
         assert isinstance(result, CollectionOperationResult)
         assert result.status == "success"
 
@@ -993,7 +997,9 @@ class TestAPIMultiTenancy:
             "test_collection", _user=mock_user, db=mock_db
         )
 
-        mock_delete_collection.assert_called_once_with("test_collection", 999, True)
+        mock_delete_collection.assert_called_once_with(
+            "test_collection", 999, True, require_writable=True
+        )
         assert isinstance(result, CollectionOperationResult)
         assert result.status == "success"
 
@@ -1066,7 +1072,9 @@ class TestAPIMultiTenancy:
         ):
             result = await delete_collection_api("team", _user=mock_user, db=db)
 
-        mock_delete_collection.assert_called_once_with("team", 999, True)
+        mock_delete_collection.assert_called_once_with(
+            "team", 999, True, require_writable=True
+        )
         assert mock_delete_collection_physical_dir.call_args_list == [
             call(db, user_id=101, collection_name="team"),
             call(db, user_id=202, collection_name="team"),

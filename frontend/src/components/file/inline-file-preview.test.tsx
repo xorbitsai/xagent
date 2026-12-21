@@ -160,14 +160,18 @@ describe('InlineFilePreview', () => {
     expect(apiRequestMock).not.toHaveBeenCalled()
   })
 
-  it('opens a public file link with a file ticket added at click time', async () => {
+  it('downloads a public file link in place with a file ticket added at click time', async () => {
     // Guest-bound share/widget files 403 a plain navigation (the browser
-    // can't send the guest header), so with no in-app dialog the link opens
-    // a new tab on a ticketed URL; the static href never carries one.
+    // can't send the guest header), so with no in-app dialog the link signs
+    // the URL at click time and downloads without opening a tab; the static
+    // href never carries a ticket.
     const fetchMock = publicFileFetch()
     vi.stubGlobal('fetch', fetchMock)
-    const fakeTab = { opener: {} as unknown, closed: false, location: { href: '' } }
-    const openSpy = vi.spyOn(window, 'open').mockReturnValue(fakeTab as unknown as Window)
+    const openSpy = vi.spyOn(window, 'open')
+    const hrefs: string[] = []
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      hrefs.push(this.href)
+    })
 
     render(
       <FileAccessProvider policy={createPublicFileAccessPolicy('guest-a')}>
@@ -180,24 +184,91 @@ describe('InlineFilePreview', () => {
     const middleClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
     fireEvent(link, middleClick)
     expect(middleClick.defaultPrevented).toBe(true)
-    expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank')
-    expect(fakeTab.opener).toBeNull()
-    await waitFor(() => expect(fakeTab.location.href).toBe(
+    await waitFor(() => expect(hrefs).toEqual([
       'http://api.local/api/files/public/download/doc-id?ticket=file-ticket-doc-id',
-    ))
+    ]))
+    expect(openSpy).not.toHaveBeenCalled()
     expect(link.getAttribute('href')).not.toContain('ticket=')
 
     // A right-click keeps the browser's own context menu.
     const rightClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 2 })
     fireEvent(link, rightClick)
     expect(rightClick.defaultPrevented).toBe(false)
-    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(hrefs).toHaveLength(1)
+    clickSpy.mockRestore()
     openSpy.mockRestore()
+  })
+
+  it('downloads a default-policy file link in place with a stream ticket added at click time', async () => {
+    apiRequestMock.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => ({ path: `/api/files/preview/${url.split('/').pop()}?ticket=stream-ticket` }),
+    }))
+    const openSpy = vi.spyOn(window, 'open')
+    const hrefs: string[] = []
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      hrefs.push(this.href)
+    })
+
+    render(<InlineFilePreview source={{ type: 'file', fileId: 'doc-id', filename: 'notes.zip' }} />)
+
+    const link = screen.getByRole('link', { name: 'notes.zip' })
+    expect(link.getAttribute('href')).toBe('http://api.local/api/files/public/download/doc-id')
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })
+    fireEvent(link, click)
+    expect(click.defaultPrevented).toBe(true)
+    await waitFor(() => expect(hrefs).toEqual([
+      'http://api.local/api/files/public/download/doc-id?ticket=stream-ticket',
+    ]))
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(link.getAttribute('href')).not.toContain('ticket=')
+    clickSpy.mockRestore()
+    openSpy.mockRestore()
+  })
+
+  it('signs the bare image URL when the authenticated blob fetch fails', async () => {
+    apiRequestMock.mockImplementation(async (url: string) => {
+      if (url.includes('/stream-tickets/')) {
+        return {
+          ok: true,
+          json: async () => ({ path: '/api/files/preview/img-id?ticket=stream-ticket' }),
+        }
+      }
+      return { ok: false, status: 500 }
+    })
+    render(<InlineFilePreview source={{ type: 'image', fileId: 'img-id', filename: 'pic.png' }} />)
+    const img = await screen.findByRole('img')
+    await waitFor(() => expect(img.getAttribute('src')).toBe(
+      'http://api.local/api/files/public/preview/img-id?ticket=stream-ticket',
+    ))
+  })
+
+  it('keeps the Open href free of a ticket after the blob fetch falls back to a signed URL', async () => {
+    let mints = 0
+    apiRequestMock.mockImplementation(async (url: string) => {
+      if (url.includes('/stream-tickets/')) {
+        // The streaming mint fails; the later fallback signing succeeds.
+        if (++mints === 1) return { ok: false, status: 500 }
+        return {
+          ok: true,
+          json: async () => ({ path: '/api/files/preview/vid-id?ticket=stream-ticket' }),
+        }
+      }
+      return { ok: false, status: 500 }
+    })
+    render(<InlineFilePreview source={{ type: 'audio', fileId: 'vid-id', filename: 'a.mp3' }} />)
+    const player = await screen.findByLabelText('a.mp3')
+    await waitFor(() => expect(player.getAttribute('src')).toContain('ticket='))
+    expect(screen.getByRole('link', { name: 'Open' }).getAttribute('href')).not.toContain('ticket=')
   })
 
   it('leaves in-app file links to the browser when the policy needs no ticket', () => {
     const openSpy = vi.spyOn(window, 'open')
-    render(<InlineFilePreview source={{ type: 'file', fileId: 'doc-id', filename: 'notes.zip' }} />)
+    render(
+      <FileAccessProvider policy={{ ...defaultFileAccessPolicy, authorizeBrowserUrl: undefined }}>
+        <InlineFilePreview source={{ type: 'file', fileId: 'doc-id', filename: 'notes.zip' }} />
+      </FileAccessProvider>
+    )
 
     const click = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })
     fireEvent(screen.getByRole('link', { name: 'notes.zip' }), click)
@@ -577,7 +648,7 @@ describe('InlineFilePreview', () => {
     openSpy.mockRestore()
   })
 
-  it('falls back to the public preview URL for "Open" when the on-demand blob fetch fails', async () => {
+  it('signs the public preview URL for "Open" when the on-demand blob fetch fails', async () => {
     apiRequestMock.mockImplementation(async (url: string) => {
       if (url.includes('/stream-tickets/')) {
         return {
@@ -603,7 +674,7 @@ describe('InlineFilePreview', () => {
 
     await waitFor(() => {
       expect(fakeTab.location.href).toBe(
-        'http://api.local/api/files/public/preview/video-file-id'
+        'http://api.local/api/files/public/preview/video-file-id?ticket=signed-ticket'
       )
     })
 
@@ -940,7 +1011,8 @@ describe('InlineFilePreview', () => {
     apiRequestMock.mockImplementation(async (url: string) => {
       if (url.includes('/stream-tickets/')) {
         callCount += 1
-        if (callCount === 1) return { ok: false, status: 500 }
+        // The first mount's mint and its signed-URL fallback both fail.
+        if (callCount <= 2) return { ok: false, status: 500 }
         return {
           ok: true,
           json: async () => ({
@@ -961,7 +1033,7 @@ describe('InlineFilePreview', () => {
     // isn't mocked as reachable here, so this assertion only needs the
     // player to end up off the streaming path -- confirmed by the second
     // mount actually re-minting below rather than reusing a cached failure).
-    await waitFor(() => expect(callCount).toBe(1))
+    await waitFor(() => expect(callCount).toBe(2))
     unmount()
 
     render(
@@ -974,7 +1046,7 @@ describe('InlineFilePreview', () => {
     expect(video.getAttribute('src')).toBe(
       'http://api.local/api/files/preview/retry-file-id?ticket=signed-ticket'
     )
-    expect(callCount).toBe(2)
+    expect(callCount).toBe(3)
   })
 
   it('does not mint a redundant ticket per waiter when several concurrent callers race on one failed mint', async () => {

@@ -55,18 +55,26 @@ class ComputerToolArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_frame_id: str | None = Field(
-        default=None,
-        description=(
-            "Frame ID that the action was planned against. Required for every "
-            "state-changing call; omit for observe or screenshot."
-        ),
-    )
+    # Some servers enforce forced tool calls with a grammar that emits object
+    # keys only in schema order (xorbitsai/inference#6420). Models write
+    # ``action`` first and then skip optional keys they do not think of, and a
+    # skipped key can never come back. So ``expected_frame_id`` is declared
+    # right after ``action`` and is required (nullable) in the model-facing
+    # schema, which makes such a grammar emit it; validation still accepts a
+    # call that omits it (see ``_normalize_preview_shapes``).
     action: ComputerActionType = Field(
         default=ComputerActionType.OBSERVE,
         description=(
             "One action to perform. Omit or use observe for internal visual "
             "context. Use screenshot to create a user-visible image artifact."
+        ),
+    )
+    expected_frame_id: str | None = Field(
+        description=(
+            "Frame ID that the action was planned against, passed as this "
+            "top-level argument (never inside metadata). Always include it: "
+            "the latest frame_id for every state-changing call, null for "
+            "observe or screenshot."
         ),
     )
     target: ComputerTarget | None = Field(
@@ -90,11 +98,23 @@ class ComputerToolArgs(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_preview_shapes(cls, value: Any) -> Any:
-        """Lift legacy nested shapes without exposing them in the JSON schema."""
+        """Lift legacy nested shapes without exposing them in the JSON schema.
+
+        ``expected_frame_id`` is also lifted out of the legacy ``actions[0]``
+        object and out of ``metadata``. Some tool-calling models file it under
+        ``metadata`` because observations carry their control fields there;
+        the frame is still checked against the current observation, so lifting
+        it keeps the stale-frame guard intact.
+        """
 
         if not isinstance(value, Mapping):
             return value
         normalized = dict(value)
+        # The model-facing schema requires the key, and adapters that cannot
+        # express a nullable string (Claude) make the model fill it with a
+        # placeholder for observe or screenshot. Read those as "no frame".
+        if normalized.get("expected_frame_id") in ("", "null"):
+            normalized["expected_frame_id"] = None
 
         def merge_nested_field(key: str, item: Any) -> None:
             normalized_key = "action" if key == "type" else key
@@ -103,6 +123,18 @@ class ComputerToolArgs(BaseModel):
                     f"{normalized_key} conflicts between top-level and nested action"
                 )
             normalized.setdefault(normalized_key, item)
+
+        def lift_frame_id(source: dict[str, Any], location: str) -> None:
+            frame_id = source.pop("expected_frame_id", None)
+            if frame_id is None:
+                return
+            top_level_frame_id = normalized.get("expected_frame_id")
+            if top_level_frame_id is None:
+                normalized["expected_frame_id"] = frame_id
+            elif top_level_frame_id != frame_id:
+                raise ValueError(
+                    f"{location} expected_frame_id conflicts with the top-level value"
+                )
 
         if "actions" in normalized:
             raw_actions = normalized.pop("actions")
@@ -113,15 +145,7 @@ class ComputerToolArgs(BaseModel):
             ):
                 raise ValueError("actions must contain exactly one action object")
             nested = dict(raw_actions[0])
-            nested_frame_id = nested.pop("expected_frame_id", None)
-            if nested_frame_id is not None:
-                top_level_frame_id = normalized.get("expected_frame_id")
-                if top_level_frame_id is None:
-                    normalized["expected_frame_id"] = nested_frame_id
-                elif top_level_frame_id != nested_frame_id:
-                    raise ValueError(
-                        "action expected_frame_id conflicts with the top-level value"
-                    )
+            lift_frame_id(nested, "action")
             for key, item in nested.items():
                 merge_nested_field(key, item)
         raw_action = normalized.get("action")
@@ -132,6 +156,11 @@ class ComputerToolArgs(BaseModel):
                 merge_nested_field(key, item)
         if "type" in normalized:
             merge_nested_field("type", normalized.pop("type"))
+        raw_metadata = normalized.get("metadata")
+        if isinstance(raw_metadata, Mapping) and "expected_frame_id" in raw_metadata:
+            metadata = dict(raw_metadata)
+            lift_frame_id(metadata, "metadata")
+            normalized["metadata"] = metadata
         raw_target = normalized.get("target")
         if isinstance(raw_target, str):
             # Tool-calling models commonly either copy an exposed element_id
@@ -151,6 +180,9 @@ class ComputerToolArgs(BaseModel):
                     raise ValueError(
                         "target JSON must decode to an object or element ID string"
                     )
+        # Required only in the advertised schema; an omitted frame guard is
+        # still a valid observe and is rejected later for state changes.
+        normalized.setdefault("expected_frame_id", None)
         return normalized
 
     def to_action(self) -> ComputerAction:
@@ -387,7 +419,8 @@ class ComputerTool(BrowserTaskSessionMixin, AbstractBaseTool):
                     frame_id=current.frame_id,
                     error=(
                         "expected_frame_id is required for state-changing "
-                        "computer actions."
+                        "computer actions. Pass the latest frame_id as the "
+                        "top-level expected_frame_id argument."
                     ),
                 )
             else:

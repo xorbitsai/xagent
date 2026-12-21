@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .....config import get_agent_pattern_for_execution_mode, get_uploads_dir
 from .....web.services.agent_store import AgentStore, UnsharedConnectorsError
+from .....web.services.agent_versions import ConfigActor
 from .....web.services.model_service import (
     _get_visible_user_ids,
     _is_model_visible_to_user,
@@ -22,8 +23,10 @@ from .....web.services.model_service import (
 # (which also keeps it patchable in tests).
 from .....web.tools.config import WebToolConfig
 from ....agent.checkpoint import ExecutionEventPersistenceError
+from ....agent.llm_settings import read_agent_llm_field
 from ....agent.result import NO_OUTPUT_PLACEHOLDER, NO_RESPONSE_PLACEHOLDER
 from ....agent.voice_policy import apply_output_voice
+from ....guardrails.output import bind_output_review_agent
 from ....task_runtime import FILE_OPERATION_ACCESS_VERSION_KEY
 from ....tracing import create_agent_tracer
 from ....utils.type_check import ensure_list
@@ -120,6 +123,10 @@ def without_connector_categories(categories: Any) -> list[str] | None:
 
 class _DelegatedAgentDatabaseTraceHandler:
     """Persist child-agent traces in the parent task history."""
+
+    # Stores the event through the task's database handler; see
+    # ``TraceHandler.is_durable_trace_store``.
+    is_durable_trace_store = True
 
     def __init__(
         self,
@@ -263,7 +270,11 @@ def _apply_agent_visibility_filters(
     # Cross-user execution is only valid for explicit allowlists. Global
     # discovery and direct execution stay scoped to what the user owns, which
     # under a team scope means team-visible agents (admins-only stay hidden).
-    if not allow_cross_user_agent_ids or normalized_allowed_agent_ids is None:
+    # The skip condition lives in one helper so callers that must re-check
+    # rows admitted without ownership read the same decision.
+    if not _visibility_filters_skip_ownership(
+        allowed_agent_ids, allow_cross_user_agent_ids
+    ):
         query = query.filter(
             owned_agent_clause(user_id, get_agent_team_scope(db, user_id))
         )
@@ -271,6 +282,23 @@ def _apply_agent_visibility_filters(
     query = _exclude_private_workforce_manager_agents(query, agent_model)
 
     return query
+
+
+def _visibility_filters_skip_ownership(
+    allowed_agent_ids: Optional[list[int]],
+    allow_cross_user_agent_ids: bool,
+) -> bool:
+    """Whether ``_apply_agent_visibility_filters`` admits a row without the
+    live ``owned_agent_clause`` for these arguments.
+
+    The filter itself branches on this helper: an explicit allowlist
+    together with cross-user execution (a workforce run's snapshot
+    allowlist). A row loaded that way was authorized when the allowlist was
+    built, not re-checked when it is read.
+    """
+    return bool(allow_cross_user_agent_ids) and (
+        _normalize_agent_ids(allowed_agent_ids) is not None
+    )
 
 
 def _exclude_private_workforce_manager_agents(query: Any, agent_model: Any) -> Any:
@@ -567,6 +595,41 @@ class UpdateAgentToolArgs(BaseModel):
         return v
 
 
+class BuilderPageAgent:
+    """The agent the agent builder page has open, as one builder connection knows it.
+
+    All writes go through ``follow``; ``follow_created`` calls it only when no
+    agent is open. The builder chat calls ``follow`` with the page's agent id
+    at the start of every message. When the page has no agent open and
+    ``create_agent`` succeeds, the page enters the new agent, so
+    ``follow_created`` makes that agent the open one for the rest of the turn.
+    This holds because the page does not run the user's own Create while a
+    turn is running. Nothing else changes it: an update of some other agent
+    never moves it. Anything that is not a positive ``int`` (``bool``
+    included) means no agent.
+    """
+
+    def __init__(self) -> None:
+        self._agent_id: int | None = None
+
+    @property
+    def agent_id(self) -> int | None:
+        return self._agent_id
+
+    def follow(self, agent_id: Any) -> None:
+        self._agent_id = (
+            agent_id
+            if isinstance(agent_id, int)
+            and not isinstance(agent_id, bool)
+            and agent_id > 0
+            else None
+        )
+
+    def follow_created(self, agent_id: int) -> None:
+        if self._agent_id is None:
+            self.follow(agent_id)
+
+
 class UpdateAgentToolResult(BaseModel):
     """Result from updating an agent."""
 
@@ -578,9 +641,31 @@ class UpdateAgentToolResult(BaseModel):
     markdown_link: str = Field(
         description="Markdown link to the agent (e.g., '[Agent Name](agent://123)')"
     )
-    status: str = Field(description="Update status")
+    status: str = Field(
+        description=(
+            "Update status: 'success' (saved), 'proposed' (placed in the agent "
+            "builder's editor for the agent the user has open; NOT saved until "
+            "the user clicks Update), or 'error'"
+        )
+    )
     message: str = Field(description="Detailed message about the updated agent")
-    tool_categories: Optional[list[str]] = _STORED_TOOL_CATEGORIES_FIELD
+    tool_categories: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Stored non-connector tool categories; only meaningful when status is "
+            "``success`` or ``proposed`` (on ``proposed``, the categories placed in "
+            "the editor). ``null`` means unconfigured (every default tool)."
+        ),
+    )
+    proposed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Only with status 'proposed': the validated, normalised values "
+            "(name, description, instructions, knowledge_bases, skills, "
+            "execution_mode, tool_categories) that were placed in the editor. "
+            "Only the fields that were given are present."
+        ),
+    )
 
 
 class ListAgentsToolArgs(BaseModel):
@@ -787,6 +872,7 @@ class CreateAgentTool(AbstractBaseTool):
         user_id: int,
         task_id: Optional[str] = None,
         workspace_base_dir: Optional[str] = None,
+        page_agent: Optional[BuilderPageAgent] = None,
     ):
         """
         Initialize the create agent tool.
@@ -797,6 +883,8 @@ class CreateAgentTool(AbstractBaseTool):
             user_id: User ID for ownership and model access
             task_id: Task ID for context
             workspace_base_dir: Base directory for workspace files
+            page_agent: The agent builder page this tool serves, or ``None``
+                outside the builder.
         """
         self._session_factory = session_factory
         self._user_id = user_id
@@ -804,6 +892,7 @@ class CreateAgentTool(AbstractBaseTool):
         if workspace_base_dir is None:
             workspace_base_dir = str(get_uploads_dir())
         self._workspace_base_dir = workspace_base_dir
+        self._page_agent = page_agent
         self._visibility = ToolVisibility.PUBLIC
 
     @property
@@ -837,7 +926,7 @@ class CreateAgentTool(AbstractBaseTool):
             "- name: A short, descriptive name for the agent (e.g., 'researcher', 'data_analyzer')\n"
             "- description: IMPORTANT - Clear description of when to use this agent (e.g., 'Use this agent for data analysis tasks involving CSV files'). This helps users understand the agent's purpose. Write this in the same natural language as the current output language policy unless the user explicitly asks for another language.\n"
             f"- tool_categories (optional): Available categories: {categories_list}\n"
-            f"  Example: ['file', 'knowledge', 'basic']\n"
+            f"  Example: ['file', 'knowledge', 'basic_tools']\n"
             "  Any other value, including a connector ('mcp' or 'mcp:<server>'), rejects "
             "the whole call; the user manages connectors in the agent builder.\n"
             f"- knowledge_bases (optional): List of knowledge base names or IDs to link to this agent.\n"
@@ -1092,6 +1181,7 @@ class CreateAgentTool(AbstractBaseTool):
                     tool_categories=tool_categories,
                     status=AgentStatus.DRAFT,  # Create as DRAFT, not PUBLISHED
                     suggested_prompts=[],
+                    actor=ConfigActor.user(self._user_id, entry_point="builder_tool"),
                 )
 
                 # Generate the tool name and markdown link
@@ -1108,6 +1198,9 @@ class CreateAgentTool(AbstractBaseTool):
                 logger.info(
                     f"Created DRAFT agent '{agent_name}' (ID: {agent.id}) for user {self._user_id}"
                 )
+
+                if self._page_agent is not None:
+                    self._page_agent.follow_created(int(agent.id))
 
                 return CreateAgentToolResult(
                     agent_id=agent.id,
@@ -1161,6 +1254,7 @@ class UpdateAgentTool(AbstractBaseTool):
         user_id: int,
         task_id: Optional[str] = None,
         workspace_base_dir: Optional[str] = None,
+        page_agent: Optional[BuilderPageAgent] = None,
     ):
         """
         Initialize the update agent tool.
@@ -1171,6 +1265,9 @@ class UpdateAgentTool(AbstractBaseTool):
             user_id: User ID for ownership and access control
             task_id: Task ID for context
             workspace_base_dir: Base directory for workspace files
+            page_agent: The agent builder page this tool serves, or ``None``
+                outside the builder. An update of the agent the page has open
+                is placed in the editor instead of being saved.
         """
         self._session_factory = session_factory
         self._user_id = user_id
@@ -1178,6 +1275,7 @@ class UpdateAgentTool(AbstractBaseTool):
         if workspace_base_dir is None:
             workspace_base_dir = str(get_uploads_dir())
         self._workspace_base_dir = workspace_base_dir
+        self._page_agent = page_agent
         self._visibility = ToolVisibility.PUBLIC
 
     @property
@@ -1206,13 +1304,15 @@ class UpdateAgentTool(AbstractBaseTool):
 
         return (
             "Update an existing agent with specific capabilities during task execution. "
+            "In the agent builder, an update of the agent the user has open is placed "
+            "in the editor and not saved; the user saves it with Update. "
             "DRAFT and PUBLISHED agents can both be updated; the agent keeps its current status.\n\n"
             "Parameters:\n"
             "- agent_id: The ID of the agent to update (required)\n"
             "- name (optional): New name for the agent\n"
             "- description (optional): New description of when to use this agent\n"
             f"- tool_categories (optional): Available categories: {categories_list}\n"
-            f"  Example: ['file', 'knowledge', 'basic']\n"
+            f"  Example: ['file', 'knowledge', 'basic_tools']\n"
             "  Replaces the agent's non-connector categories; any other value, including a "
             "connector ('mcp' or 'mcp:<server>'), rejects the whole call. The user manages "
             "connectors in the agent builder and they are kept automatically; do not pass them.\n"
@@ -1229,9 +1329,11 @@ class UpdateAgentTool(AbstractBaseTool):
             "- agent_name: Name of the agent\n"
             "- tool_name: Tool name that can be used to call this agent\n"
             "- markdown_link: Markdown link in format [Agent Name](agent://agent_id)\n"
-            "- status: 'success' or 'error'\n"
+            "- status: 'success' (saved), 'proposed' (placed in the agent builder's "
+            "editor, NOT saved; do not retry, ask the user to click Update), or 'error'\n"
             "- message: Detailed information about the updated agent\n"
-            "- tool_categories: On success, the non-connector categories stored "
+            "- tool_categories: On success, the non-connector categories stored; "
+            "on 'proposed', the categories placed in the editor "
             "(null = unconfigured, every default tool)\n\n"
             "IMPORTANT: Updating a PUBLISHED agent does not unpublish it. "
             "It remains PUBLISHED with the updated configuration."
@@ -1424,6 +1526,39 @@ class UpdateAgentTool(AbstractBaseTool):
                         f"All fields were the same or no values were provided.",
                     ).model_dump()
 
+                # The agent open in the builder is edited through the form: the
+                # values were validated above, but nothing is written and no
+                # row is locked. The user saves them with Update.
+                if self._page_agent is not None and self._page_agent.agent_id == int(
+                    agent_id
+                ):
+                    proposed = dict(updates)
+                    if model_categories is not None:
+                        proposed["tool_categories"] = model_categories
+                    return UpdateAgentToolResult(
+                        agent_id=agent.id,
+                        agent_name=str(agent.name),
+                        tool_name=gen_agent_tool_name(agent.id, agent.name),
+                        markdown_link=f"[{agent.name}](agent://{agent.id})",
+                        status="proposed",
+                        proposed=proposed,
+                        tool_categories=(
+                            model_categories
+                            if model_categories is not None
+                            else without_connector_categories(agent.tool_categories)
+                        ),
+                        message=(
+                            "The changes are in the agent editor and are NOT saved. "
+                            "The user saves them with the Update button. Do not call "
+                            "update_agent again for these changes, do not tell the "
+                            "user the agent is saved or ready to use, and do not "
+                            "attach a link to this agent as a next step; ask the user "
+                            "to review the editor and click Update.\n\n"
+                            "**Changes placed in the editor:**\n"
+                            + "\n".join(f"- {change}" for change in changes)
+                        ),
+                    ).model_dump()
+
                 connector_note = ""
                 if model_categories is not None:
                     # Re-read and lock after the awaits above: a builder save may
@@ -1444,11 +1579,13 @@ class UpdateAgentTool(AbstractBaseTool):
                         )
 
                 try:
-                    agent = (
-                        AgentStore(db).update_agent_fields(
-                            self._user_id, agent_id, updates
-                        )
-                        or agent
+                    updated = AgentStore(db).update_agent_fields(
+                        self._user_id,
+                        agent_id,
+                        updates,
+                        actor=ConfigActor.user(
+                            self._user_id, entry_point="builder_tool"
+                        ),
                     )
                 except UnsharedConnectorsError as exc:
                     missing = [
@@ -1481,6 +1618,19 @@ class UpdateAgentTool(AbstractBaseTool):
                             "without tool_categories to save the other fields."
                         ),
                     ).model_dump()
+
+                if updated is None:
+                    # Deleted, or no longer manageable by this user, since
+                    # the read above; nothing was written.
+                    return UpdateAgentToolResult(
+                        agent_id=0,
+                        agent_name="",
+                        tool_name="",
+                        markdown_link="",
+                        status="error",
+                        message=f"Error: Agent with ID {agent_id} not found",
+                    ).model_dump()
+                agent = updated
 
                 # Generate the tool name and markdown link
                 agent_name = str(agent.name)
@@ -1732,7 +1882,8 @@ def _child_never_answered(result: dict[str, Any]) -> bool:
     if result.get("empty_final_answer") is True:
         return True
     # ``AgentExecutionAdapter._normalize_result`` keeps the pattern's own result
-    # under ``agent_result``; the marker only survives there once normalized.
+    # under ``agent_result`` and lifts this marker to the top level; a raw
+    # pattern result carries it at the top level too.
     agent_result = result.get("agent_result")
     return isinstance(agent_result, dict) and (
         agent_result.get("empty_final_answer") is True
@@ -1965,6 +2116,8 @@ class AgentTool(AbstractBaseTool):
         file_operation_access_version: Any = None,
         voice: Optional[str] = None,
         inherited_mcp_unavailable_reason: Optional[str] = None,
+        excluded_model_ids: frozenset[str] = frozenset(),
+        allowed_model_ids: frozenset[str] | None = None,
     ):
         """
         Initialize an agent tool.
@@ -2010,6 +2163,10 @@ class AgentTool(AbstractBaseTool):
                 populated -- keeps holding for every further hop, where that
                 context is empty and the call would otherwise read as
                 unregistered and dispatch ungated.
+            excluded_model_ids: Media model ids the parent task excludes;
+                forwarded to the child's tool config.
+            allowed_model_ids: Media model ids the parent task allows, or
+                None for no bound; forwarded to the child's tool config.
         """
         self._agent_id = agent_id
         self._agent_name = agent_name
@@ -2044,6 +2201,9 @@ class AgentTool(AbstractBaseTool):
         self._file_operation_access_version = file_operation_access_version
         self._voice = voice
         self._inherited_mcp_unavailable_reason = inherited_mcp_unavailable_reason
+        self._excluded_model_ids = excluded_model_ids
+        self._allowed_model_ids = allowed_model_ids
+        self._sandbox: Any = None
         self._agent_call_stack = _normalize_agent_ids(agent_call_stack) or []
         if agent_id not in self._agent_call_stack:
             self._agent_call_stack.append(agent_id)
@@ -2061,6 +2221,16 @@ class AgentTool(AbstractBaseTool):
             execution_scope if execution_scope is not None else get_execution_scope()
         )
         self._visibility = ToolVisibility.PUBLIC
+
+    def with_sandbox(self, sandbox: Any, workspace: Any) -> "AgentTool":
+        """Bind a task-local copy; delegated files stay under the parent's mount."""
+        import copy
+
+        bound = copy.copy(self)
+        bound._sandbox = sandbox
+        if workspace is not None:
+            bound._workspace_base_dir = str(workspace.temp_dir)
+        return bound
 
     @property
     def name(self) -> str:
@@ -2392,6 +2562,10 @@ class AgentTool(AbstractBaseTool):
             agent_tool_categories = None
             agent_models = None
             agent_execution_mode = None
+            agent_tool_choice: Optional[str] = None
+            agent_reasoning_effort: Optional[str] = None
+            agent_creator_user_id: Optional[int] = None
+            knowledge_base_team_id: Optional[int] = None
 
             with tool_session_scope(self._session_factory) as db:
                 # Load agent from database - support both PUBLISHED and DRAFT
@@ -2429,6 +2603,56 @@ class AgentTool(AbstractBaseTool):
                 agent_tool_categories = agent.tool_categories
                 agent_models = agent.models
                 agent_execution_mode = agent.execution_mode
+                agent_tool_choice = read_agent_llm_field(
+                    "tool_choice", agent.tool_choice, agent_id=agent.id
+                )
+                agent_reasoning_effort = read_agent_llm_field(
+                    "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
+                )
+                agent_creator_user_id = int(agent.user_id)
+
+                # Knowledge bases resolve against the delegated agent's own
+                # team, the same way a directly run agent's do -- but only
+                # for a non-empty stored declaration. With no declaration
+                # the search tool falls back to "everything visible", and a
+                # team set there would add the team's whole knowledge-base
+                # set to it; the direct-run path never exposes that set for
+                # such an agent (it builds no knowledge tool for it), so the
+                # team is left unset here and resolution stays keyed on the
+                # runner, as before. An empty declaration builds no
+                # knowledge tool at all, so it needs no team either.
+                if agent.team_id is not None and agent_knowledge_bases:
+                    from .....web.services.agent_access import can_user_run_agent_now
+
+                    if _visibility_filters_skip_ownership(
+                        self._target_allowed_agent_ids,
+                        self._target_allow_cross_user_agent_ids,
+                    ) and not can_user_run_agent_now(db, self._user_id, agent):
+                        # The query above skipped the live ownership check
+                        # (a workforce run's snapshot allowlist), and the
+                        # runner can no longer run this agent directly: the
+                        # agent may have moved teams, narrowed its
+                        # visibility, or the runner may have left the team
+                        # since the run started. Granting the agent's team
+                        # here would read that team's documents on access
+                        # nobody re-verified, and resolving its declared
+                        # names against the runner would read the runner's
+                        # own same-named collections instead. Running it
+                        # without knowledge tools would hide that from the
+                        # parent agent, the trace and the user, so the
+                        # delegation fails visibly.
+                        error_msg = (
+                            f"Error: Agent {self._agent_id} declares team "
+                            "knowledge bases, but the current user can no "
+                            "longer run this agent"
+                        )
+                        await self._trace_delegation(
+                            "error",
+                            execution_task_id=execution_task_id,
+                            error=error_msg,
+                        )
+                        return _classified_failure(error_msg)
+                    knowledge_base_team_id = int(agent.team_id)
 
                 # Resolve models
                 storage = UserAwareModelStorage(db)
@@ -2497,7 +2721,8 @@ class AgentTool(AbstractBaseTool):
             #            APIs it explicitly selected via an ``mcp:<server>``
             #            connector, never inherit every API the *user* has
             #            configured (issue #798).
-            # ``[]``  → _SpecNone (agent explicitly saved with zero tools).
+            # ``[]``  → _SpecNone (agent explicitly saved with zero tools; its
+            #            ``find_app_connection`` is never built for a child).
             # Non-empty list → _SpecByCategories (scoped to declared tools).
             from .selection_spec import (
                 ToolSelectionSpec,
@@ -2521,6 +2746,7 @@ class AgentTool(AbstractBaseTool):
                 else ()
             )
             tool_config = WebToolConfig(
+                sandbox=self._sandbox,
                 db=None,
                 db_factory=self._session_factory,
                 request=MinimalRequest(self._user_id),
@@ -2579,6 +2805,18 @@ class AgentTool(AbstractBaseTool):
                 # not an error; this is the deliberate scope this parameter
                 # enforces, not an oversight.
                 connector_team_id=None,
+                # Knowledge-base scope is decided separately in Phase 1:
+                # the delegated agent's own team, its creator and its stored
+                # declaration -- the same three values the direct-run path
+                # supplies. The team is unset for a personal agent or an
+                # absent or empty declaration; a workforce allowlist hop
+                # whose runner can no longer run the agent has already
+                # failed in Phase 1.
+                knowledge_base_team_id=knowledge_base_team_id,
+                agent_creator_user_id=agent_creator_user_id,
+                declared_knowledge_bases=agent_knowledge_bases,
+                excluded_model_ids=self._excluded_model_ids,
+                allowed_model_ids=self._allowed_model_ids,
             )
 
             async def execute_delegated_runtime() -> tuple[dict[str, Any], Any]:
@@ -2615,6 +2853,8 @@ class AgentTool(AbstractBaseTool):
                     scope_segments=_scope_segments,
                     task_id=execution_task_id,
                     tracer=tracer,
+                    agent_tool_choice=agent_tool_choice,
+                    agent_reasoning_effort=agent_reasoning_effort,
                 )
 
                 # Build execution context
@@ -2643,7 +2883,11 @@ class AgentTool(AbstractBaseTool):
                     if self._execution_scope is not None
                     else nullcontext()
                 )
-                with UserContext(self._user_id), scope_context:
+                with (
+                    UserContext(self._user_id),
+                    scope_context,
+                    bind_output_review_agent(self._agent_id),
+                ):
                     result = await agent_service.execute_task(
                         task=args["task"],
                         context=execution_context if execution_context else None,
@@ -2831,6 +3075,8 @@ def build_published_agent_tools_from_records(
     file_operation_access_version: Any = None,
     voice: Optional[str] = None,
     inherited_mcp_unavailable_reason: Optional[str] = None,
+    excluded_model_ids: frozenset[str] = frozenset(),
+    allowed_model_ids: frozenset[str] | None = None,
 ) -> list[AbstractBaseTool]:
     """Construct AgentTool instances from ORM-free worker results."""
     if workspace_base_dir is None:
@@ -2920,6 +3166,8 @@ def build_published_agent_tools_from_records(
             file_operation_access_version=file_operation_access_version,
             voice=voice,
             inherited_mcp_unavailable_reason=inherited_mcp_unavailable_reason,
+            excluded_model_ids=excluded_model_ids,
+            allowed_model_ids=allowed_model_ids,
         )
         tools.append(tool)
         logger.debug("Created agent tool: %s", tool.name)
@@ -2946,6 +3194,8 @@ def get_published_agents_tools(
     file_operation_access_version: Any = None,
     voice: Optional[str] = None,
     inherited_mcp_unavailable_reason: Optional[str] = None,
+    excluded_model_ids: frozenset[str] = frozenset(),
+    allowed_model_ids: frozenset[str] | None = None,
 ) -> list[AbstractBaseTool]:
     """
     Get tools for published (and optionally draft) agents.
@@ -3009,6 +3259,8 @@ def get_published_agents_tools(
             file_operation_access_version=file_operation_access_version,
             voice=voice,
             inherited_mcp_unavailable_reason=inherited_mcp_unavailable_reason,
+            excluded_model_ids=excluded_model_ids,
+            allowed_model_ids=allowed_model_ids,
         )
 
     except Exception as e:
@@ -3075,6 +3327,8 @@ async def create_agent_tools(config: "WebToolConfig") -> list[AbstractBaseTool]:
             ),
             voice=config.get_voice(),
             inherited_mcp_unavailable_reason=config.get_mcp_unavailable_reason(),
+            excluded_model_ids=config.get_excluded_model_ids(),
+            allowed_model_ids=config.get_allowed_model_ids(),
         )
         records_getter = getattr(config, "get_published_agent_tool_records", None)
         records = records_getter() if callable(records_getter) else None

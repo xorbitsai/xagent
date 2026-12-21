@@ -24,6 +24,8 @@ from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.services.managed_file_ref import ManagedFileRef
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 @pytest.fixture(scope="function")
 def test_env():
@@ -1085,7 +1087,7 @@ def test_kb_delete_normalizes_padded_collection_name(test_env, temp_uploads):
 
     deleted_collections: list[str] = []
 
-    def _capture_delete(collection, user_id, is_admin):
+    def _capture_delete(collection, user_id, is_admin, **_):
         deleted_collections.append(str(collection))
         from xagent.core.tools.core.RAG_tools.core.schemas import (
             CollectionOperationResult,
@@ -1247,12 +1249,32 @@ def test_save_collection_config_normalizes_padded_collection_name(
 
     from unittest.mock import AsyncMock, MagicMock
 
+    from xagent.core.tools.core.RAG_tools.core.schemas import (
+        CollectionInfo,
+        ListCollectionsResult,
+    )
+
     mock_store = MagicMock()
     mock_store.save_collection_config = AsyncMock()
 
-    with patch(
-        "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
-        return_value=mock_store,
+    visible = ListCollectionsResult(
+        status="success",
+        collections=[CollectionInfo(name="team notes", documents=1, document_names=[])],
+        total_count=1,
+        message="ok",
+        warnings=[],
+    )
+
+    with (
+        patch(
+            "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
+            return_value=mock_store,
+        ),
+        patch(
+            "xagent.web.api.kb._list_collections_with_retry",
+            new_callable=AsyncMock,
+            return_value=visible,
+        ),
     ):
         response = client.post(
             "/api/kb/collections/%20%20team%20notes%20%20/config",
@@ -1293,7 +1315,7 @@ def test_kb_search_normalizes_padded_collection_name(test_env, temp_uploads):
             used_rerank=False,
         )
 
-    async def _capture_access_check(collection, _user, hide_missing=True):
+    async def _capture_access_check(collection, _user, **_kwargs):
         # Fail immediately if the unsanitized collection name is passed
         assert collection == "team notes", (
             f"Expected sanitized 'team notes', got '{collection}'"
@@ -1324,8 +1346,8 @@ def test_kb_search_normalizes_padded_collection_name(test_env, temp_uploads):
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_access_hide_missing_uses_single_visible_listing():
-    """hide_missing=True should not trigger a second global list_collections call."""
+async def test_ensure_collection_access_denial_uses_single_visible_listing():
+    """A non-creating caller is denied without a second global list_collections call."""
     from fastapi import HTTPException
 
     from xagent.core.tools.core.RAG_tools.core.schemas import ListCollectionsResult
@@ -1349,42 +1371,11 @@ async def test_ensure_collection_access_hide_missing_uses_single_visible_listing
         return_value=visible_only,
     ) as mock_list:
         with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access(
-                "missing-or-forbidden", user, hide_missing=True
-            )
+            await _ensure_collection_access("missing-or-forbidden", user)
 
     assert exc_info.value.status_code == 403
     assert "Access denied for collection" in str(exc_info.value.detail)
     mock_list.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_ensure_collection_access_returns_404_when_collection_absent_globally():
-    """When collection metadata does not exist globally, access check should return 404."""
-    from types import SimpleNamespace
-
-    from fastapi import HTTPException
-
-    from xagent.web.api.kb import _ensure_collection_access
-
-    user = MagicMock()
-    user.id = 1
-    user.is_admin = False
-
-    visible = SimpleNamespace(collections=[])
-    all_collections = SimpleNamespace(collections=[])
-
-    with patch(
-        "xagent.web.api.kb._list_collections_with_retry",
-        new_callable=AsyncMock,
-        side_effect=[visible, all_collections],
-    ) as mock_list:
-        with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access("team-a", user, hide_missing=False)
-
-    assert exc_info.value.status_code == 404
-    assert "Collection not found" in str(exc_info.value.detail)
-    assert mock_list.await_count == 2
 
 
 def test_rename_collision_detail_keeps_the_owner_id_out_of_the_response():
@@ -1435,55 +1426,6 @@ async def test_ensure_collection_access_allows_a_name_no_collection_holds():
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_access_denies_a_taken_name_without_naming_intent():
-    """``taken_name_is_conflict=False`` keeps a taken name a denial, not a conflict.
-
-    This is the combination ``save_collection_config`` uses -- it accepts a name
-    with no collection behind it, but its body carries no name field, so a
-    foreign name is an access attempt rather than someone picking a name. Only
-    covered end to end otherwise, while the branching lives here.
-    """
-    from fastapi import HTTPException
-
-    from xagent.core.tools.core.RAG_tools.core.schemas import (
-        CollectionInfo,
-        ListCollectionsResult,
-    )
-    from xagent.web.api.kb import _ensure_collection_access
-
-    user = MagicMock()
-    user.id = 1
-    user.is_admin = False
-
-    def _listing(*names: str) -> ListCollectionsResult:
-        return ListCollectionsResult(
-            status="success",
-            collections=[
-                CollectionInfo(name=n, documents=1, document_names=[]) for n in names
-            ],
-            total_count=len(names),
-            message="ok",
-            warnings=[],
-        )
-
-    with patch(
-        "xagent.web.api.kb._list_collections_with_retry",
-        new_callable=AsyncMock,
-        side_effect=[_listing(), _listing("someone-elses")],
-    ):
-        with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access(
-                "someone-elses",
-                user,
-                allow_create=True,
-                taken_name_is_conflict=False,
-            )
-
-    assert exc_info.value.status_code == 403
-    assert "Access denied for collection" in str(exc_info.value.detail)
-
-
-@pytest.mark.asyncio
 async def test_ensure_collection_access_returns_409_when_creating_taken_name():
     """Creating a name another tenant already owns is a conflict, not a denial."""
     from types import SimpleNamespace
@@ -1518,8 +1460,8 @@ async def test_ensure_collection_access_returns_409_when_creating_taken_name():
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_access_keeps_403_when_reaching_others_collection():
-    """Without allow_create the caller targets an existing collection: still 403."""
+async def test_ensure_collection_access_hides_a_foreign_name_without_global_lookup():
+    """Without allow_create, another tenant's name answers 403 like a missing one."""
     from types import SimpleNamespace
 
     from fastapi import HTTPException
@@ -1531,18 +1473,18 @@ async def test_ensure_collection_access_keeps_403_when_reaching_others_collectio
     user.is_admin = False
 
     visible = SimpleNamespace(collections=[])
-    all_collections = SimpleNamespace(collections=[SimpleNamespace(name="test")])
 
     with patch(
         "xagent.web.api.kb._list_collections_with_retry",
         new_callable=AsyncMock,
-        side_effect=[visible, all_collections],
-    ):
+        return_value=visible,
+    ) as mock_list:
         with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access("test", user, hide_missing=False)
+            await _ensure_collection_access("test", user)
 
     assert exc_info.value.status_code == 403
     assert "Access denied for collection: test" in str(exc_info.value.detail)
+    mock_list.assert_awaited_once()
 
 
 def test_kb_delete_physical_cleanup_failure_preserves_uploaded_file_records(

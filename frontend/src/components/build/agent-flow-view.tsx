@@ -56,7 +56,6 @@ export interface AgentFlowViewProps {
   instructions: string
   onInstructionsChange: (value: string) => void
   readOnly?: boolean
-  maxInstructionsLength?: number
 
   kbSelected: string[]
   kbOptions: FlowOption[]
@@ -92,7 +91,6 @@ export function AgentFlowView({
   instructions,
   onInstructionsChange,
   readOnly,
-  maxInstructionsLength,
   kbSelected,
   kbOptions,
   onKbChange,
@@ -324,8 +322,7 @@ export function AgentFlowView({
   }
 
   const saveInstructionsPopover = () => {
-    const value = maxInstructionsLength ? instructionsDraft.slice(0, maxInstructionsLength) : instructionsDraft
-    onInstructionsChange(value)
+    onInstructionsChange(instructionsDraft)
     setInstructionsPopoverOpen(false)
   }
 
@@ -466,6 +463,11 @@ export function AgentFlowView({
                       className="min-h-[150px] font-mono text-xs"
                       autoFocus
                     />
+                    <div className="text-right text-[11px] text-muted-foreground">
+                      {t("builds.editor.flow.instructionsPopover.charCount", {
+                        count: instructionsDraft.length.toLocaleString(),
+                      })}
+                    </div>
                     <div className="text-[11px] text-muted-foreground">
                       {t("builds.editor.flow.instructionsPopover.note")}
                     </div>

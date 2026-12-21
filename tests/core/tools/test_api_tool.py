@@ -674,7 +674,7 @@ class TestAPITool:
         assert "dedicated MCP connector" in tool.description
         assert "api" in tool.tags
         assert "http" in tool.tags
-        assert tool.category.value == "basic"
+        assert tool.category.value == "web_tools"
 
     def test_args_schema(self):
         """Test argument schema"""
@@ -1115,6 +1115,7 @@ class TestAPITool:
             "headers": {"x-request-id": "request-1"},
             "body": {"message": "unauthorized"},
             "error": "HTTP 401",
+            "blocked_by_policy": False,
         }
 
     def test_return_value_formatting(self):

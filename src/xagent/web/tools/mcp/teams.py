@@ -7,6 +7,7 @@ from urllib.parse import quote
 from mcp.server.fastmcp import FastMCP
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("teams-mcp")
@@ -85,7 +86,7 @@ def _message_body(content: str, content_type: str) -> dict[str, Any]:
     return {"body": {"contentType": _content_type(content_type), "content": content}}
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def auth_status() -> str:
     """Check whether the injected Microsoft Graph token is usable."""
     try:
@@ -108,7 +109,7 @@ def auth_status() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_current_user() -> str:
     """Get the current Microsoft 365 user profile from Microsoft Graph."""
     try:
@@ -128,7 +129,7 @@ def get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_teams(top: int = 25) -> str:
     """List the Microsoft Teams that the current user has joined.
 
@@ -147,7 +148,7 @@ def list_teams(top: int = 25) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_channels(team_id: str, top: int = 50) -> str:
     """List channels for a Microsoft Team by team_id.
 
@@ -168,7 +169,7 @@ def list_channels(team_id: str, top: int = 50) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_team_members(team_id: str, top: int = 50) -> str:
     """List members of a Microsoft Team by team_id."""
     try:
@@ -183,7 +184,7 @@ def list_team_members(team_id: str, top: int = 50) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_channel_messages(team_id: str, channel_id: str, top: int = 20) -> str:
     """Get recent messages from a team channel."""
     try:
@@ -209,7 +210,7 @@ def get_channel_messages(team_id: str, channel_id: str, top: int = 20) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def send_channel_message(
     team_id: str,
     channel_id: str,
@@ -237,7 +238,7 @@ def send_channel_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_chats(top: int = 20) -> str:
     """List chats for the current Microsoft 365 user."""
     try:
@@ -253,7 +254,7 @@ def list_chats(top: int = 20) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_chat_messages(chat_id: str, top: int = 20) -> str:
     """Get recent messages from a Microsoft Teams chat."""
     try:
@@ -271,7 +272,7 @@ def get_chat_messages(chat_id: str, top: int = 20) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def send_chat_message(
     chat_id: str,
     message: str,

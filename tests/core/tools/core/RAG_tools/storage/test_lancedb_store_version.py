@@ -183,6 +183,45 @@ class TestListVersionCandidateRowsStore:
         assert row["stats"]["upsert_count"] == 1
         assert row["stats"]["vector_dim"] == 3
 
+    def test_embed_candidate_rows_come_from_the_twice_tagged_table(
+        self, isolated_store
+    ):
+        """Rows the ingest path writes under the twice-tagged table are candidates."""
+        from xagent.core.tools.core.RAG_tools.core.schemas import ChunkEmbeddingData
+        from xagent.core.tools.core.RAG_tools.vector_storage.vector_manager import (
+            write_vectors_to_db,
+        )
+
+        store = isolated_store
+        model_id = "platform/text-embedding-v4"
+        parse_hash = "eeff1234abcd5678"
+        write_vectors_to_db(
+            collection="coll",
+            embeddings=[
+                ChunkEmbeddingData(
+                    doc_id="doc",
+                    chunk_id="chunk1",
+                    parse_hash=parse_hash,
+                    model=model_id,
+                    vector=[0.1, 0.2, 0.3],
+                    text="prefixed",
+                    chunk_hash="h-chunk1",
+                )
+            ],
+            create_index=False,
+            user_id=None,
+        )
+        assert "embeddings_platform_text_embedding_v4" in store.list_table_names()
+
+        rows = store.list_version_candidate_rows(
+            "coll", "doc", "embed", model_tag=model_id
+        )
+
+        assert len(rows) == 1
+        assert rows[0]["technical_id"] == parse_hash
+        assert rows[0]["stats"]["upsert_count"] == 1
+        assert rows[0]["stats"]["vector_dim"] == 3
+
     def test_model_tag_required_for_embed(self, isolated_store):
         """Calling with step_type='embed' and no model_tag raises VersionManagementError."""
         from xagent.core.tools.core.RAG_tools.core.exceptions import (
@@ -368,3 +407,57 @@ class TestCleanupCascadeByScope:
             )
         )
         assert sync_result == async_result
+
+    def test_embedding_tables_are_swept_before_and_after_the_chunk_delete(
+        self, isolated_store, monkeypatch
+    ):
+        """A failure keeps the chunk rows; the sweep after them catches a late table."""
+        from xagent.core.tools.core.RAG_tools.storage import lancedb_stores
+
+        store = isolated_store
+        collection, doc_id, parse_hash = "cc_order", "cc_order_doc", "orderhash"
+        store.upsert_parses([_make_parse_row(collection, doc_id, parse_hash)])
+        store.upsert_chunks([_make_chunk_row(collection, doc_id, parse_hash, "ck1")])
+        store.upsert_embeddings(
+            "m1",
+            [
+                {
+                    "collection": collection,
+                    "doc_id": doc_id,
+                    "chunk_id": "ck1",
+                    "parse_hash": parse_hash,
+                    "model": "m1",
+                    "vector": [0.1, 0.2],
+                    "vector_dimension": 2,
+                    "text": "ck1",
+                    "chunk_hash": "ch_ck1",
+                    "created_at": datetime.now(timezone.utc),
+                    "metadata": "{}",
+                    "user_id": None,
+                }
+            ],
+        )
+
+        order = []
+        real = lancedb_stores._vis_delete_rows_by_filters
+
+        def _recording(table, filter_exprs):
+            order.append(getattr(table, "name", ""))
+            return real(table, filter_exprs)
+
+        monkeypatch.setattr(lancedb_stores, "_vis_delete_rows_by_filters", _recording)
+
+        result = store.cleanup_cascade_by_scope(
+            collection,
+            doc_id,
+            "parse",
+            old_parse_hash=parse_hash,
+            preview_only=False,
+            confirm=True,
+        )
+
+        assert result["chunks"] == 1
+        sweeps = [i for i, name in enumerate(order) if name.startswith("embeddings_")]
+        chunks_at = order.index("chunks")
+        assert sweeps[0] < chunks_at
+        assert chunks_at < sweeps[-1]

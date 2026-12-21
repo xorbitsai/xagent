@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 import os
 
 # Fix pathlib.Path compatibility issue for pytest
@@ -9,7 +10,7 @@ import pathlib
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 from dotenv import load_dotenv
@@ -23,6 +24,7 @@ from openai.types.chat.chat_completion_message_tool_call import (
     Function as ToolCallFunction,
 )
 
+from xagent.config import COMMUNITY_TELEMETRY_ENABLED
 from xagent.core.execution_scope import (
     set_execution_scope_resolver,
     set_execution_scope_snapshot_loader,
@@ -37,7 +39,12 @@ from xagent.core.tracing.langfuse import reset_langfuse_client
 
 # The guard against rewriting a command's tenant key lives in a plugin so that a
 # test can run it in an inner pytest session; pytester runs that session.
-pytest_plugins = ["pytester", "tests.shared.fairness_key_guard_plugin"]
+pytest_plugins = [
+    "pytester",
+    "tests.shared.fairness_key_guard_plugin",
+    # `--shard=K/N`, which splits a CI leg across jobs.
+    "tests.shared.ci_shard_plugin",
+]
 
 # ==========================================
 # ENVIRONMENT AND PROJECT SETUP
@@ -67,6 +74,9 @@ elif example_env_file.exists():
 else:
     print("Warning: Neither .env nor example.env file found")
 
+# Test deployments do not report to the production collector.
+os.environ[COMMUNITY_TELEMETRY_ENABLED] = "false"
+
 
 @pytest.fixture(autouse=True)
 def local_execution_unless_selected(monkeypatch):
@@ -77,6 +87,22 @@ def local_execution_unless_selected(monkeypatch):
     monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("XAGENT_TASK_EXECUTION_ROLE", "combined")
     monkeypatch.delenv("XAGENT_CHANNEL_INGRESS_ENABLED", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def isolate_log_record_factory():
+    """Every test starts and ends with logging's stock ``LogRecord`` factory.
+
+    Importing ``xagent.web.app`` calls ``setup_logging()``, which installs a
+    process-wide redacting record factory. Left installed, that factory masks a
+    value at every record regardless of whether the production call site did,
+    so an existing ``secret not in caplog.text`` assertion can no longer catch
+    a call-site regression. Tests that exercise the factory install it
+    explicitly with ``setup_logging(force=True)``.
+    """
+    logging.setLogRecordFactory(logging.LogRecord)
+    yield
+    logging.setLogRecordFactory(logging.LogRecord)
 
 
 _DATABASE_MODULE = "xagent.web.models.database"
@@ -311,6 +337,36 @@ def isolate_process_database_binding() -> Iterator[None]:
 
 
 @pytest.fixture
+def recrawl_schedule_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Point the scheduled re-import service at a private in-memory table.
+
+    Full delete, batch delete and rename remove the collection's schedule row
+    through ``xagent.web.services.kb_recrawl``, which opens its own session
+    from ``get_session_local()``. Test files that call those endpoints without
+    binding the process database request this fixture. It binds only
+    ``kb_recrawl``: code that reads the process binding through
+    ``get_optional_session_local()`` keeps seeing it unbound, as before.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from xagent.web.models.kb_web_recrawl_schedule import KBWebRecrawlSchedule
+    from xagent.web.services import kb_recrawl
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    KBWebRecrawlSchedule.__table__.create(engine)  # type: ignore[attr-defined]
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(kb_recrawl, "get_session_local", lambda: factory)
+    yield factory
+    engine.dispose()
+
+
+@pytest.fixture
 def monkeypatch(
     isolate_process_database_binding: None, monkeypatch: pytest.MonkeyPatch
 ) -> pytest.MonkeyPatch:
@@ -453,6 +509,25 @@ def isolate_task_keyed_process_state() -> Iterator[None]:
     _reset_task_keyed_process_state()
     yield
     _reset_task_keyed_process_state()
+
+
+def _clear_mcp_discovery_cache() -> None:
+    # Only a test that imported the loader can have filled it.
+    cache = sys.modules.get("xagent.core.tools.adapters.vibe.mcp_discovery_cache")
+    if cache is not None:
+        cache.clear_discovery_cache()
+
+
+@pytest.fixture(autouse=True, scope="function")
+def isolate_mcp_discovery_cache() -> Iterator[None]:
+    """Forget stdio MCP listings remembered across agent builds around every test.
+
+    The cache is process-wide, so a listing one test's fake server returned
+    would otherwise answer a later test that launches a server the same way.
+    """
+    _clear_mcp_discovery_cache()
+    yield
+    _clear_mcp_discovery_cache()
 
 
 @pytest.fixture(autouse=True, scope="function")
@@ -988,3 +1063,39 @@ def clear_langfuse_traces(request):
 #     set_yaml_migration_manager(manager)
 #
 #     yield manager
+
+
+@pytest.fixture(autouse=True)
+def _isolate_retire_writers_state():
+    """A direct ``shutdown_event()`` call retires the writers for good.
+
+    Without a startup in between, the next test's retire would return early and
+    skip the stop calls it asserts, so every test starts and ends with the
+    process-local retirement state cleared.
+    """
+    import sys
+
+    def reset() -> int:
+        """Clear the retirement state; return the tracked workers left over."""
+        app_module = sys.modules.get("xagent.web.app")
+        if app_module is not None:
+            app_module._writers_retired = False
+            app_module._retire_writers_lock = None
+            app_module._uploaded_file_reconcile_task = None
+            app_module.release_hold.reset_writers_retired()
+        writers = sys.modules.get("xagent.web.services.writer_workers")
+        if writers is None:
+            return 0
+        leaked = writers._active
+        # A test that leaked a tracked worker must not skew the next one.
+        writers._active = 0
+        writers.install_blocking_tracker()
+        return int(leaked)
+
+    reset()
+    yield
+    leaked = reset()
+    assert leaked == 0, (
+        f"{leaked} tracked writer worker(s) were still counted when the test "
+        "ended: a run_tracked/run_blocking thread was never released"
+    )

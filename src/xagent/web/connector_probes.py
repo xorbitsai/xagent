@@ -32,6 +32,7 @@ UnprobeableReason = Literal[
     "sandboxed",
     "execution_scoped",
     "needs_fixture",
+    "write_only",
 ]
 
 # Why a connector declares no probe:
@@ -44,6 +45,8 @@ UnprobeableReason = Literal[
 # - execution_scoped: needs a task's execution identity (chrome-devtools).
 # - needs_fixture: every read-only tool takes a vendor object id (a document,
 #   a spreadsheet, a file path) the monitor account would have to own.
+# - write_only: the connector has no read-only tool at all (jira-ticket only
+#   creates tickets), so any probe call would write vendor data.
 UNPROBEABLE_REASONS: frozenset[str] = frozenset(get_args(UnprobeableReason))
 
 
@@ -104,6 +107,9 @@ CONNECTOR_PROBES: Mapping[str, ConnectorProbe] = {
     ),
     "xero": ConnectorProbe("list_organisation_details"),
     "myob": ConnectorProbe("myob_get_business_info"),
+    # Reads the connected company: the realm and the Composio grant both
+    # have to be right.
+    "quickbooks": ConnectorProbe("quickbooks_get_company_info"),
     # API key
     "aws": ConnectorProbe("aws_get_caller_identity"),
     # /users/@me/ needs user:read, which the catalog description never asks for.
@@ -112,6 +118,13 @@ CONNECTOR_PROBES: Mapping[str, ConnectorProbe] = {
     # /v1/account needs Accounts Read, which the catalog description never asks for.
     "stripe": ConnectorProbe("stripe_list_customers", {"limit": 1}),
     "freshdesk": ConnectorProbe("freshdesk_list_agents", {"per_page": 1}),
+    "chargebee": ConnectorProbe("chargebee_list_customers", {"limit": 1}),
+    # Lists one department: the token, data center and organization id all
+    # have to be right.
+    "zoho-desk": ConnectorProbe("zoho_desk_list_departments", {"limit": 1}),
+    # Reads the configured database, then lists its containers: endpoint, key,
+    # network access and database name all have to work.
+    "cosmos": ConnectorProbe("cosmos_list_containers"),
     "chartmogul": ConnectorProbe("chartmogul_list_customers", {"per_page": 1}),
     "shopify": ConnectorProbe("shopify_validate_connection"),
     "magento": ConnectorProbe("magento_list_products", {"limit": 1}),
@@ -126,6 +139,7 @@ UNPROBEABLE_CONNECTORS: Mapping[str, UnprobeableReason] = {
     "fireflies": "covered_by_l2",
     "rocketlane": "covered_by_l2",
     "google-maps": "sandboxed",
+    "jira-ticket": "write_only",
     "chrome-devtools": "execution_scoped",
     "google-docs": "needs_fixture",
     "google-sheets": "needs_fixture",

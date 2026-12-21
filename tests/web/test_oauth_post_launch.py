@@ -1,17 +1,21 @@
 """The public connector launch transports credentials only in HTTP headers."""
 
 import hashlib
+import json
 import secrets
 from datetime import timedelta
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from scripts.connector_smoke import l1
+from scripts.connector_smoke.client import SmokeClient
 from xagent.web.api import auth
 from xagent.web.auth_sessions import user_session_claims
 from xagent.web.models.database import Base
@@ -177,6 +181,61 @@ def test_provider_errors_are_not_reported_as_a_successful_json_url(launch):
     assert response.headers["cache-control"] == "no-store"
 
 
+@pytest.mark.parametrize(
+    "client_id", ["example-client", ""], ids=["configured", "missing"]
+)
+def test_oauth_launch_satisfies_l1_smoke_contract(launch, monkeypatch, client_id):
+    client, db, _, provider, token = launch
+    origin = "https://callback.example:8443"
+    provider.redirect_uri = f"{origin}/api/auth/custom/callback"
+    monkeypatch.delenv("CUSTOM_CLIENT_ID", raising=False)
+    provider.client_id = client_id
+    db.commit()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "testserver"
+        response = client.request(
+            request.method,
+            str(request.url),
+            content=request.content,
+            headers={**request.headers, "Authorization": f"Bearer {token}"},
+            follow_redirects=False,
+        )
+
+        return httpx.Response(
+            response.status_code, headers=response.headers, content=response.content
+        )
+
+    with SmokeClient(
+        "http://testserver", origin=origin, transport=httpx.MockTransport(handle)
+    ) as smoke:
+        start = smoke.start_launch("custom")
+        callback = l1.check_callback_origin(
+            "custom",
+            status_code=start.status_code,
+            payload=start.payload,
+            expected_origin=origin,
+        )
+        assert callback.ok, callback.reason
+
+        redeem = smoke.redeem_launch("custom", start.payload["authorization_url"])
+        authorize = l1.check_authorize_redirect(
+            "custom",
+            status_code=redeem.status_code,
+            location=redeem.location,
+            body=redeem.body,
+            expected_origin=origin,
+        )
+    if client_id:
+        assert authorize.ok, authorize.reason
+        url = urlsplit(redeem.location or "")
+        assert url.netloc == "provider.example"
+        assert parse_qs(url.query)["client_id"] == [client_id]
+    else:
+        assert not authorize.ok
+        assert "OAuth provider not configured" in authorize.reason
+
+
 def test_launch_ticket_is_single_use_after_rollback_and_for_other_clients(launch):
     client, db, _, _, token = launch
     url = _post(client, token).json()["authorization_url"]
@@ -331,6 +390,53 @@ def test_launch_reports_the_configured_callback_origin_not_frontend_origin(launc
     assert response.json()["callback_origin"] == "https://callback.example:8443"
 
 
+def test_launch_reports_the_completion_origin_after_alias_mapping(launch, monkeypatch):
+    client, db, _, provider, token = launch
+    old = "https://au.cloud.example.com"
+    new = "https://cloud.tobybot.ai"
+    provider.redirect_uri = f"{old}/api/auth/custom/callback"
+    db.commit()
+    monkeypatch.setenv("XAGENT_APP_BASE_URL", old)
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", old)
+    monkeypatch.setenv(
+        "XAGENT_PUBLIC_ENTRIES_JSON",
+        json.dumps(
+            [
+                {
+                    "origin": origin,
+                    "region_cookie_domain": None,
+                    "google_oidc_redirect_uri": origin
+                    + "/api/auth/oidc/google/callback",
+                }
+                for origin in (old, new)
+            ]
+        ),
+    )
+    monkeypatch.setenv("XAGENT_OAUTH_CALLBACK_ORIGIN_MAP", json.dumps({new: old}))
+    monkeypatch.setenv("XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL", new)
+
+    response = _post(client, token, redirect=old)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["callback_origin"] == old
+    assert body["provider_callback_origin"] == new
+    launch_response = client.get(body["authorization_url"], follow_redirects=False)
+    request_url = urlsplit(launch_response.headers["location"])
+    query = parse_qs(request_url.query)
+    assert query["redirect_uri"] == [f"{new}/api/auth/custom/callback"]
+    state = auth.verify_token(query["state"][0])
+    assert state["connector_callback_uri"] == (f"{new}/api/auth/custom/callback")
+
+
+def test_completion_origin_keeps_an_unmapped_local_service_name(monkeypatch):
+    monkeypatch.delenv("XAGENT_OAUTH_CALLBACK_ORIGIN_MAP", raising=False)
+
+    assert auth._oauth_completion_origin("http://xagent_web:3000") == (
+        "http://xagent_web:3000"
+    )
+
+
 def test_conflicting_or_oversized_manifest_options_are_rejected(launch):
     client, _, _, _, token = launch
     headers = {"Authorization": f"Bearer {token}"}
@@ -358,3 +464,31 @@ def test_existing_invitation_password_hash_helper_remains_importable(proof):
         auth.hash_password_reset_token(proof)
         == hashlib.sha256(proof.encode()).hexdigest()
     )
+
+
+def test_launch_ticket_follows_the_browser_idle_policy(launch, monkeypatch):
+    """The ticket carries its login's sid and dies with that login (#3771)."""
+    from datetime import datetime, timedelta, timezone
+
+    from xagent.web import browser_idle
+    from xagent.web.models.browser_session import BrowserSession
+
+    client, db, user, _, _ = launch
+    sid = browser_idle.new_browser_session_id()
+    browser_idle.add_browser_session(db, int(user.id), sid)
+    db.commit()
+    token = auth.create_access_token(
+        {**user_session_claims(user), **browser_idle.browser_session_claims(sid)}
+    )
+    monkeypatch.setenv("XAGENT_BROWSER_IDLE_TIMEOUT_ENABLED", "true")
+    response = _post(client, token, redirect="https://frontend.example/tools")
+    assert response.status_code == 200
+    launch_url = response.json()["authorization_url"]
+    ticket = parse_qs(urlsplit(launch_url).query)["ticket"][0]
+    assert auth.verify_token(ticket)["sid"] == sid
+
+    db.get(BrowserSession, sid).last_activity_at = datetime.now(
+        timezone.utc
+    ) - timedelta(minutes=31)
+    db.commit()
+    assert client.get(launch_url, follow_redirects=False).status_code == 401

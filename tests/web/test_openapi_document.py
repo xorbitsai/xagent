@@ -13,6 +13,7 @@ from typing import Any, Iterator
 
 import pytest
 
+from tests.web.api.v1.structured_output_shared import TODAY_TASK_INFO_KEYS
 from xagent.web.app import app
 from xagent.web.services.global_memory_embedding_authority import (
     AuthorityConfiguration,
@@ -81,3 +82,37 @@ def test_the_document_carries_no_root_defs(document):
     """``$defs`` is a schema-local keyword; nothing may reference it as a root."""
     assert "$defs" not in document
     assert not [ref for ref in _refs(document) if ref.startswith("#/$defs/")]
+
+
+def test_task_info_openapi_keeps_properties(document):
+    schemas = document["components"]["schemas"]
+    task_info = schemas["TaskInfoResponse"]
+
+    assert list(task_info["properties"]) == [
+        *TODAY_TASK_INFO_KEYS,
+        "completion_outcome",
+    ]
+    assert task_info["required"] == ["task_id", "agent_id", "status", "created_at"]
+    assert not [name for name in schemas if name.startswith("TaskInfoResponse-")]
+
+
+def test_agent_update_documents_the_logo_write_failure(document):
+    operation = document["paths"]["/api/agents/{agent_id}"]["put"]
+    schemas = document["components"]["schemas"]
+
+    failure = operation["responses"]["500"]["description"]
+    assert "`Failed to save logo`" in failure
+    assert "does not say whether the update was applied" in failure
+    logo_field = schemas["AgentUpdateRequest"]["properties"]["logo_base64"]
+    assert "keeps the current logo" in logo_field["description"]
+    assert "empty or unreadable input clears it" in logo_field["description"]
+    assert "500" in logo_field["description"]
+
+
+def test_agent_update_documents_the_limits_of_the_base_version(document):
+    schema = document["components"]["schemas"]["AgentUpdateRequest"]
+    description = schema["properties"]["base_version_no"]["description"]
+
+    assert "A base above the newest version is always refused." in description
+    assert "Only versioned fields are compared" in description
+    assert "such as the name, description or visibility" in description

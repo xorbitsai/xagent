@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -255,3 +256,27 @@ def test_nginx_group_setup_fails_when_user_directive_is_missing(tmp_path):
     assert result.returncode != 0
     assert "failed to find nginx user directive" in result.stderr
     assert not marker.exists()
+
+
+NGINX_CONF = REPO_ROOT / "docker" / "nginx.conf"
+
+
+def _nginx_location(prefix_pattern: str) -> str:
+    match = re.search(
+        rf"location\s+{prefix_pattern}\s*\{{(?P<body>[^}}]*)\}}",
+        NGINX_CONF.read_text(encoding="utf-8"),
+    )
+    assert match is not None, f"no nginx location for {prefix_pattern}"
+    return match.group("body")
+
+
+def test_nginx_serves_uploads_from_the_backend_mount():
+    """Upload URLs such as /uploads/widget_appearance/... are served by the
+    backend's allowlisted /uploads mount, never by the frontend catch-all."""
+    app_source = (REPO_ROOT / "src" / "xagent" / "web" / "app.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'app.mount(\n    "/uploads",\n    SafeUploadsStaticFiles(' in app_source
+    body = _nginx_location(r"\^~\s+/uploads/")
+    assert "proxy_pass http://backend;" in body
+    assert "frontend" not in body

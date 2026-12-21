@@ -1,6 +1,16 @@
 import logging
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    false,
+    text,
+)
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from sqlalchemy.types import TypeDecorator
@@ -68,6 +78,9 @@ USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH = 512
 COMPOSIO_TOKEN_TYPE = "composio"
 _ORDINARY_OWNER_CLAUSE = text("resource_owner_key IS NULL")
 _ACTOR_OWNER_CLAUSE = text("resource_owner_key IS NOT NULL")
+# At most one default account per actor and app (see ``is_default``).
+_ACTOR_DEFAULT_CLAUSE = text("resource_owner_key IS NOT NULL AND is_default")
+USER_OAUTH_LABEL_MAX_LENGTH = 100
 
 
 class UserOAuth(Base):  # type: ignore[no-any-unimported]
@@ -101,6 +114,15 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
             sqlite_where=_ACTOR_OWNER_CLAUSE,
             postgresql_where=_ACTOR_OWNER_CLAUSE,
         ),
+        Index(
+            "uq_user_oauth_actor_default",
+            "user_id",
+            "resource_owner_key",
+            "provider",
+            unique=True,
+            sqlite_where=_ACTOR_DEFAULT_CLAUSE,
+            postgresql_where=_ACTOR_DEFAULT_CLAUSE,
+        ),
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -108,6 +130,21 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     provider = Column(String(50), nullable=False)  # e.g. "google-drive"
+    # The OAuth provider that issued this row's tokens, by its
+    # ``OAuthProvider.provider_name`` (``google``, ``github``, ...). It is
+    # distinct from ``provider`` above, which is the connecting app's key: a
+    # custom app ``acme-mail`` backed by Google stores ``provider="acme-mail"``
+    # and ``oauth_provider="google"``. The issuer is a fact known only when
+    # the tokens are written (the callback's provider route), so it is
+    # recorded then and never re-derived from the mutable catalog, whose
+    # ``provider_name`` an admin may change or delete afterwards.
+    #
+    # NULL means the issuer is unknown: a Composio-backed row (its grant
+    # belongs to Composio's own OAuth app, never this deployment's client),
+    # or a pre-existing native row whose issuer the backfill migration
+    # (20261115_user_oauth_issuer) could not prove. Provider-side revocation
+    # treats NULL as "do not revoke" and never guesses.
+    oauth_provider = Column(String(50), nullable=True)
     resource_owner_key = Column(
         String(USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH), nullable=True
     )
@@ -120,6 +157,22 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
         String, nullable=True
     )  # The user's ID in the provider system
     email = Column(String, nullable=True)
+    # Member-owned preferences for an actor that holds several grants for one
+    # app (for example two Gmail accounts). ``label`` is an optional name the
+    # member gives the account ("Support"); NULL means no label. ``is_default``
+    # marks the account used when a request names none; the partial unique
+    # index ``uq_user_oauth_actor_default`` allows at most one per actor and
+    # app. When no row is marked, the earliest-created grant is the default,
+    # which is the only grant a single-account actor has. Ordinary
+    # (non-actor) rows never set either column.
+    label = Column(String(USER_OAUTH_LABEL_MAX_LENGTH), nullable=True)
+    is_default = Column(Boolean, nullable=False, default=False, server_default=false())
+    # The exact callback URI sent with the authorization that minted this
+    # grant. A provider that requires redirect_uri again on refresh (Deputy)
+    # must receive this value, not whatever the provider row advertises now.
+    # NULL means the grant predates the column or came from an older release;
+    # the refresh resolves the configured (pre-switch) callback for it.
+    redirect_uri = Column(String(1000), nullable=True)
     # A per-connection value some providers need beyond a fixed API domain,
     # reused for different shapes by whichever provider populates it:
     # Salesforce's per-org API host (a real URL), Deputy's per-install API

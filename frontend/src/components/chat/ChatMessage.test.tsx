@@ -1,10 +1,11 @@
 /// <reference types="@testing-library/jest-dom/vitest" />
 import React from "react"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const clipboardWriteTextMock = vi.hoisted(() => vi.fn())
+const toastErrorMock = vi.hoisted(() => vi.fn())
 const appContextMock = vi.hoisted(() => ({
   filesDisabled: false,
   openFilePreview: vi.fn(),
@@ -18,6 +19,10 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("@/contexts/app-context-chat", () => ({
   useApp: () => appContextMock,
+}))
+
+vi.mock("@/components/ui/sonner", () => ({
+  toast: { error: toastErrorMock },
 }))
 
 vi.mock("@/contexts/i18n-context", () => ({
@@ -94,6 +99,7 @@ describe("ChatMessage Session file capability", () => {
     clarificationFormMock.mockReset()
     apiRequestMock.mockReset()
     clipboardWriteTextMock.mockReset()
+    toastErrorMock.mockReset()
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText: clipboardWriteTextMock },
@@ -140,6 +146,49 @@ describe("ChatMessage Session file capability", () => {
     fireEvent.click(screen.getByText("assistant report.docx"))
     fireEvent.click(screen.getByText("assistant image"))
     expect(appContextMock.openFilePreview).not.toHaveBeenCalled()
+  })
+
+  it("renders a persisted connector result card under an assistant message", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content="Cosmos is connected. Picking up your request now."
+        resultCard={{
+          title: "Query · top customers by revenue",
+          source: { name: "Azure Cosmos DB", logo: { mark: "◎", bg: "#0078D4", fg: "#fff" } },
+          items: ["Contoso Ltd · $182,400"],
+          footnote: "1 of 1,284 customers · read-only query",
+        }}
+      />,
+    )
+    expect(screen.getByTestId("connector-result-card")).toBeInTheDocument()
+    expect(screen.getByText("Query · top customers by revenue")).toBeInTheDocument()
+    expect(screen.getByText("1 of 1,284 customers · read-only query")).toBeInTheDocument()
+  })
+
+  it("shows no generating indicator beside a result card whose message text is empty", () => {
+    const card = {
+      title: "Query · top customers",
+      source: { name: "Azure Cosmos DB", logo: { mark: "◎", bg: "#0078D4", fg: "#fff" } },
+      items: ["Contoso Ltd · $182,400"],
+    }
+    const indicator = /^common\.(planning|thinking)$/
+    // Control: the same empty message without a card does show the indicator.
+    const { unmount } = render(<ChatMessage role="assistant" content="" showEmptyStatus taskStatus="running" />)
+    expect(screen.getByText(indicator)).toBeInTheDocument()
+    unmount()
+    render(<ChatMessage role="assistant" content="" showEmptyStatus taskStatus="running" resultCard={card} />)
+    expect(screen.getByTestId("connector-result-card")).toBeInTheDocument()
+    expect(screen.queryByText(indicator)).toBeNull()
+  })
+
+  it.each([
+    ["only connector entries", [{ type: "connect_connector", field: "a", label: "A" }], false],
+    ["a connector entry beside another type", [{ type: "connect_connector", field: "a", label: "A" }, { type: "text_input", field: "b", label: "B" }], true],
+    ["no connector entry", [{ type: "text_input", field: "b", label: "B" }], true],
+  ])("keeps the separator above the form only when something other than cards renders: %s", (_label, interactions, separator) => {
+    const { container } = render(<ChatMessage role="assistant" content="Q" interactions={interactions} />)
+    expect(container.querySelector(".border-t.pt-4") !== null).toBe(separator)
   })
 
   it("passes the resolved file capability to clarification interactions", () => {
@@ -253,6 +302,63 @@ describe("ChatMessage Session file capability", () => {
     expect(clipboardWriteTextMock).toHaveBeenLastCalledWith(
       "Saved secret.txt from src, xagent, tmp, app, and passwd; keep /v1/openapi.json and /care/export.csv.",
     )
+  })
+
+  describe("copy button outcome", () => {
+    // jsdom has no execCommand; install one per test so the legacy fallback
+    // path copyToClipboard takes after a refused Clipboard API is observable.
+    const withExecCommand = async (execCommand: () => boolean, run: () => Promise<void>) => {
+      const previous = Object.getOwnPropertyDescriptor(document, "execCommand")
+      Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand })
+      try {
+        await run()
+      } finally {
+        if (previous) Object.defineProperty(document, "execCommand", previous)
+        else delete (document as { execCommand?: unknown }).execCommand
+      }
+    }
+
+    it("shows the check mark once the Clipboard API write has succeeded", async () => {
+      clipboardWriteTextMock.mockResolvedValue(undefined)
+      render(<ChatMessage role="assistant" content="copy me" />)
+      const button = screen.getByTitle("common.copy")
+
+      await act(async () => { fireEvent.click(button) })
+
+      expect(clipboardWriteTextMock).toHaveBeenCalledWith("copy me")
+      expect(button.querySelector("svg.text-green-500")).not.toBeNull()
+      expect(toastErrorMock).not.toHaveBeenCalled()
+    })
+
+    it("falls back to execCommand when the Clipboard API is refused, as in a cross-origin embed", async () => {
+      clipboardWriteTextMock.mockRejectedValue(
+        new DOMException("The Clipboard API has been blocked because of a permissions policy", "NotAllowedError"),
+      )
+      const execCommand = vi.fn(() => true)
+      await withExecCommand(execCommand, async () => {
+        render(<ChatMessage role="assistant" content="copy me" />)
+        const button = screen.getByTitle("common.copy")
+
+        await act(async () => { fireEvent.click(button) })
+
+        expect(execCommand).toHaveBeenCalledWith("copy")
+        expect(button.querySelector("svg.text-green-500")).not.toBeNull()
+        expect(toastErrorMock).not.toHaveBeenCalled()
+      })
+    })
+
+    it("reports a copy that never reached the clipboard instead of claiming it", async () => {
+      clipboardWriteTextMock.mockRejectedValue(new DOMException("blocked", "NotAllowedError"))
+      await withExecCommand(() => false, async () => {
+        render(<ChatMessage role="assistant" content="copy me" />)
+        const button = screen.getByTitle("common.copy")
+
+        await act(async () => { fireEvent.click(button) })
+
+        expect(button.querySelector("svg.text-green-500")).toBeNull()
+        expect(toastErrorMock).toHaveBeenCalledWith("common.copyFailed")
+      })
+    })
   })
 
   it("uses the parser-complete file projection for assistant DOM and clipboard", () => {
@@ -770,6 +876,50 @@ describe("ChatMessage Session file capability", () => {
     )
     expect(screen.getByText(text)).toBeInTheDocument()
     expect(container.querySelectorAll(".dot")).toHaveLength(dots)
+  })
+
+  it("shows no avatar beside the status line unless the caller names the agent", () => {
+    const { container } = render(<ChatMessage role="assistant" content={null} taskStatus="running" />)
+
+    expect(container.querySelector("img")).toBeNull()
+  })
+
+  it.each([
+    ["running", null, true],
+    ["running", "reconnecting", true],
+    ["running", "lost", false],
+    ["paused", null, false],
+    ["waiting_for_user", null, false],
+  ] as const)("shows the agent's avatar while %s with notice %s, thinking: %s", (taskStatus, notice, thinking) => {
+    const { container } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        taskStatus={taskStatus}
+        connectionNotice={notice}
+        agent={{ name: "Maya", avatar: "/avatars/maya.png" }}
+      />,
+    )
+
+    const avatar = container.querySelector("img")
+    expect(avatar).toHaveAttribute("src", "/avatars/maya.png")
+    // The status text beside it already says what is happening.
+    expect(avatar).toHaveAttribute("alt", "")
+    expect(avatar?.classList.contains("motion-safe:animate-pulse")).toBe(thinking)
+  })
+
+  it("leaves the agent's avatar off a turn that already has its answer", () => {
+    const { container } = render(
+      <ChatMessage role="assistant" content="Here you go." agent={{ name: "Maya", avatar: "/avatars/maya.png" }} />,
+    )
+
+    expect(container.querySelector('img[src="/avatars/maya.png"]')).toBeNull()
+  })
+
+  it("marks the user's bubble as a surface the agent accent can tint", () => {
+    render(<ChatMessage role="user" content="Find flights" />)
+
+    expect(screen.getByText("Find flights").closest(".agent-accent-surface")).toHaveClass("bg-secondary")
   })
 
   it("ignores the app connection notice when the caller does not pass one", () => {

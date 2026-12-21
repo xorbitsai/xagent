@@ -8,12 +8,12 @@ from typing import Any
 from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import TOOL_MAX_OUTPUT_LENGTH, get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     require_clean_identifier,
     success_with_capped_dict,
@@ -657,7 +657,7 @@ def _list_plans_page(default_path: str, next_link: str | None) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_my_groups(next_link: str | None = None) -> str:
     """List Teams-backed Microsoft 365 groups the signed-in user has joined.
 
@@ -696,7 +696,7 @@ def planner_list_my_groups(next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_plans(group_id: str, next_link: str | None = None) -> str:
     """List the Planner plans owned by a Microsoft 365 group.
 
@@ -721,7 +721,7 @@ def planner_list_plans(group_id: str, next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_my_plans(next_link: str | None = None) -> str:
     """List Planner plans shared with the user (Graph ``/me/planner/plans``).
 
@@ -745,7 +745,7 @@ def planner_list_my_plans(next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_get_plan(plan_id: str) -> str:
     """Get a Planner plan's details by id.
 
@@ -771,7 +771,7 @@ def planner_get_plan(plan_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def planner_create_plan(
     group_id: str, title: str, group_name: str | None = None
 ) -> str:
@@ -839,7 +839,7 @@ def planner_create_plan(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_buckets(plan_id: str, next_link: str | None = None) -> str:
     """List the buckets (task-board columns) in a Planner plan.
 
@@ -861,7 +861,7 @@ def planner_list_buckets(plan_id: str, next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def planner_create_bucket(plan_id: str, name: str) -> str:
     """Create a new bucket in a Planner plan. Its position among existing
     buckets is assigned by the service."""
@@ -889,7 +889,7 @@ def planner_create_bucket(plan_id: str, name: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_tasks(plan_id: str, next_link: str | None = None) -> str:
     """List the tasks in a Planner plan.
 
@@ -911,7 +911,7 @@ def planner_list_tasks(plan_id: str, next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_list_my_tasks(next_link: str | None = None) -> str:
     """List the Planner tasks assigned to the signed-in user, across all plans.
 
@@ -931,7 +931,7 @@ def planner_list_my_tasks(next_link: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_get_task(task_id: str) -> str:
     """Get a Planner task's basic properties (title, bucket, dates,
     assignments, percent complete) by id. Use planner_get_task_details for
@@ -946,7 +946,7 @@ def planner_get_task(task_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def planner_create_task(
     plan_id: str,
     title: str,
@@ -1000,7 +1000,7 @@ def planner_create_task(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_update_task(
     task_id: str,
     title: str | None = None,
@@ -1076,7 +1076,7 @@ def planner_update_task(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_assign_task(
     task_id: str, user_ids: list[str], etag: str | None = None
 ) -> str:
@@ -1104,7 +1104,7 @@ def planner_assign_task(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_unassign_task(
     task_id: str, user_ids: list[str], etag: str | None = None
 ) -> str:
@@ -1131,7 +1131,7 @@ def planner_unassign_task(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_task(task_id: str, etag: str | None = None) -> str:
     """Delete a Planner task. etag is optional -- see planner_update_task."""
     try:
@@ -1182,7 +1182,7 @@ def _delete_error(resource_name: str, exc: _GraphRequestError) -> str:
     return _error(str(exc))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_plan(plan_id: str, etag: str | None = None) -> str:
     """Permanently delete a Planner plan, including all of its buckets and
     tasks. Confirm with the user before calling this; it cannot be undone.
@@ -1210,7 +1210,7 @@ def planner_delete_plan(plan_id: str, etag: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_bucket(plan_id: str, bucket_id: str, etag: str | None = None) -> str:
     """Permanently delete a bucket from a Planner plan, including every task
     in it. Confirm with the user before calling this; it cannot be undone.
@@ -1245,7 +1245,7 @@ def planner_delete_bucket(plan_id: str, bucket_id: str, etag: str | None = None)
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def planner_get_task_details(task_id: str) -> str:
     """Get a Planner task's description and checklist items."""
     try:
@@ -1260,7 +1260,7 @@ def planner_get_task_details(task_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_update_task_description(
     task_id: str, description: str, etag: str | None = None
 ) -> str:
@@ -1288,7 +1288,7 @@ def planner_update_task_description(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def planner_add_checklist_item(
     task_id: str, title: str, etag: str | None = None
 ) -> str:
@@ -1329,7 +1329,7 @@ def planner_add_checklist_item(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_set_checklist_item_checked(
     task_id: str, item_id: str, is_checked: bool, etag: str | None = None
 ) -> str:
@@ -1369,7 +1369,7 @@ def planner_set_checklist_item_checked(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_checklist_item(
     task_id: str, item_id: str, etag: str | None = None
 ) -> str:

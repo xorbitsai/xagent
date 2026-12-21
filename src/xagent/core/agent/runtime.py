@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Coroutine, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any, Callable, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -16,16 +18,27 @@ from ..agent.prompt_composition import (
     build_prompt_composition,
     call_kind_from_metadata,
 )
+from ..agent.result_card import RESULT_CARD_DISPLAY, RESULT_CARD_MESSAGE_TYPE
 from ..agent.trace import (
     TraceAction,
     TraceCategory,
     TraceEventType,
     TraceScope,
     normalize_llm_trace_payload,
+    trace_handler_timeout,
 )
 from ..context_materializer import (
     ContextReferenceResolver,
     materialize_llm_kwargs,
+)
+from ..guardrails.output import (
+    BLOCKED_OUTPUT,
+    OUTPUT_REVIEW_TIMEOUT_SECONDS,
+    UNAVAILABLE_OUTPUT,
+    OutputDecision,
+    OutputGuardrail,
+    ProtectedInteractionError,
+    ReviewedOutputStream,
 )
 from ..inline_file_delivery import InlineFileDelivery, InlineFileStreamGuard
 from ..model.chat.basic.base import BaseLLM
@@ -33,6 +46,7 @@ from ..model.chat.basic.call_boundary import (
     BUDGET_INSENSITIVE_FAILURE_CODES,
     ProviderCallError,
 )
+from ..model.chat.cache_lifecycle import AgentCacheSession
 from ..model.chat.error import is_context_length_error, retry_on
 from ..model.chat.exceptions import (
     LLMContextLengthError,
@@ -54,6 +68,7 @@ from ..tools.user_interaction import (
     WAITING_FOR_USER_STATUS,
     tool_result_waits_for_user,
 )
+from . import inference_diagnostics
 from .budget import (
     ExecutionBudget,
     active_execution_budget,
@@ -76,9 +91,16 @@ from .context.execution import (
     context_checkpoint_gate,
     derive_compact_threshold,
 )
+from .live_input import LiveInputMailbox, LiveInputResult, LiveUserInput
 from .prompt_prefix import PROMPT_PREFIX_KEY, PromptPrefixObserver
 from .result import normalize_tool_failure_code, tool_result_succeeded
 from .streaming import merge_streamed_tool_call_arguments
+from .turn_stop import (
+    STOP_CUT_UNKNOWN_MESSAGE,
+    STOP_RECORD_HANDLER_TIMEOUT_SECONDS,
+    active_turn_stop_signal,
+    stop_requested,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,8 +267,50 @@ class LLMCallInterrupted(ExecutionInterrupted):
     """Raised when an active LLM call is cancelled by an execution interrupt."""
 
 
+LLM_CALL_PREEMPTED_MESSAGE = "preempted by a live user message"
+
+
+class LLMCallPreempted(Exception):
+    """A preemptible model request was dropped for a waiting live user message.
+
+    Not an :class:`ExecutionInterrupted`: the execution carries on, and only
+    the one model request is abandoned.
+    """
+
+
 class ToolCallInterrupted(ExecutionInterrupted):
     """Raised when an active tool call is cancelled by an execution interrupt."""
+
+
+async def resolve_virtual_llm(
+    *,
+    llm: Any,
+    messages: list[dict[str, Any]],
+    context: Any,
+) -> Any:
+    """Resolve a virtual model (Auto) to the concrete model one call runs on.
+
+    Returns ``llm`` itself when it has no per-call preparation hook. Unlike
+    :func:`prepare_llm_for_context` this never touches the compaction
+    threshold, so a caller resolving a *secondary* model (the compact model)
+    cannot overwrite the threshold derived from the main model's window.
+    """
+    prepare = getattr(llm, "prepare_for_call", None)
+    if not callable(prepare):
+        return llm
+    metadata = getattr(context, "metadata", None)
+    preferred_modalities = normalize_input_modalities(
+        ()
+        if not metadata or not isinstance(metadata, Mapping)
+        else metadata.get(PREFERRED_INPUT_MODALITIES_METADATA_KEY)
+    )
+    prepared = prepare(
+        messages,
+        preferred_input_modalities=preferred_modalities,
+    )
+    if inspect.isawaitable(prepared):
+        prepared = await prepared
+    return prepared
 
 
 async def prepare_llm_for_context(
@@ -262,21 +326,7 @@ async def prepare_llm_for_context(
     concrete xrouter selection, ensuring the selected model is reused after
     compaction instead of routing twice.
     """
-    prepared = llm
-    prepare = getattr(llm, "prepare_for_call", None)
-    if callable(prepare):
-        metadata = getattr(context, "metadata", None)
-        preferred_modalities = normalize_input_modalities(
-            ()
-            if not metadata or not isinstance(metadata, Mapping)
-            else metadata.get(PREFERRED_INPUT_MODALITIES_METADATA_KEY)
-        )
-        prepared = prepare(
-            messages,
-            preferred_input_modalities=preferred_modalities,
-        )
-        if inspect.isawaitable(prepared):
-            prepared = await prepared
+    prepared = await resolve_virtual_llm(llm=llm, messages=messages, context=context)
 
     context_window = getattr(prepared, "context_window", None)
     compact_config = getattr(context, "compact_config", None)
@@ -307,6 +357,47 @@ async def prepare_llm_for_context(
         )
 
     return prepared
+
+
+async def resolve_compact_llm(*, llm: Any, context: Any) -> Any:
+    """Resolve an explicitly configured compact model before it compacts.
+
+    A virtual compact model (Auto) carries no context window of its own; only
+    the concrete model it selects does. Handed over unresolved, it reads as
+    "no context_window" and switches compaction off. Patterns resolve their
+    main model per turn already, so this is for the explicit compact model
+    only, and it leaves the compaction threshold the main model's window set
+    untouched. A model that cannot be resolved yields ``None``, which
+    compaction treats as having no summarizer and so drops messages instead of
+    failing the turn.
+    """
+    if llm is None or not callable(getattr(llm, "prepare_for_call", None)):
+        return llm
+    try:
+        return await resolve_virtual_llm(
+            llm=llm,
+            messages=_messages_for_compact_routing(context),
+            context=context,
+        )
+    except (LLMCallInterrupted, ExecutionEventPersistenceError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not resolve the compact model for context compaction "
+            "(%s: %s); falling back to dropping messages. execution_id=%s",
+            type(exc).__name__,
+            exc,
+            getattr(context, "execution_id", None),
+        )
+        return None
+
+
+def _messages_for_compact_routing(context: Any) -> list[dict[str, Any]]:
+    getter = getattr(context, "get_messages_for_llm", None)
+    if not callable(getter):
+        return []
+    messages = getter()
+    return list(messages) if isinstance(messages, list) else []
 
 
 def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
@@ -355,6 +446,8 @@ class PatternRuntime:
     interrupt_checker: Callable[[], bool] | Callable[[], Any] | None = None
     outbound_message_handler: Callable[[dict[str, Any]], Any] | None = None
     context_ref_resolver: ContextReferenceResolver | None = None
+    output_guardrail: OutputGuardrail | None = None
+    _approved_questions: set[str] = field(default_factory=set, init=False, repr=False)
     _interrupt_requested: bool = False
     interrupt_reason: str | None = None
     budget_stopped: bool = False
@@ -381,8 +474,18 @@ class PatternRuntime:
     # report for a custom pattern that only raises.
     pattern_error_reported: bool = False
     last_final_answer_stream_message_id: str | None = None
+    # When this run emitted its first non-empty final-answer chunk; None when
+    # it streamed no answer text. The first text of an answer that is later
+    # given up for a live user message counts too.
+    first_final_answer_delta_at: datetime | None = None
     inline_file_delivery: InlineFileDelivery | None = None
+    _approved_answers: dict[str, OutputDecision] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _inline_stream_guards: dict[str, InlineFileStreamGuard] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _reviewed_output_streams: dict[str, ReviewedOutputStream] = field(
         default_factory=dict, init=False, repr=False
     )
     _active_llm_tasks: set[asyncio.Future[Any]] = field(
@@ -395,6 +498,53 @@ class PatternRuntime:
         init=False,
         repr=False,
     )
+    _preemptible_llm_tasks: set[asyncio.Future[Any]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+    )
+    _preempted_llm_tasks: set[asyncio.Future[Any]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+    )
+    _cache_session: AgentCacheSession = field(
+        default_factory=AgentCacheSession, init=False, repr=False
+    )
+    _cache_pattern_count: int = field(default=0, init=False, repr=False)
+    # Messages offered while the execution runs wait here for a safe point.
+    # None means this execution does not take live input.
+    live_input: LiveInputMailbox | None = None
+    # Admits one mailbox item on behalf of the owner of this execution.
+    _live_input_injector: (
+        Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
+    ) = field(default=None, init=False, repr=False)
+
+    async def _sync_cache_phase(
+        self,
+        expected_wait_ms: int | None = None,
+        wait_window_ms: tuple[int, int] | None = None,
+    ) -> None:
+        phase = (
+            "waiting"
+            if self._active_tool_tasks and not self._active_llm_tasks
+            else "active"
+        )
+        if phase != "waiting" or len(self._active_tool_tasks) != 1:
+            expected_wait_ms = None
+            wait_window_ms = None
+        await self._cache_session.transition(
+            phase, expected_wait_ms=expected_wait_ms, wait_window_ms=wait_window_ms
+        )
+
+    async def finish_cache_session(self) -> None:
+        self._cache_pattern_count = 0
+        await self._cache_session.transition("finished")
+
+    async def _cache_pattern_finished(self) -> None:
+        self._cache_pattern_count = max(0, self._cache_pattern_count - 1)
+        if not self._cache_pattern_count:
+            await self.finish_cache_session()
 
     def request_interrupt(self, reason: str | None = None) -> None:
         self._interrupt_requested = True
@@ -405,6 +555,37 @@ class PatternRuntime:
         for task in list(self._active_tool_tasks):
             if not task.done():
                 task.cancel()
+
+    def request_llm_preempt(self) -> bool:
+        """Cancel the in-flight preemptible model requests, if no tool is running.
+
+        Only requests started with ``preemptible=True`` are cancelled, each
+        at most once: a request already being given up is left to finish its
+        cleanup. They raise :class:`LLMCallPreempted` to their caller instead
+        of failing, unless an interrupt was also requested, which always wins,
+        or the caller's own task was cancelled, which then reaches the caller
+        as it is. Returns whether any request was cancelled.
+        """
+        if self._active_tool_tasks:
+            return False
+        cancelled = False
+        for task in list(self._preemptible_llm_tasks):
+            if not task.done() and task not in self._preempted_llm_tasks:
+                self._preempted_llm_tasks.add(task)
+                task.cancel()
+                cancelled = True
+        return cancelled
+
+    @staticmethod
+    def _caller_cancelled() -> bool:
+        """Whether the task running this call was itself asked to cancel."""
+        current = asyncio.current_task()
+        return current is not None and current.cancelling() > 0
+
+    def _raise_if_live_input_pending(self) -> None:
+        mailbox = self.live_input
+        if mailbox is not None and mailbox.pending():
+            raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE)
 
     def clear_interrupt(self) -> None:
         self._interrupt_requested = False
@@ -428,6 +609,129 @@ class PatternRuntime:
             self.request_interrupt(self.interrupt_reason)
             return True
         return False
+
+    async def admit_live_user_messages(
+        self, context: Any, *, tools_settled: bool
+    ) -> int:
+        """Admit queued live input into ``context``; return how many were applied.
+
+        Only valid where no tool call is pending or running: a user message
+        between a tool call and its result would detach the pair from the model
+        input. Interruption is checked before each message is taken, so a stop
+        request leaves the rest in the mailbox for the owner to hand back. Each
+        message that is applied becomes the current turn. A taken message stays
+        known to the mailbox until its injector returns or raises.
+        """
+        if not tools_settled or self._active_tool_tasks:
+            raise RuntimeError(
+                "Live user messages can only be admitted when no tool call is "
+                "pending or running."
+            )
+        mailbox = self.live_input
+        injector = self._live_input_injector
+        if mailbox is None or injector is None or not mailbox.pending():
+            return 0
+        applied = 0
+        while mailbox.pending():
+            if await self.should_interrupt():
+                break
+            item = mailbox.take_next()
+            if item is None:
+                break
+            try:
+                result = await injector(item)
+            finally:
+                mailbox.settle(item)
+            if result is LiveInputResult.APPLIED:
+                applied += 1
+                self.active_turn_id = self._dag_turn_id(context)
+        return applied
+
+    async def _record_stopped_tool_call(
+        self, tool_call: dict[str, Any] | None, task: asyncio.Future[Any]
+    ) -> None:
+        """Write the end event of a call whose wait a stop's cancellation ended.
+
+        Called once the tool task has settled, so its state says what the
+        call did. A tool task that ended cancelled was cut while it ran, and
+        its outcome is unknown. A tool task that had already returned or
+        raised when the cancellation reached its waiter is recorded with
+        that outcome, through the same callbacks and payload as a call that
+        was not stopped. The pattern writes no end event for a call whose
+        wait was cancelled, so this is the only one.
+
+        The write runs as its own task, so a further cancellation of this one
+        does not cut it short. Storing the event has no time limit, and each
+        trace handler that delivers it gets at most
+        ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` with it (see ``turn_stop``),
+        so a client that stops reading does not hold the stop. A write that
+        raises is counted, and the cancellation goes on as it would have. A
+        failed commit of the event store is left to the store's own report;
+        any other failure is logged here by its type only, without its text.
+        """
+        signal = active_turn_stop_signal.get()
+        if (
+            signal is None
+            or not signal.requested
+            or tool_call is None
+            or not (tool_call.get("invocation_id") or tool_call.get("id"))
+        ):
+            return
+        error = None if task.cancelled() else task.exception()
+        record: Coroutine[Any, Any, None]
+        if not task.cancelled() and error is None:
+            record = self.on_tool_end(tool_call=tool_call, result=task.result())
+        elif isinstance(error, Exception) and not isinstance(
+            error, (ToolCallInterrupted, ExecutionEventPersistenceError)
+        ):
+            # The same callback and payload as a call that raises without a
+            # stop (``ReActPattern``'s tool execution).
+            record = self.on_tool_error(
+                tool_call=tool_call,
+                error=error,
+                result={
+                    "success": False,
+                    "error": str(error),
+                    "tool_name": tool_call.get("name"),
+                },
+            )
+        else:
+            # Cancelled, interrupted, or ended without an ordinary result or
+            # error: nothing says whether the call took effect.
+            record = self.on_tool_cancelled(
+                tool_call=tool_call,
+                reason=STOP_CUT_UNKNOWN_MESSAGE,
+                outcome_unknown=True,
+            )
+        # The task copies the current context as it is created, so the limit
+        # applies to this write alone and is gone before this coroutine
+        # traces anything else.
+        limit = trace_handler_timeout.set(STOP_RECORD_HANDLER_TIMEOUT_SECONDS)
+        try:
+            write = asyncio.ensure_future(record)
+        finally:
+            trace_handler_timeout.reset(limit)
+        signal.end_event_attempts += 1
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001
+                break
+        if write.cancelled() or write.exception() is not None:
+            signal.end_event_failures += 1
+            failure = None if write.cancelled() else write.exception()
+            # A failed commit of the event store is reported by the store
+            # itself, so it is not logged again here. Any other failure is
+            # logged by its type only: its text, or the error it was raised
+            # from, can carry task content.
+            if not isinstance(failure, ExecutionEventPersistenceError):
+                logger.error(
+                    "Could not record the end of tool call %s after a stop: %s",
+                    tool_call.get("name"),
+                    "cancelled" if failure is None else type(failure).__name__,
+                )
 
     async def _before_work_call(self) -> bool:
         # Budget admission is separate from interruption polling: a response
@@ -488,8 +792,15 @@ class PatternRuntime:
             return False
         return True
 
-    async def run_llm_call(self, llm: Any, **kwargs: Any) -> Any:
-        """Run an LLM call as a cancellable subtask owned by this runtime."""
+    async def run_llm_call(
+        self, llm: Any, *, preemptible: bool = False, **kwargs: Any
+    ) -> Any:
+        """Run an LLM call as a cancellable subtask owned by this runtime.
+
+        A ``preemptible`` call is also dropped, with :class:`LLMCallPreempted`,
+        when a live user message is already waiting before it is sent, or when
+        :meth:`request_llm_preempt` is called while it runs.
+        """
 
         kwargs = await materialize_llm_kwargs(
             llm=llm,
@@ -501,19 +812,37 @@ class PatternRuntime:
             raise LLMCallInterrupted(
                 self.interrupt_reason or "interrupted before LLM call"
             )
-        call = llm.chat(**kwargs)
+        if preemptible:
+            self._raise_if_live_input_pending()
+        sample = inference_diagnostics.start("llm")
+        try:
+            call = llm.chat(**kwargs)
+        except Exception:
+            if sample:
+                sample.finish(status="error")
+            raise
         if not inspect.isawaitable(call):
+            if sample:
+                sample.finish(call)
             return call
 
-        task: asyncio.Future[Any] = asyncio.ensure_future(call)
+        task: asyncio.Future[Any] = self._cache_session.create_task(call)
         self._active_llm_tasks.add(task)
+        if preemptible:
+            self._preemptible_llm_tasks.add(task)
         try:
-            return await task
+            await self._sync_cache_phase()
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
             if self._interrupt_requested:
                 raise LLMCallInterrupted(
                     self.interrupt_reason or "interrupted during LLM call"
                 ) from exc
+            if task in self._preempted_llm_tasks and not self._caller_cancelled():
+                raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE) from exc
             raise
         except Exception as exc:  # noqa: BLE001
             if is_context_length_error(exc):
@@ -522,48 +851,116 @@ class PatternRuntime:
                 raise LLMContextLengthError(str(exc)) from exc
             raise
         finally:
-            self._active_llm_tasks.discard(task)
+            try:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
+                self._active_llm_tasks.discard(task)
+                self._preemptible_llm_tasks.discard(task)
+                self._preempted_llm_tasks.discard(task)
+                await self._sync_cache_phase()
 
-    async def run_tool_call(self, invoke: Callable[[], Any]) -> Any:
-        """Run a tool call as a cancellable subtask owned by this runtime."""
+    async def run_tool_call(
+        self,
+        invoke: Callable[[], Any],
+        *,
+        tool_call: dict[str, Any] | None = None,
+        stamp_tool_call: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        expected_wait_ms: int | None = None,
+        wait_window_ms: tuple[int, int] | None = None,
+    ) -> Any:
+        """Run a tool call as a cancellable subtask owned by this runtime.
+
+        With ``tool_call``, a call whose wait the cancel of a stopped turn
+        ends gets its end event here, once the tool task has settled, and the
+        cancellation then goes on (see ``_record_stopped_tool_call``). A tool
+        that swallows the cancellation and returns hands its result back as
+        usual, and the pattern records it.
+
+        ``stamp_tool_call`` returns ``tool_call`` with what the pattern adds
+        to the end event of a call that is not stopped, such as ReAct's
+        measured duration. It is applied once the tool task has settled and
+        before that end event is written, so a call that had already returned
+        or raised gets the same payload as when nothing is stopped. The end
+        event of a cut call does not copy those fields. It must not raise.
+        """
 
         if await self._before_work_call():
             raise ToolCallInterrupted(
                 self.interrupt_reason or "interrupted before tool call"
             )
 
-        call = invoke()
+        sample = inference_diagnostics.start("tool")
+        try:
+            call = invoke()
+        except Exception:
+            if sample:
+                sample.finish(status="error")
+            raise
         if not inspect.isawaitable(call):
+            if sample:
+                sample.finish()
             return call
 
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
+        wait_cancelled = False
         try:
-            return await task
+            await self._sync_cache_phase(expected_wait_ms, wait_window_ms)
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
-            if self._interrupt_requested:
+            wait_cancelled = True
+            # A stop outranks a pause that came first: the run is cancelled.
+            if self._interrupt_requested and not stop_requested():
                 raise ToolCallInterrupted(
                     self.interrupt_reason or "interrupted during tool call"
                 ) from exc
             raise
         finally:
-            if not task.done():
-                task.cancel()
-            self._active_tool_tasks.discard(task)
+            try:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
+                self._active_tool_tasks.discard(task)
+                await self._sync_cache_phase()
+                if wait_cancelled:
+                    if stamp_tool_call is not None and tool_call is not None:
+                        tool_call = stamp_tool_call(tool_call)
+                    await self._record_stopped_tool_call(tool_call, task)
 
-    async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
-        """Stream only the final user-facing answer through the outbound boundary."""
+    async def stream_final_answer(
+        self, llm: Any, *, preemptible: bool = False, **kwargs: Any
+    ) -> Any:
+        """Stream only the final user-facing answer through the outbound boundary.
+
+        A ``preemptible`` request opens the answer stream only once it has
+        answer text to send. When it is dropped for a live user message, a
+        partial answer is closed with an interrupted start frame, not a
+        failure, and :class:`LLMCallPreempted` propagates; a request dropped
+        before any text sends no frame.
+        """
 
         if self.outbound_message_handler is None or not self._has_native_stream_chat(
             llm
         ):
-            return await self.run_llm_call(llm, **kwargs)
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
 
         from .pattern.final_answer_stream import FinalAnswerStreamSession
 
         stream = FinalAnswerStreamSession(self)
-        if await stream.start() is None:
-            return await self.run_llm_call(llm, **kwargs)
+        # A request that may be given up opens the stream only once it has
+        # answer text to send, so one dropped before that sends no frame.
+        if not preemptible and await stream.start() is None:
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
 
         async def emit_text_delta(chunk: Any) -> None:
             delta = self._chunk_text_delta(chunk)
@@ -572,11 +969,14 @@ class PatternRuntime:
 
         try:
             response = await self.run_streaming_llm_call(
-                llm, on_chunk=emit_text_delta, **kwargs
+                llm, on_chunk=emit_text_delta, preemptible=preemptible, **kwargs
             )
             content = self._response_content(response)
             await stream.finish(content)
             return response
+        except LLMCallPreempted:
+            await stream.interrupt()
+            raise
         except Exception as exc:
             if self.last_final_answer_stream_message_id != stream.message_id:
                 await stream.fail(str(exc))
@@ -593,13 +993,18 @@ class PatternRuntime:
         llm: Any,
         *,
         on_chunk: Callable[[Any], Any] | None = None,
+        preemptible: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Run a native streaming LLM call and reconstruct a chat-like response."""
+        """Run a native streaming LLM call and reconstruct a chat-like response.
+
+        ``preemptible`` has the meaning it has for :meth:`run_llm_call`,
+        including for a model that has to fall back to it.
+        """
 
         stream_chat = getattr(llm, "stream_chat", None)
         if not callable(stream_chat) or not self._has_native_stream_chat(llm):
-            return await self.run_llm_call(llm, **kwargs)
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
         kwargs = await materialize_llm_kwargs(
             llm=llm,
             kwargs=budget_llm_kwargs(kwargs),
@@ -609,6 +1014,10 @@ class PatternRuntime:
             raise LLMCallInterrupted(
                 self.interrupt_reason or "interrupted before LLM stream"
             )
+        if preemptible:
+            self._raise_if_live_input_pending()
+
+        sample = inference_diagnostics.start("llm")
 
         async def consume_stream() -> Any:
             content_parts: list[str] = []
@@ -645,11 +1054,15 @@ class PatternRuntime:
                         if on_chunk is not None:
                             await self._maybe_await(on_chunk(chunk))
                         continue
+                    if sample:
+                        sample.observe_id(getattr(chunk, "raw", None))
                     text_delta = self._chunk_text_delta(chunk)
                     if text_delta:
                         saw_payload_chunk = True
                         content_parts.append(text_delta)
                     chunk_tool_calls = self._chunk_tool_calls(chunk)
+                    if sample and (text_delta or chunk_tool_calls):
+                        sample.first_delta()
                     if chunk_tool_calls:
                         saw_payload_chunk = True
                         self._merge_tool_call_chunks(tool_call_chunks, chunk_tool_calls)
@@ -732,6 +1145,8 @@ class PatternRuntime:
                     "(finish_reason=%s); retrying as a non-streaming call",
                     finish_reason or "none",
                 )
+                if sample:
+                    sample.finish({"usage": usage_payload}, status="empty_stream")
                 fallback_response = await self.run_llm_call(llm, **kwargs)
                 return self._stamp_stream_fallback(
                     fallback_response,
@@ -751,18 +1166,36 @@ class PatternRuntime:
                 return stamp_stream_markers({"content": content, **provider_payload})
             return content
 
-        task: asyncio.Future[Any] = asyncio.ensure_future(consume_stream())
+        task: asyncio.Future[Any] = self._cache_session.create_task(consume_stream())
         self._active_llm_tasks.add(task)
+        if preemptible:
+            self._preemptible_llm_tasks.add(task)
         try:
-            return await task
+            await self._sync_cache_phase()
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
             if self._interrupt_requested:
                 raise LLMCallInterrupted(
                     self.interrupt_reason or "interrupted during LLM stream"
                 ) from exc
+            if task in self._preempted_llm_tasks and not self._caller_cancelled():
+                raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE) from exc
             raise
         finally:
-            self._active_llm_tasks.discard(task)
+            try:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
+                self._active_llm_tasks.discard(task)
+                self._preemptible_llm_tasks.discard(task)
+                self._preempted_llm_tasks.discard(task)
+                await self._sync_cache_phase()
 
     def _stamp_stream_fallback(
         self,
@@ -976,6 +1409,14 @@ class PatternRuntime:
         if self.outbound_message_handler is None:
             return None
         message_id = f"final_answer_{uuid4().hex}"
+        if self.output_guardrail is not None:
+            try:
+                local_stream = self.output_guardrail.open_stream()
+            except Exception:
+                # The entire answer can still be reviewed before delivery.
+                local_stream = None
+            if local_stream is not None:
+                self._reviewed_output_streams[message_id] = local_stream
         if self.inline_file_delivery is not None:
             self._inline_stream_guards[message_id] = InlineFileStreamGuard()
         self.last_final_answer_stream_message_id = None
@@ -989,6 +1430,7 @@ class PatternRuntime:
             )
         except BaseException:
             self._inline_stream_guards.pop(message_id, None)
+            self._reviewed_output_streams.pop(message_id, None)
             raise
         logger.info(
             "final_answer stream opened. task_id=%s step=%s turn=%s message_id=%s",
@@ -1000,11 +1442,26 @@ class PatternRuntime:
         return message_id
 
     async def emit_final_answer_delta(self, message_id: str, delta: str) -> None:
-        guard = self._inline_stream_guards.get(message_id)
-        if guard is not None:
+        if self.output_guardrail is not None:
+            local_stream = self._reviewed_output_streams.get(message_id)
+            if local_stream is None:
+                return
+            try:
+                async with asyncio.timeout(OUTPUT_REVIEW_TIMEOUT_SECONDS):
+                    delta = await local_stream.feed(delta)
+            except Exception:
+                self._reviewed_output_streams.pop(message_id, None)
+                self._inline_stream_guards.pop(message_id, None)
+                return
+        if delta and (guard := self._inline_stream_guards.get(message_id)) is not None:
             delta = guard.feed(delta)
+        await self._publish_final_answer_delta(message_id, delta)
+
+    async def _publish_final_answer_delta(self, message_id: str, delta: str) -> None:
         if not delta:
             return
+        if self.first_final_answer_delta_at is None:
+            self.first_final_answer_delta_at = datetime.now(timezone.utc)
         await self._emit_outbound(
             {
                 "type": "final_answer_delta",
@@ -1015,15 +1472,73 @@ class PatternRuntime:
         )
 
     async def prepare_final_answer(self, content: str) -> str:
+        return (await self._prepare_final_answer(content)).text
+
+    async def _check_output(
+        self, content: str, *, structured: bool = False
+    ) -> OutputDecision:
+        if self.output_guardrail is None:
+            return OutputDecision("allow", content)
+        try:
+            async with asyncio.timeout(OUTPUT_REVIEW_TIMEOUT_SECONDS):
+                if structured:
+                    return await self.output_guardrail.check(content, structured=True)
+                return await self.output_guardrail.check(content)
+        except Exception:
+            # Reviewer failures may include the candidate in their exception.
+            return OutputDecision("block", UNAVAILABLE_OUTPUT)
+
+    async def _prepare_final_answer(self, content: str) -> OutputDecision:
+        if self.output_guardrail is not None:
+            from .result import unwrap_final_answer_content
+
+            content = unwrap_final_answer_content(content)
+            fingerprint = hashlib.sha256(
+                content.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()
+            cached = self._approved_answers.get(fingerprint)
+            if cached is not None:
+                return cached
+            decision = await self._check_output(content)
+            if decision.action == "allow":
+                decision = replace(
+                    decision, text=await self._deliver_inline_answer(decision.text)
+                )
+            self._approved_answers[fingerprint] = decision
+            return decision
+        return OutputDecision("allow", await self._deliver_inline_answer(content))
+
+    async def _deliver_inline_answer(self, content: str) -> str:
         if self.inline_file_delivery is None or "base64" not in content.lower():
             return content
         return await asyncio.to_thread(self.inline_file_delivery.transform, content)
 
     async def end_final_answer_stream(self, message_id: str, content: str) -> None:
         guard = self._inline_stream_guards.pop(message_id, None)
-        content = await self.prepare_final_answer(content)
-        if guard is not None:
-            await self.emit_final_answer_delta(message_id, guard.flush())
+        local_stream = self._reviewed_output_streams.pop(message_id, None)
+        original = content
+        if self.output_guardrail is None:
+            content = await self.prepare_final_answer(content)
+        else:
+            decision = await self._prepare_final_answer(content)
+            content = decision.text
+            if decision.action == "block" and content == UNAVAILABLE_OUTPUT:
+                await self.fail_final_answer_stream(message_id, UNAVAILABLE_OUTPUT)
+                return
+        if local_stream is not None:
+            try:
+                suffix = local_stream.approved_suffix(content)
+            except Exception:
+                suffix = ""
+                guard = None
+            if guard is not None:
+                if suffix:
+                    suffix = guard.feed(suffix) + guard.flush()
+                elif content == original:
+                    suffix = guard.flush()
+            await self._publish_final_answer_delta(message_id, suffix)
+        elif guard is not None:
+            await self._publish_final_answer_delta(message_id, guard.flush())
         self.last_final_answer_stream_message_id = message_id
         await self._emit_outbound(
             {
@@ -1043,12 +1558,16 @@ class PatternRuntime:
             len(content),
         )
 
-    def discard_inline_file_streams(self) -> None:
+    def discard_final_answer_streams(self) -> None:
         """Release per-run buffers even if a pattern abandoned a candidate."""
         self._inline_stream_guards.clear()
+        self._reviewed_output_streams.clear()
 
     async def fail_final_answer_stream(self, message_id: str, error: str) -> None:
+        if self.output_guardrail is not None and error != UNAVAILABLE_OUTPUT:
+            error = "The answer stream could not be completed."
         self._inline_stream_guards.pop(message_id, None)
+        self._reviewed_output_streams.pop(message_id, None)
         if self.last_final_answer_stream_message_id == message_id:
             self.last_final_answer_stream_message_id = None
         await self._emit_outbound(
@@ -1067,6 +1586,31 @@ class PatternRuntime:
             self.active_turn_id,
             message_id,
             _normalize_stream_close_reason(error),
+        )
+
+    async def interrupt_final_answer_stream(self, message_id: str) -> None:
+        """Close a partial answer as interrupted, on the same message.
+
+        The answer was cut short because a newer message is being taken in,
+        so it is not reported as an error. The new start frame carries the
+        same ``message_id`` with ``status`` ``interrupted``.
+        """
+        self._inline_stream_guards.pop(message_id, None)
+        self._reviewed_output_streams.pop(message_id, None)
+        await self._emit_outbound(
+            {
+                "type": "final_answer_start",
+                "message_id": message_id,
+                "task_id": self.execution_id,
+                "status": "interrupted",
+            }
+        )
+        logger.info(
+            "final_answer stream interrupted. task_id=%s step=%s turn=%s message_id=%s",
+            self.execution_id,
+            self.active_react_step_id,
+            self.active_turn_id,
+            message_id,
         )
 
     def _has_native_stream_chat(self, llm: Any) -> bool:
@@ -1139,6 +1683,54 @@ class PatternRuntime:
             self.checkpoints.append(payload)
             return payload
 
+    @staticmethod
+    def _question_candidate(message: str, message_type: str, interactions: Any) -> str:
+        return json.dumps(
+            [message, message_type, interactions or []],
+            ensure_ascii=False,
+            default=str,
+            sort_keys=True,
+        )
+
+    async def approve_waiting_result(self, result: dict[str, Any]) -> bool:
+        """Check a restored question that did not pass through send_message this run."""
+        if self.output_guardrail is None:
+            return True
+        message = str(
+            result.get("message")
+            or result.get("output")
+            or result.get("response")
+            or ""
+        )
+        message_type = str(result.get("message_type") or "question")
+        candidates = {
+            self._question_candidate(message, message_type, result.get("interactions"))
+        }
+        draft = result.get("clarification_draft")
+        if draft is not None:
+            candidates.add(
+                self._question_candidate(
+                    draft.message, draft.message_type, draft.interactions
+                )
+            )
+        for candidate in candidates - self._approved_questions:
+            if (await self._check_output(candidate, structured=True)).action != "allow":
+                return False
+        self._approved_questions.update(candidates)
+        result["message"] = message
+        result["message_type"] = message_type
+        result["output"] = message
+        return True
+
+    @property
+    def delivers_messages(self) -> bool:
+        """Whether a message sent now reaches the user.
+
+        Without an outbound handler (a delegated sub-agent) ``send_message``
+        only buffers the message in memory.
+        """
+        return self.outbound_message_handler is not None
+
     async def send_message(
         self,
         *,
@@ -1151,6 +1743,50 @@ class PatternRuntime:
         """Emit an agent-to-user message through the runtime boundary."""
 
         outbound_metadata = dict(metadata or {})
+        if message_type != RESULT_CARD_MESSAGE_TYPE:
+            # Only a message of the card type can carry card metadata.
+            if outbound_metadata.get("display") == RESULT_CARD_DISPLAY:
+                outbound_metadata.pop("display")
+            outbound_metadata.pop("result_card", None)
+        if self.output_guardrail is not None and (visible or expect_response):
+            # Check structured metadata as well as the display text. A
+            # provider rewrite cannot safely preserve interaction identity.
+            structured = bool(outbound_metadata) or message_type not in {
+                "info",
+                "question",
+            }
+            candidate = (
+                json.dumps(
+                    {
+                        "message": message,
+                        "type": message_type,
+                        "metadata": outbound_metadata,
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+                if structured
+                else message
+            )
+            decision = await self._check_output(candidate, structured=structured)
+            if expect_response and decision.action == "allow":
+                self._approved_questions.add(
+                    self._question_candidate(
+                        message, message_type, outbound_metadata.get("interactions")
+                    )
+                )
+            if decision.action != "allow":
+                if expect_response or message_type == "question":
+                    raise ProtectedInteractionError(
+                        unavailable=decision.text == UNAVAILABLE_OUTPUT
+                    )
+                message = (
+                    BLOCKED_OUTPUT
+                    if structured and decision.text != UNAVAILABLE_OUTPUT
+                    else decision.text
+                )
+                outbound_metadata = {}
+                message_type = "info"
         step_id = (
             outbound_metadata.get("step_id")
             or outbound_metadata.get("dag_step_id")
@@ -1216,6 +1852,9 @@ class PatternRuntime:
         return payload
 
     async def on_pattern_start(self, *, context: Any, pattern: Any) -> None:
+        if not self._cache_pattern_count and self._cache_session.phase == "finished":
+            self._cache_session = AgentCacheSession()
+        self._cache_pattern_count += 1
         if pattern.__class__.__name__ == "ReActPattern":
             self.active_react_step_id = f"react_{uuid4().hex[:8]}"
             self.active_turn_id = self._dag_turn_id(context)
@@ -1247,72 +1886,25 @@ class PatternRuntime:
         pattern: Any,
         result: dict[str, Any],
     ) -> None:
-        await self._emit_pattern_trace(
-            context=context,
-            pattern=pattern,
-            action="end",
-            data={"result": result, "status": result.get("status")},
-        )
-        if pattern.__class__.__name__ == "ReActPattern":
-            self.active_react_step_id = None
-            self.active_turn_id = None
-        if self.tracer is None:
-            return
-        finish_trace = getattr(self.tracer, "finish_trace", None)
-        if callable(finish_trace):
-            await self._maybe_await(
-                finish_trace(
-                    name=self._pattern_trace_name(pattern),
-                    status="success",
-                    output=result,
-                    metadata={
-                        "execution_id": getattr(
-                            context, "execution_id", self.execution_id
-                        ),
-                        "pattern": pattern.__class__.__name__,
-                    },
-                )
+        try:
+            await self._emit_pattern_trace(
+                context=context,
+                pattern=pattern,
+                action="end",
+                data={"result": result, "status": result.get("status")},
             )
-
-    async def on_pattern_error(
-        self,
-        *,
-        context: Any,
-        pattern: Any,
-        error: Exception,
-    ) -> None:
-        # Set before any I/O below, so a pattern is marked as having
-        # reported its own failure even if a later step here raises --
-        # the runner's fallback terminal-trace reporting (see its
-        # ``CheckpointPersistenceError`` guard) checks this to decide
-        # whether it still needs to report the abort itself.
-        self.pattern_error_reported = True
-        data: dict[str, Any] = {
-            "error_type": "agent_pattern_error",
-            "error_message": str(error),
-            "pattern": pattern.__class__.__name__,
-        }
-        if isinstance(error, ModelProviderError):
-            data["model_error"] = error.structured_fields()
-        await self._emit_trace_event(
-            TraceEventType(TraceScope.TASK, TraceAction.ERROR, TraceCategory.GENERAL),
-            task_id=self._task_id(context),
-            step_id=self._step_id(context),
-            data=data,
-        )
-        if pattern.__class__.__name__ == "ReActPattern":
-            self.active_react_step_id = None
-            self.active_turn_id = None
-        if self.tracer is None:
-            return
-        finish_trace = getattr(self.tracer, "finish_trace", None)
-        if callable(finish_trace):
-            try:
+            if pattern.__class__.__name__ == "ReActPattern":
+                self.active_react_step_id = None
+                self.active_turn_id = None
+            if self.tracer is None:
+                return
+            finish_trace = getattr(self.tracer, "finish_trace", None)
+            if callable(finish_trace):
                 await self._maybe_await(
                     finish_trace(
                         name=self._pattern_trace_name(pattern),
-                        status="error",
-                        output={"error": str(error)},
+                        status="success",
+                        output=result,
                         metadata={
                             "execution_id": getattr(
                                 context, "execution_id", self.execution_id
@@ -1321,15 +1913,72 @@ class PatternRuntime:
                         },
                     )
                 )
-            except Exception:
-                # Trace finalization is best-effort here: this method's job
-                # is to report ``error`` (often a CheckpointPersistenceError
-                # durability abort) to the caller. Letting a ``finish_trace``
-                # failure propagate would replace ``error`` with this
-                # unrelated exception, and the runner's typed guard would
-                # then treat the replacement as an ordinary recoverable
-                # pattern exception instead of aborting the run.
-                logger.exception("finish_trace failed while reporting a pattern error")
+        finally:
+            await self._cache_pattern_finished()
+
+    async def on_pattern_error(
+        self,
+        *,
+        context: Any,
+        pattern: Any,
+        error: Exception,
+    ) -> None:
+        try:
+            # Set before any I/O below, so a pattern is marked as having
+            # reported its own failure even if a later step here raises --
+            # the runner's fallback terminal-trace reporting (see its
+            # ``CheckpointPersistenceError`` guard) checks this to decide
+            # whether it still needs to report the abort itself.
+            self.pattern_error_reported = True
+            data: dict[str, Any] = {
+                "error_type": "agent_pattern_error",
+                "error_message": str(error),
+                "pattern": pattern.__class__.__name__,
+            }
+            if isinstance(error, ModelProviderError):
+                data["model_error"] = error.structured_fields()
+            await self._emit_trace_event(
+                TraceEventType(
+                    TraceScope.TASK, TraceAction.ERROR, TraceCategory.GENERAL
+                ),
+                task_id=self._task_id(context),
+                step_id=self._step_id(context),
+                data=data,
+            )
+            if pattern.__class__.__name__ == "ReActPattern":
+                self.active_react_step_id = None
+                self.active_turn_id = None
+            if self.tracer is None:
+                return
+            finish_trace = getattr(self.tracer, "finish_trace", None)
+            if callable(finish_trace):
+                try:
+                    await self._maybe_await(
+                        finish_trace(
+                            name=self._pattern_trace_name(pattern),
+                            status="error",
+                            output={"error": str(error)},
+                            metadata={
+                                "execution_id": getattr(
+                                    context, "execution_id", self.execution_id
+                                ),
+                                "pattern": pattern.__class__.__name__,
+                            },
+                        )
+                    )
+                except Exception:
+                    # Trace finalization is best-effort here: this method's job
+                    # is to report ``error`` (often a CheckpointPersistenceError
+                    # durability abort) to the caller. Letting a ``finish_trace``
+                    # failure propagate would replace ``error`` with this
+                    # unrelated exception, and the runner's typed guard would
+                    # then treat the replacement as an ordinary recoverable
+                    # pattern exception instead of aborting the run.
+                    logger.exception(
+                        "finish_trace failed while reporting a pattern error"
+                    )
+        finally:
+            await self._cache_pattern_finished()
 
     async def load_committed_tool_outcome(
         self, tool_call: dict[str, Any]
@@ -1450,7 +2099,11 @@ class PatternRuntime:
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
-                for key in ("assistant_message_id", "tool_attempt_id")
+                for key in (
+                    "assistant_message_id",
+                    "tool_attempt_id",
+                    "duration_ms",
+                )
                 if key in tool_call
             },
             "result": result,
@@ -1479,6 +2132,14 @@ class PatternRuntime:
         error: Exception,
         result: Any | None = None,
     ) -> None:
+        # One failed invocation, counted beside the per-invocation tool-call
+        # counter so a run's usage says how many of its tool calls failed.
+        try:
+            from ..model.chat.token_context import add_tool_error_usage
+
+            add_tool_error_usage(1)
+        except Exception:
+            logger.debug("tool error usage counter failed", exc_info=True)
         data = {
             "error_type": "agent_tool_error",
             "error": str(error),
@@ -1487,7 +2148,11 @@ class PatternRuntime:
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
-                for key in ("assistant_message_id", "tool_attempt_id")
+                for key in (
+                    "assistant_message_id",
+                    "tool_attempt_id",
+                    "duration_ms",
+                )
                 if key in tool_call
             },
         }
@@ -1521,8 +2186,14 @@ class PatternRuntime:
         *,
         tool_call: dict[str, Any],
         reason: str | None = None,
+        outcome_unknown: bool | None = None,
     ) -> None:
-        """Close an in-flight tool trace without reporting a pause as an error."""
+        """Close an in-flight tool trace without reporting a pause as an error.
+
+        ``outcome_unknown`` is given only when a stop cut the call. It is then
+        stored with the event, and the reason is stored as its ``error`` too,
+        because the step ends there instead of being resumed.
+        """
 
         cancellation_reason = reason or "Tool execution interrupted"
         data: dict[str, Any] = {
@@ -1538,6 +2209,9 @@ class PatternRuntime:
             "interrupted": True,
             "interrupt_reason": cancellation_reason,
         }
+        if outcome_unknown is not None:
+            data["outcome_unknown"] = outcome_unknown
+            data["error"] = cancellation_reason
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
         turn_id = self._turn_id_from_payload(tool_call)
@@ -1598,7 +2272,9 @@ class PatternRuntime:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         event_metadata = metadata or {}
-        if callable(getattr(self.tracer, "trace_event", None)):
+        tracing = callable(getattr(self.tracer, "trace_event", None))
+        run_id = inference_diagnostics.run_id()
+        if tracing or run_id:
             if self._prompt_prefix_observer is None:
                 self._prompt_prefix_observer = PromptPrefixObserver()
             observation = self._prompt_prefix_observer.observe(
@@ -1612,9 +2288,12 @@ class PatternRuntime:
                 call_kind=call_kind_from_metadata(event_metadata),
                 phase=str(event_metadata.get("phase") or ""),
             )
-            if metadata is not None:
-                metadata[PROMPT_PREFIX_KEY] = observation
-            event_metadata = {**event_metadata, PROMPT_PREFIX_KEY: observation}
+            if run_id:
+                inference_diagnostics.note_prefix(observation)
+            if tracing:
+                if metadata is not None:
+                    metadata[PROMPT_PREFIX_KEY] = observation
+                event_metadata = {**event_metadata, PROMPT_PREFIX_KEY: observation}
         if PROMPT_COMPOSITION_KEY not in event_metadata:
             # Call sites without tool-origin knowledge (compaction) still get
             # sizes. Written into the caller's dict so the matching
@@ -1634,6 +2313,8 @@ class PatternRuntime:
             "context_preview": messages[-5:],
             **event_metadata,
         }
+        if run_id:
+            context_data["inference_run_id"] = run_id
         # Surface current context size vs. the compaction threshold so the UI
         # can show final provider-payload usage, including dynamic system content.
         estimate = getattr(context, "estimate_context_tokens", None)
@@ -2333,6 +3014,10 @@ class PatternRuntime:
         trace_event = getattr(self.tracer, "trace_event", None)
         if not callable(trace_event):
             return
+        if self.output_guardrail is not None:
+            # Keep diagnostic and recovery facts server-side; LLM/tool trace
+            # bodies can contain the candidate before final delivery approves it.
+            data = {**(data or {}), "__audit_only__": True}
         # Cap LLM event payloads at the tracer boundary. The normalizer
         # preserves reserved control / routing / metrics fields and only
         # truncates bulky content (messages, response, tool_calls, ...).

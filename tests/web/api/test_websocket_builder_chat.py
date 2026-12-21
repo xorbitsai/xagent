@@ -152,6 +152,7 @@ async def test_handle_builder_chat_basic() -> None:
             authorized_file_ids=("owned-file",),
             llm=mock_llm,
             compact_llm=mock_compact_llm,
+            embedding_model_id="user-default-embedding",
         )
     )
 
@@ -222,6 +223,12 @@ async def test_handle_builder_chat_basic() -> None:
             "create_knowledge_base_from_file",
             "create_knowledge_base_from_url",
         } <= mounted_tool_names
+        assert {
+            tool.embedding_model_id
+            for tool in call_kwargs["tools"]
+            if getattr(tool, "name", None)
+            in {"create_knowledge_base_from_file", "create_knowledge_base_from_url"}
+        } == {"user-default-embedding"}
         mock_agent_service.set_allowed_skills.assert_called_once_with(["agent-builder"])
         mock_agent_service.set_recovered_skill_context.assert_called_once()
         mock_agent_service.set_outbound_message_handler.assert_called_once()
@@ -555,6 +562,105 @@ async def test_handle_builder_chat_hides_connectors_from_current_config() -> Non
         "system_prompt"
     ]
     assert "'tool_categories': ['file']" in system_prompt
+
+
+async def test_builder_chat_tools_share_the_page_agent_and_reset_it_per_message() -> (
+    None
+):
+    mock_websocket = AsyncMock()
+    runtime_loader = AsyncMock(
+        return_value=BuilderChatRuntimeInputs(
+            authorized_file_ids=(), llm=AsyncMock(), compact_llm=None
+        )
+    )
+    seen_while_running: list[int | None] = []
+    prompts: list[str] = []
+
+    with (
+        patch(
+            "xagent.web.services.builder_chat_runtime.load_builder_chat_runtime_inputs",
+            runtime_loader,
+        ),
+        patch("xagent.web.api.websocket.get_session_local", return_value=MagicMock()),
+        patch("xagent.core.agent.service.AgentService") as MockAgentService,
+        patch("xagent.core.memory.in_memory.InMemoryMemoryStore"),
+        patch("xagent.web.user_isolated_memory.UserContext"),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_tool.CreateAgentTool"
+        ) as MockCreateAgentTool,
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_tool.UpdateAgentTool"
+        ) as MockUpdateAgentTool,
+    ):
+        mock_agent_service = MockAgentService.return_value
+
+        async def execute_task(**kwargs):
+            prompts.append(kwargs["context"]["system_prompt"])
+            seen_while_running.append(mock_websocket.state.builder_page_agent.agent_id)
+            return {"output": "done", "status": "completed"}
+
+        mock_agent_service.execute_task = AsyncMock(side_effect=execute_task)
+        mock_websocket.state = MagicMock()
+        del mock_websocket.state.builder_task_id
+        del mock_websocket.state.builder_agent_service
+        del mock_websocket.state.builder_page_agent
+        user = SimpleNamespace(id=1, is_admin=False, voice=None)
+
+        for page_id in (5, None):
+            await handle_builder_chat(
+                mock_websocket,
+                {"messages": [{"role": "user", "content": "hi"}], "id": page_id},
+                user,
+            )
+
+    create_page = MockCreateAgentTool.call_args.kwargs["page_agent"]
+    update_page = MockUpdateAgentTool.call_args.kwargs["page_agent"]
+    assert create_page is update_page is mock_websocket.state.builder_page_agent
+    assert seen_while_running == [5, None]
+    assert "status `proposed`" in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_builder_review_refusal_is_visible_but_not_replayed() -> None:
+    approved_history = [{"role": "assistant", "content": "An earlier answer"}]
+    service = MagicMock()
+    service.execute_task = AsyncMock(
+        side_effect=[
+            {"success": True, "input_review_rejected": True, "output": "Declined"},
+            {"success": True, "output": "Next answer"},
+        ]
+    )
+    websocket = AsyncMock()
+    websocket.state = SimpleNamespace(
+        builder_task_id="builder-review",
+        builder_agent_service=service,
+        builder_chat_history=approved_history.copy(),
+    )
+    user = SimpleNamespace(id=1, is_admin=False, voice=None)
+    with (
+        patch(
+            "xagent.web.services.builder_chat_runtime.load_builder_chat_runtime_inputs",
+            new_callable=AsyncMock,
+            return_value=BuilderChatRuntimeInputs(
+                authorized_file_ids=(), llm=AsyncMock(), compact_llm=None
+            ),
+        ),
+        patch("xagent.web.user_isolated_memory.UserContext"),
+    ):
+        await handle_builder_chat(websocket, {"message": "Declined prompt"}, user)
+        assert websocket.state.builder_chat_history == approved_history
+        assert any(
+            json.loads(call.args[0]).get("result", {}).get("content") == "Declined"
+            for call in websocket.send_text.await_args_list
+        )
+        await handle_builder_chat(websocket, {"message": "Next question"}, user)
+
+    assert service.execute_task.await_count == 2
+    assert websocket.state.builder_chat_history == [
+        *approved_history,
+        {"role": "user", "content": "Next question"},
+        {"role": "assistant", "content": "Next answer"},
+    ]
 
 
 @pytest.mark.asyncio

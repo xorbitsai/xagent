@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -1653,3 +1654,97 @@ def test_a_link_row_only_edit_reports_the_stored_restart_policy_of_an_internal_r
         row = fresh.query(MCPServer).filter(MCPServer.id == server_id).one()
         assert row.restart_policy == "always"
         assert row.managed == "internal"
+
+
+@pytest.mark.parametrize("action", ["set", "clear"])
+@pytest.mark.parametrize(
+    ("revocation", "expected_status"),
+    [("link-and-user-deleted", 404), ("ownership-cleared", 403)],
+)
+def test_an_allowed_tools_write_waiting_on_the_lock_is_refused_when_the_owner_is_revoked(
+    session_factory, seeded, action, revocation, expected_status
+) -> None:
+    """Session A holds the ``MCPServer`` row lock. Session B starts the
+    allowed-tools set or clear and waits on that lock. A revokes the owner
+    (deletes the link and the user, or clears ``is_owner``) and commits.
+    B must re-read ownership after the wait: it is refused, and the stored
+    ``allowed_tools`` is exactly what it was.
+    """
+    import xagent.web.api.mcp as mcp_api
+    from xagent.web.api.mcp import MCPServerAllowedToolsUpdate
+
+    owner_id, server_id = seeded
+    with session_factory() as db:
+        db.query(MCPServer).filter(MCPServer.id == server_id).update(
+            {"allowed_tools": ["keep"]}
+        )
+        db.commit()
+
+    session_a = session_factory()
+    session_b = session_factory()
+    try:
+        session_a.execute(
+            sa.select(MCPServer.id).where(MCPServer.id == server_id).with_for_update()
+        )
+
+        def run_b():
+            current_user = SimpleNamespace(id=owner_id, is_admin=False)
+            if action == "set":
+                return mcp_api.set_mcp_server_allowed_tools(
+                    server_id,
+                    MCPServerAllowedToolsUpdate(allowed_tools=["evil"]),
+                    current_user=current_user,
+                    db=session_b,
+                )
+            return mcp_api.clear_mcp_server_allowed_tools(
+                server_id, current_user=current_user, db=session_b
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            second = executor.submit(run_b)
+            # B must really be waiting on a database lock before A revokes.
+            deadline = time.monotonic() + DB_PROGRESS_TIMEOUT
+            waiting = 0
+            while time.monotonic() < deadline and not waiting:
+                with session_factory() as probe:
+                    waiting = probe.execute(
+                        sa.text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() "
+                            "AND wait_event_type = 'Lock'"
+                        )
+                    ).scalar_one()
+                if not waiting:
+                    time.sleep(0.05)
+            assert waiting, "the allowed-tools write never waited on the row lock"
+            assert not second.done()
+
+            if revocation == "link-and-user-deleted":
+                session_a.execute(
+                    sa.delete(UserMCPServer).where(
+                        UserMCPServer.user_id == owner_id,
+                        UserMCPServer.mcpserver_id == server_id,
+                    )
+                )
+                session_a.execute(sa.delete(User).where(User.id == owner_id))
+            else:
+                session_a.execute(
+                    sa.update(UserMCPServer)
+                    .where(
+                        UserMCPServer.user_id == owner_id,
+                        UserMCPServer.mcpserver_id == server_id,
+                    )
+                    .values(is_owner=False)
+                )
+            session_a.commit()
+
+            with pytest.raises(HTTPException) as exc:
+                second.result(timeout=DB_PROGRESS_TIMEOUT)
+        assert exc.value.status_code == expected_status
+    finally:
+        session_a.close()
+        session_b.close()
+
+    with session_factory() as fresh:
+        stored = fresh.query(MCPServer).filter(MCPServer.id == server_id).one()
+        assert stored.allowed_tools == ["keep"]

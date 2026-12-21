@@ -1,5 +1,5 @@
 import React from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import type { AppProviderTransportConfig } from "@/contexts/app-context-chat"
 import { MessageDeliveryError } from "@/hooks/use-websocket"
@@ -13,7 +13,7 @@ const app = vi.hoisted(() => ({
   connectionError: null as Error | null,
   state: {
     taskId: null as number | null,
-    currentTask: null,
+    currentTask: null as null | { id: string; status: string; stateVersion?: number; waitingRequestId?: string },
     isHistoryLoading: false,
     isProcessing: false,
   },
@@ -21,6 +21,10 @@ const app = vi.hoisted(() => ({
   // Sends started through the double's sendMessage and not yet settled; the
   // double exposes it as isSendInFlight, like AppProvider does.
   sendsInFlight: 0,
+  // As AppProvider reports it: from a send until the state version moves on.
+  isTurnStarting: false,
+  isConnected: true,
+  connectionPhase: "connected",
   provider: null as null | {
     token: string
     transport?: AppProviderTransportConfig
@@ -66,6 +70,9 @@ vi.mock("@/contexts/app-context-chat", () => ({
       setTaskId: app.setTaskId,
       connectionError: app.connectionError,
       isSendInFlight: app.sendsInFlight > 0,
+      isTurnStarting: app.isTurnStarting,
+      isConnected: app.isConnected,
+      connectionPhase: app.connectionPhase,
       voiceInputEnabled:
         app.provider?.transport?.capabilities?.voice !== "disabled",
     }
@@ -100,6 +107,33 @@ vi.mock("@/components/chat/ChatStartScreen", () => ({
   },
 }))
 
+// The widget's own start screen stands in for ChatStartScreen in widget mode,
+// so it gets the same stand-in: a button that sends the first message.
+vi.mock("@/components/widget/widget-chat-start", () => ({
+  WidgetChatStartScreen: (props: {
+    onSend: (message: string, files: File[], config?: Record<string, string>) => Promise<void>
+    agentName: string
+    voiceInputEnabled?: boolean
+    welcomeMessage: string
+  }) => {
+    app.startScreenProps = props
+    return (
+      <div>
+        <p data-testid="welcome">{props.welcomeMessage}</p>
+        <button
+          type="button"
+          onClick={() => {
+            void props.onSend("first message", [], { mode: "balanced" }).catch(() => undefined)
+          }}
+        >
+          start:{props.agentName}
+        </button>
+      </div>
+    )
+  },
+  WidgetWelcomeMessage: (props: { text: string }) => <p data-testid="welcome">{props.text}</p>,
+}))
+
 vi.mock("@/components/task/task-conversation-panel", () => ({
   TaskConversationPanel: (props: {
     showProcessView?: boolean
@@ -111,7 +145,9 @@ vi.mock("@/components/task/task-conversation-panel", () => ({
   }) => {
     app.conversationPanelProps = props
     return (
-      <div data-testid="conversation-panel" data-show-process-view={String(props.showProcessView)} />
+      <div data-testid="conversation-panel" data-show-process-view={String(props.showProcessView)}>
+        {(props as { leadingContent?: React.ReactNode }).leadingContent}
+      </div>
     )
   },
 }))
@@ -222,7 +258,7 @@ async function expectWidgetAuthFailure(detail: string) {
   // This early-return branch renders no header at all -- widget.js's mobile
   // full-screen FAB-hiding guard depends on WidgetChromeControls never
   // rendering (and thus never announcing chrome-ready) here.
-  expect(screen.queryByRole("button", { name: "widgetChat.close" })).toBeNull()
+  expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).toBeNull()
 }
 
 function expectPublicProviderToken() {
@@ -296,6 +332,9 @@ describe("PublicAgentChatPage", () => {
     }
     app.rerender = null
     app.sendsInFlight = 0
+    app.isTurnStarting = false
+    app.isConnected = true
+    app.connectionPhase = "connected"
     app.provider = null
     app.startScreenProps = null
     app.conversationPanelProps = null
@@ -322,7 +361,7 @@ describe("PublicAgentChatPage", () => {
 
     renderWidgetPage({ embedTicket: "embed-ticket", widgetKey: "widget-secret" })
 
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).toBeNull()
     // Pin a positive assertion too, not just the negative above -- otherwise
     // a bug that made this branch render nothing at all would pass this test
     // undetected. The loading spinner has no accessible role/text of its own
@@ -485,7 +524,23 @@ describe("PublicAgentChatPage", () => {
     expect(screen.getByRole("button", { name: "widgetChat.moreOptions" })).toBeInTheDocument()
     // The close control still renders — it toggles the host panel, not the
     // chat itself, so it's independent of whether a conversation exists.
-    expect(screen.getByRole("button", { name: "widgetChat.close" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "widgetChat.minimize" })).toBeInTheDocument()
+  })
+
+  it("offers no conversation history in the menu", async () => {
+    const taskKey = "widget_task_17_guest-1"
+    localStorage.setItem(taskKey, "71")
+    fetchMock.mockResolvedValueOnce(jsonResponse(successfulAgentAuth))
+
+    renderWidgetPage()
+
+    await screen.findByTestId("conversation-panel")
+    fireEvent.click(screen.getByRole("button", { name: "widgetChat.moreOptions" }))
+
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "widgetChat.newConversation",
+      "widgetChat.expandWindow",
+    ])
   })
 
   it("ends the conversation and returns to the start screen", async () => {
@@ -855,7 +910,7 @@ describe("PublicAgentChatPage", () => {
     // in widget mode at this same taskless start screen, so it wouldn't
     // prove anything about the share/widget exclusion specifically; that's
     // covered instead once there's an active share conversation, below.)
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).toBeNull()
   })
 
   it("reuses a persisted, unexpired share token without re-authing", async () => {
@@ -949,7 +1004,7 @@ describe("PublicAgentChatPage", () => {
     // and close button (see the standalone-newConversation share button
     // asserted below).
     expect(screen.queryByRole("button", { name: "widgetChat.moreOptions" })).toBeNull()
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).toBeNull()
     expect(screen.getByRole("button", { name: "widgetChat.newConversation" })).toBeInTheDocument()
   })
 
@@ -1201,6 +1256,7 @@ describe("PublicAgentChatPage", () => {
       app.sendMessage.mockImplementation((message: string) => {
         order.push(`sendMessage(${message})`)
         app.sendsInFlight += 1
+        app.isTurnStarting = app.state.currentTask?.stateVersion !== undefined
         app.rerender?.((value) => value + 1)
         const delivery = deferred()
         if (holdDeliveries) {
@@ -1216,6 +1272,13 @@ describe("PublicAgentChatPage", () => {
       app.setTaskId.mockImplementation((taskId: number | null) => {
         order.push(`setTaskId(${taskId})`)
         app.state = { ...app.state, taskId }
+        app.rerender?.((value) => value + 1)
+      })
+      // A task this page creates shows as pending, without a state version,
+      // until the server reports on it.
+      app.dispatch.mockImplementation((action: { type: string; payload?: unknown }) => {
+        if (action.type !== "SET_CURRENT_TASK") return
+        app.state = { ...app.state, currentTask: action.payload as typeof app.state.currentTask }
         app.rerender?.((value) => value + 1)
       })
       parentPost = vi.fn((message: { type?: string }) => {
@@ -1235,15 +1298,33 @@ describe("PublicAgentChatPage", () => {
     const postedOfType = (type: string) => parentPost.mock.calls.filter(([data]) => data.type === type)
     const creates = () => order.filter((entry) => entry.startsWith("create("))
 
-    function deliverOpen(id: string, value: string) {
+    function deliverOpen(id: string, value: string, extra: Record<string, unknown> = {}) {
       window.dispatchEvent(new MessageEvent("message", {
-        data: { xagent: true, v: 1, type: "open_message", id, value },
+        data: { xagent: true, v: 1, type: "open_message", id, value, ...extra },
         source: window.parent as unknown as MessageEventSource,
       }))
     }
 
     async function deliver(id: string, value: string) {
       await act(async () => { deliverOpen(id, value) })
+    }
+
+    async function ask(id: string, value: string) {
+      await act(async () => { deliverOpen(id, value, { continueConversation: true }) })
+    }
+
+    // A status frame for the open conversation. The server raises the version
+    // each time the status changes.
+    async function setStatus(status: string, stateVersion: number, waitingRequestId?: string) {
+      await act(async () => {
+        if (app.state.currentTask?.stateVersion !== stateVersion) app.isTurnStarting = false
+        app.state = {
+          ...app.state,
+          isProcessing: status === "running",
+          currentTask: { id: String(app.state.taskId), status, stateVersion, waitingRequestId },
+        }
+        app.rerender?.((value) => value + 1)
+      })
     }
 
     // Lets every queued promise callback and effect run.
@@ -1302,6 +1383,7 @@ describe("PublicAgentChatPage", () => {
       | "previousMessageStillStarting" | "rapidClicks" | "visitorSendInFlight"
       | "startScreenDraft" | "taskCreationFails" | "sendFailsAfterTaskCreation"
       | "shareLink" | "workforceWidget" | "authenticationPending" | "pageUnmounted"
+      | "continuedConversation"
     type GuestCase = { name: string; run: () => Promise<void> }
 
     // One key per guest-mode case of an open message; a new case needs a new
@@ -1639,6 +1721,168 @@ describe("PublicAgentChatPage", () => {
           expect(creates()).toEqual([])
         },
       }],
+      continuedConversation: [
+        {
+          name: "adds a question to a finished conversation without ending it",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+
+            await ask("1", "A")
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(1))
+            await settle()
+
+            expect(order).toEqual(["sendMessage(A)"])
+            expect(app.sendMessage.mock.calls).toEqual([["A", undefined, []]])
+            expect(warn).not.toHaveBeenCalled()
+          },
+        },
+        {
+          name: "holds every question while the agent answers, then sends them in order, one per turn",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("running", 1)
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(order).toEqual([])
+
+            await setStatus("completed", 2)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            // The server accepts a message, then shows the finished turn once
+            // more before it starts the next one.
+            await setStatus("completed", 2)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            await setStatus("running", 3)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            await setStatus("completed", 4)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)", "sendMessage(B)"])
+          },
+        },
+        {
+          name: "holds a question until a restored conversation has been replayed",
+          run: async () => {
+            app.state = { ...app.state, isHistoryLoading: true }
+            await renderReady({ storedTaskId: 42 })
+            await ask("1", "A")
+            await setStatus("completed", 1)
+            await settle()
+            expect(order).toEqual([])
+
+            app.state = { ...app.state, isHistoryLoading: false }
+            await setStatus("completed", 1)
+            await waitFor(() => expect(order).toEqual(["sendMessage(A)"]))
+          },
+        },
+        {
+          name: "answers the question the agent is waiting on with one message, as a typed message does",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("waiting_for_user", 1, "req-1")
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(app.sendMessage.mock.calls).toEqual([["A", { metadata: { request_id: "req-1" } }, []]])
+
+            await setStatus("running", 2)
+            await setStatus("completed", 3)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+            expect(app.sendMessage.mock.calls[1]).toEqual(["B", undefined, []])
+          },
+        },
+        {
+          name: "sends a question on a connection that will not come back, so that the visitor is told",
+          run: async () => {
+            app.isConnected = false
+            app.connectionPhase = "lost"
+            await renderReady({ storedTaskId: 42 })
+            holdDeliveries = true
+
+            await ask("1", "A")
+            await waitFor(() => expect(heldDeliveries).toHaveLength(1))
+            heldDeliveries[0].reject(new Error("WebSocket is not connected"))
+            await settle()
+
+            expect(order).toEqual(["sendMessage(A)"])
+            expect(toastMock.error).toHaveBeenCalledTimes(1)
+            expect(warn.mock.calls).toEqual([[W_SEND_FAILED]])
+          },
+        },
+        {
+          name: "waits for the conversation's connection before adding a question to it",
+          run: async () => {
+            app.isConnected = false
+            app.connectionPhase = "reconnecting"
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+            await ask("1", "A")
+            await settle()
+            expect(order).toEqual([])
+
+            app.isConnected = true
+            app.connectionPhase = "connected"
+            await setStatus("completed", 1)
+            await waitFor(() => expect(order).toEqual(["sendMessage(A)"]))
+          },
+        },
+        {
+          name: "starts a conversation for a question when none is open",
+          run: async () => {
+            await renderReady()
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(order).toEqual(["create(A)", "setTaskId(101)", "sendMessage(A)"])
+            await setStatus("completed", 2)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+
+            expect(order).toEqual(["create(A)", "setTaskId(101)", "sendMessage(A)", "sendMessage(B)"])
+          },
+        },
+        {
+          name: "follows a message that starts a new conversation into that conversation",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+
+            await act(async () => {
+              deliverOpen("1", "A")
+              deliverOpen("2", "B", { continueConversation: true })
+            })
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(1))
+            await setStatus("completed", 2)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+
+            expect(order).toEqual([
+              "setTaskId(null)", "create(A)", "setTaskId(101)", "sendMessage(A)", "sendMessage(B)",
+            ])
+          },
+        },
+        {
+          name: "a question that cannot be sent raises the toast a typed one does",
+          run: async () => {
+            holdDeliveries = true
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+            await ask("1", "A")
+            await waitFor(() => expect(heldDeliveries).toHaveLength(1))
+
+            heldDeliveries[0].reject(new MessageDeliveryError("Connection closed.", "outcome_unknown", {
+              connectionLost: true,
+            }))
+            await settle()
+
+            expect(toastMock.error.mock.calls).toEqual([[clientErrorTranslationKey("message_outcome_unknown")]])
+            expect(warn.mock.calls).toEqual([[W_SEND_FAILED]])
+          },
+        },
+      ],
       pageUnmounted: [{
         name: "after the page unmounts, a message is neither acknowledged nor sent",
         run: async () => {
@@ -1659,5 +1903,135 @@ describe("PublicAgentChatPage", () => {
         it(`${id}: ${guestCase.name}`, guestCase.run)
       }
     }
+  })
+
+  describe("widget appearance", () => {
+    const ICON = `/uploads/widget_appearance/agent_17_${"b".repeat(32)}.png`
+
+    afterEach(() => {
+      localStorage.clear()
+    })
+
+    function header() {
+      return screen.getByTestId("widget-chat-header")
+    }
+
+    it("opens with the default welcome message and the default header", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(successfulAgentAuth))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("widgetChat.messages.welcome")
+      expect(header()).toHaveClass("bg-card")
+      expect(header().getAttribute("style")).toBeNull()
+    })
+
+    it("applies the owner's welcome message, header color and header logo", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: {
+          welcome_message: "  Welcome to Acme support!  ",
+          header_color: "#1A2B3C",
+          header_logo_url: ICON,
+        },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("Welcome to Acme support!")
+      expect(header()).not.toHaveClass("bg-card")
+      expect(header().style.backgroundColor).toBe("rgb(26, 43, 60)")
+      // A dark header gets white text.
+      expect(header().style.color).toBe("rgb(255, 255, 255)")
+      expect(within(header()).getByRole("img")).toHaveAttribute("src", `https://api.example${ICON}`)
+      expect(app.startScreenProps).toMatchObject({ avatarUrl: `https://api.example${ICON}` })
+      expect(screen.getByRole("button", { name: "widgetChat.minimize" }).className).toContain("text-current")
+    })
+
+    it("falls back to the agent logo when the owner logo fails to load", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: { header_logo_url: ICON, header_color: "#767676" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      fireEvent.error(within(header()).getByRole("img"))
+
+      expect(within(header()).getByRole("img")).toHaveAttribute(
+        "src",
+        "https://api.example/uploads/agent_logos/agent.png",
+      )
+      expect(app.startScreenProps).toMatchObject({ avatarUrl: "https://api.example/uploads/agent_logos/agent.png" })
+      // The status line keeps the header's full text color.
+      expect(within(header()).getByText("widgetChat.status.online")).not.toHaveClass("opacity-80")
+    })
+
+    it("puts black text on a light header", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { header_color: "#f5f5dc" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(header().style.color).toBe("rgb(0, 0, 0)")
+    })
+
+    it("falls back to the agent logo and drops values that fail its checks", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: {
+          welcome_message: "x".repeat(501),
+          header_color: "red",
+          header_logo_url: "https://evil.example/logo.png",
+        },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("widgetChat.messages.welcome")
+      expect(header()).toHaveClass("bg-card")
+      expect(within(header()).getByRole("img")).toHaveAttribute(
+        "src",
+        "https://api.example/uploads/agent_logos/agent.png",
+      )
+    })
+
+    it("keeps the welcome message above a conversation in progress", async () => {
+      localStorage.setItem("widget_task_17_guest-1", "71")
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { welcome_message: "Hi from Acme" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      const panel = await screen.findByTestId("conversation-panel")
+      expect(within(panel).getByTestId("welcome")).toHaveTextContent("Hi from Acme")
+    })
+
+    it("keeps the default look and start screen on share links", async () => {
+      localStorage.clear()
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { welcome_message: "Hi from Acme", header_color: "#1a2b3c" },
+      }))
+
+      renderSharePage()
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.queryByTestId("welcome")).toBeNull()
+      expect(header()).toHaveClass("bg-card")
+      expect(app.startScreenProps).not.toHaveProperty("welcomeMessage")
+    })
   })
 })

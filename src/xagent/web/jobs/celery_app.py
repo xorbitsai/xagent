@@ -9,18 +9,29 @@ from importlib import import_module
 from typing import Any
 
 from celery import Celery
-from celery.signals import beat_init, worker_init
+from celery.signals import (
+    after_setup_logger,
+    beat_init,
+    worker_init,
+    worker_process_init,
+)
 
 from ...config import (
+    COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
     get_background_job_sweep_interval_seconds,
     get_background_job_visibility_timeout_seconds,
     get_celery_broker_url,
+    get_celery_enabled,
     get_celery_result_backend,
+    get_community_telemetry_enabled,
     get_kb_milvus_cleanup_interval_seconds,
     validate_encryption_config,
 )
+from ..logging_config import install_log_redaction
 
 logger = logging.getLogger(__name__)
+
+COMMUNITY_TELEMETRY_TASK = "xagent.web.jobs.community_telemetry.report"
 
 
 def create_celery_app() -> Any:
@@ -71,10 +82,37 @@ def create_celery_app() -> Any:
         timezone="UTC",
         worker_prefetch_multiplier=1,
     )
+    if get_celery_enabled() and get_community_telemetry_enabled():
+        app.conf.beat_schedule["report-community-telemetry"] = {
+            "task": COMMUNITY_TELEMETRY_TASK,
+            "schedule": COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
+            "options": {
+                "queue": "default",
+                "expires": COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
+            },
+        }
     return app
 
 
 celery_app = create_celery_app()
+
+
+# Celery configures logging itself and never calls ``setup_logging``, so this
+# installs from Celery's signals instead: ``worker_init`` covers the worker
+# main process from before Celery replaces the root handlers and before the
+# startup checks below; ``worker_process_init`` covers every prefork child;
+# ``beat_init`` covers beat, including the one ``celery worker -B`` runs in a
+# child process; ``after_setup_logger`` covers a caller that sets logging up
+# with a bare ``app.log.setup`` instead of a worker, such as
+# ``celery.contrib.testing.worker.setup_app_for_worker``, which does so before
+# the test worker starts. The record factory and the httpx/httpcore filters
+# installed here are the parts Celery's log configuration never resets.
+@after_setup_logger.connect
+@worker_process_init.connect
+@beat_init.connect
+@worker_init.connect
+def install_celery_log_redaction(**_: Any) -> None:
+    install_log_redaction()
 
 
 @worker_init.connect
@@ -173,6 +211,7 @@ def register_celery_tasks() -> None:
     """Import task modules so fresh worker imports register every task."""
     for module_name in (
         "xagent.web.jobs.tasks",
+        "xagent.web.jobs.community_telemetry",
         "xagent.web.jobs.trigger_tasks",
     ):
         import_module(module_name)

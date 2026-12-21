@@ -32,7 +32,6 @@ def _requirements() -> Iterator[Requirement]:
     [
         ("aiohttp", "3.14.5"),
         ("asyncssh", "2.24.1"),
-        ("boxlite", "0.10.7"),
         ("cairosvg", "2.9.1"),
         ("cryptography", "50.0.2"),
         ("docling", "2.140.0"),
@@ -45,7 +44,7 @@ def _requirements() -> Iterator[Requirement]:
         ("langchain-core", "1.6.12"),
         ("langchain-openai", "1.1.14"),
         ("mcp", "1.30.0"),
-        ("pillow", "12.3.0"),
+        ("pillow", "13.0.0"),
         ("pydantic-settings", "2.16.0"),
         ("pypdf", "6.21.1"),
         ("pytest", "9.1.1"),

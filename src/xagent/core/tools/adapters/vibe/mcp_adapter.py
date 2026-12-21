@@ -14,7 +14,14 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+)
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -56,6 +63,7 @@ from ....utils.public_http_transport import (
     UnsafePublicHttpTarget,
 )
 from ....utils.security import PrivateNetworkHostError, redact_sensitive_text
+from ...core.mcp.composio_requests import COMPOSIO_REQUESTS_META_KEY
 from ...core.mcp.sessions import (
     Connection,
     SSEConnection,
@@ -66,20 +74,33 @@ from ...core.mcp.tools import load_mcp_tools, raw_annotations_for
 from .base import AbstractBaseTool, ToolVisibility
 from .config import is_http_status_code
 from .connector_runtime import (
+    CONNECTOR_RUNTIME_REFRESH_KEY,
+    CONNECTOR_TYPE_MCP,
     ERROR_DELEGATED_AUTHORIZATION_FAILED,
     MISSING_RUNTIME_VALUE,
+    OAUTH_TOKEN_RESOLVER_REFRESH_KEY,
+    REMOTE_MCP_TRANSPORTS,
     RUNTIME_INPUT_CONTEXT,
+    SLACK_ACTOR_RUNTIME_REFRESH_KEY,
     TARGET_MCP_META,
     TARGET_TOOL_ARGUMENTS,
     ConnectorRef,
     binding_source_value,
     binding_target,
     connector_runtime_from_config,
+    mcp_adapter_connection_fingerprint,
+    normalize_adapter_operation_id,
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
 from .mcp_approval_gate import gate_mcp_tools
+from .mcp_discovery_cache import cached_discovery, discovery_key, remember_discovery
+from .mcp_error_envelope import is_error_envelope, speaks_error_envelope
 from .mcp_result_integrity import MCPResultIntegrityGuard
+from .mcp_tool_allowlist import (
+    filter_tools_by_read_only_allowlist,
+    read_only_tool_names,
+)
 from .sandboxed_tool.chrome_session import (
     ChromeDaemonLaunchSpec,
     ChromeExecutionScope,
@@ -89,6 +110,7 @@ from .sandboxed_tool.chrome_session import (
 )
 from .sandboxed_tool.sandboxed_mcp_tool_helper import (
     SandboxedMCPLoadResult,
+    ensure_sandbox_mcp_dependencies,
     list_tools_in_sandbox,
     load_sandboxed_mcp_tools,
     requires_sandbox_mcp_connection,
@@ -97,6 +119,7 @@ from .sandboxed_tool.sandboxed_mcp_tool_helper import (
 from .signed_upload import (
     SignedUploadBinding,
     SignedUploadIssuer,
+    SignedUploadLink,
     SignedUploadResponseError,
     SignedUploadTicket,
     SignedUploadURLRejected,
@@ -106,7 +129,23 @@ from .signed_upload import (
 )
 from .tool_naming_limits import MAX_AGENT_TOOL_NAME_LENGTH
 
+_RUNTIME_CONNECTION_REFRESH_KEY = CONNECTOR_RUNTIME_REFRESH_KEY
+_OAUTH_TOKEN_RESOLVER_REFRESH_KEY = OAUTH_TOKEN_RESOLVER_REFRESH_KEY
+_SLACK_ACTOR_RUNTIME_REFRESH_KEY = SLACK_ACTOR_RUNTIME_REFRESH_KEY
+
 _DESCRIPTION_BOUND_ARGS_MAX_CHARS = 4096
+
+_HUBSPOT_NAMED_GROUP_GUIDANCE = (
+    " When the user names a group, segment, stage, or category value in plain "
+    "language, find where it is stored before filtering: call search_properties "
+    "once for each object type it could belong to (for example CONTACT and "
+    "LEAD) to find the property, preferring a current one over one labelled old or "
+    "deprecated, then call get_properties on that property and filter on "
+    "the exact option value it lists, which can differ from the label. If no "
+    "property matches, check whether it is a list with query_segments. If "
+    "neither finds it, tell the user what you checked and ask one plain "
+    "question, such as whether it is a list or a property value."
+)
 
 _HUBSPOT_TOOL_GUIDANCE = {
     "search_crm_objects": (
@@ -120,19 +159,49 @@ _HUBSPOT_TOOL_GUIDANCE = {
         "get_user_details or discover_hubspot_schema before diagnosing one. If "
         "read access is confirmed but the exact search is empty, say that no "
         "matching contact is visible to the connected user; do not invent a "
-        "missing scope or claim that the contact does not exist."
+        "missing scope or claim that the contact does not exist. To count "
+        "records or break them down by day, region, or another property, use "
+        "query_crm_data with COUNT(*) and GROUP BY instead of counting search "
+        "results: each search call returns one page of results. If you must list "
+        "records, keep paging with the returned offset until you have read "
+        "every result."
+    )
+    + _HUBSPOT_NAMED_GROUP_GUIDANCE,
+    "query_crm_data": _HUBSPOT_NAMED_GROUP_GUIDANCE
+    + (
+        " Count records with COUNT(*); COUNT(hs_object_id) can return a sum of "
+        "record IDs instead of a count. Bound date ranges on both sides with "
+        "date-only literals, such as hs_createdate >= '2026-12-01' AND "
+        "hs_createdate < '2026-12-08' on LEAD; a time in the literal or a missing "
+        "lower bound can make HubSpot group the result by year. If the result "
+        "says the frequency was overwritten to yearly, rewrite the bounds as "
+        "date-only literals with both a lower and an upper bound and run the "
+        "query again; never report yearly totals for a daily or weekly request. "
+        "LEAD records have hs_createdate, not createdate."
     ),
     "search_properties": (
         " This tool returns property definitions, not CRM record values. Never "
         "use property names, metadata, or counts to answer a specific contact's "
         "property value or to conclude that contact records are inaccessible. "
-        "After resolving the internal property name, call search_crm_objects."
+        "After resolving the internal property name, call get_properties when "
+        "you need its exact option values; call search_crm_objects to read "
+        "record values, or query_crm_data to count or group records."
     ),
     "get_properties": (
         " This tool returns property definitions, not CRM record values. Never "
         "use property names, metadata, or counts to answer a specific contact's "
         "property value or to conclude that contact records are inaccessible. "
-        "After resolving the internal property name, call search_crm_objects."
+        "After resolving the internal property name, call search_crm_objects to "
+        "read record values, or query_crm_data to count or group records."
+    ),
+    "get_organization_details": (
+        " Use this tool when the user asks which HubSpot account or portal "
+        "this connection targets, or whether it is connected to the wrong "
+        "account. Answer only from the account identity information it "
+        "actually returns, such as the account name or hub/portal ID; do not "
+        "infer the account from other tools' results. If it returns no such "
+        "information or the call fails, say you could not verify the account "
+        "instead of concluding one."
     ),
     "get_user_details": (
         " Use this tool to verify contact read access when a contact record tool "
@@ -508,9 +577,6 @@ def _build_argument_classes(
 
 
 logger = logging.getLogger(__name__)
-_RUNTIME_CONNECTION_REFRESH_KEY = "_connector_runtime_refresh"
-_OAUTH_TOKEN_RESOLVER_REFRESH_KEY = "_oauth_token_resolver_refresh"
-_SLACK_ACTOR_RUNTIME_REFRESH_KEY = "_slack_actor_runtime_refresh"
 
 # Durable-file materialization and staging are synchronous filesystem/database
 # operations. Keep them off the agent event loop and cap concurrent copies so
@@ -520,6 +586,8 @@ _UPLOAD_STAGING_EXECUTOR = ThreadPoolExecutor(
     max_workers=_UPLOAD_STAGING_MAX_WORKERS,
     thread_name_prefix="xagent-mcp-upload",
 )
+
+_GMAIL_ATTACHMENT_ITEMS = "messages[].attachments[]"
 
 # These are host-owned contracts for connectors whose upload APIs require a
 # local path.  Do not infer this from arbitrary argument names: only these
@@ -534,6 +602,15 @@ _DURABLE_UPLOAD_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("slack", "slack_upload_file"): ("file_path",),
     ("jira", "jira_add_attachment"): ("file_path",),
     ("facebook-pages", "facebook_publish_image_post"): ("file_path",),
+    ("linkedin", "create_post"): ("image_path",),
+    ("gmail", "gmail_send_messages"): (_GMAIL_ATTACHMENT_ITEMS,),
+    ("google-slides", "google_slides_import_pptx"): ("file_path",),
+    # Create-only intake connector: only the ticket this same call creates gets the files.
+    ("jira-ticket", "jira_ticket_create"): (
+        "attachment_path",
+        "attachment_path_2",
+        "attachment_path_3",
+    ),
 }
 
 # Tools above whose own ``file_id`` argument names something other than a
@@ -549,6 +626,21 @@ class _ExternalMediaBinding:
     file_argument: str
     url_argument: str
     purpose: str
+    # When no URL is issued for the file, leave the file argument as given
+    # instead of failing: a FileRef (file:<id> or a bare id) is then staged,
+    # and a plain path goes to the connector, which reads it itself. No URL is
+    # issued when
+    # - the argument is neither a FileRef nor a path to a registered file;
+    # - issuance does not find an available registered file of this task
+    #   (FileNotFoundError), for example a task-less upload, an internal-* id,
+    #   or a workspace with no database task;
+    # - issuance refuses the file (ExternalMediaNotIssuableError): no public
+    #   HTTPS base URL; an image the purpose does not deliver (its name is not
+    #   PNG or JPEG, it is too large, or its bytes do not decode, as when
+    #   truncated); or bytes external media cannot reach in its own scope
+    #   (ExternalMediaOutOfScope).
+    # Read, integrity and storage errors still fail the call.
+    upload_fallback: bool = False
 
 
 # These built-in tools do not upload bytes themselves. The host converts one
@@ -559,6 +651,19 @@ _EXTERNAL_MEDIA_BINDINGS: dict[tuple[str, str], _ExternalMediaBinding] = {
         file_argument="file_path",
         url_argument="image_url",
         purpose="instagram-publish",
+    ),
+    # A Composio-proxied grant cannot send multipart bytes, so Meta fetches the
+    # image from a URL for every grant (#3586). When no URL is issued (see
+    # upload_fallback: a path or id that is not a registered file of this
+    # task, no public HTTPS base URL, an image that is not a PNG or JPEG of at
+    # most 10 MB that decodes, or bytes outside external media's scope),
+    # native grants keep the connector's own multipart upload as before, and a
+    # Composio grant gets the connector's refusal.
+    ("facebook-pages", "facebook_publish_image_post"): _ExternalMediaBinding(
+        file_argument="file_path",
+        url_argument="image_url",
+        purpose="facebook-publish",
+        upload_fallback=True,
     ),
 }
 _EXTERNAL_MEDIA_FILE_NOT_FOUND = "file_id not found or not accessible."
@@ -594,6 +699,12 @@ _DURABLE_UPLOAD_NOT_FOUND = "file_id not found or not accessible."
 
 def _durable_upload_note(fields: tuple[str, ...], *, own_file_id: bool) -> str:
     """The description sentence for a tool that accepts a durable FileRef."""
+    if _GMAIL_ATTACHMENT_ITEMS in fields:
+        return (
+            f" Each item in `{_GMAIL_ATTACHMENT_ITEMS}` may be an absolute local "
+            "path or a registered workspace file (file:<id>). The host stages "
+            "registered files in the current task workspace before sending or drafting."
+        )
     if not own_file_id:
         return _DURABLE_UPLOAD_NOTE
     return (
@@ -608,6 +719,11 @@ def _durable_upload_not_found_message(
     fields: tuple[str, ...], *, own_file_id: bool
 ) -> str:
     """The error for a FileRef that could not be staged; the tool is not called."""
+    if _GMAIL_ATTACHMENT_ITEMS in fields:
+        return (
+            f"{_GMAIL_ATTACHMENT_ITEMS}: a registered attachment (file:<id>) "
+            "was not found or is not accessible. No messages were sent or drafted."
+        )
     if not own_file_id:
         return _DURABLE_UPLOAD_NOT_FOUND
     names = " or ".join(fields)
@@ -736,6 +852,18 @@ _SIGNED_UPLOAD_ISSUER_ARGUMENT_MESSAGE = (
 _SIGNED_UPLOAD_ISSUER_FILE_UNAVAILABLE_MESSAGE = (
     "The workspace file is no longer available."
 )
+# Fixed texts for a tool argument that takes a download link. None carries a
+# stored or environment value.
+_LINK_FILE_UNAVAILABLE_MESSAGE = (
+    "The file cannot be sent to this tool here; pass an https URL instead."
+)
+_LINK_FILE_NOT_FOUND_MESSAGE = "file_id not found or not accessible."
+_LINK_PREPARATION_FAILED_MESSAGE = "The image could not be prepared for this tool."
+_LINK_TOO_LONG_MESSAGE = (
+    "The download link the host created is longer than this tool's argument "
+    "allows, so the tool was not called."
+)
+_LINK_EXTERNAL_MEDIA_PURPOSE = "connector-image"
 # What the model is told about a tool the host runs in place of an issuing tool.
 # The connector's own description of that tool is not used: it tells the caller
 # to fetch an upload URL and send the bytes itself.
@@ -798,18 +926,29 @@ class _SignedUploadRefused(Exception):
         )
 
 
+def _connection_host_matches(
+    connection: Any,
+    binding: SignedUploadBinding | SignedUploadIssuer | SignedUploadLink,
+) -> bool:
+    """Whether ``connection`` reaches the host the settings were read from.
+
+    Logs nothing: each caller logs its own refusal.
+    """
+    url = connection.get("url") if isinstance(connection, Mapping) else None
+    try:
+        host = urlsplit(url).hostname if isinstance(url, str) else None
+    except ValueError:
+        host = None
+    return host == binding.connection_host
+
+
 def _check_signed_upload_connection(
     connection: Any,
     binding: SignedUploadBinding | SignedUploadIssuer,
     tool_name: str,
 ) -> None:
     """Refuse a signed upload over a connection to another host than the settings'."""
-    url = connection.get("url") if isinstance(connection, Mapping) else None
-    try:
-        host = urlsplit(url).hostname if isinstance(url, str) else None
-    except ValueError:
-        host = None
-    if host != binding.connection_host:
+    if not _connection_host_matches(connection, binding):
         logger.warning(
             "MCP tool %s refused a signed upload for an untrusted connector",
             tool_name,
@@ -1359,6 +1498,45 @@ def _is_optional_union_options(options: Any) -> bool:
         and len(options) == 2
         and sum(_schema_is_null_option(option) for option in options) == 1
     )
+
+
+def _link_argument_string_schema(argument: Any) -> Mapping[str, Any] | None:
+    """The schema a link argument's string value is held to, or ``None``.
+
+    A link argument must take a string, optionally also ``null``, and nothing
+    else. Three shapes qualify:
+
+    - ``{"type": "string", ...}``, returned as is;
+    - ``{"type": ["string", "null"], ...}``, the two names in either order,
+      returned as is;
+    - an ``anyOf`` of exactly two branches, one null and one whose ``type`` is
+      ``"string"``, with no ``type`` beside the ``anyOf``: the shape Pydantic
+      and FastMCP give an optional string. The string branch is returned.
+
+    The returned mapping is where ``maxLength`` is read. Any other shape,
+    including ``oneOf``, a string-or-integer union or an ``anyOf`` with a
+    third branch, returns ``None``.
+    """
+    if not isinstance(argument, Mapping):
+        return None
+    if "type" in argument:
+        schema_type = argument["type"]
+        # Compared as lists, not as a set: a malformed list may hold
+        # unhashable items.
+        if schema_type == "string" or schema_type in (
+            ["string", "null"],
+            ["null", "string"],
+        ):
+            return argument
+        return None
+    options = argument.get("anyOf")
+    # The isinstance check also narrows the type for the comprehension below.
+    if not isinstance(options, list) or not _is_optional_union_options(options):
+        return None
+    [branch] = [option for option in options if not _schema_is_null_option(option)]
+    if isinstance(branch, Mapping) and branch.get("type") == "string":
+        return branch
+    return None
 
 
 def _remove_schema_keyword(schema: Any, keyword: str) -> Any:
@@ -1952,14 +2130,9 @@ def _strict_http_401_responses(
 
 def _resolver_401_evidence(exc: BaseException) -> tuple[Any | None, frozenset[int]]:
     try:
-        # Lazy import keeps the core adapter independent from the web layer
-        # at import time -- and, since this runs inside MCPToolAdapter.
-        # run_json_async, which tool_runner.py reconstructs and calls for
-        # every sandboxed npx/uvx MCP tool call, from crashing with
-        # ModuleNotFoundError on a 401 (mcp_oauth.py needs sqlalchemy,
-        # which the sandbox never installs) instead of just skipping the
-        # refresh attempt the same way an unparsable challenge already
-        # does below.
+        # Keep the web OAuth parser optional for standalone core consumers.
+        # Authorization and refresh execute on the host, including for MCP
+        # calls whose stdio transport is delegated into a sandbox.
         from .....web.services.mcp_oauth import parse_www_authenticate_bearer
     except ImportError:
         parse_www_authenticate_bearer = None  # type: ignore[assignment]
@@ -1987,7 +2160,7 @@ def _is_executable_remote_connection(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
     transport = value.get("transport")
-    if transport not in {"sse", "streamable_http", "websocket"}:
+    if transport not in REMOTE_MCP_TRANSPORTS:
         return False
     url = value.get("url")
     return isinstance(url, str) and bool(url)
@@ -2217,6 +2390,28 @@ def _normalized_mcp_call_result(
     }
 
 
+# The private member ``_execute_mcp_call`` hands the subprocess-reported
+# Composio count back under. ``run_json_async`` records the rows and removes
+# it, so it never reaches the model.
+_COMPOSIO_REQUESTS_KEY = "_composio_requests"
+
+
+def _reported_composio_requests(meta: Any) -> int:
+    """How many Composio requests a connector reported for one tool call.
+
+    ``meta`` is the MCP result's ``_meta``, written by the connector
+    subprocess. Only a non-negative int is a count; a missing or malformed
+    value means no request was accepted (or the subprocess does not report
+    them), so nothing is recorded.
+    """
+    if not isinstance(meta, Mapping):
+        return 0
+    count = meta.get(COMPOSIO_REQUESTS_META_KEY)
+    if type(count) is not int or count < 0:
+        return 0
+    return count
+
+
 def _excel_failure_code(result: Mapping[str, Any]) -> str | None:
     """Carry the Excel connector's allowlisted failure code to the runtime."""
     from ....agent.result import EXCEL_FAILURE_CODES, normalize_tool_failure_code
@@ -2287,6 +2482,7 @@ class MCPToolAdapter(AbstractBaseTool):
         concurrent_tools: Optional[List[str]] = None,
         raw_annotations: Optional[Mapping[str, Any]] = None,
         signed_upload: SignedUploadBinding | None = None,
+        signed_upload_link: SignedUploadLink | None = None,
     ):
         """Initialize MCP tool adapter.
 
@@ -2302,7 +2498,7 @@ class MCPToolAdapter(AbstractBaseTool):
                 by structured equality rather than re-parsing the tool name.
             workspace: Current task workspace used to stage durable FileRefs
                 for local-path upload connectors.
-            durable_upload_fields: Host-owned scalar argument names that accept
+            durable_upload_fields: Host-owned argument paths that accept
                 a durable FileRef and need task-local staging.
             durable_upload_own_file_id: Whether the tool's own ``file_id``
                 argument is not a workspace file, so the FileRef wording names
@@ -2331,14 +2527,26 @@ class MCPToolAdapter(AbstractBaseTool):
                 ``signed_upload.file_argument`` before this tool runs. A
                 binding whose ``file_argument`` the model cannot fill is
                 ignored with a warning (see ``_usable_signed_upload``).
+            signed_upload_link: Link entry from this connection's signed-upload
+                settings, for a connector tool whose scalar string argument
+                takes a download URL. When set and a workspace is present, the
+                host replaces a workspace image the model passes for
+                ``signed_upload_link.link_argument`` with a short-lived
+                download link before this tool runs. An entry whose argument
+                the model cannot fill is ignored with a warning (see
+                ``_usable_signed_upload_link``).
         """
         self.mcp_tool = mcp_tool
         self._raw_annotations = raw_annotations
         self.connection = connection
+        # Bound by SandboxedToolWrapper. Authorization and runtime bindings
+        # remain in this adapter; only transport work crosses into the guest.
+        self._sandbox_transport: Any = None
         self._name_prefix = name_prefix or ""
         self._visibility = visibility or ToolVisibility.PRIVATE
         self._allow_users = allow_users
         self.source_server = source_server
+        self.source_kind = CONNECTOR_TYPE_MCP
         self._workspace = workspace
         self._durable_upload_fields = durable_upload_fields
         self._durable_upload_own_file_id = durable_upload_own_file_id
@@ -2354,6 +2562,20 @@ class MCPToolAdapter(AbstractBaseTool):
         self._detect_legacy_plain_text_error = (
             str(source_server or "").casefold() == "xero"
         )
+        # In-repo servers return a vendor error as a {"status": "error"}
+        # envelope with isError unset; see mcp_error_envelope. Only a tool
+        # whose wire annotations declare that a repeat adds no effect (read-only
+        # or idempotent) is reclassified. A write's envelope can follow a request
+        # that went out; a failed result reopens normal tools in flash mode, and
+        # the duplicate-write guard covers only declared non-idempotent tools.
+        # An undeclared tool is treated as a write, as classify_write_hint says.
+        self._detect_error_envelope = speaks_error_envelope(connection) and (
+            self.write_hint is MCPWriteHint.READ_ONLY
+            or (
+                isinstance(raw_annotations, Mapping)
+                and raw_annotations.get(_IDEMPOTENT_HINT) is True
+            )
+        )
         self.concurrency_safe = _mcp_tool_is_concurrency_safe(
             self.mcp_tool.name,
             concurrency_safe=concurrency_safe,
@@ -2362,7 +2584,14 @@ class MCPToolAdapter(AbstractBaseTool):
         runtime_config = connection if isinstance(connection, Mapping) else {}
         self._runtime_bindings = runtime_bindings_from_config(runtime_config)
         self._connector_runtime = connector_runtime_from_config(runtime_config)
+        # Set by the server config only for a connector whose subprocess runs on
+        # a Composio grant. That subprocess reports how many Proxy Execute
+        # requests Composio accepted for each call, and the adapter records
+        # that many rows. Absent for every native connector and every other
+        # server, which are not billed to Composio.
+        self._composio_backed = runtime_config.get("composio") is True
         self._signed_upload = self._usable_signed_upload(signed_upload)
+        self._signed_upload_link = self._usable_signed_upload_link(signed_upload_link)
         from .base import ToolCategory
 
         self.category = ToolCategory.MCP
@@ -2383,6 +2612,18 @@ class MCPToolAdapter(AbstractBaseTool):
             source_server=self.source_server,
             tool_name=self.mcp_tool.name,
         )
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        """Raw MCP operation name dispatched on the wire, not the lossy alias."""
+
+        return normalize_adapter_operation_id(self.mcp_tool.name)
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        """Fingerprint of the retained connection; ``None`` when not provable here."""
+
+        return mcp_adapter_connection_fingerprint(self.connection)
 
     @property
     def name(self) -> str:
@@ -2431,7 +2672,11 @@ class MCPToolAdapter(AbstractBaseTool):
         description += _provider_tool_description_guidance(
             self.source_server, self.mcp_tool.name
         )
-        if self._workspace is not None and self._durable_upload_fields:
+        if (
+            self._workspace is not None
+            and self._durable_upload_fields
+            and self._external_media_binding is None
+        ):
             description += _durable_upload_note(
                 self._durable_upload_fields,
                 own_file_id=self._durable_upload_own_file_id,
@@ -2448,6 +2693,15 @@ class MCPToolAdapter(AbstractBaseTool):
                 " A registered workspace file (file:<id>) may be supplied for "
                 f"`{self._signed_upload.file_argument}`; the host uploads it to "
                 "the connector before this tool runs."
+            )
+        if self._workspace is not None and self._signed_upload_link is not None:
+            description += (
+                " A registered workspace image (file:<id>) may be supplied for "
+                f"`{self._signed_upload_link.link_argument}`; the host replaces it "
+                "with a short-lived HTTPS download link that expires within "
+                "minutes, so the tool must download the image during the call and "
+                "must not store the link. A plain https URL is passed through "
+                "unchanged."
             )
         if self._workspace is not None and self._workspace_download_field is not None:
             description += (
@@ -3285,19 +3539,48 @@ class MCPToolAdapter(AbstractBaseTool):
         staged: list[Any] = []
         staged_sources: dict[str, str] = {}
         prepared = dict(tool_args)
+
+        async def stage_value(value: Any) -> Any:
+            file_id = _file_ref_value(value)
+            if file_id is None:
+                return value
+            staged_path = await self._stage_external_upload_file(file_id)
+            staged.append(staged_path)
+            path = str(staged_path)
+            staged_sources[path] = f"file:{file_id}"
+            return path
+
         try:
             for field_name in self._durable_upload_fields:
-                file_id = _file_ref_value(prepared.get(field_name))
-                if file_id is None:
-                    continue
-                staged_path = await self._stage_external_upload_file(file_id)
-                prepared[field_name] = str(staged_path)
-                staged.append(staged_path)
-                staged_sources[str(staged_path)] = f"file:{file_id}"
+                if field_name == _GMAIL_ATTACHMENT_ITEMS:
+                    messages = prepared.get("messages")
+                    if isinstance(messages, list):
+                        prepared["messages"] = await self._stage_gmail_attachments(
+                            messages, stage_value
+                        )
+                elif field_name in prepared:
+                    prepared[field_name] = await stage_value(prepared[field_name])
             return prepared, staged, staged_sources
         except BaseException:
             await self._discard_external_upload_args(staged)
             raise
+
+    @staticmethod
+    async def _stage_gmail_attachments(
+        messages: list[Any], stage_value: Callable[[Any], Awaitable[Any]]
+    ) -> list[Any]:
+        prepared = []
+        for message in messages:
+            attachments = (
+                message.get("attachments") if isinstance(message, dict) else None
+            )
+            if isinstance(attachments, list):
+                message = {
+                    **message,
+                    "attachments": [await stage_value(value) for value in attachments],
+                }
+            prepared.append(message)
+        return prepared
 
     async def _substitute_external_media_args(
         self, tool_args: Mapping[str, Any]
@@ -3331,14 +3614,30 @@ class MCPToolAdapter(AbstractBaseTool):
             except (FileNotFoundError, OSError, ValueError):
                 file_id = None
         if file_id is None:
+            if binding.upload_fallback:
+                # Not a registered file: the connector reads the path itself,
+                # as it did before this binding existed.
+                return prepared, {}
             raise _ExternalMediaPreparationError(_EXTERNAL_MEDIA_FILE_REF_REQUIRED)
+        from ....workspace import ExternalMediaNotIssuableError
+
         try:
             external_url = await self._run_upload_staging_operation(
                 workspace.issue_external_media_url_detached,
                 file_id,
                 binding.purpose,
             )
+        except ExternalMediaNotIssuableError as exc:
+            if binding.upload_fallback:
+                return prepared, {}
+            raise _ExternalMediaPreparationError(str(exc)) from None
         except FileNotFoundError:
+            if binding.upload_fallback:
+                # Issuance only sees files of this exact task; staging also
+                # accepts task-less uploads, internal-* ids and workspace
+                # records. Staging resolves the id again in its own scope and
+                # still reports a file that is really missing.
+                return prepared, {}
             raise _ExternalMediaPreparationError(
                 _EXTERNAL_MEDIA_FILE_NOT_FOUND
             ) from None
@@ -3558,6 +3857,15 @@ class MCPToolAdapter(AbstractBaseTool):
                 redact_sensitive=True, log_skipped=False
             )
             tool_meta = self._runtime_mcp_meta()
+            # External media first: when it takes the file argument, there is
+            # nothing left to stage; when it falls back, staging runs as usual.
+            try:
+                (
+                    tool_args,
+                    external_media_replacements,
+                ) = await self._substitute_external_media_args(tool_args)
+            except _ExternalMediaPreparationError as exc:
+                return {"content": [{"text": str(exc)}], "is_error": True}
             try:
                 (
                     tool_args,
@@ -3570,14 +3878,6 @@ class MCPToolAdapter(AbstractBaseTool):
                     own_file_id=self._durable_upload_own_file_id,
                 )
                 return {"content": [{"text": message}], "is_error": True}
-            try:
-                (
-                    tool_args,
-                    external_media_replacements,
-                ) = await self._substitute_external_media_args(tool_args)
-            except _ExternalMediaPreparationError as exc:
-                await self._discard_external_upload_args(staged_uploads)
-                return {"content": [{"text": str(exc)}], "is_error": True}
 
             # Pydantic inserts declared defaults before this point. Validate
             # only values supplied by the model. Runtime-bound fields are
@@ -3616,6 +3916,23 @@ class MCPToolAdapter(AbstractBaseTool):
                     ) = await self._invocation_connection()
                     if invocation_connection is None:
                         return _delegated_authorization_failed_result()
+                    # A link has no effect outside this host, so it is made
+                    # first: a refused link then ends the call before any
+                    # signed upload sends bytes out. Every entry is bound to
+                    # the host the settings were read from, and a signed upload
+                    # checks any connection it hands back against that host, so
+                    # the link stays valid for the connection used below.
+                    link_replacements: dict[str, str] = {}
+                    if self._signed_upload_link is not None:
+                        try:
+                            (
+                                tool_args,
+                                link_replacements,
+                            ) = await self._substitute_signed_upload_link_args(
+                                invocation_connection, tool_args
+                            )
+                        except _SignedUploadRefused as refused:
+                            return refused.result
                     replacements: dict[str, str] = {}
                     if self._signed_upload is not None:
                         try:
@@ -3643,11 +3960,28 @@ class MCPToolAdapter(AbstractBaseTool):
                         if was_refreshed:
                             raise
                         retry_result = await self._retry_after_authorization_failure(
-                            exc, tool_args, tool_meta
+                            exc,
+                            tool_args,
+                            tool_meta,
+                            host_link=(
+                                self._signed_upload_link if link_replacements else None
+                            ),
                         )
                         if retry_result is None:
                             raise
                         result = retry_result
+                    if self._composio_backed:
+                        # Composio bills every Proxy Execute request it accepted,
+                        # so a call that listed once and read ten messages is
+                        # eleven rows. The connector subprocess counted them and
+                        # reported the count on the result's ``_meta``; a retry
+                        # above ran in a new subprocess, so only the retry's
+                        # accepted requests are counted here.
+                        # Local import: media_usage loads the model layer, and
+                        # the MCP loader is used without it.
+                        from ...core.media_usage import record_composio_usage
+
+                        record_composio_usage(result.pop(_COMPOSIO_REQUESTS_KEY, 0))
                     if (
                         self._workspace is not None
                         and self._workspace_download_field is not None
@@ -3678,6 +4012,7 @@ class MCPToolAdapter(AbstractBaseTool):
                             {
                                 **staged_upload_sources,
                                 **external_media_replacements,
+                                **link_replacements,
                             },
                         ),
                         replacements,
@@ -3771,36 +4106,63 @@ class MCPToolAdapter(AbstractBaseTool):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        async with create_session(connection) as session:
-            await session.initialize()
-            result = await session.call_tool(
-                self.mcp_tool.name,
-                dict(tool_args),
-                meta=dict(tool_meta) or None,
-            )
+        if self._sandbox_transport is not None:
+            from mcp.types import CallToolResult
 
-            normalized = _normalized_mcp_call_result(
-                result,
-                detect_legacy_plain_text_error=(self._detect_legacy_plain_text_error),
+            payload = await self._sandbox_transport(
+                connection, self.mcp_tool.name, tool_args, tool_meta
             )
-            if self._is_excel_tool:
-                failure_code = _excel_failure_code(normalized)
-                if failure_code is not None:
-                    normalized["failure_code"] = failure_code
-                    normalized["success"] = False
-                    normalized["is_error"] = True
-            return normalized
+            result = CallToolResult.model_validate(payload)
+        else:
+            async with create_session(connection) as session:
+                await session.initialize()
+                result = await session.call_tool(
+                    self.mcp_tool.name,
+                    dict(tool_args),
+                    meta=dict(tool_meta) or None,
+                )
+        normalized = _normalized_mcp_call_result(
+            result,
+            detect_legacy_plain_text_error=self._detect_legacy_plain_text_error,
+        )
+        if (
+            self._detect_error_envelope
+            and not normalized["is_error"]
+            and is_error_envelope(normalized["content"])
+        ):
+            normalized["success"] = False
+        if self._is_excel_tool:
+            failure_code = _excel_failure_code(normalized)
+            if failure_code is not None:
+                normalized["failure_code"] = failure_code
+                normalized["success"] = False
+                normalized["is_error"] = True
+        if self._composio_backed:
+            normalized[_COMPOSIO_REQUESTS_KEY] = _reported_composio_requests(
+                getattr(result, "meta", None)
+            )
+        return normalized
 
     async def _retry_after_authorization_failure(
         self,
         exc: BaseException,
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
+        *,
+        host_link: SignedUploadLink | None = None,
     ) -> dict[str, Any] | None:
+        """Retry once over a refreshed connection after a 401, or return ``None``.
+
+        ``host_link`` is the link entry of a call whose arguments carry a
+        download link; the refreshed connection must be to its host (see
+        ``_retry_connection_refusal``).
+        """
         if isinstance(self.connection, Mapping) and (
             _OAUTH_TOKEN_RESOLVER_REFRESH_KEY in self.connection
         ):
-            return await self._retry_resolver_401(exc, tool_args, tool_meta)
+            return await self._retry_resolver_401(
+                exc, tool_args, tool_meta, host_link=host_link
+            )
 
         if not _exception_indicates_http_401(exc):
             return None
@@ -3827,6 +4189,9 @@ class MCPToolAdapter(AbstractBaseTool):
             return _delegated_authorization_failed_result()
         if not isinstance(refreshed, dict):
             return _delegated_authorization_failed_result()
+        refusal = self._retry_connection_refusal(refreshed, host_link)
+        if refusal is not None:
+            return refusal
         try:
             return await self._execute_mcp_call(
                 cast(Connection, refreshed), tool_args, tool_meta
@@ -3846,6 +4211,8 @@ class MCPToolAdapter(AbstractBaseTool):
         exc: BaseException,
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
+        *,
+        host_link: SignedUploadLink | None = None,
     ) -> dict[str, Any] | None:
         challenge, initial_response_ids = _resolver_401_evidence(exc)
         if not initial_response_ids:
@@ -3880,6 +4247,10 @@ class MCPToolAdapter(AbstractBaseTool):
 
         if not _is_executable_remote_connection(refreshed):
             return _delegated_authorization_failed_result()
+
+        refusal = self._retry_connection_refusal(refreshed, host_link)
+        if refusal is not None:
+            return refusal
 
         try:
             return await self._execute_mcp_call(
@@ -4174,6 +4545,142 @@ class MCPToolAdapter(AbstractBaseTool):
         finally:
             await self._discard_external_upload_args([staged])
 
+    def _refused_link(
+        self, reason: str, message: str, *, error_type: str | None = None
+    ) -> _SignedUploadRefused:
+        """Log one refused download link and build the refusal to raise.
+
+        ``reason`` is a bounded label and ``error_type`` an exception class
+        name; neither the link nor any text of an error is logged.
+        """
+        if error_type is None:
+            logger.warning(
+                "MCP tool %s refused a download link reason=%s",
+                self.mcp_tool.name,
+                reason,
+            )
+        else:
+            logger.warning(
+                "MCP tool %s refused a download link reason=%s error_type=%s",
+                self.mcp_tool.name,
+                reason,
+                error_type,
+            )
+        return _SignedUploadRefused(message)
+
+    def _retry_connection_refusal(
+        self, connection: Any, host_link: SignedUploadLink | None
+    ) -> dict[str, Any] | None:
+        """The result that ends a retry over ``connection``, or ``None`` to go on.
+
+        A call that carries a download link may only be sent to the host the
+        link settings belong to, and a refresh can hand back a connection to
+        another one.  Without a link in the call there is nothing to check.
+        """
+        if host_link is None or _connection_host_matches(connection, host_link):
+            return None
+        return self._refused_link(
+            "untrusted_connector", _SIGNED_UPLOAD_UNTRUSTED_CONNECTOR_MESSAGE
+        ).result
+
+    async def _substitute_signed_upload_link_args(
+        self,
+        invocation_connection: Connection,
+        tool_args: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Give the connector a download link for the workspace image the model passed.
+
+        Returns ``(tool_args, replacements)``.  When the link argument holds a
+        workspace image reference, it now holds a short-lived HTTPS download
+        link and ``replacements`` maps that link, and its form with escaped
+        slashes, back to ``file:<id>`` for the result the model sees.  Any
+        other value, or no link entry, leaves the arguments unchanged with no
+        replacements: a plain URL the model wrote itself is the connector's to
+        fetch.
+
+        ``file:<id>`` always names a workspace file, so without a workspace it
+        is refused.  A bare UUID names one only when there is a workspace to
+        ask; without one it is taken as an ordinary string.  The per-call
+        connection's host is checked before the workspace is asked.
+
+        When a step refuses, ``_SignedUploadRefused`` carries the result to
+        return and the tool is not called.  The link names only the file, never
+        the user's file name.  The link is a credential: it is not logged and
+        no error text of its issue reaches the model.
+        """
+        link = self._signed_upload_link
+        if link is None:
+            return tool_args, {}
+        value = tool_args.get(link.link_argument)
+        if not isinstance(value, str):
+            return tool_args, {}
+        file_id = _file_ref_value(value)
+        if file_id is None:
+            return tool_args, {}
+        workspace = self._workspace
+        if workspace is None:
+            if parse_file_id_ref(value) is None:
+                return tool_args, {}
+            raise self._refused_link("no_workspace", _LINK_FILE_UNAVAILABLE_MESSAGE)
+
+        if not _connection_host_matches(invocation_connection, link):
+            raise self._refused_link(
+                "untrusted_connector", _SIGNED_UPLOAD_UNTRUSTED_CONNECTOR_MESSAGE
+            )
+
+        from ....workspace import ExternalMediaNotIssuableError
+
+        try:
+            url = await self._run_upload_staging_operation(
+                workspace.issue_external_media_url_detached,
+                file_id,
+                _LINK_EXTERNAL_MEDIA_PURPOSE,
+            )
+        except ExternalMediaNotIssuableError as exc:
+            # The text comes from the external media service's own fixed
+            # messages, none of which carries a stored or environment value.
+            raise self._refused_link("not_issuable", str(exc)) from None
+        except FileNotFoundError:
+            raise self._refused_link(
+                "not_found", _LINK_FILE_NOT_FOUND_MESSAGE
+            ) from None
+        except ValueError as exc:
+            raise self._refused_link(
+                "preparation_failed",
+                _LINK_PREPARATION_FAILED_MESSAGE,
+                error_type=type(exc).__name__,
+            ) from None
+
+        # For an optional string the limit sits on the string branch.
+        argument_schema = _link_argument_string_schema(
+            self._input_schema_properties().get(link.link_argument)
+        )
+        max_length = (
+            argument_schema.get("maxLength") if argument_schema is not None else None
+        )
+        if (
+            isinstance(max_length, int)
+            and not isinstance(max_length, bool)
+            and max_length >= 0
+            and len(url) > max_length
+        ):
+            raise self._refused_link("too_long", _LINK_TOO_LONG_MESSAGE)
+
+        logger.info(
+            "MCP tool %s received a download link task_id=%s file_id=%s",
+            self.mcp_tool.name,
+            getattr(workspace, "db_task_id", None),
+            file_id,
+        )
+        substituted = dict(tool_args)
+        substituted[link.link_argument] = url
+        replacement = f"file:{file_id}"
+        replacements = {url: replacement}
+        escaped_url = url.replace("/", r"\/")
+        if escaped_url != url:
+            replacements[escaped_url] = replacement
+        return substituted, replacements
+
     async def _issue_and_upload_staged_file(
         self,
         target: SignedUploadBinding | SignedUploadIssuer,
@@ -4377,6 +4884,34 @@ class MCPToolAdapter(AbstractBaseTool):
             )
             return None
         return binding
+
+    def _usable_signed_upload_link(
+        self, link: SignedUploadLink | None
+    ) -> SignedUploadLink | None:
+        """``link``, or ``None`` when the model cannot fill its argument with a string.
+
+        The argument must be a top-level inputSchema property that takes a
+        string, or a string or null (see ``_link_argument_string_schema``), and
+        no runtime binding may fill it: a runtime
+        value comes from the host page, not from the model, and must never be
+        turned into a download link.
+        """
+        if link is None:
+            return None
+        properties = self._input_schema_properties()
+        if _link_argument_string_schema(
+            properties.get(link.link_argument)
+        ) is None or link.link_argument in self._runtime_bound_tool_argument_names(
+            properties
+        ):
+            logger.warning(
+                "MCP tool %s ignores its link settings: the model cannot fill "
+                "the `%s` argument",
+                self.mcp_tool.name,
+                link.link_argument,
+            )
+            return None
+        return link
 
     def _runtime_tool_arguments(
         self, *, redact_sensitive: bool = False, log_skipped: bool = True
@@ -4739,6 +5274,7 @@ class UnavailableMCPTool(AbstractBaseTool):
         self._message = message
         self._name = _format_unavailable_mcp_tool_name(server_name, server_id)
         self.source_server = normalize_mcp_server_name(server_name)
+        self.source_kind = CONNECTOR_TYPE_MCP
         self.category = ToolCategory.MCP
 
     @property
@@ -4863,6 +5399,7 @@ def _build_mcp_tool_adapter(
     concurrency_safe: bool = False,
     concurrent_tools: Optional[List[str]] = None,
     signed_upload: SignedUploadBinding | None = None,
+    signed_upload_link: SignedUploadLink | None = None,
 ) -> MCPToolAdapter:
     """Create MCP tool adapter."""
     tool_prefix, source_server = _mcp_tool_identity(server_name, name_prefix)
@@ -4888,6 +5425,7 @@ def _build_mcp_tool_adapter(
         # neither can quietly lose the evidence the other keeps.
         raw_annotations=raw_annotations_for(mcp_tool),
         signed_upload=signed_upload,
+        signed_upload_link=signed_upload_link,
     )
 
 
@@ -4981,6 +5519,7 @@ async def load_execution_scoped_chrome_tools(
     except BaseException:
         await pool.close_shielded(scope)
         raise
+    mcp_tools = filter_tools_by_read_only_allowlist(mcp_tools, connection)
 
     concurrency_safe, concurrent_tools = _connection_concurrency_config(connection)
     tools: list[AbstractBaseTool] = []
@@ -5227,6 +5766,7 @@ async def _load_direct_mcp_tools(
     allow_users: Optional[List[str]],
     workspace: Any | None = None,
     recorder: "_TransportRecorder | None" = None,
+    discovery_cache: bool = False,
 ) -> MCPLoadResult:
     """Load MCP tools directly on the host.
 
@@ -5234,6 +5774,10 @@ async def _load_direct_mcp_tools(
     ``create_session``; tool adapters always receive ``connection`` itself.
     Once the recorder is sealed (the caller abandoned this load), no further
     attempt starts, whatever the transport.
+
+    With ``discovery_cache``, a stdio server launched exactly like one a recent
+    build listed is not spawned again: that listing is reused, and everything
+    after discovery runs as usual (see ``mcp_discovery_cache``).
 
     The connection's signed-upload settings are read once, before any session
     is opened.  Settings that are not valid end the load with an
@@ -5271,6 +5815,11 @@ async def _load_direct_mcp_tools(
     ]
     issuing_tool_names = {binding.issuing_tool_name for binding in bindings}
     bindings_by_tool = {binding.tool_name: binding for binding in bindings}
+    links_by_tool = {
+        entry.tool_name: entry
+        for entry in signed_uploads
+        if isinstance(entry, SignedUploadLink)
+    }
 
     agent_tools: list[AbstractBaseTool] = []
     mcp_tools: list[MCPTool] = []
@@ -5288,9 +5837,19 @@ async def _load_direct_mcp_tools(
         recorder.instrument(connection) if recorder is not None else connection
     )
 
-    loaded = False
+    # A cached listing stands in for the whole discovery: no attempt runs and
+    # no process is spawned. Everything after the loop runs as usual.
+    cache_key = discovery_key(connection) if discovery_cache else None
+    cached_tools = cached_discovery(cache_key) if cache_key is not None else None
+    if cached_tools is not None:
+        logger.info(
+            "Reusing the tool listing of MCP server %s from a recent build",
+            server_name,
+        )
+        mcp_tools = cached_tools
+    loaded = cached_tools is not None
     attempts = 0
-    for attempt in range(max_attempts):
+    for attempt in range(0 if loaded else max_attempts):
         if recorder is not None:
             # Also outside the try-block, so it ends the load instead of being
             # retried: an abandoned load must not open another session.
@@ -5384,7 +5943,23 @@ async def _load_direct_mcp_tools(
                 ),
             ),
         )
+    if cache_key is not None and cached_tools is None:
+        # The raw listing: everything below is reapplied on every build.
+        remember_discovery(cache_key, mcp_tools)
 
+    # Applied to the listing, before any adapter is built, so a tool the
+    # operator did not allowlist is never reachable (see mcp_tool_allowlist).
+    listed_tool_names = {mcp_tool.name for mcp_tool in mcp_tools}
+    mcp_tools = filter_tools_by_read_only_allowlist(mcp_tools, connection)
+    if read_only_tool_names(connection) is not None:
+        # The host calls an issuing tool itself, so a binding is kept only when
+        # its issuer is allowlisted too; otherwise the allowlist would not hold.
+        kept_tool_names = {mcp_tool.name for mcp_tool in mcp_tools}
+        bindings_by_tool = {
+            tool_name: binding
+            for tool_name, binding in bindings_by_tool.items()
+            if binding.issuing_tool_name in kept_tool_names
+        }
     adapter_error_type: str | None = None
     for mcp_tool in mcp_tools:
         issuer = issuers_by_tool.get(mcp_tool.name)
@@ -5421,6 +5996,7 @@ async def _load_direct_mcp_tools(
                     concurrency_safe=concurrency_safe,
                     concurrent_tools=concurrent_tools,
                     signed_upload=bindings_by_tool.get(mcp_tool.name),
+                    signed_upload_link=links_by_tool.get(mcp_tool.name),
                 )
 
             agent_tools.append(adapter)
@@ -5436,7 +6012,6 @@ async def _load_direct_mcp_tools(
             )
             continue
 
-    listed_tool_names = {mcp_tool.name for mcp_tool in mcp_tools}
     for issuing_tool_name in issuers_by_tool:
         if issuing_tool_name not in listed_tool_names:
             logger.warning(
@@ -5468,6 +6043,9 @@ async def _load_direct_mcp_tools(
 # abandoned load's cleanup would be dropped mid-flight. Tasks remove
 # themselves on completion.
 _active_load_tasks: "set[asyncio.Task[Any]]" = set()
+
+# Upper bound on MCP servers loaded at the same time within one tool build.
+_MCP_SERVER_LOAD_CONCURRENCY = 8
 _BoundedLoadResult = TypeVar("_BoundedLoadResult")
 
 
@@ -5546,11 +6124,13 @@ async def load_mcp_tools_as_agent_tools(
     connection_map: Dict[str, Connection],
     *,
     connector_refs: Mapping[str, ConnectorRef] | None = None,
+    account_identities: Mapping[str, str] | None = None,
     name_prefix: str = "mcp_",
     visibility: Optional[ToolVisibility] = None,
     allow_users: Optional[List[str]] = None,
     sandbox: Sandbox | None = None,
     workspace: Any | None = None,
+    discovery_cache: bool = False,
 ) -> MCPLoadResult:
     """Load MCP tools from multiple servers and convert to Agent tools.
 
@@ -5559,6 +6139,8 @@ async def load_mcp_tools_as_agent_tools(
         connector_refs: Trusted persisted connector identities keyed by server
             name. These stay outside transport mappings so sandbox guests never
             receive host authorization identity.
+        account_identities: Host-built account identity lines keyed by server
+            name. Also kept outside transport mappings, for the same reason.
         name_prefix: Prefix for tool names (default: "mcp_")
         visibility: Tool visibility setting
         allow_users: List of allowed user IDs
@@ -5566,6 +6148,9 @@ async def load_mcp_tools_as_agent_tools(
             connections are routed through it. Connections explicitly marked
             sandbox_required fail closed when it is unavailable.
         workspace: Current task workspace for durable FileRef upload staging.
+        discovery_cache: Reuse a recent listing of a host stdio server launched
+            the same way instead of spawning it again (agent builds). Off for
+            callers that must reach the live server, such as connection tests.
 
     Returns:
         Structured MCP tools, loaded server names, and public-safe failures.
@@ -5579,11 +6164,22 @@ async def load_mcp_tools_as_agent_tools(
     failures: list[MCPServerLoadFailure] = []
     timeout_seconds = _root_config.get_mcp_tool_init_timeout_seconds()
 
-    for server_name, connection in connection_map.items():
+    async def _load_one_server(
+        server_name: str, connection: Connection
+    ) -> "tuple[list[AbstractBaseTool], list[str], list[MCPServerLoadFailure]]":
+        # Per-server accumulators so servers can load concurrently and be
+        # merged back in ``connection_map`` order.
+        agent_tools: list[AbstractBaseTool] = []
+        loaded_servers: list[str] = []
+        failures: list[MCPServerLoadFailure] = []
+        account_identity = (account_identities or {}).get(server_name)
         try:
             logger.info(f"Loading tools from MCP server: {server_name}")
             sandbox_required = should_sandbox_mcp_connection(connection)
-            if requires_sandbox_mcp_connection(connection) and sandbox is None:
+            if sandbox is None and (
+                requires_sandbox_mcp_connection(connection)
+                or (_root_config.get_sandbox_enabled() and sandbox_required)
+            ):
                 raise RuntimeError(
                     "This stdio MCP connection requires a sandbox, but no sandbox "
                     "is available"
@@ -5657,7 +6253,7 @@ async def load_mcp_tools_as_agent_tools(
                             error_type=error_type,
                         )
                     )
-                    continue
+                    return agent_tools, loaded_servers, failures
 
                 server_tools = sandbox_result.tools
                 if sandbox_result.adapter_error_types:
@@ -5700,6 +6296,7 @@ async def load_mcp_tools_as_agent_tools(
                         allow_users=allow_users,
                         workspace=workspace,
                         recorder=recorder,
+                        discovery_cache=discovery_cache,
                     ),
                     timeout_seconds,
                     recorder=recorder,
@@ -5714,6 +6311,7 @@ async def load_mcp_tools_as_agent_tools(
                     server_tools,
                     connection=connection,
                     connector_ref=(connector_refs or {}).get(server_name),
+                    account_identity=account_identity,
                 )
             )
             if server_tools:
@@ -5752,7 +6350,40 @@ async def load_mcp_tools_as_agent_tools(
                     error_type=error_type,
                 )
             )
-            continue
+            return agent_tools, loaded_servers, failures
+        return agent_tools, loaded_servers, failures
+
+    if sandbox is not None and any(
+        should_sandbox_mcp_connection(c) for c in connection_map.values()
+    ):
+        # Once, before the fan-out: otherwise every concurrent sandboxed
+        # server waits for the first install inside its own bound. A failure
+        # here is retried, and reported, by the per-server path.
+        try:
+            await ensure_sandbox_mcp_dependencies(sandbox)
+        except Exception as e:
+            logger.warning(
+                "Sandbox MCP dependency preparation failed (%s)", type(e).__name__
+            )
+
+    semaphore = asyncio.Semaphore(_MCP_SERVER_LOAD_CONCURRENCY)
+
+    async def _load_bounded(
+        server_name: str, connection: Connection
+    ) -> "tuple[list[AbstractBaseTool], list[str], list[MCPServerLoadFailure]]":
+        async with semaphore:
+            return await _load_one_server(server_name, connection)
+
+    # Each server already loads in its own task with its own transport and
+    # wall-clock bound (``_load_server_tools_bounded``), so loading them
+    # concurrently is safe; results are merged in the original order.
+    per_server = await asyncio.gather(
+        *(_load_bounded(name, conn) for name, conn in connection_map.items())
+    )
+    for server_tools_, servers_, failures_ in per_server:
+        agent_tools.extend(server_tools_)
+        loaded_servers.extend(servers_)
+        failures.extend(failures_)
 
     logger.info(
         "Loaded %d MCP tools from %d servers with %d server failures",

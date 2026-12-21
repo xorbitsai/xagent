@@ -220,6 +220,7 @@ def test_public_preview_relative_asset_restores_durable_only_file_from_minio(
         preview_asset = app.client.get(
             f"/api/files/public/preview/{html_file_id}",
             params={"relative_path": "assets/app.js"},
+            headers=app.headers,
         )
 
         assert preview_asset.status_code == 200
@@ -450,7 +451,9 @@ async def test_create_kb_from_file_tool_restores_durable_only_upload_from_minio(
         fake_run_document_ingestion,
     )
 
-    tool = CreateKnowledgeBaseFromFileTool(user_id=user.id, is_admin=False)
+    tool = CreateKnowledgeBaseFromFileTool(
+        user_id=user.id, is_admin=False, embedding_model_id=None
+    )
     result = await tool.run_json_async(
         {"file_ids": [seeded.file_id], "collection_name": "agent_file_kb"}
     )
@@ -735,7 +738,8 @@ def test_file_routes_reject_cross_user_access_and_keep_minio_object(
             ("DELETE", f"/api/files/{file_id}"),
         ]:
             response = app.client.request(method, path, headers=other_headers)
-            assert response.status_code == 403
+            assert response.status_code == 404
+            assert response.json() == {"detail": "File not found"}
 
         assert minio_storage.exists(storage_key)
         assert minio_storage.object_bytes(storage_key) == b"source from minio\n"

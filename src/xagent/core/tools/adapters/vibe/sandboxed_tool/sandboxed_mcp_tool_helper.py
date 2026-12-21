@@ -13,16 +13,17 @@ from dataclasses import dataclass
 from mcp.types import Tool as MCPTool
 
 from ......sandbox.base import Sandbox
+from ......sandbox.tool_runtime.bundle import build_runtime_command, sandbox_connection
 from ....core.mcp.sessions import Connection
 from ....core.mcp.tools import (
     SANDBOX_RAW_ANNOTATIONS_KEY,
     attach_raw_annotations,
 )
 from ..base import AbstractBaseTool
+from ..mcp_tool_allowlist import filter_tools_by_read_only_allowlist
 from .sandbox_config import SandboxConfig, set_instance_sandbox_config
 from .sandboxed_tool_wrapper import (
     SANDBOX_BASE_DEPENDENCIES,
-    SANDBOX_SRC_ROOT,
     SandboxDependencyManager,
     _SandboxLeaseProviderLike,
     _write_sandbox_file_cancellation_safe,
@@ -31,10 +32,6 @@ from .sandboxed_tool_wrapper import (
 )
 
 logger = logging.getLogger(__name__)
-
-_MCP_RUNNER_PATH = (
-    f"{SANDBOX_SRC_ROOT}/xagent/core/tools/adapters/vibe/sandboxed_tool/mcp_runner.py"
-)
 
 _MCP_SANDBOX_COMMANDS = {"npx", "uvx"}
 _MCP_SANDBOX_TIMEOUT_SECONDS = 60
@@ -91,9 +88,19 @@ def requires_sandbox_mcp_connection(connection: Connection) -> bool:
     )
 
 
-def _serialize_connection(connection: Connection) -> str:
-    """Serialize a connection dict for a private sandbox-side file."""
-    return json.dumps(connection, ensure_ascii=False)
+async def ensure_sandbox_mcp_dependencies(
+    sandbox: Sandbox | _SandboxLeaseProviderLike,
+) -> None:
+    """Install the sandbox-side MCP dependencies once, ahead of a fan-out.
+
+    ``list_tools_in_sandbox`` does the same per server, inside that server's
+    wall-clock bound and under a per-sandbox lock. When servers load
+    concurrently on a fresh sandbox every one of them would spend part of its
+    bound waiting for the first install, so callers run this once first.
+    """
+    await SandboxDependencyManager.ensure_requirements(
+        resolve_primary_sandbox(sandbox), _SANDBOX_MCP_DEPENDENCIES
+    )
 
 
 async def list_tools_in_sandbox(
@@ -121,21 +128,19 @@ async def list_tools_in_sandbox(
         # survive this listing attempt.
         await _write_sandbox_file_cancellation_safe(
             target_sandbox,
-            _serialize_connection(connection),
+            json.dumps(
+                {"kind": "mcp_list", "connection": sandbox_connection(connection)},
+                ensure_ascii=False,
+            ),
             connection_file,
             overwrite=False,
         )
         try:
+            command = build_runtime_command(
+                request_file=connection_file, result_file=result_file
+            )
             result = await asyncio.wait_for(
-                target_sandbox.exec(
-                    "python",
-                    _MCP_RUNNER_PATH,
-                    "--connection-file",
-                    connection_file,
-                    "--result-file",
-                    result_file,
-                    env={"PYTHONPATH": SANDBOX_SRC_ROOT},
-                ),
+                target_sandbox.exec(command[0], *command[1:], env={"PYTHONPATH": ""}),
                 timeout=timeout_seconds,
             )
         except asyncio.TimeoutError as exc:
@@ -192,7 +197,9 @@ async def list_tools_in_sandbox(
         return tools
     finally:
         try:
-            await target_sandbox.exec("rm", "-f", connection_file, result_file)
+            await target_sandbox.exec(
+                "rm", "-f", connection_file, result_file, result_file + ".runtime.pyz"
+            )
         except Exception:
             pass
 
@@ -203,7 +210,9 @@ async def load_sandboxed_mcp_tools(
     tool_builder: Callable[[MCPTool], AbstractBaseTool],
 ) -> SandboxedMCPLoadResult:
     """Load MCP tool metadata in sandbox and wrap built tools for sandboxed calls."""
-    mcp_tools = await list_tools_in_sandbox(sandbox, connection)
+    mcp_tools = filter_tools_by_read_only_allowlist(
+        await list_tools_in_sandbox(sandbox, connection), connection
+    )
     wrapped_tools: list[AbstractBaseTool] = []
     adapter_error_types: list[str] = []
     wrap_error_types: list[str] = []

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -9,11 +11,18 @@ from enum import Enum
 from io import BytesIO
 from math import ceil, floor
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, BinaryIO
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import UUID
 
-from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
+from PIL import (
+    ExifTags,
+    Image,
+    ImageFile,
+    ImageOps,
+    JpegImagePlugin,
+    UnidentifiedImageError,
+)
 from sqlalchemy.orm import Session
 
 from ...config import (
@@ -42,12 +51,19 @@ _IMAGE_MEDIA_TYPES = {
     ".jpg": "image/jpeg",
     ".png": "image/png",
 }
+# The connector-image purpose also delivers WebP; Instagram and Facebook do not.
+_CONNECTOR_IMAGE_MEDIA_TYPES = {**_IMAGE_MEDIA_TYPES, ".webp": "image/webp"}
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+_JPEG_END_OF_IMAGE = b"\xff\xd9"
 
 
 class ExternalMediaPurpose(str, Enum):
     """Providers allowed to receive a purpose-scoped media URL."""
 
     INSTAGRAM_PUBLISH = "instagram-publish"
+    FACEBOOK_PUBLISH = "facebook-publish"
+    CONNECTOR_IMAGE = "connector-image"
 
 
 class ExternalMediaError(RuntimeError):
@@ -62,8 +78,46 @@ class ExternalMediaUnavailable(ExternalMediaError):
     """The image exists but cannot currently be delivered externally."""
 
 
+class ExternalMediaNotConfigured(ExternalMediaUnavailable):
+    """This deployment has no public HTTPS base URL to deliver media from."""
+
+
+class ExternalMediaUnsupportedImage(ExternalMediaUnavailable):
+    """The image's type, size or encoding cannot be delivered for this purpose."""
+
+
+class ExternalMediaOutOfScope(ExternalMediaUnavailable):
+    """External media cannot reach the image's bytes within its own scope.
+
+    It trusts a local copy only inside the user's upload root with no symbolic
+    link below it, and otherwise needs the durable object. A workspace may
+    still read a local copy elsewhere under its own rules.
+    """
+
+
 class ExternalMediaTicketRejected(ExternalMediaError):
-    """A public delivery ticket is invalid, expired, or scope-mismatched."""
+    """A public delivery ticket is invalid, expired, or scope-mismatched.
+
+    ``purpose`` and ``file_id`` are what the ticket names and the normalized id
+    of the requested file, set only when the ticket was read far enough to know
+    the purpose; a ticket that does not decode has neither. ``reason`` is a
+    bounded label for the rejection, ``"expired"`` only for a connector-image
+    ticket whose signature, type, purpose and file verified and whose only
+    defect is its expiry.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        purpose: ExternalMediaPurpose | None = None,
+        file_id: str | None = None,
+        reason: str = "ticket_rejected",
+    ) -> None:
+        super().__init__(message)
+        self.purpose = purpose
+        self.file_id = file_id
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -80,7 +134,14 @@ class RedeemedExternalMedia:
     media_type: str
 
 
+# Matches the Facebook connector's own limit for an uploaded image.
+FACEBOOK_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 INSTAGRAM_MAX_JPEG_BYTES = 8 * 1024 * 1024
+# A source may be larger than the JPEG Meta accepts, since it is converted
+# first (a large generated PNG, say). This limit bounds what Pillow reads: it
+# reads a PNG chunk or JPEG segment it does not decode in full, and keeps some,
+# so its memory follows the file's size, not its pixels.
+INSTAGRAM_MAX_SOURCE_BYTES = 50 * 1024 * 1024
 INSTAGRAM_MIN_ASPECT_RATIO = 4 / 5
 INSTAGRAM_MAX_ASPECT_RATIO = 1.91
 INSTAGRAM_MIN_WIDTH = 320
@@ -88,6 +149,7 @@ INSTAGRAM_MAX_WIDTH = 1440
 INSTAGRAM_MAX_SOURCE_PIXELS = 25_000_000
 INSTAGRAM_MAX_JPEG_SOURCE_PIXELS = 100_000_000
 _INSTAGRAM_IMAGE_FORMATS = ["PNG", "JPEG"]
+_CONNECTOR_IMAGE_FORMATS = ["PNG", "JPEG", "WEBP"]
 _INSTAGRAM_PROCESSING_ERRORS = (
     OSError,
     UnidentifiedImageError,
@@ -108,12 +170,50 @@ def _normalized_file_id(value: str) -> str:
         raise ExternalMediaNotFound("Registered image was not found") from None
 
 
-def _image_media_type(record: Any) -> str:
-    filename = str(getattr(record, "filename", "") or "").strip().lower()
-    media_type = _IMAGE_MEDIA_TYPES.get(Path(filename).suffix)
-    if media_type is None:
-        raise ExternalMediaUnavailable("Instagram accepts PNG or JPEG images")
-    return media_type
+def _is_webp_signature(content: bytes) -> bool:
+    return content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+
+
+def delivered_image_media_type(content: bytes, registered_type: str) -> str:
+    """The type of the image bytes being delivered, read from their signature.
+
+    Issuance accepts PNG or JPEG bytes under any of .png, .jpg or .jpeg, and
+    image_tool saves every edited image as .png, so the extension can name the
+    wrong one of the two; delivery sends nosniff, so the declared type is
+    final. Bytes with neither signature keep the registered type.
+    """
+    if content.startswith(_PNG_SIGNATURE):
+        return "image/png"
+    if content.startswith(_JPEG_SIGNATURE):
+        return "image/jpeg"
+    return registered_type
+
+
+def delivered_connector_image_media_type(content: bytes, registered_type: str) -> str:
+    """The type of the connector-image bytes being delivered, from their signature.
+
+    Reads the WebP signature, then falls back to ``delivered_image_media_type``
+    for PNG and JPEG, so bytes with no known signature keep the registered type.
+    """
+    if _is_webp_signature(content):
+        return "image/webp"
+    return delivered_image_media_type(content, registered_type)
+
+
+_CONNECTOR_IMAGE_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+
+
+def connector_image_filename(file_id: str, media_type: str) -> str:
+    """The file name a connector-image delivery carries: the id and a type suffix.
+
+    The name the user uploaded the file under is never sent to the connector.
+    ``media_type`` is one ``delivered_connector_image_media_type`` returns.
+    """
+    return f"{file_id}.{_CONNECTOR_IMAGE_EXTENSIONS[media_type]}"
 
 
 def _load_record(
@@ -122,6 +222,7 @@ def _load_record(
     file_id: str,
     user_id: int,
     task_id: int,
+    purpose: ExternalMediaPurpose,
 ) -> UploadedFile:
     record = (
         db.query(UploadedFile)
@@ -139,8 +240,27 @@ def _load_record(
         or record.storage_status not in {"available", "legacy"}
     ):
         raise ExternalMediaNotFound("Registered image was not found")
-    _image_media_type(record)
+    _registered_media_type(record, purpose)
     return record
+
+
+def _registered_media_type(record: Any, purpose: ExternalMediaPurpose) -> str:
+    """The media type a registered file's name declares, for ``purpose``.
+
+    The connector-image purpose also takes WebP; Instagram and Facebook take
+    PNG or JPEG only, each with its own message.
+    """
+    if purpose is ExternalMediaPurpose.CONNECTOR_IMAGE:
+        media_types = _CONNECTOR_IMAGE_MEDIA_TYPES
+        message = "Only PNG, JPEG or WebP images can be delivered"
+    else:
+        media_types = _IMAGE_MEDIA_TYPES
+        message = "Only PNG or JPEG images can be delivered"
+    filename = str(getattr(record, "filename", "") or "").strip().lower()
+    media_type = media_types.get(Path(filename).suffix)
+    if media_type is None:
+        raise ExternalMediaUnsupportedImage(message)
+    return media_type
 
 
 def _encode_ticket(
@@ -182,20 +302,28 @@ def issue_external_media_url(
         file_id=normalized_file_id,
         user_id=int(user_id),
         task_id=int(task_id),
+        purpose=purpose,
     )
     ttl = get_external_media_url_ttl_seconds()
     base_url = get_s2s_api_base_url()
     if not base_url:
-        raise ExternalMediaUnavailable(
+        raise ExternalMediaNotConfigured(
             "A public HTTPS XAGENT_S2S_API_BASE_URL or XAGENT_PUBLIC_API_BASE_URL "
             "is required for external media delivery"
         )
     if urlsplit(base_url).scheme != "https":
-        raise ExternalMediaUnavailable(
+        raise ExternalMediaNotConfigured(
             "XAGENT_S2S_API_BASE_URL (or XAGENT_PUBLIC_API_BASE_URL when S2S is "
             "unset) must be HTTPS for external media delivery"
         )
-    _validate_instagram_record(record)
+    if purpose is ExternalMediaPurpose.INSTAGRAM_PUBLISH:
+        _validate_instagram_record(record)
+    elif purpose is ExternalMediaPurpose.FACEBOOK_PUBLISH:
+        _validate_facebook_record(record)
+    elif purpose is ExternalMediaPurpose.CONNECTOR_IMAGE:
+        _validate_connector_image_record(record)
+    else:
+        raise ExternalMediaUnavailable("External media purpose is not supported")
     ticket = _encode_ticket(
         file_id=normalized_file_id,
         user_id=int(user_id),
@@ -209,6 +337,39 @@ def issue_external_media_url(
         expires_in=ttl,
         direct_object_url=False,
     )
+
+
+def _expired_ticket_rejection(
+    ticket: str, normalized_file_id: str
+) -> ExternalMediaTicketRejected:
+    """The rejection for an expired ticket, attributed only when it is verified.
+
+    The signature is still checked; only the expiry is waived. The rejection
+    carries the purpose and file only for a connector-image ticket naming the
+    requested file, so a ticket of another purpose or file stays unattributed.
+    """
+    rejected = ExternalMediaTicketRejected("Invalid or expired external media ticket")
+    try:
+        claims = jwt.decode(
+            ticket,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_exp": False, "verify_sub": False},
+        )
+    except JWTError:
+        return rejected
+    if (
+        claims.get("type") == EXTERNAL_MEDIA_TICKET_TYPE
+        and claims.get("purpose") == ExternalMediaPurpose.CONNECTOR_IMAGE.value
+        and claims.get("file_id") == normalized_file_id
+    ):
+        return ExternalMediaTicketRejected(
+            "Invalid or expired external media ticket",
+            purpose=ExternalMediaPurpose.CONNECTOR_IMAGE,
+            file_id=normalized_file_id,
+            reason="expired",
+        )
+    return rejected
 
 
 def redeem_external_media_ticket(
@@ -227,6 +388,8 @@ def redeem_external_media_ticket(
             algorithms=[JWT_ALGORITHM],
             options={"verify_sub": False},
         )
+    except jwt.ExpiredSignatureError:
+        raise _expired_ticket_rejection(ticket, normalized_file_id) from None
     except (ExternalMediaNotFound, JWTError):
         raise ExternalMediaTicketRejected(
             "Invalid or expired external media ticket"
@@ -245,7 +408,11 @@ def redeem_external_media_ticket(
         or type(user_id) is not int
         or type(task_id) is not int
     ):
-        raise ExternalMediaTicketRejected("Invalid or expired external media ticket")
+        raise ExternalMediaTicketRejected(
+            "Invalid or expired external media ticket",
+            purpose=purpose,
+            file_id=normalized_file_id,
+        )
 
     try:
         record = _load_record(
@@ -253,42 +420,232 @@ def redeem_external_media_ticket(
             file_id=normalized_file_id,
             user_id=user_id,
             task_id=task_id,
+            purpose=purpose,
         )
     except ExternalMediaNotFound:
         raise ExternalMediaTicketRejected(
-            "Invalid or expired external media ticket"
+            "Invalid or expired external media ticket",
+            purpose=purpose,
+            file_id=normalized_file_id,
         ) from None
     return RedeemedExternalMedia(
         record=record,
         purpose=purpose,
-        media_type=_image_media_type(record),
+        media_type=_registered_media_type(record, purpose),
     )
 
 
-def _validate_instagram_source(image: Image.Image) -> None:
+# SOFn markers carry the frame header; C4 (DHT), C8 (JPG) and CC (DAC) do not.
+_JPEG_FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+# Lossless frames: SOF3, and SOF7, SOF11 and SOF15, which libjpeg cannot decode.
+_JPEG_LOSSLESS_FRAME_MARKERS = frozenset({0xC3, 0xC7, 0xCB, 0xCF})
+# TEM and RST0-RST7 stand alone, with no length.
+_JPEG_MARKERS_WITHOUT_LENGTH = frozenset({0x01, *range(0xD0, 0xD8)})
+
+
+def _jpeg_markers(stream: IO[bytes] | None) -> tuple[int | None, bool]:
+    """A JPEG's frame marker, and whether its first scan omits components.
+
+    A first scan that codes fewer components than the frame makes libjpeg
+    keep coefficients for the whole image, as for a progressive JPEG
+    (``has_multiple_scans`` in its ``jdinput.c``). The markers are read up to
+    the first scan as libjpeg reads them: stray bytes, FF fill bytes and
+    stuffed FF00 pairs before a marker are skipped, and each segment by its
+    length. Markers that cannot be read that far count as omitting components,
+    so they never earn the higher limit; the frame marker is then the one read
+    so far, or None. The stream's position is kept.
+    """
+    if stream is None:
+        return None, True
+    position = stream.tell()
+    frame_marker = None
+    try:
+        stream.seek(0)
+        if stream.read(2) != b"\xff\xd8":
+            return None, True
+        frame_components = None
+        while True:
+            byte = stream.read(1)
+            if byte != b"\xff":
+                if not byte:
+                    return frame_marker, True
+                continue
+            while byte == b"\xff":
+                byte = stream.read(1)
+            if not byte or byte in (b"\xd8", b"\xd9"):
+                return frame_marker, True
+            marker = byte[0]
+            if marker == 0 or marker in _JPEG_MARKERS_WITHOUT_LENGTH:
+                continue
+            header = stream.read(2)
+            length = int.from_bytes(header, "big") - 2
+            if len(header) < 2 or length < 0:
+                return frame_marker, True
+            if marker == 0xDA:
+                scan = stream.read(1)
+                return frame_marker, (
+                    frame_components is None or not scan or scan[0] < frame_components
+                )
+            if marker in _JPEG_FRAME_MARKERS:
+                frame_marker = marker
+                frame = stream.read(length)
+                if len(frame) < 6:
+                    return frame_marker, True
+                frame_components = frame[5]
+            else:
+                stream.seek(length, os.SEEK_CUR)
+    finally:
+        stream.seek(position)
+
+
+def _validate_instagram_source(image: ImageFile.ImageFile) -> None:
     if image.width <= 0 or image.height <= 0:
         raise ExternalMediaUnavailable("Registered image has invalid dimensions")
-    pixel_limit = (
-        INSTAGRAM_MAX_JPEG_SOURCE_PIXELS
-        if image.format == "JPEG"
-        else INSTAGRAM_MAX_SOURCE_PIXELS
-    )
-    if image.width * image.height > pixel_limit:
+    # The higher JPEG limit relies on draft() letting libjpeg decode a JPEG at
+    # a fraction of its size. That takes a draft target well below the image's
+    # size, which instagram_jpeg_bytes() asks for by drafting to the size it
+    # sends, and a JPEG coded in one scan. With more than one (progressive, or
+    # a first scan that codes only some components) libjpeg keeps coefficients
+    # for the whole image whatever draft() asks for: about 370 MB at 100
+    # million pixels, and about 650 MB without chroma subsampling. A lossless
+    # JPEG is never drafted smaller (see instagram_jpeg_bytes). Those JPEGs
+    # get the PNG limit. Within it both limits pass, so the markers are read only
+    # above it.
+    pixels = image.width * image.height
+    if image.format != "JPEG":
+        pixel_limit, kind = INSTAGRAM_MAX_SOURCE_PIXELS, str(image.format)
+    elif image.info.get("progressive"):
+        pixel_limit, kind = INSTAGRAM_MAX_SOURCE_PIXELS, "progressive JPEG"
+    elif pixels <= INSTAGRAM_MAX_SOURCE_PIXELS:
+        return
+    else:
+        frame_marker, first_scan_omits_components = _jpeg_markers(image.fp)
+        if frame_marker in _JPEG_LOSSLESS_FRAME_MARKERS:
+            pixel_limit, kind = INSTAGRAM_MAX_SOURCE_PIXELS, "lossless JPEG"
+        elif first_scan_omits_components:
+            pixel_limit, kind = INSTAGRAM_MAX_SOURCE_PIXELS, "multi-scan JPEG"
+        else:
+            pixel_limit, kind = INSTAGRAM_MAX_JPEG_SOURCE_PIXELS, "single-scan JPEG"
+    if pixels > pixel_limit:
         raise ExternalMediaUnavailable(
-            "Registered image exceeds the Instagram source pixel limit"
+            "Registered image exceeds the Instagram source pixel limit of "
+            f"{pixel_limit:,} for {kind}; downscale it and try again"
         )
 
 
-def _local_record_path_is_trusted(record: UploadedFile, path: Path) -> bool:
+def _below_user_root(record: UploadedFile, path: Path) -> tuple[Path, Path] | None:
+    """The owner's upload root a path lies in, and the part of the path below it.
+
+    The root may be a link (a mounted volume can be), so it is tried both as
+    configured and resolved; it must still resolve inside the uploads directory.
+    """
     uploads_root = get_uploads_dir().resolve()
-    user_root = scoped_user_root(get_uploads_dir(), int(record.user_id)).resolve()
-    resolved = path.resolve()
-    return resolved.is_relative_to(uploads_root) and resolved.is_relative_to(user_root)
+    user_root = scoped_user_root(get_uploads_dir(), int(record.user_id))
+    candidate = Path(os.path.abspath(path))
+    for base in (Path(os.path.abspath(user_root)), user_root.resolve()):
+        try:
+            below = candidate.relative_to(base)
+        except ValueError:
+            continue
+        if not base.resolve().is_relative_to(uploads_root):
+            return None
+        return base, below
+    return None
 
 
-def _validate_instagram_header(path: Path) -> None:
+def local_record_path_is_trusted(record: UploadedFile, path: Path) -> bool:
+    """Whether a local copy may be delivered externally instead of the durable one.
+
+    The path must lie inside the record owner's upload root, and nothing below
+    that root may be a symbolic link: a registered file replaced by a link
+    would otherwise deliver another task's image. The root itself may be a
+    link, as a mounted volume can be. Delivery opens the file again with
+    ``open_delivery_file``, which holds the same rule at the moment of opening.
+    """
+    anchored = _below_user_root(record, path)
+    if anchored is None:
+        return False
+    current, below = anchored
+    for part in below.parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return True
+
+
+def open_delivery_file(record: UploadedFile, path: Path) -> BinaryIO:
+    """Open a registered image for issuing or delivery, without following links.
+
+    Checking a path and opening it are separate steps, and a file replaced by a
+    link in between would read the link's target. Below the owner's upload root
+    each component is opened relative to its parent's descriptor with
+    ``O_NOFOLLOW``, so the bytes come from the file the check allowed, or the
+    open fails. The root itself may be a link. Any other path is a host-private
+    copy from durable storage; only the file itself must not be a link.
+
+    Raises ``OSError`` when the file cannot be opened this way or is not a
+    regular file.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    anchored = _below_user_root(record, path)
+    names: tuple[str, ...]
+    if anchored is None:
+        directory, names = Path(os.path.abspath(path)).parent, (path.name,)
+    else:
+        directory, below = anchored
+        names = below.parts
+    if not names:
+        raise IsADirectoryError(str(path))
+    current_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with Image.open(path, formats=_INSTAGRAM_IMAGE_FORMATS) as image:
+        for name in names[:-1]:
+            next_fd = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=current_fd
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+        file_fd = os.open(
+            names[-1],
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow,
+            dir_fd=current_fd,
+        )
+    finally:
+        os.close(current_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise FileNotFoundError(str(path))
+        return os.fdopen(file_fd, "rb")
+    except BaseException:
+        os.close(file_fd)
+        raise
+
+
+def read_instagram_source(source: BinaryIO) -> BytesIO:
+    """Read an opened Instagram source into memory, within its byte limit.
+
+    Pillow is given this copy, never the file, so it cannot read more than the
+    limit. A file already over the limit is refused unread; reading at most one
+    byte past it catches a file the sandbox grows or rewrites after that check.
+
+    Raises ``ExternalMediaUnavailable`` when the file is over the limit (the
+    route answers it with 422; it is not an ``OSError``, so issuance's
+    ``except OSError`` lets it through), and ``OSError`` when the file cannot
+    be read.
+    """
+    limit = INSTAGRAM_MAX_SOURCE_BYTES
+    if os.fstat(source.fileno()).st_size <= limit:
+        content = source.read(limit + 1)
+        if len(content) <= limit:
+            return BytesIO(content)
+    raise ExternalMediaUnavailable(
+        f"Registered image exceeds the {limit // (1024 * 1024)} MB Instagram "
+        "source limit; compress or downscale it and try again"
+    )
+
+
+def _validate_instagram_header(source: BinaryIO) -> None:
+    try:
+        with Image.open(source, formats=_INSTAGRAM_IMAGE_FORMATS) as image:
             _validate_instagram_source(image)
     except ExternalMediaUnavailable:
         raise
@@ -298,11 +655,11 @@ def _validate_instagram_header(path: Path) -> None:
         ) from exc
 
 
-def _validate_instagram_record(record: UploadedFile) -> None:
+def _materialize_record(record: UploadedFile) -> Path:
     file_ref = ManagedFileRef(record)
     try:
         path = file_ref.materialize(
-            allow_existing_local=_local_record_path_is_trusted(
+            allow_existing_local=local_record_path_is_trusted(
                 record,
                 file_ref.local_path,
             )
@@ -312,22 +669,141 @@ def _validate_instagram_record(record: UploadedFile) -> None:
             "Registered image failed integrity verification"
         ) from exc
     except (DurableObjectMissingError, FilePublicationUnavailable) as exc:
-        raise ExternalMediaUnavailable(
-            "Registered image bytes are unavailable"
-        ) from exc
+        raise ExternalMediaOutOfScope("Registered image bytes are unavailable") from exc
     except DurableStorageOperationError as exc:
         raise ExternalMediaUnavailable(
             "Registered image could not be prepared for external delivery"
         ) from exc
-    _validate_instagram_header(path)
+    return path
 
 
-def instagram_image_requires_normalization(path: Path) -> bool:
-    """Return whether a local image must be normalized before Instagram fetches it."""
+def _validate_instagram_record(record: UploadedFile) -> None:
+    path = _materialize_record(record)
+    try:
+        # The same safe open as delivery: a FIFO or link swapped in after
+        # materialization fails here instead of blocking or being followed.
+        with open_delivery_file(record, path) as source:
+            content = read_instagram_source(source)
+    except OSError as exc:
+        raise ExternalMediaUnavailable(
+            "Registered image could not be read for external delivery"
+        ) from exc
+    _validate_instagram_header(content)
+
+
+def _validate_facebook_record(record: UploadedFile) -> None:
+    """Facebook fetches the image as stored: a whole PNG or JPEG within 10 MB.
+
+    Reading and decoding fail differently on purpose. An unreadable file is a
+    storage problem (base ``ExternalMediaUnavailable``); a file that reads but
+    is the wrong type, too large or does not decode is an unsupported image,
+    which a connector able to upload the bytes itself may still take.
+    """
+    _validate_fetched_image_record(
+        record,
+        purpose=ExternalMediaPurpose.FACEBOOK_PUBLISH,
+        formats=_INSTAGRAM_IMAGE_FORMATS,
+        format_error="Registered image could not be decoded as PNG or JPEG",
+    )
+
+
+def _validate_connector_image_record(record: UploadedFile) -> None:
+    """A connector fetches the image as stored: a whole PNG, JPEG or WebP within 10 MB.
+
+    The rule is the Facebook one with WebP added, and fails the same way.
+    """
+    _validate_fetched_image_record(
+        record,
+        purpose=ExternalMediaPurpose.CONNECTOR_IMAGE,
+        formats=_CONNECTOR_IMAGE_FORMATS,
+        format_error="Registered image could not be decoded as PNG, JPEG or WebP",
+    )
+
+
+def _validate_fetched_image_record(
+    record: UploadedFile,
+    *,
+    purpose: ExternalMediaPurpose,
+    formats: list[str],
+    format_error: str,
+) -> None:
+    """Check an image a provider fetches as stored, for ``purpose``.
+
+    Shared by the Facebook and connector-image purposes, so a later hardening
+    applies to both. An unreadable file is a storage problem (base
+    ``ExternalMediaUnavailable``); a file that reads but has the wrong type,
+    is over 10 MB or fails the format check below is an unsupported image
+    (``format_error``).
+    """
+    _registered_media_type(record, purpose)
+    path = _materialize_record(record)
+    try:
+        # Pin the opened file and bound the read even if a sandbox writer grows it.
+        with open_delivery_file(record, path) as source:
+            content = source.read(FACEBOOK_MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise ExternalMediaUnavailable(
+            "Registered image could not be read for external delivery"
+        ) from exc
+    if len(content) > FACEBOOK_MAX_IMAGE_BYTES:
+        raise ExternalMediaUnsupportedImage("Registered image exceeds the 10 MB limit")
+    try:
+        # No check here decodes pixels. PNG's verify() reads every chunk and
+        # checks its CRC, so a truncated or damaged PNG fails. JPEG's verify()
+        # only parses the header, so the main image must also be seen to end;
+        # a JPEG damaged in the middle still passes. A WebP, opened only when
+        # ``formats`` names it, is checked by its RIFF header alone: it must
+        # name a WebP and a length equal to the bytes held. Its VP8/VP8L
+        # bitstream is not decoded, so a WebP of the right length with damaged
+        # image data passes. The bytes are in memory, so any error here is a
+        # format error, not a storage one.
+        with Image.open(BytesIO(content), formats=formats) as image:
+            image_format = image.format
+            image.verify()
+        if image_format in {"JPEG", "MPO"} and not _jpeg_main_image_ends(content):
+            raise SyntaxError("JPEG ends before its main image does")
+        if image_format == "WEBP" and not _webp_length_matches(content):
+            raise SyntaxError("WebP length does not match its RIFF header")
+    except Exception as exc:
+        raise ExternalMediaUnsupportedImage(format_error) from exc
+
+
+def _webp_length_matches(content: bytes) -> bool:
+    """Whether ``content`` is a RIFF WebP whose length field matches its size."""
+    return (
+        len(content) >= 12
+        and _is_webp_signature(content)
+        and int.from_bytes(content[4:8], "little") + 8 == len(content)
+    )
+
+
+def _jpeg_main_image_ends(content: bytes) -> bool:
+    """Whether the end-of-image marker follows the main image's scan data.
+
+    Pillow's JPEG open stops right after the first start-of-scan header, so
+    the position it leaves is where the main image's scan data begins. An EXIF
+    thumbnail ends with its own marker before that point and does not count;
+    data after the marker, such as extra MPF images, is allowed. The plugin is
+    opened directly because ``Image.open`` turns a JPEG carrying MPF images
+    into an ``MpoImageFile``, which rewinds to the start of the file.
+    """
+    buffer = BytesIO(content)
+    with JpegImagePlugin.JpegImageFile(buffer):
+        scan_start = buffer.tell()
+    return content.find(_JPEG_END_OF_IMAGE, scan_start) != -1
+
+
+def instagram_image_requires_normalization(source: BytesIO) -> bool:
+    """Return whether a local image must be normalized before Instagram fetches it.
+
+    ``source`` is the bounded copy ``read_instagram_source`` returns, so Pillow
+    never reads the file itself.
+    """
 
     try:
-        file_size = path.stat().st_size
-        with Image.open(path, formats=_INSTAGRAM_IMAGE_FORMATS) as image:
+        with source.getbuffer() as content:
+            file_size = content.nbytes
+        with Image.open(source, formats=_INSTAGRAM_IMAGE_FORMATS) as image:
             _validate_instagram_source(image)
             if image.format != "JPEG":
                 return True
@@ -340,7 +816,12 @@ def instagram_image_requires_normalization(path: Path) -> bool:
                 or not INSTAGRAM_MIN_WIDTH <= image.width <= INSTAGRAM_MAX_WIDTH
                 or not INSTAGRAM_MIN_ASPECT_RATIO <= ratio <= INSTAGRAM_MAX_ASPECT_RATIO
             )
-            if requires_normalization:
+            # Few decoders read a lossless JPEG, and Meta is not known to, so
+            # one is converted rather than sent as stored.
+            if (
+                requires_normalization
+                or _jpeg_markers(image.fp)[0] in _JPEG_LOSSLESS_FRAME_MARKERS
+            ):
                 return True
             image.load()
             return False
@@ -361,21 +842,24 @@ def _instagram_canvas_size(image: Image.Image) -> tuple[int, int]:
     return image.size
 
 
-def _resize_for_instagram_canvas(image: Image.Image) -> Image.Image:
+def _instagram_fitted_size(width: int, height: int) -> tuple[int, int]:
+    """An upright size scaled down to Instagram's maximum width and height.
+
+    It is never scaled up.
+    """
     max_height = floor(INSTAGRAM_MAX_WIDTH / INSTAGRAM_MIN_ASPECT_RATIO)
-    scale = min(
-        1.0,
-        INSTAGRAM_MAX_WIDTH / image.width,
-        max_height / image.height,
-    )
-    if scale < 1.0:
-        image = image.resize(
-            (
-                max(1, floor(image.width * scale)),
-                max(1, floor(image.height * scale)),
-            ),
-            Image.Resampling.LANCZOS,
-        )
+    scale = min(1.0, INSTAGRAM_MAX_WIDTH / width, max_height / height)
+    return max(1, floor(width * scale)), max(1, floor(height * scale))
+
+
+def _resize_for_instagram_canvas(
+    image: Image.Image, upright_size: tuple[int, int]
+) -> Image.Image:
+    # Fit from the source's full upright size, not the decoded one: a drafted
+    # JPEG is decoded smaller, and the size sent must not depend on that.
+    fitted = _instagram_fitted_size(*upright_size)
+    if image.size != fitted:
+        image = image.resize(fitted, Image.Resampling.LANCZOS)
 
     canvas_width, _ = _instagram_canvas_size(image)
     if canvas_width < INSTAGRAM_MIN_WIDTH:
@@ -393,14 +877,41 @@ def _resize_for_instagram_canvas(image: Image.Image) -> Image.Image:
     return image
 
 
-def instagram_jpeg_bytes(path: Path) -> bytes:
-    """Normalize a local image to Instagram's JPEG and aspect-ratio contract."""
+def instagram_jpeg_bytes(source: BytesIO) -> bytes:
+    """Normalize a local image to Instagram's JPEG and aspect-ratio contract.
+
+    ``source`` is the bounded copy ``read_instagram_source`` returns.
+    """
 
     try:
-        with Image.open(path, formats=_INSTAGRAM_IMAGE_FORMATS) as opened:
+        with Image.open(source, formats=_INSTAGRAM_IMAGE_FORMATS) as opened:
             _validate_instagram_source(opened)
+            # Orientations 5-8 swap width and height, as exif_transpose() does.
+            width, height = opened.size
+            turned = opened.getexif().get(ExifTags.Base.Orientation, 1) in (5, 6, 7, 8)
+            upright_size = (height, width) if turned else (width, height)
             if opened.format == "JPEG":
-                opened.draft("RGB", (INSTAGRAM_MAX_WIDTH, 1800))
+                # libjpeg scales a single-scan JPEG down by up to 8 toward the
+                # draft target, so ask for the size it is sent at. A fixed
+                # target box left a long, narrow image at full size.
+                fitted_width, fitted_height = _instagram_fitted_size(*upright_size)
+                target = (
+                    (fitted_height, fitted_width)
+                    if turned
+                    else (fitted_width, fitted_height)
+                )
+                # libjpeg does not scale a lossless JPEG: drafting one by 2 or
+                # more breaks its decode, and with Pillow 12.3.0 can crash the
+                # process. It is decoded at full size instead, within the PNG
+                # limit. Its markers are read only when draft() would scale.
+                scaled = (
+                    opened.width // target[0] >= 2 and opened.height // target[1] >= 2
+                )
+                if (
+                    not scaled
+                    or _jpeg_markers(opened.fp)[0] not in _JPEG_LOSSLESS_FRAME_MARKERS
+                ):
+                    opened.draft("RGB", target)
             image = ImageOps.exif_transpose(opened)
             image.load()
 
@@ -412,7 +923,7 @@ def instagram_jpeg_bytes(path: Path) -> bytes:
         else:
             image = image.convert("RGB")
 
-        image = _resize_for_instagram_canvas(image)
+        image = _resize_for_instagram_canvas(image, upright_size)
         canvas_size = _instagram_canvas_size(image)
         if canvas_size != image.size:
             canvas = Image.new("RGB", canvas_size, "white")

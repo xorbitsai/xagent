@@ -8,7 +8,7 @@ from typing import Any, Dict, List, NoReturn, Optional, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from ...config import (
     get_default_task_execution_mode,
@@ -64,6 +64,9 @@ from ..services.connector_runtime import (
     build_task_runtime_requirements,
     resolve_agent_runtime_requirements,
 )
+from ..services.conversation_storage_rollout import (
+    new_task_conversation_storage_version,
+)
 from ..services.expired_tasks import find_expired_task
 from ..services.hot_path_cache import (
     cache_get,
@@ -76,6 +79,10 @@ from ..services.hot_path_cache import (
 )
 from ..services.llm_utils import AutoModelUnavailableError, resolve_llms_from_names
 from ..services.managed_file_ref import async_ensure_uploaded_file_local_path
+from ..services.message_metadata import (
+    displayed_message_clause,
+    is_display_none_metadata,
+)
 from ..services.model_service import _get_visible_user_ids
 from ..services.public_trace_events import public_task_trace_filter
 from ..services.task_auto_recovery import current_auto_recovery_view
@@ -349,6 +356,11 @@ async def create_task(
             has_access = own_model is not None
             if not has_access:
                 return None
+            # A model the visibility hook hides from this user is not accessible.
+            from ..services.model_service import _passes_model_visibility_hook
+
+            if not _passes_model_visibility_hook(db, authenticated_user_id, db_model):
+                return None
 
             return str(db_model.model_id)
 
@@ -540,6 +552,16 @@ async def create_task(
             examples=examples_data,
             agent_id=request.agent_id,  # Set agent_id if provided
             is_visible=False if request.is_preview else request.is_visible,
+            conversation_storage_version=new_task_conversation_storage_version(
+                # The Builder preview (REST and WebSocket) shares this site
+                # with web chat; ``is_preview`` must be exactly True.
+                entry=(
+                    "agent_preview"
+                    if (task_agent_config or {}).get("is_preview") is True
+                    else "web_chat"
+                ),
+                owner_user_id=authenticated_user_id,
+            ),
         )
         selected_refs, connector_runtime_requirements = (
             resolve_agent_runtime_requirements(
@@ -824,7 +846,11 @@ async def get_tasks(
                     .replace("_", "\\_")
                 )
                 pattern = f"%{escaped}%"
-                legacy_messages = select(TaskChatMessage.task_id).where(
+                # Correlated to the outer task so the database only reads the
+                # messages of tasks already inside the user/visibility scope,
+                # instead of matching every user's messages first.
+                legacy_message_match = select(TaskChatMessage.id).where(
+                    TaskChatMessage.task_id == Task.id,
                     or_(
                         TaskChatMessage.role == "user",
                         and_(
@@ -835,10 +861,12 @@ async def get_tasks(
                         ),
                     ),
                     TaskChatMessage.content.ilike(pattern, escape="\\"),
+                    # Hidden messages are plumbing, not searchable conversation.
+                    displayed_message_clause(TaskChatMessage.message_metadata),
                 )
                 # SQL narrows candidates before the shared public projection
                 # applies provenance, audit/checkpoint and question visibility
-                # rules. Never match raw diagnostics or hidden event metadata.
+                # rules. Never match raw diagnostics or not-displayed event metadata.
                 candidate_events = (
                     db.query(TaskExecutionEvent)
                     .join(Task, Task.id == TaskExecutionEvent.task_id)
@@ -874,6 +902,10 @@ async def get_tasks(
                     except ValueError:
                         # Invalid/unknown persisted payloads fail closed.
                         continue
+                    if message and is_display_none_metadata(
+                        message.get("message_metadata")
+                    ):
+                        continue
                     if (
                         message
                         and message["role"] == "assistant"
@@ -899,7 +931,7 @@ async def get_tasks(
                         ),
                         and_(
                             Task.conversation_storage_version == 1,
-                            Task.id.in_(legacy_messages),
+                            legacy_message_match.exists(),
                         ),
                         and_(
                             Task.conversation_storage_version == 2,
@@ -965,7 +997,13 @@ async def get_tasks(
             query = (
                 query.order_by(ordering, Task.id.desc()).offset(offset).limit(per_page)
             )
-            tasks_query = query.all()
+            # Loaded without structured_output_record: reading the column from these
+            # objects, or from the same rows reached again through Session.get or a
+            # relationship in this session, raises; do not keep using these Task objects
+            # after a commit, because the reload after a commit reads the column back.
+            tasks_query = query.options(
+                defer(cast(Any, Task.structured_output_record), raiseload=True)
+            ).all()
 
             # Batch fetch agents for tasks with agent_id
             agent_ids = {task.agent_id for task in tasks_query if task.agent_id}

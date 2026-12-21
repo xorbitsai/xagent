@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
+from .....utils.blocking import run_blocking
 from ..core.schemas import DocumentProcessingStatus, TaskProgress
 from ..utils import validate_and_convert_user_id
 from .persistence import ProgressPersistence
@@ -26,6 +27,8 @@ class ProgressManager:
 
     _instance: Optional[ProgressManager] = None
     _instance_lock = threading.Lock()
+    PERSISTENCE_CLEANUP_INTERVAL_SECONDS = 3600
+    PERSISTENCE_CLEANUP_MAX_AGE_HOURS = 24
 
     def __new__(cls, *args: Any, **kwargs: Any) -> ProgressManager:
         """Ensure singleton pattern."""
@@ -48,6 +51,9 @@ class ProgressManager:
         self.broadcaster = broadcaster or progress_broadcaster
         self._active_tasks: Dict[str, TaskProgress] = {}
         self._lock = threading.RLock()
+        self._last_persistence_cleanup: Optional[float] = None
+        self._persistence_cleanup_running: bool = False
+        self._persistence_cleanup_task: Optional[asyncio.Task[None]] = None
         self._initialized: bool = True
 
         # For broadcasting from sync context to async broadcaster
@@ -96,9 +102,23 @@ class ProgressManager:
                 ):
                     logger.info("Task %s exists in terminal state, resetting", task_id)
                     self._active_tasks.pop(task_id, None)
-                else:
+                elif existing_task.user_id == user_id:
                     logger.warning("Task %s already exists, reusing", task_id)
                     return task_id
+                else:
+                    # Do not reuse an active task owned by another caller;
+                    # allocate a distinct id instead so progress stays isolated.
+                    base_task_id = task_id
+                    while task_id in self._active_tasks:
+                        task_id = f"{base_task_id}_{uuid.uuid4().hex[:8]}"
+                    logger.warning(
+                        "Task %s is already active for user %s; "
+                        "allocating %s for user %s",
+                        base_task_id,
+                        existing_task.user_id,
+                        task_id,
+                        user_id,
+                    )
 
             task_progress = TaskProgress(
                 task_id=task_id,
@@ -108,11 +128,10 @@ class ProgressManager:
                 metadata=metadata or {},
             )
 
-            self._active_tasks[task_id] = task_progress
-
-            # Persist initial state
-            # Critical failure: if we can't save initial state, we should fail early
+            # Persist initial state before publishing in memory so a failed save
+            # cannot leave an orphaned PENDING task the caller has no id to close.
             self.persistence.save_task_progress(task_progress)
+            self._active_tasks[task_id] = task_progress
 
             logger.info(
                 "Created progress task: %s (%s) for user %s",
@@ -128,6 +147,7 @@ class ProgressManager:
 
         now = time.time()
         tasks_to_remove = []
+        run_persistence_cleanup = False
 
         with self._lock:
             for task_id, task in self._active_tasks.items():
@@ -142,6 +162,62 @@ class ProgressManager:
             for task_id in tasks_to_remove:
                 self._active_tasks.pop(task_id, None)
                 logger.debug("Cleaned up stale task: %s", task_id)
+
+            last_cleanup = getattr(self, "_last_persistence_cleanup", None)
+            cleanup_running = getattr(self, "_persistence_cleanup_running", False)
+            if not cleanup_running and (
+                last_cleanup is None
+                or now < last_cleanup
+                or now - last_cleanup >= self.PERSISTENCE_CLEANUP_INTERVAL_SECONDS
+            ):
+                self._last_persistence_cleanup = now
+                self._persistence_cleanup_running = True
+                run_persistence_cleanup = True
+
+        if run_persistence_cleanup:
+            persistence = self.persistence
+            pending = True
+
+            def _run_cleanup() -> None:
+                nonlocal pending
+                with self._lock:
+                    if not pending:
+                        return
+                    pending = False
+                try:
+                    cleanup = getattr(persistence, "cleanup_old_tasks", None)
+                    if callable(cleanup):
+                        cleanup(max_age_hours=self.PERSISTENCE_CLEANUP_MAX_AGE_HOURS)
+                except Exception as exc:
+                    logger.debug("Failed to clean up old persisted tasks: %s", exc)
+                finally:
+                    with self._lock:
+                        self._persistence_cleanup_running = False
+
+            def _cleanup_done(task: asyncio.Task[None]) -> None:
+                nonlocal pending
+                with self._lock:
+                    if self._persistence_cleanup_task is task:
+                        self._persistence_cleanup_task = None
+                    # Cancellation can beat executor dispatch. Only release a
+                    # queued sweep here. A running worker owns its own cleanup.
+                    if pending:
+                        pending = False
+                        self._persistence_cleanup_running = False
+                        self._last_persistence_cleanup = None
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    logger.debug("Failed to schedule progress cleanup: %s", error)
+
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                _run_cleanup()
+            else:
+                sweep = loop.create_task(
+                    run_blocking(_run_cleanup), name="rag-progress-cleanup"
+                )
+                self._persistence_cleanup_task = sweep
+                sweep.add_done_callback(_cleanup_done)
 
     def get_task_progress(self, task_id: str) -> Optional[TaskProgress]:
         """Get current progress for a task."""

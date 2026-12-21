@@ -732,12 +732,15 @@ class TestToolsAvailableAPI:
         assert tool_display_categories.get("browser_navigate") == "Browser"
         assert tool_categories.get("browser_navigate") == "browser"
 
-        assert tool_display_categories.get("fetch_web_content") == "Web Search"
-        assert tool_categories.get("fetch_web_content") == "web_search"
+        assert tool_display_categories.get("fetch_web_content") == "Web Tools"
+        assert tool_categories.get("fetch_web_content") == "web_tools"
 
     def test_get_available_tools_marks_always_available_tools(self) -> None:
         from xagent.core.agent.context.skill_tool import LOAD_SKILL_TOOL_NAME
-        from xagent.core.tools.adapters.vibe.base import INTRINSIC_TOOL_NAMES
+        from xagent.core.tools.adapters.vibe.base import (
+            HOST_REGISTERED_INTRINSIC_TOOL_NAMES,
+            INTRINSIC_TOOL_NAMES,
+        )
 
         response = client.get(
             "/api/tools/available",
@@ -747,7 +750,8 @@ class TestToolsAvailableAPI:
         assert response.status_code == 200
         data = response.json()
         marked = {t["name"] for t in data["tools"] if t["always_available"]}
-        assert marked == INTRINSIC_TOOL_NAMES
+        # No host hook is registered, so host-registered tools are not listed.
+        assert marked == INTRINSIC_TOOL_NAMES - HOST_REGISTERED_INTRINSIC_TOOL_NAMES
         assert data["skill_loader_tool"] == LOAD_SKILL_TOOL_NAME
 
     def test_get_available_tools_requires_auth(self):
@@ -1763,3 +1767,44 @@ class TestAvailableToolsSandboxLifecycle:
         sandbox_manager.release.assert_awaited_once()
         release_args = sandbox_manager.release.await_args.args
         assert release_args[0] == "tools"
+
+
+@pytest.mark.asyncio
+async def test_available_tools_exposes_canonical_category_catalog(
+    monkeypatch,
+):
+    from xagent.core.tools.adapters.vibe.categories import (
+        category_catalog,
+    )
+    from xagent.web.api.tools import get_available_tools
+
+    harness = _AvailableToolsRouteHarness()
+    db = harness.install(monkeypatch)
+    response = await get_available_tools(
+        current_user=SimpleNamespace(id=7, is_admin=False), db=db
+    )
+    assert response["categories"] == category_catalog()
+    assert "legacy_categories" not in response
+
+
+@pytest.mark.asyncio
+async def test_configurable_search_provider_returns_its_runtime_category(monkeypatch):
+    from xagent.core.tools.adapters.vibe.api_tool import APITool
+    from xagent.web.api.tools import get_configurable_tools
+
+    monkeypatch.setattr(
+        "xagent.web.api.tools.list_configurable_tool_names",
+        lambda: ["tavily_web_search"],
+    )
+    monkeypatch.setattr(
+        "xagent.web.api.tools.get_tool_credential_view",
+        lambda *_args: {"configured": False, "fields": {}},
+    )
+    response = await get_configurable_tools(
+        current_user=SimpleNamespace(is_admin=True), db=object()
+    )
+    assert (
+        response["tools"][0]["category"]
+        == APITool().metadata.category.value
+        == "web_tools"
+    )

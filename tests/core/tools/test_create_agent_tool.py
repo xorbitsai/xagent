@@ -22,6 +22,7 @@ from xagent.core.tools.adapters.vibe.agent_tool import (
     UpdateAgentTool,
     _assignable_tool_categories,
     _coerce_db_task_id,
+    _DelegatedAgentDatabaseTraceHandler,
     _DelegatedAgentTaskEventTraceHandler,
     build_published_agent_tools_from_records,
     gen_agent_tool_name,
@@ -169,6 +170,62 @@ def test_agent_tool_child_tracer_persists_and_broadcasts(legacy_task_selection) 
     )
 
 
+async def test_delegated_store_is_not_cut_by_the_handler_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A delegated run's store finishes a write that outlasts the limit.
+
+    It stores the event for the parent task, so like the task's own store it
+    is not cancelled at ``trace_handler_timeout``.
+    """
+    import asyncio
+    import logging
+
+    from xagent.core.agent.trace import (
+        TraceAction,
+        TraceCategory,
+        TraceEventType,
+        Tracer,
+        TraceScope,
+        trace_handler_timeout,
+    )
+
+    stored: list[dict[str, Any]] = []
+
+    class SlowStore:
+        authoritative = False
+
+        async def handle_event(self, event: Any) -> None:
+            await asyncio.sleep(0.2)
+            stored.append(dict(event.data))
+
+    monkeypatch.setattr(
+        "xagent.web.tracing.task_database_handler",
+        lambda _task_id, build_id=None: SlowStore(),
+    )
+    tracer = Tracer()
+    tracer.add_handler(
+        _DelegatedAgentDatabaseTraceHandler(
+            task_id=77, build_id="child-run", metadata={"worker_task_id": "child-run"}
+        )
+    )
+
+    async def emit() -> None:
+        trace_handler_timeout.set(0.05)
+        await tracer.trace_event(
+            TraceEventType(TraceScope.ACTION, TraceAction.END, TraceCategory.TOOL),
+            task_id="child-run",
+            step_id="s",
+            data={"tool_name": "book"},
+        )
+
+    with caplog.at_level(logging.WARNING, logger="xagent.core.agent.trace"):
+        await asyncio.wait_for(asyncio.create_task(emit()), timeout=10)
+
+    assert stored == [{"tool_name": "book", "worker_task_id": "child-run"}]
+    assert caplog.messages == []
+
+
 def test_delegation_trace_data_caps_error_text() -> None:
     """The error text in delegation trace data must be capped like output is.
 
@@ -250,12 +307,14 @@ class TestCreateAgentTool:
             assert hidden not in categories
             assert hidden not in advertised(create_categories_line)
             assert hidden not in advertised(update_categories_line)
-        assert "basic" in categories
+        assert {"basic_tools", "code_execution", "web_tools"} <= set(categories)
+        assert "basic" not in categories
+        assert "web_search" not in categories
 
     def test_resolve_llm_tool_categories_trims_and_deduplicates(self) -> None:
-        assert resolve_llm_tool_categories([" file", "file", "basic "], "x") == [
+        assert resolve_llm_tool_categories([" file", "file", "basic_tools "], "x") == [
             "file",
-            "basic",
+            "basic_tools",
         ]
         assert resolve_llm_tool_categories([], "x") == []
 
@@ -2053,7 +2112,7 @@ class TestUpdateAgentTool:
     async def test_update_agent_refuses_invalid_tool_categories(
         self, session_local: Any, requested: Any
     ) -> None:
-        user_id, agent_id = _seed_agent(session_local, ["basic", "mcp:github"])
+        user_id, agent_id = _seed_agent(session_local, ["basic_tools", "mcp:github"])
         result = await UpdateAgentTool(
             session_factory=session_local, user_id=user_id
         ).run_json_async(
@@ -2063,17 +2122,17 @@ class TestUpdateAgentTool:
         assert result["status"] == "error"
         assert _stored(session_local, agent_id) == (
             "tc_agent",
-            ["basic", "mcp:github"],
+            ["basic_tools", "mcp:github"],
         )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("stored", "requested", "column"),
         [
-            (["basic", "mcp:github"], ["file"], ["file", "mcp:github"]),
-            (["basic", "mcp:github"], [], ["mcp:github"]),
+            (["basic_tools", "mcp:github"], ["file"], ["file", "mcp:github"]),
+            (["basic_tools", "mcp:github"], [], ["mcp:github"]),
             (None, ["file"], ["file"]),
-            ('["basic", "mcp:github"]', ["file"], ["file", "mcp:github"]),
+            ('["basic_tools", "mcp:github"]', ["file"], ["file", "mcp:github"]),
             # Runtime rule, untrimmed: " mcp" is inert (dropped), "mcp: x" is live.
             (
                 ["mcpfoo", " mcp", " mcp:x", "mcp: x", "mcp", "mcp"],
@@ -2123,7 +2182,7 @@ class TestUpdateAgentTool:
     async def test_update_agent_takes_connectors_from_the_row_after_awaits(
         self, session_local: Any
     ) -> None:
-        user_id, agent_id = _seed_agent(session_local, ["basic", "mcp:github"])
+        user_id, agent_id = _seed_agent(session_local, ["basic_tools", "mcp:github"])
         refresh = Session.refresh
         locked_refreshes: list[Any] = []
 
@@ -2136,7 +2195,7 @@ class TestUpdateAgentTool:
         async def builder_saves_meanwhile(*_args: Any, **_kwargs: Any) -> list[str]:
             with session_local() as db:
                 AgentStore(db).update_agent_fields(
-                    user_id, agent_id, {"tool_categories": ["basic", "mcp:slack"]}
+                    user_id, agent_id, {"tool_categories": ["basic_tools", "mcp:slack"]}
                 )
             return []
 
@@ -2166,13 +2225,13 @@ class TestUpdateAgentTool:
         ("stored", "unshared", "expected"),
         [
             (
-                ["basic", "mcp"],
+                ["basic_tools", "mcp"],
                 [{"type": "mcp", "id": 3, "name": "gmail"}],
                 "are not shared with the team: gmail. Nothing was saved: it "
                 "grants every MCP server ('mcp')",
             ),
             (
-                ["basic", "mcp:ghost", "mcp:drive"],
+                ["basic_tools", "mcp:ghost", "mcp:drive"],
                 [
                     {"type": "mcp", "name": "ghost", "reason": "unresolved"},
                     {"type": "mcp", "id": 4, "name": "drive"},
@@ -2264,7 +2323,7 @@ class TestUpdateAgentTool:
                 name="strip_update_agent",
                 description="Original description",
                 instructions="Original instructions",
-                tool_categories=["basic"],
+                tool_categories=["basic_tools"],
                 status=AgentStatus.DRAFT,
             )
             db.add(existing_agent)
@@ -2283,7 +2342,7 @@ class TestUpdateAgentTool:
             assert result["status"] == "error"
 
             db.refresh(existing_agent)
-            assert existing_agent.tool_categories == ["basic"]
+            assert existing_agent.tool_categories == ["basic_tools"]
 
         finally:
             db.close()
@@ -3498,7 +3557,7 @@ class TestCreateAndCallAgent:
 
     @pytest.mark.parametrize(
         "tool_categories",
-        [["basic"], [], None],
+        [["basic_tools"], [], None],
         ids=["basic-only", "empty-list", "null"],
     )
     async def test_delegated_non_mcp_agent_disables_mcp_init(

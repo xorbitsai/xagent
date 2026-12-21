@@ -17,7 +17,7 @@
     "test:file-previews": "vitest run --config vitest.config.ts src/components/file",
     "test:ci-manifest": "vitest run --config vitest.config.ts src/ci/frontend-test-manifest.test.ts",
     "test:app-pages": "vitest run --config vitest.config.ts src/app",
-    "test:home-build-contracts": "vitest run --config vitest.config.ts src/lib/models.test.ts src/lib/task-create.test.ts src/i18n/translations.test.ts src/lib/utils.test.ts src/lib/time-utils.test.ts src/lib/background-jobs.test.ts src/lib/team-sharing-sanitizers.test.ts src/lib/oauth-account.test.ts src/lib/oauth-connect-account.test.ts src/lib/oauth-connect.test.ts src/lib/oauth-launch.test.ts",
+    "test:home-build-contracts": "vitest run --config vitest.config.ts src/lib/models.test.ts src/lib/task-create.test.ts src/i18n/translations.test.ts src/lib/utils.test.ts src/lib/time-utils.test.ts src/lib/background-jobs.test.ts src/lib/team-sharing-sanitizers.test.ts src/lib/oauth-account.test.ts src/lib/oauth-connect-account.test.ts src/lib/oauth-connect.test.ts src/lib/oauth-launch.test.ts src/lib/team-resource-usage.test.ts src/lib/team-reference-conflict.test.ts src/components/team/team-resource-usage.test.tsx src/components/team/team-reference-conflict-dialog.test.tsx src/components/mcp/official-mcp-settings-dialog.test.tsx src/components/mcp/connect-mcp-dialog.test.tsx",
     "test:widget": "vitest run --config vitest.widget.config.ts",
     "test:widget:coverage": "vitest run --config vitest.widget.config.ts --coverage"
   },
@@ -67,6 +67,7 @@
     "postcss": "^8.5.30",
     "pptxgenjs": "4.0.1",
     "pptxviewjs": "^1.1.9",
+    "qrcode-generator": "2.0.4",
     "react": "^18.0.0",
     "react-dom": "^18.0.0",
     "react-markdown": "^9.0.1",

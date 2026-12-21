@@ -4,11 +4,18 @@ import logging
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, List, Literal, Optional, Tuple, Union, cast
 
 from sqlalchemy.orm import Session, joinedload
 
 from ...config import get_auto_primary_max_attempts
+from ...core.agent.llm_settings import (
+    AgentLLMSettingsConflictError,
+    AgentLLMSettingsError,
+    check_agent_llm_combination,
+    normalize_agent_llm_field,
+    read_agent_llm_field,
+)
 from ...core.model.chat.basic.adapter import (
     attach_chat_retry_wrapper,
     create_base_llm,
@@ -93,6 +100,9 @@ def _create_llm_instance(db_model: Model) -> BaseLLM:
             base_url=db_model.base_url,
             default_temperature=db_model.temperature,
             context_window=db_model.context_window,
+            openrouter_provider_only=db_model.openrouter_provider_only,
+            openrouter_zdr=bool(db_model.openrouter_zdr),
+            openrouter_data_collection=db_model.openrouter_data_collection,
             abilities=db_model.abilities,
             description=db_model.description,
             bedrock_region=db_model.bedrock_region,
@@ -163,6 +173,9 @@ class CoreStorage:
                 default_temperature=db_model.temperature,
                 default_max_tokens=db_model.max_tokens,
                 context_window=db_model.context_window,
+                openrouter_provider_only=db_model.openrouter_provider_only,
+                openrouter_zdr=bool(db_model.openrouter_zdr),
+                openrouter_data_collection=db_model.openrouter_data_collection,
                 bedrock_region=db_model.bedrock_region,
                 bedrock_auth_mode=_web_bedrock_auth_mode(
                     cast(Optional[str], db_model.bedrock_auth_mode)
@@ -269,6 +282,9 @@ class CoreStorage:
                     "temperature": model.default_temperature,
                     "max_tokens": model.default_max_tokens,
                     "context_window": model.context_window,
+                    "openrouter_provider_only": model.openrouter_provider_only,
+                    "openrouter_zdr": model.openrouter_zdr,
+                    "openrouter_data_collection": model.openrouter_data_collection,
                     "category": "llm",
                 }
             )
@@ -435,6 +451,9 @@ class CoreStorage:
         abilities: Optional[List[str]] = None,
         description: Optional[str] = None,
         category: str = "llm",
+        openrouter_provider_only: Optional[List[str]] = None,
+        openrouter_zdr: bool = False,
+        openrouter_data_collection: Optional[Literal["deny"]] = None,
     ) -> None:
         """Add a new model to storage"""
         # Strip whitespace from string fields
@@ -459,6 +478,9 @@ class CoreStorage:
                 api_key=api_key,
                 base_url=base_url,
                 default_temperature=temperature,
+                openrouter_provider_only=openrouter_provider_only,
+                openrouter_zdr=openrouter_zdr,
+                openrouter_data_collection=openrouter_data_collection,
                 abilities=abilities,
                 description=description,
             )
@@ -702,38 +724,16 @@ class UserAwareModelStorage:
                 logger.info(
                     f"Checking user access: user_id={user_id}, model_id={db_model.id}"
                 )
-                # Step 1: own UserModel (must be owner)
-                user_model = (
-                    self.db.query(UserModel)
-                    .filter(
-                        UserModel.user_id == user_id,
-                        UserModel.model_id == db_model.id,
-                        UserModel.is_owner.is_(True),
-                    )
-                    .first()
-                )
-                # Step 2: shared from visible users
-                if not user_model:
-                    from .model_service import _get_visible_user_ids
+                # Hook, ownership and sharing are decided in one place, the
+                # same check the listing paths use.
+                from .model_service import _is_model_visible_to_user
 
-                    visible_ids = _get_visible_user_ids(self.db, user_id)
-                    user_model = (
-                        self.db.query(UserModel)
-                        .filter(
-                            UserModel.model_id == db_model.id,
-                            UserModel.user_id.in_(visible_ids),
-                            UserModel.is_shared.is_(True),
-                        )
-                        .first()
-                    )
-
-                if not user_model:
+                if not _is_model_visible_to_user(self.db, int(db_model.id), user_id):
                     logger.warning(
                         f"User {user_id} does not have access to model '{model_name}' (db_model.id={db_model.id})"
                     )
                     return None
-                else:
-                    logger.info(f"User {user_id} has access to model '{model_name}'")
+                logger.info(f"User {user_id} has access to model '{model_name}'")
 
             if is_auto_router_model(
                 model_config.model_provider, model_config.model_name
@@ -1112,6 +1112,12 @@ class UserAwareModelStorage:
                 )
 
                 for admin_default in admin_defaults:
+                    from .model_service import _passes_model_visibility_hook
+
+                    if not _passes_model_visibility_hook(
+                        self.db, user_id, admin_default.model
+                    ):
+                        continue
                     if not default_llm and admin_default.config_type == "general":
                         default_llm = self._create_default_model(
                             admin_default.model, user_id
@@ -1488,6 +1494,12 @@ class AgentRuntimeFields:
     # agent's creator -- not "owner", which this module already uses
     # elsewhere for the running principal.
     agent_creator_user_id: Optional[int] = None
+    # The agent's current version number (``agent_versions``), 0 when it has
+    # none. Read before the Agent row, so a save between the two reads leaves
+    # an older number with newer content (rebuilt again next turn), never
+    # the reverse. ``AgentServiceManager`` rebuilds a cached service built
+    # from another number.
+    version_no: int = 0
 
 
 @dataclass(frozen=True)
@@ -1669,6 +1681,11 @@ def resolve_task_runtime_config_core(
     workforce = resolve_workforce_task_runtime(session, task_row)
 
     if task_row.agent_id is not None:
+        from .agent_versions import current_version_no
+
+        # Before the row: see ``AgentRuntimeFields.version_no``. A failed read
+        # fails the whole resolution, like the row read.
+        agent_version_no = current_version_no(session, int(task_row.agent_id))
         agent_row = _load_agent_for_task_runtime(session, task_row, workforce)
         if agent_row is not None:
             agent_config = load_agent_builder_config(
@@ -1715,6 +1732,7 @@ def resolve_task_runtime_config_core(
                     int(agent_row.team_id) if agent_row.team_id is not None else None
                 ),
                 agent_creator_user_id=int(agent_row.user_id),
+                version_no=agent_version_no,
             )
     else:
         # Inline agent_config path: task carries its own agent config
@@ -1760,6 +1778,7 @@ def load_task_inline_agent_config(task: Any) -> Optional[dict]:
     ):
         return None
 
+    tool_choice = _inline_tool_choice(raw.get("tool_choice"))
     return {
         "llms": (None, None, None, None),
         "execution_mode": getattr(task, "execution_mode", None) or "balanced",
@@ -1770,7 +1789,51 @@ def load_task_inline_agent_config(task: Any) -> Optional[dict]:
         "memory_similarity_threshold": raw.get("memory_similarity_threshold"),
         "is_preview": raw.get("is_preview"),
         "preview_agent_id": raw.get("preview_agent_id"),
+        "tool_choice": tool_choice,
+        "reasoning_effort": _inline_reasoning_effort(
+            raw.get("reasoning_effort"), tool_choice
+        ),
     }
+
+
+def _inline_tool_choice(raw: Any) -> Optional[str]:
+    """The ``tool_choice`` of an inline preview config, as a runtime value.
+
+    The value comes from a client-built preview, so ``"default"`` means no
+    preference and a value outside the allowed set is ignored (logged)
+    instead of failing the preview.
+    """
+    try:
+        return normalize_agent_llm_field("tool_choice", raw)
+    except AgentLLMSettingsError:
+        logger.warning("Ignoring invalid tool_choice %r in an inline agent config", raw)
+        return None
+
+
+def _inline_reasoning_effort(raw: Any, tool_choice: Optional[str]) -> Optional[str]:
+    """The ``reasoning_effort`` of an inline preview config, as a runtime value.
+
+    Like :func:`_inline_tool_choice`, a value outside the allowed set, or one
+    that cannot run with the config's ``tool_choice``, is ignored (logged)
+    instead of failing the preview.
+    """
+    try:
+        effort = normalize_agent_llm_field("reasoning_effort", raw)
+        check_agent_llm_combination(effort, tool_choice)
+    except AgentLLMSettingsError:
+        logger.warning(
+            "Ignoring invalid reasoning_effort %r in an inline agent config", raw
+        )
+        return None
+    except AgentLLMSettingsConflictError:
+        logger.warning(
+            "Ignoring reasoning_effort %r in an inline agent config: it needs "
+            "tool_choice 'auto', got %r",
+            raw,
+            tool_choice,
+        )
+        return None
+    return effort
 
 
 def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
@@ -1792,7 +1855,9 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         dict with keys: ``llms`` (tuple of 4 BaseLLM | None for
         ``general`` / ``small_fast`` / ``visual`` / ``compact``),
         ``execution_mode``, ``instructions``, ``skills``,
-        ``knowledge_bases``, ``tool_categories``.
+        ``knowledge_bases``, ``tool_categories``, ``tool_choice``
+        (``"required"``, ``"auto"`` or ``None``), ``reasoning_effort``
+        (``"off"``, ``"low"``, ``"medium"``, ``"high"`` or ``None``).
     """
     storage = UserAwareModelStorage(db)
 
@@ -1846,4 +1911,10 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         "tool_categories": list(agent.tool_categories)
         if agent.tool_categories is not None
         else None,
+        "tool_choice": read_agent_llm_field(
+            "tool_choice", agent.tool_choice, agent_id=agent.id
+        ),
+        "reasoning_effort": read_agent_llm_field(
+            "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
+        ),
     }

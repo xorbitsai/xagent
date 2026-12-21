@@ -138,6 +138,10 @@ def resolve_legacy_file_path(file_path: str, user_id: int) -> Optional[Path]:
     1. Direct relative path lookup
     2. Filename search within user directory
 
+    Paths that escape the user's root (".." segments or absolute paths) are
+    never matched by the filename fallback: a caller must not be handed their
+    own same-named file when they ask for someone else's.
+
     Args:
         file_path: Legacy file path (e.g., "web_task_235/output/file.jpeg")
         user_id: User ID to scope the search
@@ -148,14 +152,24 @@ def resolve_legacy_file_path(file_path: str, user_id: int) -> Optional[Path]:
     user_root = scoped_user_root(get_uploads_dir(), user_id)
     if not user_root.exists():
         return None
+    resolved_root = user_root.resolve()
 
     # Try direct relative path
     candidate = user_root / file_path
     if candidate.exists() and candidate.is_file():
-        return candidate
+        try:
+            candidate.resolve().relative_to(resolved_root)
+        except ValueError:
+            pass
+        else:
+            return candidate
+
+    parsed = Path(file_path)
+    if parsed.is_absolute() or ".." in parsed.parts:
+        return None
 
     # Try to find by filename alone (for simple paths)
-    filename = Path(file_path).name
+    filename = parsed.name
     matches = list(user_root.rglob(filename))
     if matches:
         # Return the most recent match
@@ -171,6 +185,7 @@ def resolve_legacy_file_path_cross_user(file_path: str) -> Optional[Tuple[Path, 
 
     Internal compatibility lookup only. The caller must authenticate and verify
     the resolved owner; public download/preview routes must never use this.
+    Escaping paths (absolute or containing "..") are never resolved.
 
     Args:
         file_path: Legacy file path
@@ -179,6 +194,10 @@ def resolve_legacy_file_path_cross_user(file_path: str) -> Optional[Tuple[Path, 
         Tuple of (resolved_path, user_id) if found, None otherwise
     """
     if not get_uploads_dir().exists():
+        return None
+
+    parsed = Path(file_path)
+    if parsed.is_absolute() or ".." in parsed.parts:
         return None
 
     # Try to find the file in any user directory

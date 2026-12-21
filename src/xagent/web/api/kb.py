@@ -7,13 +7,16 @@ import inspect
 import io
 import json
 import logging
+import math
 import mimetypes
+import os
 import re
 import shutil
 import threading
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import (
     Any,
@@ -45,22 +48,29 @@ from filelock import Timeout
 from googleapiclient.discovery import build  # type: ignore
 from googleapiclient.http import MediaIoBaseDownload  # type: ignore
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import func
 from sqlalchemy.orm import Session, sessionmaker
 
 from ...config import (
     get_google_drive_download_timeout_seconds,
     get_kb_collections_timeout_seconds,
+    get_kb_deepdoc_retry_delay_seconds,
 )
 from ...core.file_storage.keys import build_upload_storage_key
 from ...core.tools.core.RAG_tools.core.config import DEFAULT_VECTOR_STORE_SCAN_LIMIT
-from ...core.tools.core.RAG_tools.core.exceptions import DatabaseOperationError
+from ...core.tools.core.RAG_tools.core.exceptions import (
+    CollectionMigratingError,
+    DatabaseOperationError,
+)
 from ...core.tools.core.RAG_tools.core.parser_registry import (
     get_supported_parsers,
     validate_parser_compatibility,
 )
 from ...core.tools.core.RAG_tools.core.schemas import (
+    DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE,
     ChunkStrategy,
     CollectionDocumentMetadata,
+    CollectionInfo,
     CollectionOperationResult,
     FusionConfig,
     IngestionConfig,
@@ -89,17 +99,41 @@ from ...core.tools.core.RAG_tools.kb.models import (
     KBDocumentRowsSnapshot,
     RollbackFailedUploadIngestionRequest,
 )
+from ...core.tools.core.RAG_tools.management.migration_state import (
+    FROZEN,
+    admits_collection,
+    admitted_context_async,
+    ensure_collection_writable,
+    ensure_collection_writable_async,
+    pending_collection_async,
+    read_migration_state,
+    run_in_admitted_context,
+)
 from ...core.tools.core.RAG_tools.management.status import clear_ingestion_status
-from ...core.tools.core.RAG_tools.pipelines.web_ingestion import FileHandlerResult
+from ...core.tools.core.RAG_tools.management.write_leases import live_leases
+from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
+    resolve_ingestion_model_ids,
+)
+from ...core.tools.core.RAG_tools.pipelines.document_search import (
+    resolve_search_model_ids,
+)
+from ...core.tools.core.RAG_tools.pipelines.web_ingestion import (
+    WEB_PAGE_CRAWLED_PREFIX,
+    WEB_PAGE_METADATA_END,
+    FileHandlerResult,
+)
 from ...core.tools.core.RAG_tools.progress import get_progress_manager
 from ...core.tools.core.RAG_tools.storage.contracts import DocumentRecord
 from ...core.tools.core.RAG_tools.storage.factory import (
     get_vector_index_store,
 )
+from ...core.tools.core.RAG_tools.utils.config_utils import IngestionConfigInput
+from ...core.tools.core.RAG_tools.utils.model_resolution_pin import ModelResolutionPin
 from ...core.tools.core.RAG_tools.utils.string_utils import (
     generate_deterministic_doc_id,
 )
 from ...core.tools.core.RAG_tools.utils.user_scope import user_scope_context
+from ...core.utils.blocking import run_blocking
 from ..auth_dependencies import get_current_user
 from ..config import (
     MAX_COLLECTION_NAME_LENGTH,
@@ -115,19 +149,23 @@ from ..models.background_job import (
     BackgroundJobType,
 )
 from ..models.database import get_db, get_session_local
+from ..models.kb_ingest_target import KBIngestTarget
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
 from ..services.background_jobs import (
     QUEUE_DEFAULT,
     create_background_job,
+    find_active_kb_ingest_job,
     get_non_terminal_background_job_by_idempotency_key,
     is_background_job_enqueue_available,
+    iter_non_terminal_kb_ingest_payloads,
     mark_job_failed,
 )
 from ..services.db_runtime import run_db_io_cancellation_safe
 from ..services.google_drive_download import download_google_workspace_file
 from ..services.kb_collection_service import (
+    caller_has_uploaded_files_in_collection,
     classify_collection_physical_cleanup,
     delete_collection_physical_dir,
     delete_collection_uploaded_files,
@@ -166,6 +204,16 @@ from ..services.kb_ingest_targets import (
     tombstone_kb_ingest_target,
     tombstone_kb_ingest_targets_for_collection,
 )
+from ..services.kb_recrawl import (
+    UNAVAILABLE_BACKGROUND_JOBS_DISABLED,
+    UNAVAILABLE_DISPATCHER_DISABLED,
+    UNAVAILABLE_QUEUE,
+    RecrawlUnavailableReason,
+    delete_recrawl_schedule,
+    read_recrawl_schedule,
+    recrawl_unavailable_reason,
+    set_recrawl_frequency,
+)
 from ..services.kb_reference_protection import (
     ADMISSION_BUSY_MESSAGE,
     ADMISSION_CONFLICT_MESSAGE,
@@ -184,6 +232,7 @@ from ..services.managed_file_ref import (
     DurableObjectMissingError,
     ManagedFileRef,
 )
+from ..services.quota_hooks import get_standalone_gate
 from ..services.uploaded_file_store import (
     UploadedFileStore,
     UploadedFileVersionConflict,
@@ -487,12 +536,14 @@ def delete_collection(
     collection: str,
     user_id: Optional[int] = None,
     is_admin: bool = False,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """API compatibility wrapper for collection deletion."""
     return _get_api_compatibility_facade().delete_collection(
         collection=collection,
         user_id=user_id,
         is_admin=is_admin,
+        require_writable=require_writable,
     )
 
 
@@ -1054,10 +1105,18 @@ def _rollback_ingested_document(
     label: str,
     rag_snapshot: Optional["_RagDocumentSnapshot"] = None,
     file_id: Optional[str] = None,
+    delete_found_document: bool = False,
+    document_deleted: bool = False,
 ) -> None:
     """DOCUMENT compensation shared by the web, local and cloud rollbacks.
 
     Only the web path passes ``rag_snapshot`` and ``file_id``.
+    ``delete_found_document`` is the staged job's verdict on a document it found
+    but never owned: a row a superseded upload left where nothing was ever
+    published. ``document_deleted`` is the staged job's verdict that an earlier
+    step already removed the row it registered, so there is nothing left here to
+    delete or to clear. Every caller without one removes only what it
+    registered.
     """
     if result is None:
         if rag_snapshot is not None:
@@ -1092,7 +1151,12 @@ def _rollback_ingested_document(
             )
         return
 
-    if register_created:
+    if document_deleted:
+        # Already gone: asking again can only report a missing document, which
+        # reads as a rollback that failed.
+        return
+
+    if register_created or delete_found_document:
         document_delete_result = delete_document(
             collection_name,
             doc_id,
@@ -1188,6 +1252,32 @@ def _with_user_actionable_ingestion_message(
     if updated_message == result.message:
         return result
     return result.model_copy(update={"message": updated_message})
+
+
+def _failed_ingest_response(result: IngestionResult) -> JSONResponse:
+    """Report a failed synchronous ingest.
+
+    A failed recognition answers 503, whether or not recognition may come back,
+    and every other failure answers 500. Only a failure worth retrying carries
+    ``Retry-After``: the wait the service named, or
+    ``XAGENT_KB_DEEPDOC_RETRY_DELAY_SECONDS`` when it named none. The body keeps
+    its shape either way, so the frontend reads the same ``message`` as for any
+    other failure.
+    """
+    content = {**result.model_dump(), "status": "error"}
+    if result.error_code != DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
+        return JSONResponse(status_code=500, content=content)
+    headers = None
+    if result.retryable:
+        wait = result.retry_after_seconds
+        headers = {
+            "Retry-After": str(
+                math.ceil(wait)
+                if wait is not None
+                else get_kb_deepdoc_retry_delay_seconds()
+            )
+        }
+    return JSONResponse(status_code=503, headers=headers, content=content)
 
 
 async def _cleanup_failed_new_collection_metadata(
@@ -1492,7 +1582,22 @@ async def _rollback_failed_cloud_ingestion(
     file_backup_path: Optional[Path],
     had_existing_file: bool,
     embedding_model_id: Optional[str] = None,
+    delete_found_document: bool = False,
+    document_deleted: bool = False,
+    commit: bool = True,
 ) -> None:
+    """Compensate a failed cloud or staged ingest.
+
+    The document, file and collection compensations run in that order.
+
+    ``commit`` false skips only the last commit, the one that releases the
+    target row's lock -- the fence that holds admissions off for the whole
+    rollback -- so that a staged job can clean a new collection's metadata
+    first. It is a keyword rather than a callback because that cleanup reads
+    this call's result, marked complete only as it returns. A staged caller
+    passes no ``file_record``, so the file compensation's own commit, before
+    the collection step, does not run there.
+    """
     user_id = int(user.id)
     file_record_id = str(file_record.file_id) if file_record is not None else None
     vector_store = get_vector_index_store()
@@ -1505,6 +1610,8 @@ async def _rollback_failed_cloud_ingestion(
             user_id=user_id,
             is_admin=bool(user.is_admin),
             label="cloud rollback",
+            delete_found_document=delete_found_document,
+            document_deleted=document_deleted,
         )
 
     def _compensate_file() -> None:
@@ -1567,7 +1674,8 @@ async def _rollback_failed_cloud_ingestion(
         )
         if outcome.error is not None:
             raise outcome.error
-        db.commit()
+        if commit:
+            db.commit()
         _restore_ingest_file_backup(
             file_path=file_path,
             backup_path=file_backup_path,
@@ -1602,16 +1710,128 @@ async def _rollback_failed_cloud_ingestion(
         raise RollbackFailureError(message) from exc
 
 
-def _get_file_sha256(file_path: Path) -> str:
-    """Compute SHA256 hash for a local file."""
-    hash_obj = hashlib.sha256()
+def _web_page_comparison_sha256(file_path: Path) -> str:
+    """Hash a stored web page for change detection, ignoring its crawl time.
+
+    Web pages are written by ``render_web_page_markdown`` and start with a
+    metadata block that ends at the first line that is exactly ``---``. The
+    ``**Crawled:** ...`` line inside that block changes on every crawl, so it is
+    left out of the hash; every other byte counts. A ``**Crawled:** `` line after
+    the block is page content and is hashed. A file without a ``---`` line has no
+    metadata block, so nothing is skipped.
+    """
+    crawled_prefix = WEB_PAGE_CRAWLED_PREFIX.encode("utf-8")
+    metadata_end = WEB_PAGE_METADATA_END.encode("utf-8")
+    skipping = hashlib.sha256()
+    complete = hashlib.sha256()
+    in_metadata = True
+    crawled_skipped = False
+    has_metadata_block = False
     with file_path.open("rb") as file_obj:
-        while True:
-            chunk = file_obj.read(1024 * 1024)
-            if not chunk:
-                break
-            hash_obj.update(chunk)
-    return hash_obj.hexdigest()
+        for line in file_obj:
+            complete.update(line)
+            if in_metadata:
+                if line.rstrip(b"\r\n") == metadata_end:
+                    in_metadata = False
+                    has_metadata_block = True
+                elif not crawled_skipped and line.startswith(crawled_prefix):
+                    crawled_skipped = True
+                    continue
+            skipping.update(line)
+    return (skipping if has_metadata_block else complete).hexdigest()
+
+
+def _escape_like(value: str) -> str:
+    """Escape ``\\``, ``_`` and ``%`` for a LIKE pattern using ``ESCAPE '\\'``."""
+    return value.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+
+
+def _hex_prefix_upper_bound(prefix: str) -> Optional[str]:
+    """Return the smallest hex string of the same length that is greater than ``prefix``.
+
+    ``prefix`` is lowercase hex. A string starting with ``prefix`` sorts at or
+    above ``prefix`` and below the result, because the bounds differ from it only
+    in hex digits, which collations order as 0-9, a-f and never skip. Returns
+    ``None`` when ``prefix`` is all ``f`` and no such string exists.
+    """
+    value = int(prefix, 16) + 1
+    if value >= 16 ** len(prefix):
+        return None
+    return f"{value:0{len(prefix)}x}"
+
+
+def _find_existing_web_file_record(
+    db_session: Session,
+    *,
+    user_id: int,
+    url_hash: str,
+    filename: str,
+    collection_name: str,
+) -> Optional[UploadedFile]:
+    """Find the stored record of a crawled page from an earlier run.
+
+    An exact ``filename`` match wins. Otherwise the page may have been stored
+    under a different title: the file name is ``<url_hash>_<title>.md`` and
+    ``url_hash`` identifies the page, so look for the same user's file with that
+    prefix inside this knowledge base's upload directory. The prefix is matched
+    with a hex range on the filename index plus an exact LIKE. The directory
+    condition keeps a renamed knowledge base's files from being claimed by a new
+    one that happens to produce the same ``url_hash``.
+    """
+    exact = (
+        db_session.query(UploadedFile)
+        .filter(
+            UploadedFile.user_id == user_id,
+            UploadedFile.filename == filename,
+        )
+        .first()
+    )
+    if exact is not None:
+        return exact
+
+    collection_dir = str(
+        get_upload_path(
+            "",
+            user_id=user_id,
+            collection=collection_name,
+            create_if_not_exists=False,
+            collection_is_sanitized=True,
+        )
+    )
+    upper_bound = _hex_prefix_upper_bound(url_hash)
+    filename_filters = [
+        # LIKE cannot use ix_uploaded_files_filename under the database's
+        # collation, so a hex-only range bounds the lookup on the index; the
+        # LIKE keeps exactly "<url_hash>_*.md".
+        UploadedFile.filename >= url_hash,
+        UploadedFile.filename.like(f"{_escape_like(url_hash)}\\_%.md", escape="\\"),
+    ]
+    if upper_bound is not None:
+        filename_filters.append(UploadedFile.filename < upper_bound)
+    candidates = (
+        db_session.query(UploadedFile)
+        .filter(
+            UploadedFile.user_id == user_id,
+            *filename_filters,
+            UploadedFile.storage_path.like(
+                f"{_escape_like(collection_dir + os.sep)}%", escape="\\"
+            ),
+        )
+        .order_by(
+            func.coalesce(UploadedFile.updated_at, UploadedFile.created_at).desc(),
+            UploadedFile.id.desc(),
+        )
+        .all()
+    )
+    if len(candidates) > 1:
+        logger.warning(
+            "Several stored files match one crawled page; using the most recently "
+            "updated: user_id=%s, url_hash=%s, matches=%d",
+            user_id,
+            url_hash,
+            len(candidates),
+        )
+    return candidates[0] if candidates else None
 
 
 def _background_job_idempotency_key(namespace: str, payload: Dict[str, Any]) -> str:
@@ -2239,8 +2459,8 @@ def _refresh_existing_file_if_changed(
             )
             return None
 
-    old_hash = _get_file_sha256(existing_path)
-    new_hash = _get_file_sha256(temp_file_path)
+    old_hash = _web_page_comparison_sha256(existing_path)
+    new_hash = _web_page_comparison_sha256(temp_file_path)
 
     if old_hash == new_hash:
         return _existing_web_file_result_with_rollback(
@@ -2604,6 +2824,48 @@ class _WebFileLock:
             _WEB_FILE_LOCKS[self._lock_key] = (lock, ref_count - 1)
 
 
+def _admission_collection(
+    collection: Optional[str] = None,
+    collection_name: Optional[str] = None,
+    file: Optional[UploadFile] = None,
+    **_: Any,
+) -> Optional[str]:
+    """Route param collector for ``admits_collection``; a bad name is left to the handler."""
+    name = collection if collection is not None else collection_name
+    if not (isinstance(name, str) and name.strip()):
+        filename = getattr(file, "filename", None)
+        if not filename:
+            return None
+        name = Path(Path(filename).name).stem
+        if not name:
+            return None
+    try:
+        return sanitize_path_component(name, "collection")
+    except ValueError:
+        return None
+
+
+def _rename_admission_collections(
+    collection_name: str, new_name: Optional[str] = None, **_: Any
+) -> tuple[str, ...]:
+    names = []
+    for raw in (collection_name, new_name):
+        try:
+            names.append(sanitize_path_component(raw or "", "collection"))
+        except ValueError:
+            pass
+    return tuple(names)
+
+
+def _cloud_admission_collection(
+    request: "CloudIngestRequest", **_: Any
+) -> Optional[str]:
+    try:
+        return sanitize_path_component(request.collection, "collection")
+    except ValueError:
+        return None
+
+
 def handle_kb_exceptions(func: T) -> T:
     """Decorator to handle common exceptions in KB API routes."""
 
@@ -2621,6 +2883,15 @@ def handle_kb_exceptions(func: T) -> T:
             )
         except FileReferenceConflict:
             raise HTTPException(status_code=409, detail=ADMISSION_CONFLICT_MESSAGE)
+        except CollectionMigratingError as e:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "kb_collection_migrating",
+                    "message": e.message,
+                },
+                headers={"Retry-After": "15"},
+            ) from e
         except RollbackFailureError as e:
             logger.error("KB rollback failure in %s: %s", func.__name__, e)
             raise HTTPException(status_code=500, detail=str(e))
@@ -3004,10 +3275,10 @@ def _collection_name_unavailable_detail(
     """Name-conflict wording that does not confirm another tenant owns the name.
 
     States the fact, and only adds "pick another name" when the caller knows the
-    user just supplied one. `_ensure_collection_access` cannot know: it raises
-    this both while a name is being chosen and while an existing collection is
-    being written to, from requests the server cannot tell apart, and the advice
-    is useless on a screen with no name field. Rename can know -- the new name is
+    user just supplied one. `_ensure_collection_access` cannot know: ingest may
+    either create a new collection or write to an existing name, and the request
+    looks the same either way, so "pick another name" is wrong advice when the
+    user meant to write to an existing one. Rename can know -- the new name is
     in the request -- so it passes ``advise_rename=True``.
     """
     detail = f"Knowledge base name unavailable: {collection_name}."
@@ -3031,29 +3302,21 @@ async def _ensure_collection_access(
     collection_name: str,
     user: User,
     *,
-    hide_missing: bool = False,
     allow_create: bool = False,
-    taken_name_is_conflict: Optional[bool] = None,
 ) -> None:
     """Enforce collection-level access semantics for KB APIs.
 
     Rules:
     - Admin users always pass.
-    - If collection exists but is not visible to current user: raise 403, or 409
-      when the caller is naming a new collection (the name is merely taken -- it is
-      not an access violation). ``taken_name_is_conflict`` decides; it defaults to
-      ``allow_create`` because most creating callers do carry a user-typed name.
-      Pass it explicitly for a caller that accepts unknown names without asking
-      for one -- there a foreign name really is an access attempt, and "pick a
-      different name" is nonsense on a form with no name field.
-    - If collection does not exist globally: when ``allow_create`` is True, allow
-      (first ingest / config for a new collection name); otherwise raise 404, or
-      403 when ``hide_missing`` is True.
+    - If the collection is not visible to the current user and the caller cannot
+      be naming a new one (``allow_create`` is False): raise 403. Foreign and
+      missing names answer identically, so the status code is not an existence
+      oracle.
+    - If the caller may be naming a new collection: the global listing decides.
+      A name no collection holds is allowed (first ingest); a name another
+      tenant holds is a 409 naming conflict.
     - If ``list_collections`` returns ``status != "success"``, raise 503 (do not
       infer access from an empty list after a storage read failure).
-    - ``hide_missing`` wins over ``allow_create``: it short-circuits to 403 before
-      the global lookup, so a caller passing both never reaches the 409 branch.
-      No caller passes both today.
     """
     if bool(user.is_admin):
         return
@@ -3067,9 +3330,9 @@ async def _ensure_collection_access(
     if any(c.name == collection_name for c in visible.collections):
         return
 
-    # hide_missing=True masks existence details as 403, so a global listing adds
-    # no behavioral value on this path and only costs an extra storage call.
-    if hide_missing:
+    # A global listing would separate an existing foreign name from a missing one,
+    # so callers that are not naming a new collection stop here.
+    if not allow_create:
         raise HTTPException(
             status_code=403,
             detail=f"Access denied for collection: {collection_name}",
@@ -3081,32 +3344,19 @@ async def _ensure_collection_access(
         stage="list_all_collections_for_access_check",
     )
     if not any(c.name == collection_name for c in all_collections.collections):
-        if allow_create:
-            return
-        raise HTTPException(
-            status_code=404, detail=f"Collection not found: {collection_name}"
-        )
+        return
 
-    name_is_being_picked = (
-        allow_create if taken_name_is_conflict is None else taken_name_is_conflict
-    )
-    if name_is_being_picked:
-        # The caller wants to create this name, not reach someone else's collection:
-        # that is a naming conflict (409), not an access violation (403).
-        # NOTE: the existence check above is an unlocked read-then-branch, and it
-        # compares names case-sensitively. Two concurrent creates of the same name
-        # can therefore both pass it and collide in the storage layer instead of
-        # getting a clean 409, and "Test" and "test" count as different names. Both
-        # predate this branch: it makes the message friendlier, it is not an
-        # authoritative uniqueness check.
-        raise HTTPException(
-            status_code=409,
-            detail=_collection_name_unavailable_detail(collection_name),
-        )
-
+    # The caller wants to create this name, not reach someone else's collection:
+    # that is a naming conflict (409), not an access violation (403).
+    # NOTE: the existence check above is an unlocked read-then-branch, and it
+    # compares names case-sensitively. Two concurrent creates of the same name
+    # can therefore both pass it and collide in the storage layer instead of
+    # getting a clean 409, and "Test" and "test" count as different names. Both
+    # are pre-existing: this 409 only makes the message friendlier for
+    # `allow_create` callers, it is not an authoritative uniqueness check.
     raise HTTPException(
-        status_code=403,
-        detail=f"Access denied for collection: {collection_name}",
+        status_code=409,
+        detail=_collection_name_unavailable_detail(collection_name),
     )
 
 
@@ -3127,7 +3377,7 @@ async def _ensure_collection_access_for_document_delete(
         return
 
     try:
-        await _ensure_collection_access(collection_name, user, hide_missing=True)
+        await _ensure_collection_access(collection_name, user)
     except HTTPException as exc:
         if exc.status_code != 403:
             raise
@@ -3191,12 +3441,9 @@ async def save_collection_config(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    # Accepts a name with no collection yet (settings are seeded before any
-    # ingest), but the body is an ``IngestionConfig`` -- no name field, so a
-    # foreign name here is an access attempt, not someone picking a name.
-    await _ensure_collection_access(
-        safe_collection, _user, allow_create=True, taken_name_is_conflict=False
-    )
+    # The panel only opens for a collection the caller can see, so an unknown
+    # name is not being chosen: refuse it like a foreign one, same status, no oracle.
+    await _ensure_collection_access(safe_collection, _user)
 
     config_json = config.model_dump_json(exclude_unset=True)
 
@@ -3255,7 +3502,7 @@ async def set_collection_rerank_model(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     normalized = (rerank_model_id or "").strip() or None
 
@@ -3323,12 +3570,41 @@ def _enforce_storage_gate(db: Session, user: Any) -> None:
         raise HTTPException(status_code=402, detail=reason)
 
 
+async def _resolve_kb_ingestion_models(
+    collection: str,
+    ingestion_config: IngestionConfigInput,
+    user: Any,
+) -> tuple[ModelResolutionPin, tuple[str, ...]]:
+    """Resolve the embedding model an ingestion will use, for its usage gate.
+
+    Returns a fresh pin holding the resolution and the model ids to gate on.
+    Run the ingestion under the pin and it embeds with exactly those models.
+    ``user`` is the collection's storage tenant, whom the pipeline resolves for.
+    Call it once access to the collection is confirmed: resolving reads, and
+    may record, the collection's binding. With no gate registered nothing is
+    resolved, the ids are empty and the pin binds nothing.
+    """
+    if get_standalone_gate() is None:
+        return ModelResolutionPin(enabled=False), ()
+    pin = ModelResolutionPin()
+    model_ids = await asyncio.to_thread(
+        pin.run,
+        resolve_ingestion_model_ids,
+        collection,
+        ingestion_config=ingestion_config,
+        user_id=int(user.id),
+        is_admin=bool(user.is_admin),
+    )
+    return pin, model_ids
+
+
 @kb_router.post(
     "/ingest",
     response_model=IngestionResult,
 )
 @with_kb_user_scope
 @handle_kb_exceptions
+@admits_collection(_admission_collection)
 async def ingest(
     collection: str = Form(None),
     file: UploadFile = File(...),
@@ -3433,6 +3709,7 @@ async def ingest(
                 safe_filename,
                 user_id=int(_user.id),
                 collection=safe_collection,
+                create_if_not_exists=False,
                 collection_is_sanitized=True,
             )
         )
@@ -3444,6 +3721,8 @@ async def ingest(
 
     await _ensure_collection_access(safe_collection, _user, allow_create=True)
 
+    ingest_admission = await admitted_context_async(safe_collection)
+
     try:
         get_collection_sync(safe_collection)
         collection_existed_before = True
@@ -3453,7 +3732,12 @@ async def ingest(
     _enforce_storage_gate(db, actor_user)
     # Before the upload is written: the scope around the ingestion checks
     # too, but refusing there means rolling the upload back.
-    await check_standalone_gate_async(int(actor_user.id), "kb_ingest")
+    model_pin, ingest_model_ids = await _resolve_kb_ingestion_models(
+        safe_collection, {"embedding_model_id": embedding_model_id}, _user
+    )
+    await check_standalone_gate_async(
+        int(actor_user.id), "kb_ingest", model_ids=ingest_model_ids
+    )
 
     existing_file_record = (
         db.query(UploadedFile)
@@ -3595,11 +3879,16 @@ async def ingest(
         loop = asyncio.get_running_loop()
         # Billed to the member who uploaded, not the storage tenant. The scope
         # lives in the worker, so a cancelled request still delivers it.
+        # run_in_executor does not carry contextvars; the admission goes in explicitly.
         api_result = await loop.run_in_executor(
             None,
+            run_in_admitted_context,
+            ingest_admission,
             run_in_usage_scope,
             int(actor_user.id),
             "kb_ingest",
+            ingest_model_ids,
+            model_pin.run,
             _run_ingestion,
         )
         result = api_result.result
@@ -3633,10 +3922,7 @@ async def ingest(
                 raise rollback_execution.error
 
         if result.status == "error":
-            return JSONResponse(
-                status_code=500,
-                content={**result.model_dump(), "status": "error"},
-            )
+            return _failed_ingest_response(result)
         if result.status == "partial":
             logger.warning(
                 "KB ingest partially completed (collection=%s, filename=%s, user_id=%s): %s",
@@ -3645,10 +3931,7 @@ async def ingest(
                 _user.id,
                 result.message,
             )
-            return JSONResponse(
-                status_code=500,
-                content={**result.model_dump(), "status": "error"},
-            )
+            return _failed_ingest_response(result)
 
         # The ingest is committed; the backup has nothing left to restore.
         if file_backup_path is not None and file_backup_path.exists():
@@ -3790,6 +4073,7 @@ async def create_ingest_job(
                 safe_filename,
                 user_id=int(_user.id),
                 collection=safe_collection,
+                create_if_not_exists=False,
                 collection_is_sanitized=True,
             )
         )
@@ -3800,8 +4084,15 @@ async def create_ingest_job(
 
     await _ensure_collection_access(safe_collection, _user, allow_create=True)
     await _ensure_background_job_queue_available_async()
-    # Before the upload is staged; the job checks again when it runs.
-    await check_standalone_gate_async(int(actor_user.id), "kb_ingest_job")
+    await ensure_collection_writable_async(safe_collection)
+    # Before the upload is staged; the job resolves and checks again when it
+    # runs.
+    _, ingest_model_ids = await _resolve_kb_ingestion_models(
+        safe_collection, {"embedding_model_id": embedding_model_id}, _user
+    )
+    await check_standalone_gate_async(
+        int(actor_user.id), "kb_ingest_job", model_ids=ingest_model_ids
+    )
 
     try:
         get_collection_sync(safe_collection)
@@ -3964,6 +4255,7 @@ async def create_ingest_job(
 
 @kb_router.post("/ingest-cloud", response_model=List[IngestionResult])
 @handle_kb_exceptions
+@admits_collection(_cloud_admission_collection)
 async def ingest_cloud(
     request: CloudIngestRequest,
     db: Session = Depends(get_db),
@@ -3971,7 +4263,6 @@ async def ingest_cloud(
 ) -> Union[List[IngestionResult], JSONResponse]:
     """Ingest files from cloud storage."""
     _enforce_storage_gate(db, _user)
-    await check_standalone_gate_async(int(_user.id), "kb_ingest_cloud")
 
     try:
         safe_collection = sanitize_path_component(request.collection, "collection")
@@ -4010,7 +4301,6 @@ async def ingest_cloud(
         max_retries=request.max_retries or 3,
         retry_delay=request.retry_delay or 1.0,
     )
-
     progress_manager = get_progress_manager()
 
     try:
@@ -4020,6 +4310,15 @@ async def ingest_cloud(
         collection_existed_before = False
 
     await _ensure_collection_access(safe_collection, _user, allow_create=True)
+    cloud_ingest_admission = await admitted_context_async(safe_collection)
+    # Once access is confirmed and before anything is downloaded; every file
+    # is ingested under this resolution and checked again as it starts.
+    model_pin, ingest_model_ids = await _resolve_kb_ingestion_models(
+        safe_collection, config, _user
+    )
+    await check_standalone_gate_async(
+        int(actor_user.id), "kb_ingest_cloud", model_ids=ingest_model_ids
+    )
 
     # Concurrency limit for cloud ingestion to avoid overloading
     semaphore = asyncio.Semaphore(5)
@@ -4323,10 +4622,16 @@ async def ingest_cloud(
                         )
                         # Billed to the requesting member. The scope lives in
                         # the worker, so a cancelled request still delivers it.
-                        api_result = await asyncio.to_thread(
+                        api_result: KBApiOperationResult[
+                            IngestionResult
+                        ] = await asyncio.to_thread(
+                            run_in_admitted_context,
+                            cloud_ingest_admission,
                             run_in_usage_scope,
                             actor_user_id,
                             "kb_ingest_cloud",
+                            ingest_model_ids,
+                            model_pin.run,
                             run_document_ingestion_with_outcome,
                             collection=safe_collection,
                             source_path=str(file_path),
@@ -4543,6 +4848,25 @@ async def ingest_cloud(
     return results
 
 
+def _with_bound_embedding_model(collection: CollectionInfo) -> CollectionInfo:
+    # Ingest and search use the binding; the stored config holds the model the
+    # last ingest request named, and a switch never rewrites it.
+    bound = (collection.embedding_model_id or "").strip() or None
+    config = collection.ingestion_config
+    if (
+        not collection.is_initialized
+        or bound is None
+        or config is None
+        or config.embedding_model_id == bound
+    ):
+        return collection
+    return collection.model_copy(
+        update={
+            "ingestion_config": config.model_copy(update={"embedding_model_id": bound})
+        }
+    )
+
+
 @kb_router.get(
     "/collections",
     response_model=ListCollectionsResult,
@@ -4628,7 +4952,10 @@ async def list_collections_api(
                         "can_delete": ref.can_delete,
                     }
                 )
-        merged_collections = list(collections_by_name.values())
+        merged_collections = [
+            _with_bound_embedding_model(collection)
+            for collection in collections_by_name.values()
+        ]
         result = result.model_copy(
             update={
                 "collections": merged_collections,
@@ -4978,7 +5305,7 @@ async def search(
             detail="embedding_model_id is required",
         )
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     # Build configuration from individual parameters
     config = SearchConfig(
@@ -5000,8 +5327,24 @@ async def search(
     )
 
     progress_manager = get_progress_manager()
-    async with usage_scope(actor_user_id, usage_source="kb_search"):
-        result = run_document_search(
+    # Resolved once: the search runs under the pin, so it calls the models
+    # the gate was told about.
+    gated = get_standalone_gate() is not None
+    model_pin = ModelResolutionPin(enabled=gated)
+    search_model_ids: tuple[str, ...] = ()
+    if gated:
+        search_model_ids = model_pin.run(
+            resolve_search_model_ids,
+            safe_collection,
+            config=config,
+            user_id=int(_user.id),
+            is_admin=bool(_user.is_admin),
+        )
+    async with usage_scope(
+        actor_user_id, usage_source="kb_search", model_ids=search_model_ids
+    ):
+        result = model_pin.run(
+            run_document_search,
             collection=safe_collection,
             query_text=query_text,
             config=config,
@@ -5019,6 +5362,7 @@ async def search(
 )
 @with_kb_user_scope
 @handle_kb_exceptions
+@admits_collection(_admission_collection)
 async def ingest_web(
     collection: str = Form(..., description="Target collection name"),
     start_url: str = Form(..., description="Starting URL for crawling"),
@@ -5159,6 +5503,7 @@ async def ingest_web(
         )
 
         await _ensure_collection_access(safe_collection, _user, allow_create=True)
+        web_ingest_admission = await admitted_context_async(safe_collection)
 
         url_patterns_list = (
             [p.strip() for p in url_patterns.split(",")] if url_patterns else None
@@ -5339,13 +5684,12 @@ async def ingest_web(
                     )
 
                 # Check database for existing file with same URL hash (cross-session deduplication)
-                existing_record = (
-                    db_session.query(UploadedFile)
-                    .filter(
-                        UploadedFile.user_id == int(_user.id),
-                        UploadedFile.filename == filename,
-                    )
-                    .first()
+                existing_record = _find_existing_web_file_record(
+                    db_session,
+                    user_id=int(_user.id),
+                    url_hash=url_hash,
+                    filename=filename,
+                    collection_name=collection_name,
                 )
 
                 if existing_record:
@@ -5428,13 +5772,21 @@ async def ingest_web(
             finally:
                 db_session.close()
 
+        model_pin, ingest_model_ids = await _resolve_kb_ingestion_models(
+            safe_collection, ingestion_config, _user
+        )
         # The scope lives in the worker, so a cancelled request still
-        # delivers it; asyncio.run carries it into the crawl's tasks.
+        # delivers it; asyncio.run carries it and the pin into the crawl's
+        # tasks.
         api_result = await asyncio.get_running_loop().run_in_executor(
             None,
+            run_in_admitted_context,
+            web_ingest_admission,
             run_in_usage_scope,
             int(actor_user.id),
             "kb_ingest_web",
+            ingest_model_ids,
+            model_pin.run,
             lambda: asyncio.run(
                 run_web_ingestion_with_outcome(
                     collection=safe_collection,
@@ -5507,6 +5859,8 @@ async def ingest_web(
         raise
     except CollectionConfigSaveError:
         raise
+    except CollectionMigratingError:
+        raise
     except (ValueError, KeyError, TypeError) as e:
         if "collection_existed_before" in locals() and not collection_existed_before:
             await _cleanup_failed_new_collection_metadata(
@@ -5577,6 +5931,7 @@ async def create_ingest_web_job(
     )
 
     await _ensure_collection_access(safe_collection, _user, allow_create=True)
+    await ensure_collection_writable_async(safe_collection)
 
     url_patterns_list = (
         [p.strip() for p in url_patterns.split(",")] if url_patterns else None
@@ -5612,8 +5967,13 @@ async def create_ingest_web_job(
             detail = detail.removeprefix("Value error, ")
         raise HTTPException(status_code=422, detail=detail) from exc
     await _ensure_background_job_queue_available_async()
-    # Before the job is queued; the job checks again when it runs.
-    await check_standalone_gate_async(int(actor_user.id), "kb_ingest_web_job")
+    # Before the job is queued; the job resolves and checks again when it runs.
+    _, ingest_model_ids = await _resolve_kb_ingestion_models(
+        safe_collection, {"embedding_model_id": embedding_model_id}, _user
+    )
+    await check_standalone_gate_async(
+        int(actor_user.id), "kb_ingest_web_job", model_ids=ingest_model_ids
+    )
 
     try:
         get_collection_sync(safe_collection)
@@ -5664,6 +6024,28 @@ async def create_ingest_web_job(
     if existing_job is not None:
         return existing_job
 
+    # Only another website import conflicts: it would write the same pages.
+    # File uploads use disjoint paths and stay allowed.
+    if (
+        find_active_kb_ingest_job(
+            db,
+            safe_collection,
+            job_types=(BackgroundJobType.KB_INGEST_WEB.value,),
+        )
+        is not None
+    ):
+        # The code tells clients this is not a name conflict.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "kb_collection_importing",
+                "message": (
+                    "This knowledge base is already importing from a website; "
+                    "try again after it finishes."
+                ),
+            },
+        )
+
     try:
         job = create_background_job(
             db,
@@ -5688,6 +6070,146 @@ async def create_ingest_web_job(
         raise
 
 
+class RecrawlScheduleUpdate(BaseModel):
+    """Request body for ``PUT .../recrawl-schedule``."""
+
+    frequency: Literal["off", "daily", "weekly"]
+
+
+class _NotProbed(Enum):
+    NOT_PROBED = "not_probed"
+
+
+#: "This request has not probed availability yet." Distinct from ``None``,
+#: which is the result of a probe that found scheduled updates available.
+_NOT_PROBED = _NotProbed.NOT_PROBED
+
+
+async def _recrawl_schedule_response(
+    collection: str,
+    storage_user_id: int,
+    unavailable_reason: RecrawlUnavailableReason | None | _NotProbed = _NOT_PROBED,
+) -> Dict[str, Any]:
+    """Build the settings response; a reason other than ``_NOT_PROBED`` reuses
+    a probe this request already made (None means it found scheduled updates
+    available).
+
+    ``available`` stays for older clients; ``unavailable_reason`` says which
+    condition failed (see ``recrawl_unavailable_reason``), None when available.
+    """
+    if isinstance(unavailable_reason, _NotProbed):
+        unavailable_reason, schedule = await asyncio.gather(
+            asyncio.to_thread(recrawl_unavailable_reason),
+            asyncio.to_thread(read_recrawl_schedule, collection, storage_user_id),
+        )
+    else:
+        schedule = await asyncio.to_thread(
+            read_recrawl_schedule, collection, storage_user_id
+        )
+    return {
+        "available": unavailable_reason is None,
+        "unavailable_reason": unavailable_reason,
+        **schedule,
+    }
+
+
+#: The fixed English ``message`` of the PUT 503, one per reason; the settings
+#: page shows its own translation for the ``code`` instead.
+_RECRAWL_UNAVAILABLE_MESSAGES: dict[RecrawlUnavailableReason, str] = {
+    UNAVAILABLE_DISPATCHER_DISABLED: (
+        "Scheduled updates are turned off on this server, so they cannot be turned on."
+    ),
+    UNAVAILABLE_BACKGROUND_JOBS_DISABLED: (
+        "Background jobs are not enabled on this server, so scheduled updates "
+        "cannot be turned on."
+    ),
+    UNAVAILABLE_QUEUE: "Background job queue is unavailable",
+}
+
+
+async def _authorize_recrawl_schedule(
+    db: Session, actor: User, collection_name: str
+) -> tuple[str, int]:
+    """Check edit access to an existing collection; return its name and tenant.
+
+    The second step matters: with no team hook match the first one falls back to
+    the caller's own account, which says nothing about whether the caller can
+    see the collection.
+    """
+    try:
+        safe_collection = sanitize_path_component(collection_name, "collection")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Invalid collection name: {exc}"
+        ) from exc
+    effective_user, _ = _effective_knowledge_base_user(
+        db, actor, safe_collection, action="edit"
+    )
+    await _ensure_collection_access(safe_collection, effective_user, allow_create=False)
+    return safe_collection, int(effective_user.id)
+
+
+@kb_router.get("/collections/{collection_name}/recrawl-schedule")
+async def get_recrawl_schedule_api(
+    collection_name: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return the scheduled website re-import settings of a collection."""
+    collection, storage_user_id = await _authorize_recrawl_schedule(
+        db, _user, collection_name
+    )
+    return await _recrawl_schedule_response(collection, storage_user_id)
+
+
+@kb_router.put("/collections/{collection_name}/recrawl-schedule")
+async def put_recrawl_schedule_api(
+    collection_name: str,
+    body: RecrawlScheduleUpdate,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Turn the scheduled website re-import on or off.
+
+    The schedule replays the latest successful manual website import, so
+    turning it on needs one to exist (409). Turning it off is always allowed.
+    """
+    collection, storage_user_id = await _authorize_recrawl_schedule(
+        db, _user, collection_name
+    )
+    unavailable_reason: RecrawlUnavailableReason | None | _NotProbed = _NOT_PROBED
+    if body.frequency != "off":
+        probed_reason = await asyncio.to_thread(recrawl_unavailable_reason)
+        if probed_reason is not None:
+            # The code tells clients which condition failed.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": probed_reason,
+                    "message": _RECRAWL_UNAVAILABLE_MESSAGES[probed_reason],
+                },
+            )
+        unavailable_reason = probed_reason
+    recorded = await asyncio.to_thread(
+        set_recrawl_frequency,
+        collection,
+        storage_user_id,
+        int(_user.id),
+        body.frequency,
+    )
+    if not recorded:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This knowledge base has no website import yet. Import from a "
+                "website once, then turn on scheduled updates."
+            ),
+        )
+    return await _recrawl_schedule_response(
+        collection, storage_user_id, unavailable_reason
+    )
+
+
 class BatchDeleteCollectionsRequest(BaseModel):
     """Request body for batch delete collections."""
 
@@ -5704,6 +6226,9 @@ class BatchDeleteFailureItem(BaseModel):
 
     name: str = Field(..., description="Collection name")
     error: str = Field(..., description="Error message")
+    code: Optional[str] = Field(
+        None, description="Machine-readable reason, e.g. kb_collection_migrating"
+    )
 
 
 class BatchDeleteCollectionsResponse(BaseModel):
@@ -5728,8 +6253,6 @@ class ResolvedDocumentMatch(TypedDict):
     source_path: Optional[str]
 
 
-_CONFIG_ONLY_SENTINEL_KEY = "__config_only__"
-_DeleteMode = Literal["full", "config_only"]
 _CollectionMutationMode = Literal["tenant", "global"]
 
 
@@ -5783,36 +6306,6 @@ def _get_collection_document_counts(
         ) from exc
 
     return total_count, own_count
-
-
-def _resolve_delete_mode_from_counts(
-    total_count: int,
-    own_count: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Decide full|config_only from precomputed total/own counts."""
-    if is_admin:
-        return "full"
-    if total_count > 0 and own_count == 0:
-        return "config_only"
-    return "full"
-
-
-def _get_collection_delete_mode(
-    collection_name: str,
-    user_id: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Return full|config_only for collection delete."""
-    if not collection_name or not collection_name.strip():
-        raise HTTPException(status_code=422, detail="Collection name cannot be empty")
-    if is_admin:
-        return "full"
-
-    total_count, own_count = _get_collection_document_counts(
-        collection_name, user_id, is_admin=False
-    )
-    return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
 
 
 def _get_document_record_owner_id(
@@ -5931,39 +6424,6 @@ def _resolve_collection_mutation_scope(
     )
 
 
-def _remove_user_collection_config(
-    collection_name: str,
-    user_id: int,
-    *,
-    delete_orphaned_metadata: bool = False,
-) -> dict[str, int]:
-    """Remove only the caller's collection config entry.
-
-    Returns the number of rows removed so the caller can distinguish a real
-    stale-list cleanup from a delete request for a collection the user never
-    had in their KB list.
-    """
-    try:
-        cleanup_counts = delete_collection_metadata_sync(
-            collection_name=collection_name,
-            user_id=user_id,
-            is_admin=False,
-            delete_orphaned_metadata=delete_orphaned_metadata,
-        )
-    except Exception as exc:
-        logger.exception(
-            "Failed to delete collection config for %s/user_%s",
-            collection_name,
-            user_id,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to delete collection configuration: {exc}",
-        ) from exc
-
-    return cleanup_counts
-
-
 def _cleanup_collection_config_if_no_owned_documents(
     collection_name: str,
     user_id: int,
@@ -6004,61 +6464,193 @@ def _cleanup_collection_config_if_no_owned_documents(
     return cleanup_counts
 
 
-def _is_config_only_delete_result(result: CollectionOperationResult) -> bool:
-    """Return True when collection delete only removed user visibility config."""
-    return bool((result.deleted_counts or {}).get(_CONFIG_ONLY_SENTINEL_KEY))
+def _caller_has_active_collection_job(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether this storage tenant has an unfinished job writing here; the tenant is
+    the payload's ``user_id``, not ``BackgroundJob.user_id`` (the acting member)."""
+    for payload in iter_non_terminal_kb_ingest_payloads(db):
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("collection") or "") != collection_name:
+            continue
+        try:
+            if int(payload["user_id"]) == user_id:
+                return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
 
 
-def _strip_config_only_sentinel(
-    result: CollectionOperationResult,
-) -> CollectionOperationResult:
-    """Return ``result`` without the internal config-only sentinel key."""
-    deleted_counts = dict(result.deleted_counts or {})
-    if _CONFIG_ONLY_SENTINEL_KEY not in deleted_counts:
-        return result
-    deleted_counts.pop(_CONFIG_ONLY_SENTINEL_KEY, None)
-    return CollectionOperationResult(
-        status=result.status,
-        collection=result.collection,
-        message=result.message,
-        warnings=list(result.warnings or []),
-        affected_documents=list(result.affected_documents or []),
-        deleted_counts=deleted_counts,
-    )
-
-
-def _build_config_only_delete_result(
-    safe_collection: str,
-    cleanup_counts: dict[str, int],
-) -> CollectionOperationResult:
-    """Construct a CollectionOperationResult for config-only delete paths."""
-    removed_rows = int(cleanup_counts.get("config_rows", 0))
-    if removed_rows > 0:
-        message = (
-            f"Removed collection '{safe_collection}' from your knowledge base list."
+def _collection_has_caller_owned_state(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether the caller owns data here: documents, in-flight ingest, targets, files.
+    Config rows are excluded because clearing a stale entry is not a data-plane write."""
+    if list_document_records(
+        collection_name=collection_name, user_id=user_id, is_admin=False
+    ):
+        return True
+    if _caller_has_active_collection_job(db, collection_name, user_id):
+        return True
+    active_target = (
+        db.query(KBIngestTarget.id)
+        .filter(
+            KBIngestTarget.user_id == user_id,
+            KBIngestTarget.collection == collection_name,
+            KBIngestTarget.deleted_at.is_(None),
         )
-    else:
-        message = f"Collection '{safe_collection}' is not in your knowledge base list."
+        .first()
+    )
+    if active_target is not None:
+        return True
+    if caller_has_uploaded_files_in_collection(
+        db, collection_name=collection_name, user_id=user_id
+    ):
+        return True
+    collection_dir = get_upload_path(
+        "", user_id=user_id, collection=collection_name, create_if_not_exists=False
+    )
+    try:
+        return collection_dir.is_dir() and any(collection_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to inspect caller storage for {collection_name!r}: {exc}"
+        ) from exc
+
+
+def _delete_requires_global_writable(
+    db: Session, collection_name: str, user: Optional[Any]
+) -> bool:
+    """Skip the global freeze fence only when the caller owns nothing, so a foreign
+    name's freeze row cannot change the response; a failed probe keeps the fence."""
+    if user is not None and bool(getattr(user, "is_admin", False)):
+        return True
+    if user is None:
+        return True
+    try:
+        return _collection_has_caller_owned_state(db, collection_name, int(user.id))
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning(
+            "Failed to establish delete scope for %s; keeping the migration fence",
+            collection_name,
+            exc_info=True,
+        )
+        return True
+
+
+def _drop_orphan_metadata_if_collection_empty(
+    collection_name: str, user_id: int, db: Session
+) -> None:
+    """Drop shared metadata only when every check below proves the name abandoned;
+    an uncertain check keeps it. ``user_id`` must not be ``None`` (tenant 0)."""
+    try:
+        remaining = list_document_records(
+            collection_name=collection_name, user_id=None, is_admin=True, max_results=1
+        )
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: document ledger scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    if remaining:
+        return
+    try:
+        if find_active_kb_ingest_job(db, collection_name) is not None:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: ingest job scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A live lease is a writer (e.g. a synchronous ingest) that already created the
+    # row but has written no document or config yet; the name is not abandoned.
+    try:
+        if live_leases(collection_name):
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: write lease scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A migration owns this name's metadata row and re-reads it; the response
+    # must not depend on the freeze, so the row simply stays.
+    try:
+        if read_migration_state(collection_name).state == FROZEN:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: migration state read failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    try:
+        delete_collection_metadata_sync(
+            collection_name=collection_name,
+            user_id=user_id,
+            is_admin=False,
+            delete_orphaned_metadata=True,
+        )
+    except Exception:  # noqa: BLE001 - cleanup never changes the response
+        logger.warning(
+            "Failed to remove orphan collection metadata for %s",
+            collection_name,
+            exc_info=True,
+        )
+
+
+def _perform_caller_scoped_collection_delete(
+    safe_collection: str, user_id: int, db: Session
+) -> CollectionOperationResult:
+    """Clear only the caller's rows; never resolve the collection backend, since a
+    foreign name's engine binding would show in the response."""
+    # The route owns commit/rollback: committing here would also commit the
+    # deleted hook's pending writes before the config cleanup can still fail.
+    tombstone_kb_ingest_targets_for_collection(
+        db, user_id=user_id, collection=safe_collection, commit=False
+    )
+    try:
+        delete_collection_metadata_sync(
+            collection_name=safe_collection,
+            user_id=user_id,
+            is_admin=False,
+            delete_orphaned_metadata=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported as a failed delete
+        logger.exception(
+            "Failed to delete collection config for %s/user_%s",
+            safe_collection,
+            user_id,
+        )
+        return CollectionOperationResult(
+            status="error",
+            collection=safe_collection,
+            message=(
+                f"Failed to delete collection {safe_collection!r}: "
+                f"collection configuration cleanup failed: {exc}"
+            ),
+            warnings=[],
+            affected_documents=[],
+            deleted_counts={},
+        )
+    # No config rows also means a previous attempt deferred this cleanup (scan or
+    # metadata delete failed after the last row went); retry it so the name frees.
+    _drop_orphan_metadata_if_collection_empty(safe_collection, user_id, db)
     return CollectionOperationResult(
         status="success",
         collection=safe_collection,
-        message=message,
-        deleted_counts={**cleanup_counts, _CONFIG_ONLY_SENTINEL_KEY: 1},
+        message=f"Collection {safe_collection!r} deleted successfully.",
+        warnings=[],
+        affected_documents=[],
+        deleted_counts={},
     )
-
-
-def _perform_config_only_collection_delete(
-    safe_collection: str,
-    user_id: int,
-) -> CollectionOperationResult:
-    """Remove a stale user KB-list entry without touching collection documents."""
-    cleanup_counts = _remove_user_collection_config(safe_collection, user_id)
-    if int(cleanup_counts.get("config_rows", 0)) <= 0:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Collection '{safe_collection}' is not in your knowledge base list.",
-        )
-    return _build_config_only_delete_result(safe_collection, cleanup_counts)
 
 
 def _perform_kb_collection_delete(
@@ -6066,6 +6658,8 @@ def _perform_kb_collection_delete(
     user_id: int,
     is_admin: bool,
     db: Session,
+    *,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """Delete one KB collection through the same pipeline as the single API."""
     try:
@@ -6076,15 +6670,13 @@ def _perform_kb_collection_delete(
                 status_code=422, detail=f"Invalid collection name: {str(e)}"
             ) from e
 
-        if is_admin:
-            delete_mode = "full"
-        else:
-            delete_mode = _get_collection_delete_mode(
-                safe_collection, user_id, is_admin=False
-            )
+        if require_writable:
+            ensure_collection_writable(safe_collection)
 
-        if delete_mode == "config_only":
-            return _perform_config_only_collection_delete(safe_collection, user_id)
+        if not is_admin and not require_writable:
+            return _perform_caller_scoped_collection_delete(
+                safe_collection, user_id, db
+            )
 
         mutation_scope = _resolve_collection_mutation_scope(
             collection_name=safe_collection,
@@ -6099,7 +6691,12 @@ def _perform_kb_collection_delete(
                 collection=safe_collection,
             )
 
-        result = delete_collection(safe_collection, user_id, is_admin)
+        result = delete_collection(
+            safe_collection,
+            user_id,
+            is_admin,
+            require_writable=require_writable,
+        )
 
         physical_cleanup_by_owner = {}
         # An error result deleted no document, so nothing under the directory moves.
@@ -6180,6 +6777,9 @@ def _perform_kb_collection_delete(
 
     except HTTPException:
         raise
+    except CollectionMigratingError:
+        # The 409 mapping lives in handle_kb_exceptions; do not wrap as 500.
+        raise
     except Exception as exc:
         logger.exception("Failed to delete collection '%s'", collection_name)
         raise HTTPException(
@@ -6188,11 +6788,57 @@ def _perform_kb_collection_delete(
         ) from exc
 
 
+def _reject_if_kb_ingesting(db: Session, collection: str) -> None:
+    """Raise 409 while a background ingest job is still writing ``collection``.
+
+    Used by delete and rename, which would otherwise race an import that keeps
+    writing pages under the old name. Matches by collection name only.
+    """
+    if find_active_kb_ingest_job(db, collection) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This knowledge base is still importing; "
+                "try again after the import finishes."
+            ),
+        )
+
+
+async def _drop_recrawl_schedule_if_idle(
+    db: Session, collection: str, user: Any, access: KnowledgeBaseAccess
+) -> None:
+    """Delete ``collection``'s schedule row unless an import is running (409).
+
+    Check, delete, check again. The first check only reads, so a request
+    refused with 409 keeps the schedule. The second sees a job a scan created
+    before the row went away; once the row is gone no scan can create another,
+    so it sees every import there will be.
+
+    A non-administrator deletes only the row recorded for the storage account
+    this request resolved. Without a team hook match, a caller who cannot see
+    the collection resolves to their own account and still reaches a full
+    delete of an empty collection, so matching by name alone would delete
+    another account's schedule. An administrator's delete or rename acts on
+    every account's data, so it deletes the row whatever account it names.
+
+    The row is deleted in its own session and transaction, never the caller's,
+    which may already hold hook writes that a rollback undoes.
+    """
+    _reject_if_kb_ingesting(db, collection)
+    await asyncio.to_thread(
+        delete_recrawl_schedule,
+        collection,
+        storage_user_id=None if bool(user.is_admin) else int(access.storage_user_id),
+    )
+    _reject_if_kb_ingesting(db, collection)
+
+
 @kb_router.delete(
     "/collections/{collection_name}",
 )
 @with_kb_user_scope
 @handle_kb_exceptions
+@admits_collection(_admission_collection)
 async def delete_collection_api(
     collection_name: str,
     _user: User = Depends(get_current_user),
@@ -6211,7 +6857,8 @@ async def delete_collection_api(
         Deletion result with status, affected documents, and cleanup information
 
     Raises:
-        HTTPException: If physical deletion fails (prevents database deletion)
+        HTTPException: If physical deletion fails (prevents database deletion),
+            or 409 if a full delete finds an unfinished import into the collection
     """
     try:
         safe_collection = sanitize_path_component(collection_name, "collection")
@@ -6223,18 +6870,23 @@ async def delete_collection_api(
     _user, access = _effective_knowledge_base_user(
         db, _user, safe_collection, action="delete"
     )
+    require_writable = _delete_requires_global_writable(db, safe_collection, _user)
+    if require_writable:
+        await ensure_collection_writable_async(safe_collection)
+        await _drop_recrawl_schedule_if_idle(db, safe_collection, _user, access)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
         safe_collection,
         int(_user.id),
         bool(_user.is_admin),
         db,
+        require_writable=require_writable,
     )
     if result.status in ("success", "partial_success"):
         db.commit()
     else:
         db.rollback()
-    return _strip_config_only_sentinel(result)
+    return result
 
 
 @kb_router.post(
@@ -6254,7 +6906,8 @@ async def batch_delete_collections_api(
     trash, LanceDB, ``UploadedFile`` cleanup). Per-item failures are collected in
     ``failed``; they do not roll back earlier successful deletions in the batch.
     LanceDB removal uses ``delete_collection`` with tenant-aware ``user_id`` and
-    ``is_admin`` filtering. Returns ``deleted`` and ``failed`` name lists.
+    ``is_admin`` filtering. Returns ``deleted`` and ``failed`` name lists. A full
+    delete of a collection with an unfinished import is reported in ``failed``.
     """
     deleted: List[str] = []
     failed: List[BatchDeleteFailureItem] = []
@@ -6276,22 +6929,23 @@ async def batch_delete_collections_api(
                 effective_user, access = _effective_knowledge_base_user(
                     db, _user, safe_name, action="delete"
                 )
-                # Validate the current delete mode before the lifecycle hook,
-                # then let the delete pipeline re-check it immediately before
-                # mutation. Ownership can change between these two points.
-                if not effective_user.is_admin:
-                    _get_collection_delete_mode(
+                require_writable = _delete_requires_global_writable(
+                    db, safe_name, effective_user
+                )
+                async with pending_collection_async(safe_name):
+                    if require_writable:
+                        await ensure_collection_writable_async(safe_name)
+                        await _drop_recrawl_schedule_if_idle(
+                            db, safe_name, effective_user, access
+                        )
+                    notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
+                    result = _perform_kb_collection_delete(
                         safe_name,
                         int(effective_user.id),
-                        is_admin=False,
+                        bool(effective_user.is_admin),
+                        db,
+                        require_writable=require_writable,
                     )
-                notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
-                result = _perform_kb_collection_delete(
-                    safe_name,
-                    int(effective_user.id),
-                    bool(effective_user.is_admin),
-                    db,
-                )
                 if result.status in ("success", "partial_success"):
                     db.commit()
                     deleted.append(name)
@@ -6315,6 +6969,14 @@ async def batch_delete_collections_api(
                 logger.warning(
                     "Batch delete aborted after HTTP error for %s; rolled back pending SQL.",
                     name,
+                )
+                continue
+            except CollectionMigratingError as e:
+                db.rollback()
+                failed.append(
+                    BatchDeleteFailureItem(
+                        name=name, error=e.message, code="kb_collection_migrating"
+                    )
                 )
                 continue
             except Exception as e:
@@ -6377,9 +7039,9 @@ async def check_documents_exist_api(
         # naming conflict. Only an existing collection's detail page calls it.
         # Trade-off: ``allow_create=True`` used to wave through any lag between
         # ``list_collections`` and the vector store, so a collection missing from
-        # the listing now answers 403 (present globally) or 404 (absent) instead
-        # of being allowed. The caller is fail-open -- it warns and uploads
-        # anyway -- so a missed duplicate warning is the whole cost.
+        # the listing now answers 403 instead of being allowed. The caller is
+        # fail-open -- it warns and uploads anyway -- so a missed duplicate
+        # warning is the whole cost.
         await _ensure_collection_access(safe_collection, _user)
 
         # Fetch document records through the API compatibility boundary.
@@ -6427,6 +7089,7 @@ async def check_documents_exist_api(
     "/collections/{collection_name}/documents/{filename}",
 )
 @handle_kb_exceptions
+@admits_collection(_admission_collection)
 async def delete_document_api(
     collection_name: str,
     filename: str,
@@ -6466,6 +7129,7 @@ async def delete_document_api(
 
     # Collection-level gate + vector fallback (rename / metadata lag vs strict visibility).
     await _ensure_collection_access_for_document_delete(safe_collection_name, _user)
+    await ensure_collection_writable_async(safe_collection_name)
 
     # Use storage abstraction layer to fetch document records
     vector_store = get_vector_index_store()
@@ -6972,7 +7636,9 @@ async def delete_document_api(
             logger.error("%s", error_msg)
             continue
         try:
-            delete_result = delete_document(
+            # The delete takes a write lease and does blocking store I/O.
+            delete_result = await run_blocking(
+                delete_document,
                 safe_collection_name,
                 resolved_doc_id,
                 int(_user.id),
@@ -7105,6 +7771,7 @@ async def delete_document_api(
     "/collections/{collection_name}",
 )
 @handle_kb_exceptions
+@admits_collection(_rename_admission_collections)
 async def rename_collection_api(
     collection_name: str,
     new_name: str = Form(..., description="New collection name"),
@@ -7119,6 +7786,10 @@ async def rename_collection_api(
 
     Returns:
         Success message
+
+    Raises:
+        HTTPException: 409 if the target name is taken or the collection has an
+            unfinished import.
     """
     if not new_name or not new_name.strip():
         raise HTTPException(
@@ -7146,7 +7817,8 @@ async def rename_collection_api(
     )
 
     # Access control check
-    await _ensure_collection_access(safe_old_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_old_collection, _user)
+    await ensure_collection_writable_async(safe_old_collection)
 
     # Validate that target collection doesn't exist or user has access
     visible_for_user = await _list_collections_with_retry(
@@ -7209,6 +7881,9 @@ async def rename_collection_api(
                 detail=_rename_target_has_files_detail(safe_new_collection),
             )
 
+    # A frozen row can outlive its collection, so an absent target may still be frozen.
+    await ensure_collection_writable_async(safe_new_collection)
+    await _drop_recrawl_schedule_if_idle(db, safe_old_collection, _user, access)
     physical_rename_results = {}
     renamed_owner_ids: list[int] = []
     for owner_id in sorted(mutation_scope.owner_user_ids):
@@ -7429,7 +8104,7 @@ async def get_parse_result_api(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="read")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     try:
         elements, actual_parse_hash = reconstruct_parse_result_from_db(

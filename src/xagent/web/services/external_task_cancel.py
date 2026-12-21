@@ -16,6 +16,13 @@ surface needs.
   - The wait for the running coroutine is longer than the A2A one, because
     the external turn's finalize races the settlement that the cancelled
     coroutine is about to perform. See ``EXTERNAL_CANCEL_WAIT_SECONDS``.
+  - The cancel marks the turn as stopped first, so the tool calls it cuts
+    are recorded (see ``_stop_and_cancel_running_turn``). Each call of a
+    fresh run that the cancel reaches while it waits on its tool gets an end
+    event as it unwinds: an unknown outcome for a call still running, the
+    real outcome for a call that had already finished. The cancel reaches a
+    tool once, and a tool still cleaning up is waited for like the rest of
+    the run's cleanup (see ``EXTERNAL_CANCEL_WAIT_SECONDS``).
   - Every expected failure leaves as ``TaskCommandRejected``. Whether the
     visitor hears about it is the dispatcher's per-reason policy
     (``EXTERNAL_CANCEL_BROADCAST_REJECTION_REASONS``): a stale target
@@ -31,7 +38,8 @@ surface needs.
 from __future__ import annotations
 
 import logging
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
@@ -50,6 +58,9 @@ from .db_runtime import run_db_io_cancellation_safe
 from .task_command_transport import TaskCommandRejected
 from .task_execution_controller import TaskControlState, task_control_snapshot
 from .task_lease_service import task_settlement_ownership_values
+
+if TYPE_CHECKING:
+    from .task_execution import BackgroundTaskManager
 
 logger = logging.getLogger(__name__)
 
@@ -315,14 +326,16 @@ def _mark_cancelled_turn_delivery_dispatched(
     ``task_id`` filter in ``mark_user_message_delivery`` and lands nothing,
     the same way ``end_user_id`` is audit data only.
 
-    Without one the target is the newest pending user row on the task. That
-    fallback is only sound because a task cannot take a new turn while it is
-    running: ``_claim_turn_no_commit`` in ``task_orchestrator`` filters an
-    APPEND on ``_APPENDABLE_STATUSES`` - COMPLETED, FAILED, PAUSED - which
-    excludes RUNNING, so a cancel target that is still running has at most
-    one pending user row and "newest" and "the running turn's" name the same
-    row. If that filter ever admits RUNNING, this fallback starts closing
-    another turn's row and every caller must pass ``turn_id``.
+    Without one the target is the newest pending user row on the task. A task
+    cannot take a new turn while it is running (``_claim_turn_no_commit`` in
+    ``task_orchestrator`` filters an APPEND on ``_APPENDABLE_STATUSES`` -
+    COMPLETED, FAILED, PAUSED - which excludes RUNNING), but a running run can
+    still receive a live input message, which writes a second pending row
+    while the run executes. The running turn's own row is normally already
+    dispatched by then, so "newest pending" usually names a live input row.
+    Closing that row as dispatched downgrades its outcome to "not confirmed"
+    for the sender, unless its injection still completes and marks it
+    ``completed``; callers that know the turn must pass ``turn_id``.
     """
 
     if turn_id is None:
@@ -515,6 +528,52 @@ async def _broadcast_external_cancel_terminal_event(
         )
 
 
+async def _stop_and_cancel_running_turn(
+    manager: BackgroundTaskManager, task_id: int
+) -> None:
+    """Mark the running turn as stopped, then hard-cancel it at once.
+
+    The cancel is the usual one and nothing waits in between. Marked, each
+    tool call whose wait the cancel ends writes its end event on its way out:
+    an unknown outcome for a call cut while it ran, the real one for a call
+    that had already finished. ``cancel_task`` waits for that as it waits for
+    the rest of the run's cleanup: storing the event takes as long as it
+    takes, and each trace handler that delivers it gets at most
+    ``STOP_RECORD_HANDLER_TIMEOUT_SECONDS`` with it (see ``turn_stop``), so
+    a client that stops reading does not hold the stop. Until the cancel
+    reaches a part of the run, that part goes on as it would without the
+    mark. Without a signal (a resumed run, or none in this process) this is
+    the hard cancel alone. A tool call that does not go through
+    ``PatternRuntime.run_tool_call``, such as the skill load of Auto's
+    routing, gets no end event.
+
+    The log line counts the end events the stop attempted and those whose
+    write raised. The default trace store logs a failed write instead of
+    raising, so the attempts are not a count of stored events.
+    """
+    started = time.monotonic()
+    signal = manager.stop_signal(task_id)
+    if signal is not None:
+        signal.request()
+    try:
+        await manager.cancel_task(
+            task_id,
+            timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
+        )
+    finally:
+        # ``cancel_task`` returns once the run has unwound, so the counts are
+        # final here.
+        logger.info(
+            "external stop task_id=%s mode=%s end_event_attempts=%s "
+            "end_event_failures=%s elapsed_s=%.3f",
+            task_id,
+            "record" if signal is not None else "skipped",
+            signal.end_event_attempts if signal is not None else 0,
+            signal.end_event_failures if signal is not None else 0,
+            time.monotonic() - started,
+        )
+
+
 async def cancel_external_task_unserialized(
     *,
     task_id: int,
@@ -523,7 +582,13 @@ async def cancel_external_task_unserialized(
     expected_state_version: int,
     turn_id: str | None = None,
 ) -> None:
-    """Cancel one exact durable-command target while the caller owns its gate."""
+    """Cancel one exact durable-command target while the caller owns its gate.
+
+    The turn is marked as stopped before the hard cancel, so each tool call
+    of a fresh run that the cancel reaches while it waits on its tool is
+    recorded before the turn is settled. A resumed run is cancelled without
+    the records.
+    """
 
     terminal_event_state: dict[str, Any] = {}
     already_settled = await run_db_io_cancellation_safe(
@@ -538,10 +603,7 @@ async def cancel_external_task_unserialized(
     if not already_settled:
         from .task_execution import background_task_manager
 
-        await background_task_manager.cancel_task(
-            task_id,
-            timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
-        )
+        await _stop_and_cancel_running_turn(background_task_manager, task_id)
         await run_db_io_cancellation_safe(
             lambda: _finalize_external_cancel_sync(
                 task_id=task_id,

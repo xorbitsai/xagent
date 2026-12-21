@@ -4,19 +4,22 @@ import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Any, Callable, Iterator, Optional
+from functools import partial
+from typing import Annotated, Any, Callable, Iterator, Optional, ParamSpec, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field, field_validator
 from starlette import convertors as starlette_url  # codespell:ignore
 
-from xagent.core.memory.base import MemoryStore
+from xagent.core.memory.base import MemoryStore, comparable_timestamp
 from xagent.core.memory.core import MemoryNote
+from xagent.core.memory.provenance import MEMORY_PROVENANCE_METADATA_KEY
 
 from ..auth_dependencies import get_current_user
 from ..dynamic_memory_store import get_memory_store, get_memory_store_manager
 from ..memory_lifecycle import MemoryUnavailableError
 from ..models.user import User
+from ..revocable_memory_store import unwrap_memory_store
 from ..services.db_runtime import run_db_io_cancellation_safe
 from ..services.memory_binding import (
     MemoryBindingResolutionError,
@@ -69,6 +72,34 @@ MemoryIdPath = Annotated[
 MEMORY_ID_ROUTE = "/{memory_id:memory_id}"
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _run_store_call(
+    fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Run one synchronous :class:`MemoryStore` call off the event loop.
+
+    The management routes are ``async def`` but the store interface is
+    synchronous, and a store may block: a remote store waits on the network
+    (up to its client timeouts) and an embedding store waits on a provider.
+    Called inline, one slow request stalls every other request and WebSocket
+    on the worker. The call runs in a worker thread instead.
+
+    Two properties the routes rely on:
+
+    * The thread runs in a copy of the caller's context, so the enclosing
+      :class:`UserContext` and :func:`usage_scope` bindings (context
+      variables) apply to the store call.
+    * Cancellation is deferred until the call has finished
+      (:func:`run_db_io_cancellation_safe`), so a client disconnect never
+      leaves a write running unobserved after the handler has gone; the
+      cancellation is then raised rather than a result reported.
+    """
+    return await run_db_io_cancellation_safe(partial(fn, *args, **kwargs))
+
+
 @contextmanager
 def memory_operation() -> Iterator[None]:
     """Answer a revocation that lands mid-operation with the same stable 503.
@@ -91,6 +122,17 @@ def memory_operation() -> Iterator[None]:
         yield
     except MemoryUnavailableError as error:
         raise HTTPException(status_code=503, detail=error.status.detail) from None
+
+
+def _embedding_model_ids(store: MemoryStore) -> tuple[str, ...]:
+    """The embedding model ``store`` calls, for the standalone usage gate.
+
+    The deployment's memory embedding authority, under the billing id it was
+    given; none when it has no billing id (it is then recorded unpriced) or
+    the store does not embed.
+    """
+    model_id = getattr(unwrap_memory_store(store), "embedding_usage_model_id", "")
+    return (model_id,) if isinstance(model_id, str) and model_id else ()
 
 
 class MemoryListRequest(BaseModel):
@@ -268,15 +310,19 @@ class MemoryManagementRouter:
                                 async with usage_scope(
                                     request_binding.user_id,
                                     usage_source="memory_api",
+                                    model_ids=_embedding_model_ids(store),
                                 ):
-                                    memories = store.search(
+                                    memories = await _run_store_call(
+                                        store.search,
                                         query=search,
                                         k=1000,
                                         filters=filters if filters else None,
                                         similarity_threshold=similarity_threshold,
                                     )
                             else:
-                                memories = store.list_all(filters)
+                                memories = await _run_store_call(
+                                    store.list_all, filters
+                                )
                     except HTTPException:
                         raise
                     except Exception:
@@ -299,7 +345,10 @@ class MemoryManagementRouter:
                             "keywords": memory.keywords,
                             "tags": memory.tags,
                             "category": memory.category,
-                            "timestamp": memory.timestamp,
+                            # Legacy rows are naive server-local time; emit
+                            # every timestamp as aware UTC so clients never
+                            # reinterpret it in the viewer's timezone.
+                            "timestamp": comparable_timestamp(memory.timestamp),
                             "mime_type": memory.mime_type,
                             "metadata": memory.metadata,
                         }
@@ -329,7 +378,7 @@ class MemoryManagementRouter:
             try:
                 # Set user context for memory operations
                 with UserContext(request_binding.user_id), memory_operation():
-                    response = store.delete(memory_id)
+                    response = await _run_store_call(store.delete, memory_id)
                     if response.success:
                         return {
                             "success": True,
@@ -361,7 +410,7 @@ class MemoryManagementRouter:
                 # Set user context for memory operations
                 with UserContext(request_binding.user_id), memory_operation():
                     # Get existing memory
-                    get_response = store.get(memory_id)
+                    get_response = await _run_store_call(store.get, memory_id)
                     if not get_response.success:
                         raise HTTPException(status_code=404, detail="Memory not found")
 
@@ -398,9 +447,11 @@ class MemoryManagementRouter:
 
                     # Update in store; re-embeds the note.
                     async with usage_scope(
-                        request_binding.user_id, usage_source="memory_api"
+                        request_binding.user_id,
+                        usage_source="memory_api",
+                        model_ids=_embedding_model_ids(store),
                     ):
-                        response = store.update(updated_memory)
+                        response = await _run_store_call(store.update, updated_memory)
                     if response.success:
                         return {
                             "success": True,
@@ -429,7 +480,7 @@ class MemoryManagementRouter:
             try:
                 # Set user context for memory operations
                 with UserContext(request_binding.user_id), memory_operation():
-                    stats = store.get_stats()
+                    stats = await _run_store_call(store.get_stats)
                     return MemoryStatsResponse(**stats)
             except HTTPException:
                 raise
@@ -466,12 +517,18 @@ class MemoryManagementRouter:
                         category=memory_request.get("category", "general"),
                         metadata=memory_request.get("metadata", {}),
                     )
+                    # Provenance is server-owned (stamped only by the
+                    # store_memory tool from host policy); a client cannot
+                    # claim where a hand-written memory was learned.
+                    memory_note.metadata.pop(MEMORY_PROVENANCE_METADATA_KEY, None)
 
                     # Embeds the note.
                     async with usage_scope(
-                        request_binding.user_id, usage_source="memory_api"
+                        request_binding.user_id,
+                        usage_source="memory_api",
+                        model_ids=_embedding_model_ids(store),
                     ):
-                        response = store.add(memory_note)
+                        response = await _run_store_call(store.add, memory_note)
                     if response.success:
                         return {
                             "success": True,
@@ -539,7 +596,7 @@ class MemoryManagementRouter:
             try:
                 # Set user context for memory operations
                 with UserContext(request_binding.user_id), memory_operation():
-                    response = store.get(memory_id)
+                    response = await _run_store_call(store.get, memory_id)
                     if response.success and response.content:
                         memory = response.content
                         if isinstance(memory, MemoryNote):
@@ -549,7 +606,8 @@ class MemoryManagementRouter:
                                 "keywords": memory.keywords,
                                 "tags": memory.tags,
                                 "category": memory.category,
-                                "timestamp": memory.timestamp,
+                                # Aware UTC, as in the list response.
+                                "timestamp": comparable_timestamp(memory.timestamp),
                                 "mime_type": memory.mime_type,
                                 "metadata": memory.metadata,
                             }

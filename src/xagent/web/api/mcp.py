@@ -15,7 +15,7 @@ import re
 import secrets
 import shlex
 import weakref
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -35,24 +35,35 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
+import idna
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import String
+from sqlalchemy import cast as sa_cast
+from sqlalchemy import literal, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from ...config import (
     get_app_base_url,
+    get_connector_oauth_callback_base_url,
+    get_connector_oauth_callback_uri,
+    get_mcp_oauth_callback_base_url,
+    get_mcp_oauth_client_name,
     get_mcp_tool_init_timeout_seconds,
     get_public_api_base_url,
     get_session_secret,
+    normalize_public_origin,
+    public_entries_configured,
 )
 from ...core.tools.adapters.vibe.connector_runtime import (
     ConnectorRef,
     ConnectorRuntimeError,
     validate_runtime_config_declaration,
 )
+from ...core.tools.adapters.vibe.mcp_tool_allowlist import is_valid_read_only_tools
 from ...core.tools.adapters.vibe.signed_upload import (
     SIGNED_UPLOAD_TRANSPORTS,
     signed_upload_settings_error,
@@ -67,6 +78,7 @@ from ..mcp_apps import (
     get_app_for_mcp_server,
     get_catalog_mcp_oauth_credentials,
     is_user_owned_server,
+    load_catalog_entries,
     normalize_catalog_key,
     oauth_grant_keys_rejected_by_app_scope,
     restrict_to_app_scoped_oauth_grant,
@@ -91,6 +103,7 @@ from ..services.connector_name_policy import (
     folds_to_catalog_app_name,
     has_folded_connector_name_conflict,
 )
+from ..services.connector_team_scope import team_member_oauth_scope
 from ..services.google_picker import get_google_picker_config
 from ..services.mcp_oauth import (
     MCP_OAUTH_HTTP_TIMEOUT_SECONDS,
@@ -98,8 +111,11 @@ from ..services.mcp_oauth import (
     MCP_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH,
     MCP_OAUTH_TOKEN_ENDPOINT_AUTH_METHOD_MAX_LENGTH,
     MCP_OAUTH_TOKEN_TYPE_MAX_LENGTH,
+    OAUTH_TOKEN_PAYLOAD_EXCLUDED_METADATA_KEYS,
     MCPOAuthDiscoveryError,
     SafeOAuthAsyncHTTPTransport,
+    _canonical_issuer,
+    _canonical_resource,
     _same_url,
     create_mcp_oauth_http_client,
     discover_mcp_oauth_metadata,
@@ -115,6 +131,7 @@ from ..services.mcp_oauth import (
     select_mcp_oauth_grants,
     validate_mcp_oauth_persisted_value,
 )
+from ..services.mcp_oauth_repeated_callback import repeated_callback_outcome
 from ..services.mcp_runtime import HTTP_MCP_TRANSPORTS
 from ..services.user_oauth import (
     delete_scoped_user_oauth_accounts,
@@ -133,6 +150,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MCP_OAUTH_STATE_COOKIE = "xagent_mcp_oauth_state"
+MCP_OAUTH_CALLBACK_PATH = "/api/mcp/oauth/callback"
 MCP_OAUTH_STATE_TTL = timedelta(minutes=10)
 MCP_OAUTH_STATE_COOKIE_MAX_AGE_SECONDS = int(MCP_OAUTH_STATE_TTL.total_seconds())
 # How long an expired mcp_oauth_flow_states row is kept before the sweep in
@@ -149,7 +167,7 @@ MCP_OAUTH_TOKEN_ENDPOINT_AUTH_METHODS = frozenset(
     {"none", "client_secret_post", "client_secret_basic"}
 )
 _SIGNED_UPLOADS_FIELD_DESCRIPTION = (
-    "Signed-upload settings: a list of objects of two forms, told apart by "
+    "Signed-upload settings: a list of objects of three forms, told apart by "
     "their keys. A replacement entry names a tool that takes a workspace file "
     "and has exactly the keys tool_name, file_argument, issuing_tool_name, "
     "allowed_upload_hosts, upload_path_prefix and content_types; when the model "
@@ -160,8 +178,20 @@ _SIGNED_UPLOADS_FIELD_DESCRIPTION = (
     "same name that takes a file:<id> reference, uploads that file when it is "
     "called, before any later tool call, and returns the connector's file_id "
     "(never the upload URL), which the model passes to the tool that takes the "
-    "file. In both forms the URL must be HTTPS on one of allowed_upload_hosts "
-    "under upload_path_prefix. One issuing tool cannot be used by both forms. "
+    "file. A link entry has exactly the keys tool_name and link_argument and "
+    "names a tool that takes a download URL; link_argument must be a top-level "
+    'property of type "string", of type ["string", "null"], or an anyOf of one '
+    'string branch and one {"type": "null"} branch, or the entry is not used. '
+    "When the model passes a file:<id> "
+    "reference to a PNG, JPEG or WebP image of at most 10 MB in link_argument, "
+    "the host replaces it with an HTTPS download link valid for the external "
+    "media URL lifetime (10 minutes by default); the legacy file://<id> form "
+    "and, when the call has a workspace, a bare file id are treated the same, "
+    "and any other value is passed through unchanged. If the link cannot be "
+    "made, the tool is not called. In the first two forms the URL must be "
+    "HTTPS on one of allowed_upload_hosts under upload_path_prefix. One "
+    "issuing tool cannot be used by both of those forms. A tool has at most "
+    "one link entry, and one argument cannot be both replaced and linked. "
     "Used only on sse and streamable_http connectors; null and [] mean none. "
     "Only the connector's owner or a platform administrator can change it. "
     "Stored settings that cannot be used make the connector unavailable with "
@@ -170,6 +200,42 @@ _SIGNED_UPLOADS_FIELD_DESCRIPTION = (
 
 
 # Pydantic models for API
+_MAX_ALLOWED_TOOLS = 500
+_MAX_ALLOWED_TOOL_NAME_LENGTH = 256
+_ALLOWED_TOOLS_DESCRIPTION = (
+    "Raw MCP tool names the model may use on this server. Only these tools are "
+    "loaded; every other tool the server lists is dropped. Not a read-only "
+    "guarantee: it is exactly the set the owner chose."
+)
+_MAX_TEST_TOOL_DESCRIPTION_LENGTH = 1000
+
+
+def _validate_allowed_tools_value(value: Optional[list[str]]) -> Optional[list[str]]:
+    """Normalise a client-supplied allowlist; ``None`` means "not set".
+
+    An empty list is refused rather than stored: it would load no tools, and a
+    user who wants none should not connect the server.
+    """
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("Select at least one tool")
+    # The loader matches names exactly, so a name with edge whitespace would be
+    # stored and never match; reject it rather than rewrite a legitimate name.
+    if not is_valid_read_only_tools(value) or any(
+        name != name.strip() for name in value
+    ):
+        raise ValueError(
+            "allowed_tools must be a list of non-blank tool names without "
+            "leading or trailing whitespace"
+        )
+    if len(value) > _MAX_ALLOWED_TOOLS or any(
+        len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH for name in value
+    ):
+        raise ValueError("allowed_tools is too large")
+    return list(dict.fromkeys(value))
+
+
 class MCPServerCreate(BaseModel):
     """Request model for creating MCP server."""
 
@@ -194,6 +260,23 @@ class MCPServerCreate(BaseModel):
     )
     allow_delegated_authorization: bool = Field(
         False, description="Allow runtime Authorization header binding"
+    )
+    allowed_tools: Optional[list[str]] = Field(
+        None, description=_ALLOWED_TOOLS_DESCRIPTION
+    )
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
+    )
+
+
+class MCPServerAllowedToolsUpdate(BaseModel):
+    """Request model for setting a server's allowed tools."""
+
+    allowed_tools: list[str] = Field(..., description=_ALLOWED_TOOLS_DESCRIPTION)
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
     )
 
 
@@ -274,6 +357,9 @@ class MCPServerResponse(BaseModel):
     signed_uploads: Optional[Any]
     signed_uploads_error: Optional[str]
     allow_delegated_authorization: bool
+    # The owner's tool allowlist as stored; None means every tool is loaded.
+    # Typed loosely so a malformed stored value cannot fail the response.
+    allowed_tools: Optional[Any] = None
     can_edit_global: bool
     transport_display: str
     created_at: Optional[str]
@@ -660,11 +746,29 @@ def _as_aware_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _default_mcp_oauth_redirect_uri() -> str:
+def _mcp_oauth_callback_site_redirect_uri() -> str:
+    """The callback on this deployment's own site, where the state cookie is."""
     base_url = (
         get_public_api_base_url() or get_app_base_url() or "http://localhost:8000"
     )
-    return f"{base_url.rstrip('/')}/api/mcp/oauth/callback"
+    return f"{base_url.rstrip('/')}{MCP_OAUTH_CALLBACK_PATH}"
+
+
+def _default_mcp_oauth_redirect_uri() -> str:
+    """The callback a dynamically registered client advertises.
+
+    ``XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL`` moves every standard MCP
+    callback (pre-registered and dynamic). When it is unset,
+    ``XAGENT_MCP_OAUTH_CALLBACK_BASE_URL`` keeps its older
+    dynamic-registration-only behavior. Either origin's ingress must forward
+    the callback to this deployment's own site, where the state cookie is.
+    """
+    advertised_base_url = (
+        get_connector_oauth_callback_base_url() or get_mcp_oauth_callback_base_url()
+    )
+    if advertised_base_url:
+        return f"{advertised_base_url}{MCP_OAUTH_CALLBACK_PATH}"
+    return _mcp_oauth_callback_site_redirect_uri()
 
 
 def _safe_mcp_oauth_redirect_after(value: str | None) -> str:
@@ -685,6 +789,8 @@ def _safe_mcp_oauth_redirect_after(value: str | None) -> str:
 
 def _mcp_oauth_redirect_after_url(value: str | None) -> str:
     redirect_after = _safe_mcp_oauth_redirect_after(value)
+    if urlsplit(redirect_after).path == "/auth/mcp-complete":
+        return redirect_after
     app_base_url = get_app_base_url()
     if app_base_url:
         return f"{app_base_url}{redirect_after}"
@@ -786,8 +892,29 @@ def _mcp_oauth_callback_error_redirect_for_path(
         # provider's refusal without parsing mcp_oauth_error_message. The web
         # UI only strips it.
         params += (("mcp_oauth_provider_error", provider_error),)
+    if raw_redirect_after == "/auth/mcp-complete":
+        params = (("mcp_oauth_error", "authorization_failed"),)
     redirect_path = _redirect_after_with_params(raw_redirect_after, params)
     response = RedirectResponse(_mcp_oauth_redirect_after_url(redirect_path))
+    _clear_mcp_oauth_state_cookie(response)
+    return response
+
+
+def _mcp_oauth_callback_success_redirect(
+    raw_redirect_after: str | None,
+) -> RedirectResponse:
+    # Positive success signal: the connect popup's self-close logic keys on
+    # this param instead of inferring success from "no error params", so a
+    # future error param added to the error redirect can't be mistaken for
+    # success by an out-of-date guard.
+    response = RedirectResponse(
+        _mcp_oauth_redirect_after_url(
+            _redirect_after_with_params(
+                raw_redirect_after,
+                (("mcp_oauth_success", "1"),),
+            )
+        )
+    )
     _clear_mcp_oauth_state_cookie(response)
     return response
 
@@ -961,6 +1088,76 @@ def _get_user_mcp_server_or_404(
     return cast(tuple[UserMCPServer, MCPServer], result)
 
 
+@dataclass(frozen=True)
+class _MCPOAuthRouteAccess:
+    server: MCPServer
+    # None means the caller reaches the server only through the team overlay.
+    association: UserMCPServer | None
+
+
+def _mcp_oauth_route_access_or_404(
+    db: Session,
+    *,
+    user_id: int,
+    server_id: int,
+    require_member_oauth: bool,
+) -> _MCPOAuthRouteAccess:
+    """Decide how ``user_id`` reaches ``server_id`` on the OAuth routes.
+
+    A caller with an association row always takes the association path; an
+    inactive row is a 404. Otherwise the caller needs the team overlay to show
+    them the server and, when ``require_member_oauth`` is set, the embedder to
+    have opened it to member authorization. Unknown and invisible servers are
+    indistinguishable, also while the hook is failing: both get 503, because
+    the hook is asked before the server row is looked up.
+    """
+    association = (
+        db.query(UserMCPServer)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            UserMCPServer.mcpserver_id == server_id,
+        )
+        .first()
+    )
+    if association is not None:
+        server = db.get(MCPServer, server_id)
+        if not association.is_active or server is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+            )
+        return _MCPOAuthRouteAccess(server=server, association=association)
+    try:
+        scope = team_member_oauth_scope(db, user_id)
+    except Exception:
+        logger.warning(
+            "Connector team scope is unavailable: user_id=%s server_id=%s",
+            user_id,
+            server_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Connector team scope is unavailable.",
+        )
+    if server_id not in scope.visible_mcp_ids:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    if require_member_oauth and server_id not in scope.member_oauth_mcp_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "member_authorization_not_enabled",
+                "message": "This connector is not open to member authorization",
+            },
+        )
+    server = db.get(MCPServer, server_id)
+    if server is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    return _MCPOAuthRouteAccess(server=server, association=None)
+
+
 def _get_mcp_oauth_config(server: MCPServer) -> dict[str, Any]:
     config = server.to_config_dict()
     auth_config = config.get("auth")
@@ -980,6 +1177,63 @@ def _get_mcp_oauth_config(server: MCPServer) -> dict[str, Any]:
             detail="MCP OAuth server requires a URL",
         )
     return auth_config
+
+
+def _team_member_mcp_oauth_definition_refusal(
+    server: MCPServer,
+) -> HTTPException | None:
+    """The 400 the member connect path returns from the stored definition alone.
+
+    These are the refusals ``_connect_team_member_mcp_oauth`` makes from the
+    stored definition before it discovers the provider, other than an invalid
+    ``required_scope``, which every connect path reports on its own while
+    discovering. They read only values stored in clear (the auth
+    ``type`` and ``redirect_uri``, ``transport`` and ``url``), so the connector
+    listing can call this for every team row without decrypting the definition.
+    The route raises what is returned; the listing offers a member no sign-in
+    when anything is returned.
+    """
+    auth: dict[str, Any] = server.auth if isinstance(server.auth, dict) else {}
+    if auth.get("type") != "mcp_oauth":
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MCP server is not configured for MCP OAuth",
+        )
+    if server.transport not in HTTP_MCP_TRANSPORTS:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MCP OAuth is only supported for HTTP MCP transports",
+        )
+    if not server.url:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MCP OAuth server requires a URL",
+        )
+    # A blank value means unset here, as it does when the flow starts. A set
+    # value must be the advertised callback or this deployment's own one.
+    configured_redirect_uri = _configured_mcp_oauth_value(None, auth, "redirect_uri")
+    # Resolve the deployment callback the way a stored flow spelling does, so a
+    # legacy-origin value still compares equal; the advertised one stays as is.
+    if configured_redirect_uri and get_connector_oauth_callback_uri(
+        configured_redirect_uri, callback_path=MCP_OAUTH_CALLBACK_PATH
+    ) not in {
+        _default_mcp_oauth_redirect_uri(),
+        get_connector_oauth_callback_uri(
+            _mcp_oauth_callback_site_redirect_uri(),
+            callback_path=MCP_OAUTH_CALLBACK_PATH,
+        ),
+    }:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "redirect_uri_not_allowed",
+                "message": (
+                    "Member authorization requires the connector to use this "
+                    "deployment's OAuth callback"
+                ),
+            },
+        )
+    return None
 
 
 def _configured_mcp_oauth_value(
@@ -1043,6 +1297,7 @@ def _upsert_mcp_oauth_client(
     token_endpoint_auth_method: str,
     redirect_uri: str,
     registration_lookup_hash: str | None = None,
+    registration_client_name: str | None = None,
 ) -> MCPOAuthClient:
     issuer = _bounded_mcp_oauth_value(
         str(discovery.authorization_server.issuer), field_name="issuer"
@@ -1098,10 +1353,23 @@ def _upsert_mcp_oauth_client(
             encrypted_client_secret = (
                 encrypt_value(client_secret) if client_secret else None
             )
+        if existing is not None and existing.redirect_uri != redirect_uri:
+            # Older workers can start a flow without a snapshot during a
+            # rolling upgrade. Pin its original URI before updating this client.
+            db.query(MCPOAuthFlowState).filter(
+                MCPOAuthFlowState.mcp_oauth_client_id == existing.id,
+                MCPOAuthFlowState.redirect_uri.is_(None),
+                MCPOAuthFlowState.consumed_at.is_(None),
+                MCPOAuthFlowState.expires_at > _utc_now(),
+            ).update(
+                {MCPOAuthFlowState.redirect_uri: existing.redirect_uri},
+                synchronize_session=False,
+            )
         client = existing or MCPOAuthClient(
             mcp_server_id=server_id,
             lookup_hash=lookup_hash,
             registration_lookup_hash=registration_lookup_hash,
+            registration_client_name=registration_client_name,
             issuer=issuer,
             client_id=client_id,
         )
@@ -1201,6 +1469,29 @@ def _mcp_oauth_flow_identity(flow_state: MCPOAuthFlowState) -> _MCPOAuthFlowIden
     )
 
 
+@dataclass(frozen=True)
+class _MCPOAuthTeamFlowIdentity:
+    id: int
+    state: str
+    server_id: int
+    user_id: int
+    client_id: int
+
+
+def _mcp_oauth_team_flow_identity(
+    flow_state: MCPOAuthFlowState,
+) -> _MCPOAuthTeamFlowIdentity:
+    if flow_state.association_lifecycle_generation is not None:
+        raise RuntimeError("MCP OAuth team-member flow carries a lifecycle generation")
+    return _MCPOAuthTeamFlowIdentity(
+        id=int(flow_state.id),
+        state=str(flow_state.state),
+        server_id=int(flow_state.mcp_server_id),
+        user_id=int(flow_state.user_id),
+        client_id=int(flow_state.mcp_oauth_client_id),
+    )
+
+
 def _lock_active_mcp_oauth_lifecycle(
     db: Session,
     *,
@@ -1258,6 +1549,117 @@ def _lock_active_mcp_oauth_lifecycle(
         if flow_state is None:
             return None
     return server, association, flow_state
+
+
+def _caller_holds_association(db: Session, *, user_id: int, server_id: int) -> bool:
+    """Whether ``user_id`` has a link row for ``server_id``, active or not."""
+    return (
+        db.query(UserMCPServer.id)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            UserMCPServer.mcpserver_id == server_id,
+        )
+        .first()
+        is not None
+    )
+
+
+def _lock_team_member_mcp_oauth_lifecycle(
+    db: Session,
+    *,
+    flow_identity: _MCPOAuthTeamFlowIdentity,
+    resource: str,
+) -> tuple[MCPServer, MCPOAuthFlowState] | None:
+    """Lock server, user, then the exact team-member flow after provider I/O.
+
+    ``resource`` is the protected resource the flow was started for. Returns
+    None when the caller no longer reaches the server this way. A failing team
+    scope hook is not caught here.
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        _begin_sqlite_oauth_persistence(db)
+    db.expire_all()
+
+    server = (
+        db.query(MCPServer)
+        .filter(MCPServer.id == flow_identity.server_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if server is None:
+        return None
+    if _canonical_resource(str(server.url)) != _canonical_resource(resource):
+        return None
+    user = (
+        db.query(User)
+        .filter(User.id == flow_identity.user_id)
+        .with_for_update(read=True)
+        .one_or_none()
+    )
+    if user is None:
+        return None
+    if _caller_holds_association(
+        db, user_id=flow_identity.user_id, server_id=flow_identity.server_id
+    ):
+        return None
+    flow_state = (
+        db.query(MCPOAuthFlowState)
+        .filter(
+            MCPOAuthFlowState.id == flow_identity.id,
+            MCPOAuthFlowState.state == flow_identity.state,
+            MCPOAuthFlowState.mcp_server_id == flow_identity.server_id,
+            MCPOAuthFlowState.user_id == flow_identity.user_id,
+            MCPOAuthFlowState.mcp_oauth_client_id == flow_identity.client_id,
+            MCPOAuthFlowState.access_path == "team_member",
+            MCPOAuthFlowState.association_lifecycle_generation.is_(None),
+        )
+        .with_for_update()
+        .one_or_none()
+    )
+    if flow_state is None:
+        return None
+    scope = team_member_oauth_scope(db, flow_identity.user_id, caller_holds_lock=True)
+    if flow_identity.server_id not in scope.member_oauth_mcp_ids:
+        return None
+    return server, flow_state
+
+
+def _store_team_member_mcp_oauth_grant(
+    db: Session,
+    *,
+    flow_identity: _MCPOAuthTeamFlowIdentity,
+    resource: str,
+    token_data: dict[str, Any],
+) -> bool:
+    """Lock, write the grant and commit; False when access no longer holds.
+
+    Locking and committing happen in this one synchronous call, so a worker
+    thread never hands an open transaction back to the event loop. Row locks
+    held across that hand-back would stall every request that waits for the
+    same row on the event loop thread, and with it the whole process. Any
+    failure rolls back before it propagates; a False result has rolled back
+    too.
+    """
+    try:
+        locked = _lock_team_member_mcp_oauth_lifecycle(
+            db, flow_identity=flow_identity, resource=resource
+        )
+        if locked is None:
+            db.rollback()
+            return False
+        server, flow_state = locked
+        _upsert_mcp_oauth_grant(
+            db,
+            flow_state=flow_state,
+            token_data=token_data,
+            required_scope=_explicit_mcp_oauth_required_scope(server),
+            selected_scope=_mcp_oauth_selected_scope(server),
+        )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
 
 
 def _lock_caller_oauth_lifecycle(
@@ -1335,6 +1737,7 @@ def _persist_mcp_oauth_connect_flow(
     token_endpoint_auth_method: str,
     redirect_uri: str,
     registration_lookup_hash: str | None,
+    registration_client_name: str | None,
     resource_owner_key: str,
     selected_issuer: str,
     selected_resource: str,
@@ -1371,6 +1774,7 @@ def _persist_mcp_oauth_connect_flow(
             token_endpoint_auth_method=token_endpoint_auth_method,
             redirect_uri=redirect_uri,
             registration_lookup_hash=registration_lookup_hash,
+            registration_client_name=registration_client_name,
         )
 
         state_value = secrets.token_urlsafe(32)
@@ -1388,6 +1792,7 @@ def _persist_mcp_oauth_connect_flow(
                 issuer=selected_issuer,
                 resource=selected_resource,
                 scope=selected_scope,
+                redirect_uri=redirect_uri,
                 code_verifier=encrypt_value(code_verifier),
                 redirect_after=_safe_mcp_oauth_redirect_after(redirect_after),
                 expires_at=_utc_now() + MCP_OAUTH_STATE_TTL,
@@ -1402,6 +1807,115 @@ def _persist_mcp_oauth_connect_flow(
     except Exception:
         if persistence is _OAuthPersistence.COMMIT:
             db.rollback()
+        raise
+
+
+def _persist_team_member_mcp_oauth_connect_flow(
+    db: Session,
+    *,
+    server_id: int,
+    user_id: int,
+    prepared: "_PreparedMCPOAuthConnect",
+    binding_at_discovery: tuple[Any, ...],
+    redirect_after: str | None,
+) -> tuple[str, str, str] | None:
+    """Persist a client and a team-member flow, or return None when access moved.
+
+    The lock order is the server row, then the user row. The definition
+    binding is compared once the server row is locked; the caller's own
+    association and the team scope are checked once both locks are held.
+    """
+    # Commit independent maintenance before taking lifecycle row locks.
+    _sweep_expired_mcp_oauth_flow_states(db)
+    if db.get_bind().dialect.name == "sqlite":
+        _begin_sqlite_oauth_persistence(db)
+    db.expire_all()
+
+    try:
+        server = (
+            db.query(MCPServer)
+            .filter(MCPServer.id == server_id)
+            .with_for_update()
+            .first()
+        )
+        if server is None:
+            db.rollback()
+            return None
+        binding_changed = _member_grant_binding(server) != binding_at_discovery
+        # The binding comparison already includes the URL, so this comparison
+        # cannot differ on its own; it is kept as an explicit guard that the
+        # design requires.
+        resource_changed = _canonical_resource(str(server.url)) != _canonical_resource(
+            prepared.selected_resource
+        )
+        if binding_changed or resource_changed:
+            db.rollback()
+            return None
+        user = (
+            db.query(User)
+            .filter(User.id == user_id)
+            .with_for_update(read=True)
+            .one_or_none()
+        )
+        if user is None:
+            db.rollback()
+            return None
+        if _caller_holds_association(db, user_id=user_id, server_id=server_id):
+            db.rollback()
+            return None
+        try:
+            scope = team_member_oauth_scope(db, user_id, caller_holds_lock=True)
+        except Exception:
+            # The hook gate has already restored the session.
+            logger.warning(
+                "Connector team scope is unavailable: user_id=%s server_id=%s",
+                user_id,
+                server_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Connector team scope is unavailable.",
+            )
+        if server_id not in scope.member_oauth_mcp_ids:
+            db.rollback()
+            return None
+
+        oauth_client = _upsert_mcp_oauth_client(
+            db,
+            server_id=server_id,
+            discovery=prepared.discovered.discovery,
+            client_id=prepared.client_id,
+            client_secret=prepared.client_secret,
+            token_endpoint_auth_method=prepared.token_endpoint_auth_method,
+            redirect_uri=prepared.discovered.redirect_uri,
+            registration_lookup_hash=prepared.registration_lookup_hash,
+            registration_client_name=prepared.registration_client_name,
+        )
+        state_value = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(64)
+        db.add(
+            MCPOAuthFlowState(
+                state=state_value,
+                mcp_server_id=server_id,
+                user_id=user_id,
+                access_path="team_member",
+                association_lifecycle_generation=None,
+                mcp_oauth_client_id=oauth_client.id,
+                resource_owner_key=_default_resource_owner_key(user_id),
+                issuer=prepared.discovered.selected_issuer,
+                resource=prepared.selected_resource,
+                scope=prepared.selected_scope,
+                redirect_uri=prepared.discovered.redirect_uri,
+                code_verifier=encrypt_value(code_verifier),
+                redirect_after=_safe_mcp_oauth_redirect_after(redirect_after),
+                expires_at=_utc_now() + MCP_OAUTH_STATE_TTL,
+            )
+        )
+        persisted_client_id = str(oauth_client.client_id)
+        db.commit()
+        return persisted_client_id, state_value, code_verifier
+    except Exception:
+        db.rollback()
         raise
 
 
@@ -1488,6 +2002,35 @@ def _mcp_oauth_flow_state_error(
     return None
 
 
+def _mcp_oauth_team_flow_state_error(
+    db: Session, flow_state: MCPOAuthFlowState
+) -> tuple[str, str] | None:
+    if flow_state.consumed_at is not None:
+        return "state_already_consumed", "OAuth state consumed"
+    if _as_aware_utc(flow_state.expires_at) <= _utc_now():
+        return "expired_state", "OAuth state expired"
+    user_id = int(flow_state.user_id)
+    server_id = int(flow_state.mcp_server_id)
+    access_lost = (
+        "invalid_state",
+        "OAuth state is no longer associated with MCP server access",
+    )
+    if _caller_holds_association(db, user_id=user_id, server_id=server_id):
+        return access_lost
+    try:
+        scope = team_member_oauth_scope(db, user_id)
+    except Exception:
+        logger.warning(
+            "Connector team scope is unavailable: user_id=%s server_id=%s",
+            user_id,
+            server_id,
+        )
+        return "invalid_state", "Team connector access could not be checked"
+    if server_id not in scope.member_oauth_mcp_ids:
+        return access_lost
+    return None
+
+
 def _claim_mcp_oauth_flow_state(
     db: Session, flow_state: MCPOAuthFlowState
 ) -> tuple[str, str] | None:
@@ -1523,12 +2066,13 @@ async def _exchange_mcp_oauth_code(
     code: str,
     code_verifier: str,
     resource: str,
+    redirect_uri: str | None = None,
 ) -> dict[str, Any]:
     data = {
         "grant_type": "authorization_code",
         "code": code,
         "client_id": client.client_id,
-        "redirect_uri": client.redirect_uri,
+        "redirect_uri": redirect_uri or client.redirect_uri,
         "code_verifier": code_verifier,
         "resource": resource,
     }
@@ -2036,6 +2580,7 @@ def _upsert_mcp_oauth_grant(
         .filter(
             MCPOAuthGrant.lookup_hash == lookup_hash,
         )
+        .with_for_update()
         .first()
     )
     grant = existing or MCPOAuthGrant(
@@ -2063,13 +2608,16 @@ def _upsert_mcp_oauth_grant(
     )
     setattr(grant, "status", "active")
     setattr(grant, "revoked_at", None)
+    # A reconnect may reach a different external account; the old identity
+    # must not survive this token write.
+    setattr(grant, "account_identity", None)
     setattr(
         grant,
         "metadata_json",
         {
             key: value
             for key, value in token_data.items()
-            if key not in {"access_token", "refresh_token"}
+            if key not in OAUTH_TOKEN_PAYLOAD_EXCLUDED_METADATA_KEYS
         },
     )
     setattr(grant, "expires_at", oauth_token_expires_at(token_data))
@@ -2329,6 +2877,86 @@ def _update_server_from_config(server: MCPServer, config: MCPServerConfig) -> No
             setattr(server, db_field, value)
 
 
+# The auth keys that, with the connector URL, decide where a team member's
+# tokens go. The URL is where access tokens are sent. ``issuer`` and
+# ``resource_metadata_url`` choose the authorization server metadata that the
+# owner's next connect writes into the OAuth client row the members' grants
+# share, and that row holds the token endpoint refresh tokens are sent to.
+# Every other auth key the OAuth code reads is classified, with its reason, in
+# tests/web/api/test_mcp_definition_edit_invalidates_team_path_grants.py.
+_MEMBER_GRANT_BINDING_AUTH_KEYS: tuple[str, ...] = (
+    "issuer",
+    "resource_metadata_url",
+)
+
+
+def _member_grant_binding(server: MCPServer) -> tuple[Any, ...]:
+    """Return what a team member's grant on ``server`` is bound to.
+
+    The stored URL text (whitespace-stripped, not normalized) followed by the
+    stored values of ``_MEMBER_GRANT_BINDING_AUTH_KEYS``. None of these keys
+    is encrypted at rest, so the stored values are compared as they are.
+    """
+    stored_auth: Any = server.auth
+    auth: dict[str, Any] = stored_auth if isinstance(stored_auth, dict) else {}
+    # ``strip()`` is defensive: the route already strips the URL before it is
+    # written back, so stored values carry no surrounding whitespace.
+    return (
+        str(server.url or "").strip(),
+        *(auth.get(key) for key in _MEMBER_GRANT_BINDING_AUTH_KEYS),
+    )
+
+
+def _delete_team_path_mcp_oauth_state(db: Session, *, server_id: int) -> None:
+    """Delete the team-path OAuth flows and grants of one connector.
+
+    A team-path row belongs to a user who holds no association for the server
+    and whose ``resource_owner_key`` is their own default key. Grants are
+    deleted in any status. Rows are locked in id order before they are
+    deleted, flows first. Team visibility is not consulted: once the binding
+    changed, every such grant is stale. The caller owns the transaction.
+    The deleted counts are only logged.
+    """
+
+    def _delete(model: Any) -> int:
+        holds_association = (
+            db.query(UserMCPServer.id)
+            .filter(
+                UserMCPServer.user_id == model.user_id,
+                UserMCPServer.mcpserver_id == server_id,
+            )
+            .exists()
+        )
+        ids = [
+            row_id
+            for (row_id,) in db.query(model.id)
+            .filter(
+                model.mcp_server_id == server_id,
+                ~holds_association,
+                model.resource_owner_key
+                == literal("xagent:user:") + sa_cast(model.user_id, String),
+            )
+            .order_by(model.id)
+            .with_for_update()
+            .all()
+        ]
+        if not ids:
+            return 0
+        db.query(model).filter(model.id.in_(ids)).delete(synchronize_session=False)
+        return len(ids)
+
+    flows = _delete(MCPOAuthFlowState)
+    grants = _delete(MCPOAuthGrant)
+    if flows or grants:
+        logger.info(
+            "Deleted team-path MCP OAuth state after a definition change: "
+            "server_id=%s flows=%d grants=%d",
+            server_id,
+            flows,
+            grants,
+        )
+
+
 def _parse_config_field(
     field_name: str, value: Any, transport: str | None = None
 ) -> Any:
@@ -2420,9 +3048,9 @@ def _check_mcp_permission(
     return is_owner
 
 
-# Owner-only global fields that are safe to compare (non-secret; secret values
-# like env/headers and auth's SENSITIVE_AUTH_FIELDS round-trip as masks and
-# can't be diffed reliably, so they keep the silent-preserve behavior).
+# Owner-only global fields that are safe to compare. env, headers and auth's
+# SENSITIVE_AUTH_FIELDS are masked in responses and a mask on update means
+# "keep the stored value", so they are not compared here.
 _GLOBAL_CONFIG_KEYS = ("command", "args", "url")
 
 
@@ -2552,6 +3180,11 @@ def _db_server_to_response(
     if isinstance(config.get("env"), dict):
         config["env"] = _mask_env(config["env"])
 
+    # Header values are secrets too (for example access-proxy client secrets):
+    # mask them the same way; names stay visible so the form can edit them.
+    if isinstance(config.get("headers"), dict):
+        config["headers"] = _mask_env(config["headers"])
+
     stored_signed_uploads = server.signed_uploads
     # Computed without raising, so one row's malformed value cannot fail a
     # whole list response.
@@ -2575,6 +3208,7 @@ def _db_server_to_response(
         signed_uploads=stored_signed_uploads,
         signed_uploads_error=signed_uploads_error,
         allow_delegated_authorization=bool(server.allow_delegated_authorization),
+        allowed_tools=getattr(server, "allowed_tools", None),
         can_edit_global=_check_mcp_permission(user_mcp, is_admin, require="edit"),
         transport_display=server.transport_display,
         created_at=_format_optional_datetime(server.created_at),
@@ -3098,18 +3732,16 @@ def _is_mcp_oauth_server(server: MCPServer) -> bool:
 
 
 def _mcp_oauth_server_is_actually_connected(
-    server: MCPServer, active_grant_server_ids: set[int]
+    server: MCPServer, *, has_active_grant: bool
 ) -> bool:
     """An mcp_oauth-shaped server's UserMCPServer association can exist before
     the user ever completes consent (see connect_mcp_oauth_app), so its mere
-    presence isn't proof of a working connection. Require an active
-    MCPOAuthGrant too, mirroring the check applied in list_mcp_apps' default
-    branch — shared so every code path that reports connection state for an
-    mcp_oauth server (including the location=local/all branch, which used to
-    bypass this check entirely) agrees (F1)."""
+    presence isn't proof of a working connection: only an active grant counts.
+    Every other shape counts as connected by its association. The caller
+    decides ``has_active_grant``."""
     if not _is_mcp_oauth_server(server):
         return True
-    return cast(int, server.id) in active_grant_server_ids
+    return has_active_grant
 
 
 def _local_mcp_can_attach(
@@ -3117,7 +3749,7 @@ def _local_mcp_can_attach(
     user_mcp: Optional[UserMCPServer],
     *,
     team_mcp_ids: Collection[int],
-    active_grant_server_ids: set[int],
+    has_active_grant: bool,
     token_resolver_installed: bool,
 ) -> bool:
     """Whether a local entry may be selected into an agent (#1347).
@@ -3128,17 +3760,23 @@ def _local_mcp_can_attach(
     only the mcp_oauth shape; every other shape carries them on the server row
     and its env layers.
 
-    Both credential terms are approximations, loose in one direction only
-    (may say yes where the runtime later says no, never no where it would have
-    succeeded):
+    Both credential terms are approximations:
 
-    - Any active ``MCPOAuthGrant`` counts, while the runtime's
-      ``select_mcp_oauth_grants`` also matches resource, issuer,
-      ``resource_owner_key``, ``client_id`` and a scope subset. Auth-config
-      edits do not reconcile grants (#1388); narrowing belongs there, not in a
-      fourth copy of that predicate here.
+    - ``has_active_grant`` is decided by the caller. For a row the caller holds
+      an association for, any active ``MCPOAuthGrant`` counts, while the
+      runtime's ``select_mcp_oauth_grants`` also matches resource, issuer,
+      ``resource_owner_key``, ``client_id`` and a scope subset, so it may say
+      yes where the runtime says no. Auth-config edits do not reconcile grants
+      (#1388); narrowing belongs there, not in a fourth copy of that predicate
+      here. For a team-owned row (no association) the caller asks that
+      selector under the caller's default owner key, which is the key the
+      web-chat runtime uses. A task run under an actor policy
+      (``select_mcp_oauth_owner``) may instead use a grant under the actor's
+      owner key, which this check does not look at, so for such a task it can
+      say no where the task would find a grant.
     - The resolver hook is probed for presence, not for this provider and
-      user -- see ``oauth_token_resolver_installed``.
+      user -- see ``oauth_token_resolver_installed``. It may say yes where the
+      runtime says no.
     """
     from ..services.connector_team_scope import connector_visible_to_user
 
@@ -3150,35 +3788,135 @@ def _local_mcp_can_attach(
         return False
     if not _is_mcp_oauth_server(server):
         return True
-    return cast(int, server.id) in active_grant_server_ids or token_resolver_installed
+    return has_active_grant or token_resolver_installed
 
 
-def _local_mcp_consent_association_ok(
-    server: MCPServer, user_mcp: Optional[UserMCPServer]
-) -> bool:
-    """Whether ``POST /api/mcp/{server_id}/oauth/connect`` would resolve.
+def _require_parsable_mcp_oauth_identifiers(auth: dict[str, Any]) -> None:
+    """Raise ``ValueError`` when the configured OAuth resource or issuer does not parse.
 
-    The endpoint calls ``_get_user_mcp_server_or_404(..., require_active=True)``
-    on the mcp_oauth shape, so all three terms are the endpoint's own
-    preconditions. Deliberately *not* the visibility rule above: a team-owned
-    row (``user_mcp is None``) is visible and attachable, yet has no personal
-    association for that route to resolve, so consent there would 404.
-
-    Shared by ``can_authorize`` and the ``auth_type`` hint below, which is the
-    same condition plus, respectively, the resolver term and nothing -- they
-    used to be two textual copies that could drift apart silently.
+    This is the normalization ``select_mcp_oauth_grants`` applies to those two
+    values before it reads any grant, so the definitions refused here are the
+    ones that selector raises for.
     """
-    return (
-        user_mcp is not None
-        and bool(user_mcp.is_active)
-        and _is_mcp_oauth_server(server)
+    resource = _configured_mcp_oauth_value(None, auth, "resource")
+    if resource:
+        _canonical_resource(resource)
+    issuer = _configured_mcp_oauth_value(None, auth, "issuer")
+    if issuer:
+        _canonical_issuer(issuer)
+
+
+def _display_host(url: str) -> str | None:
+    """The host a request to ``url`` goes to, with any non-default port.
+
+    A non-ASCII host is encoded with the ``idna`` package (IDNA 2008), the way
+    httpx encodes it before connecting. Python's built-in ``idna`` codec is
+    IDNA 2003 and turns ``faß.de`` into a different domain, ``fass.de``, so it
+    is not used. A trailing dot is kept, as ``new URL().host`` and httpx keep
+    it. A URL that does not parse, a port out of range, or a host that cannot
+    be encoded gives ``None``.
+    """
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    if ":" in hostname:
+        host = f"[{hostname}]"
+    elif hostname.isascii():
+        host = hostname
+    else:
+        try:
+            host = idna.encode(hostname).decode("ascii")
+        except UnicodeError:
+            return None
+    default_port = {"http": 80, "ws": 80, "https": 443, "wss": 443}.get(
+        parts.scheme.lower()
     )
+    if port is not None and port != default_port:
+        host = f"{host}:{port}"
+    return host
+
+
+def _team_member_sign_in_host(server: MCPServer) -> str | None:
+    """The host a member's token goes to after signing in on this team connector.
+
+    ``None`` when the listing must not offer a member sign-in: the member
+    connect path refuses the stored definition (see
+    ``_team_member_mcp_oauth_definition_refusal``), the URL gives no host, or
+    the definition's configured OAuth resource differs from its URL, which the
+    member path refuses after discovery as ``resource_mismatch``. The caller has
+    already checked that the resource and issuer parse. An invalid
+    ``XAGENT_MCP_OAUTH_CALLBACK_BASE_URL`` offers no sign-in here; the connect
+    itself reports it.
+    """
+    try:
+        refusal = _team_member_mcp_oauth_definition_refusal(server)
+    except ValueError as exc:
+        logger.warning(
+            "Listing team MCP OAuth connector without member sign-in, the "
+            "callback configuration is invalid: server_id=%s error=%s",
+            server.id,
+            type(exc).__name__,
+        )
+        return None
+    if refusal is not None:
+        return None
+    url = str(server.url)
+    host = _display_host(url)
+    if host is None:
+        return None
+    configured_resource = _configured_mcp_oauth_value(
+        None, cast(dict[str, Any], server.auth), "resource"
+    )
+    if configured_resource and _canonical_resource(
+        configured_resource
+    ) != _canonical_resource(url):
+        return None
+    return host
+
+
+def _local_mcp_consent_route_ok(
+    server: MCPServer,
+    user_mcp: Optional[UserMCPServer],
+    *,
+    member_sign_in_open: bool,
+) -> bool:
+    """Whether POST /api/mcp/{server_id}/oauth/connect would admit this caller.
+
+    A caller holding an association row, active or not, takes the association
+    path and needs that row active. A caller holding none is decided by the
+    listing and passed in as ``member_sign_in_open``: the team overlay opens the
+    server to member authorization, the member connect path does not refuse the
+    stored definition, the definition's resource and issuer parse, the URL gives
+    a host, and its configured resource equals its URL. The route also refuses a
+    member who starts the flow from a regional site other than the callback's.
+    That depends on the request, which a listing does not see, so it is not
+    part of this answer.
+
+    Deliberately *not* the visibility rule used for attachability: a team-owned
+    row (``user_mcp is None``) is visible and attachable even when the overlay
+    has not opened it to member authorization, and then consent is refused.
+
+    Shared by ``can_authorize`` and the ``auth_type`` hint in the listing,
+    which is the same condition plus, respectively, the resolver term and
+    nothing, so the two cannot drift apart.
+    """
+    if not _is_mcp_oauth_server(server):
+        return False
+    if user_mcp is not None:
+        return bool(user_mcp.is_active)
+    return member_sign_in_open
 
 
 def _local_mcp_can_authorize(
     server: MCPServer,
     user_mcp: Optional[UserMCPServer],
     *,
+    member_sign_in_open: bool,
     token_resolver_installed: bool,
 ) -> bool:
     """Whether starting the per-server MCP OAuth flow is meaningful (#1347).
@@ -3190,9 +3928,10 @@ def _local_mcp_can_authorize(
     here rather than having this field restate that dispatch.
 
     False in three cases: the endpoint's own preconditions fail (see
-    ``_local_mcp_consent_association_ok`` -- not the mcp_oauth shape, no
-    personal association, or a deactivated one, which needs re-enabling rather
-    than re-authorization); or a resolver hook supplies this deployment's
+    ``_local_mcp_consent_route_ok`` -- not the mcp_oauth shape, a deactivated
+    association, which needs re-enabling rather than re-authorization, or the
+    caller holds no association and the listing does not offer them sign-in);
+    or a resolver hook supplies this deployment's
     tokens out of band, where there is no interactive consent and no identity
     the editor could sign in as, so the trigger would assert "needs
     authorization" against a connector that has no authorization step at all
@@ -3204,7 +3943,9 @@ def _local_mcp_can_authorize(
     """
     if token_resolver_installed:
         return False
-    return _local_mcp_consent_association_ok(server, user_mcp)
+    return _local_mcp_consent_route_ok(
+        server, user_mcp, member_sign_in_open=member_sign_in_open
+    )
 
 
 def _local_mcp_can_configure(
@@ -3355,7 +4096,10 @@ def list_mcp_apps(
                     server_id is not None
                     and shared_server is not None
                     and not _mcp_oauth_server_is_actually_connected(
-                        shared_server, active_grant_server_ids
+                        shared_server,
+                        has_active_grant=(
+                            cast(int, shared_server.id) in active_grant_server_ids
+                        ),
                     )
                 ):
                     server_id = None
@@ -3456,10 +4200,24 @@ def list_mcp_apps(
         # they always did.
         from ..services.connector_team_scope import (
             connector_visible_to_user,
+            member_oauth_mcp_ids_from_answer,
             visible_team_connector_ids,
         )
 
         team_ids = visible_team_connector_ids(db, cast(int, current_user.id))
+        # The member set only decides whether a team row offers member sign-in,
+        # so a malformed answer withholds that on every row rather than failing
+        # the listing; the connect route validates the same answer and refuses.
+        try:
+            member_oauth_mcp_ids = member_oauth_mcp_ids_from_answer(team_ids)
+        except ValueError as exc:
+            logger.warning(
+                "Listing team MCP connectors without member sign-in, the "
+                "visibility answer is malformed: user_id=%s error=%s",
+                current_user.id,
+                exc,
+            )
+            member_oauth_mcp_ids = frozenset()
 
         # (server, user_mcp) for a personal row; (server, None) for a
         # team-owned connector the user holds no association for. Excluding the
@@ -3519,6 +4277,45 @@ def list_mcp_apps(
             if category and category != "All":
                 continue
 
+            # Decided below for a team-owned mcp_oauth row; see
+            # _team_member_sign_in_host. A row the caller holds an association
+            # for reads the active-grant set and is never offered member sign-in.
+            member_sign_in_host: str | None = None
+            if user_mcp is None and _is_mcp_oauth_server(server):
+                has_active_grant = False
+                try:
+                    _require_parsable_mcp_oauth_identifiers(
+                        cast(dict[str, Any], server.auth)
+                    )
+                    # The selector only returns grants in this set.
+                    if cast(int, server.id) in active_grant_server_ids:
+                        has_active_grant = bool(
+                            select_mcp_oauth_grants(
+                                db,
+                                server_id=cast(int, server.id),
+                                user_id=cast(int, current_user.id),
+                                auth_config=server._decrypt_auth_config(server.auth),
+                                resource_owner_key=_default_resource_owner_key(
+                                    cast(int, current_user.id)
+                                ),
+                                allow_team_member_grants=True,
+                                endpoint_url=cast(str | None, server.url),
+                            )
+                        )
+                except ValueError as exc:
+                    logger.warning(
+                        "Listing team MCP OAuth connector as not connected and "
+                        "without member sign-in, its OAuth resource or issuer "
+                        "does not parse: server_id=%s error=%s",
+                        server.id,
+                        type(exc).__name__,
+                    )
+                else:
+                    if cast(int, server.id) in member_oauth_mcp_ids:
+                        member_sign_in_host = _team_member_sign_in_host(server)
+            else:
+                has_active_grant = cast(int, server.id) in active_grant_server_ids
+
             entry = {
                 "id": server.name,
                 "name": server.name,
@@ -3531,7 +4328,7 @@ def list_mcp_apps(
                 # server the user abandoned mid-consent must not be
                 # reported connected just because the row exists.
                 "is_connected": _mcp_oauth_server_is_actually_connected(
-                    server, active_grant_server_ids
+                    server, has_active_grant=has_active_grant
                 ),
                 "provider": "custom",
                 "category": "Local",
@@ -3542,12 +4339,13 @@ def list_mcp_apps(
                     server,
                     user_mcp,
                     team_mcp_ids=team_ids["mcp"],
-                    active_grant_server_ids=active_grant_server_ids,
+                    has_active_grant=has_active_grant,
                     token_resolver_installed=token_resolver_installed,
                 ),
                 "can_authorize": _local_mcp_can_authorize(
                     server,
                     user_mcp,
+                    member_sign_in_open=member_sign_in_host is not None,
                     token_resolver_installed=token_resolver_installed,
                 ),
                 "can_configure": _local_mcp_can_configure(user_mcp),
@@ -3561,22 +4359,25 @@ def list_mcp_apps(
             # custom shape is reported connected unconditionally (so its
             # Connect button never renders), while tagging those rows with a
             # catalog classification would repoint the settings dialog's
-            # Configure button away from the custom edit form. Inactive
-            # associations are excluded because the per-server OAuth endpoints
-            # require an active one — a deactivated server needs re-enabling,
-            # not re-authorization. A team-owned server (user_mcp is None) is
-            # excluded for the same reason, more strongly: the member holds no
-            # association at all, so /{server_id}/oauth/connect would 404 and
-            # the advertised flow would dead-end in a failed popup.
+            # Configure button away from the custom edit form. The condition is
+            # in _local_mcp_consent_route_ok.
             #
-            # can_authorize above repeats those last two exclusions on purpose:
-            # this field still answers "which Connect flow does the settings
-            # dialog dispatch", while can_authorize answers "may the picker
-            # advertise consent" and additionally goes false when a resolver
-            # hook supplies the tokens. Keeping them separate is what let the
-            # picker stop reading auth_type as an attachability hint (#1347).
-            if _local_mcp_consent_association_ok(server, user_mcp):
+            # can_authorize above repeats that condition on purpose: this field
+            # still answers "which Connect flow does the settings dialog
+            # dispatch", while can_authorize answers "may the picker advertise
+            # consent" and additionally goes false when a resolver hook
+            # supplies the tokens. Keeping them separate is what let the picker
+            # stop reading auth_type as an attachability hint (#1347).
+            if _local_mcp_consent_route_ok(
+                server, user_mcp, member_sign_in_open=member_sign_in_host is not None
+            ):
                 entry["auth_type"] = "mcp_oauth"
+
+            # Shown by the settings dialog next to Connect so a member can see
+            # where their token will be sent; present exactly on the rows that
+            # offer member sign-in.
+            if member_sign_in_host is not None:
+                entry["url_host"] = member_sign_in_host
 
             results.append(entry)
 
@@ -3900,6 +4701,7 @@ def _server_has_policy_beyond_catalog_identity(server: MCPServer) -> bool:
             "runtime_input_schema",
             "runtime_bindings",
             "signed_uploads",
+            "allowed_tools",
         )
     ):
         return True
@@ -4518,6 +5320,7 @@ async def connect_mcp_oauth_app(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     accept: Annotated[str | None, Header()] = None,
+    request: Request = None,  # type: ignore[assignment]
 ) -> RedirectResponse | JSONResponse:
     """Connect a remote-MCP OAuth (DCR-capable) catalog app for the current user.
 
@@ -4542,7 +5345,7 @@ async def connect_mcp_oauth_app(
         app_info["id"],
     )
     return await connect_mcp_oauth(
-        cast(int, server.id), request_data, current_user, db, accept
+        cast(int, server.id), request_data, current_user, db, accept, request=request
     )
 
 
@@ -4578,6 +5381,68 @@ async def connect_mcp_oauth_app_for_owner(
     )
     return await _connect_mcp_oauth_for_owner(
         cast(int, server.id),
+        request_data,
+        current_user,
+        db,
+        resource_owner_key=owner_key,
+        accept=accept,
+        persistence=_OAuthPersistence.CALLER,
+    )
+
+
+async def connect_mcp_oauth_server_for_owner(
+    server_id: int,
+    request_data: MCPOAuthConnectRequest,
+    current_user: User,
+    db: Session,
+    *,
+    resource_owner_key: str,
+    accept: str | None = None,
+) -> RedirectResponse | JSONResponse:
+    """Start MCP OAuth on one actor-private server for its trusted owner.
+
+    The actor-private hook (``services/actor_private_mcp.py``) must map
+    ``server_id`` to exactly this owner key, the executing user must hold an
+    active link to it, and it must not be a catalog server. Any other server
+    is answered with 404. The flow is stored under the owner key, and the
+    caller commits or rolls it back, as with ``connect_mcp_oauth_app_for_owner``.
+
+    The hook runs on the caller's session. If it fails, the session is rolled
+    back and the seam's ``ConnectorRuntimeError`` (503) is raised, as for the
+    team scope hooks. A hook that ends the caller's transaction is refused
+    with ``ConnectorHookSessionBoundaryError``.
+    """
+    from ..services.actor_private_mcp import (
+        actor_private_row_refused,
+        resolve_actor_private_mcp_servers_or_raise,
+    )
+
+    user_id = cast(int, current_user.id)
+    owner_key = _trusted_mcp_oauth_owner_key(resource_owner_key, user_id=user_id)
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+    )
+    private_servers = resolve_actor_private_mcp_servers_or_raise(
+        db, user_id=user_id, session_boundary_checked=True
+    )
+    if private_servers.get(server_id) != owner_key:
+        raise not_found
+    _association, server = _get_user_mcp_server_or_404(
+        db, user_id=user_id, server_id=server_id, require_active=True
+    )
+    # The same rule the task builder applies: remote HTTP only, no catalog claim.
+    if actor_private_row_refused(server, load_catalog_entries(db)):
+        raise not_found
+    # Keep nested race-recovery savepoints inside one caller-owned transaction,
+    # as connect_mcp_oauth_app_for_owner does.
+    db.begin_nested()
+    logger.info(
+        "User %s starting trusted OAuth connect for actor-private MCP server %s",
+        user_id,
+        server_id,
+    )
+    return await _connect_mcp_oauth_for_owner(
+        server_id,
         request_data,
         current_user,
         db,
@@ -4649,6 +5514,8 @@ def create_mcp_server(
             )
             if isinstance(config.env, dict):
                 _merge_masked_env(config.env, {})
+            if isinstance(config.headers, dict):
+                _merge_masked_env(config.headers, {})
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -4665,6 +5532,13 @@ def create_mcp_server(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=folded_name_conflict_detail(server_data.name),
             )
+
+        if server_data.allowed_tools is not None and isinstance(config.auth, Mapping):
+            if "app_id" in config.auth or "builtin_provenance" in config.auth:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="allowed_tools cannot be set on a catalog app connection",
+                )
 
         # Add server using manager
         manager.add_server(config)
@@ -4683,8 +5557,11 @@ def create_mcp_server(
         orm_server.allow_delegated_authorization = (
             server_data.allow_delegated_authorization
         )
+        orm_server.allowed_tools = server_data.allowed_tools
 
         # Create user-server association. The creator owns the global config.
+        # Only the creator is linked: a server made here is personal and is
+        # not shared with any team or other user.
         from xagent.core.utils.encryption import encrypt_env_dict
 
         encrypted_user_env = None
@@ -5036,6 +5913,10 @@ def update_mcp_server(
             # Build and validate config
             try:
                 config = _build_server_config(update_data, server)
+                if isinstance(config.headers, dict):
+                    config.headers = _merge_masked_env(
+                        config.headers, dict(server.headers or {})
+                    )
                 runtime_input_schema = (
                     server_data.runtime_input_schema
                     if can_edit_global and "runtime_input_schema" in fields_set
@@ -5091,6 +5972,7 @@ def update_mcp_server(
                 )
 
             # Update server fields (global config; no-op values for non-owners)
+            binding_before = _member_grant_binding(server)
             try:
                 _update_server_from_config(server, config)
             except ValueError as exc:
@@ -5099,6 +5981,11 @@ def update_mcp_server(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid environment variables: {exc}",
                 ) from exc
+            # This runs in the transaction that holds the definition row
+            # lock; the route's commit below makes the write and the deletion
+            # one change.
+            if _member_grant_binding(server) != binding_before:
+                _delete_team_path_mcp_oauth_state(db, server_id=int(server.id))
             if can_edit_global:
                 orm_server = cast(Any, server)
                 if "runtime_input_schema" in fields_set:
@@ -5256,48 +6143,41 @@ def _snapshot_builtin_oauth_revocations(
     ``auth.has_other_builtin_oauth_reference`` (checked at that later point,
     not here) confirms no other local connection still needs the grant.
     """
-    from .auth import resolve_builtin_oauth_revocation
+    from .auth import snapshot_builtin_oauth_revocations
 
     if not providers:
         return []
-    accounts = (
+    return snapshot_builtin_oauth_revocations(
+        db,
         scoped_user_oauth_query(db, user_id=user_id, resource_owner_key=None)
         .filter(UserOAuth.provider.in_(providers))
-        .all()
+        .all(),
     )
-    resolved = []
-    for account in accounts:
-        if not account.access_token:
-            continue
-        snapshot = resolve_builtin_oauth_revocation(
-            db,
-            provider=str(account.provider),
-            access_token=str(account.access_token),
-            # is not None, not a truthy check: an empty-string
-            # provider_user_id is still a real (if unlikely) identity value,
-            # and coercing it to None here would silently disable
-            # has_other_builtin_oauth_reference's cross-user protection --
-            # only an actual NULL column means "no known identity".
-            provider_user_id=(
-                str(account.provider_user_id)
-                if account.provider_user_id is not None
-                else None
-            ),
-        )
-        if snapshot is not None:
-            resolved.append(snapshot)
-    return resolved
 
 
 def _detach_shared_google_grant_for_disconnect(
     db: Session, *, user_id: int, provider: object, app_id: object
-) -> None:
-    """Detach one ordinary Google app from any explicit shared grant."""
-    if normalize_catalog_key(provider) != "google" or not isinstance(app_id, str):
-        return
-    from ..services.google_oauth_grants import detach_google_shared_oauth_app
+) -> "list[BuiltinOAuthRevocation]":
+    """Detach one ordinary Google app from any explicit shared grant.
 
+    Detaching the last app linked to a shared grant deletes the shared
+    ``google`` credential with it, so the user's shared credentials are
+    snapshotted for revocation first. One that survives the detach (another
+    app still links it) is still there for the post-commit reference check,
+    which then skips its revoke.
+    """
+    if normalize_catalog_key(provider) != "google" or not isinstance(app_id, str):
+        return []
+    from ..services.google_oauth_grants import (
+        GOOGLE_SHARED_OAUTH_PROVIDER,
+        detach_google_shared_oauth_app,
+    )
+
+    revocations = _snapshot_builtin_oauth_revocations(
+        db, user_id=user_id, providers=[GOOGLE_SHARED_OAUTH_PROVIDER]
+    )
     detach_google_shared_oauth_app(db, user_id=user_id, app_id=app_id)
+    return revocations
 
 
 def _legacy_disconnect_provider_keys(
@@ -5455,8 +6335,10 @@ def _teardown_mcp_app_server_locally(
 
         if str(server.transport or "").lower() == "oauth":
             provider = expected_app.provider_name
-            _detach_shared_google_grant_for_disconnect(
-                db, user_id=user_id, provider=provider, app_id=app_id
+            builtin_oauth_revocations.extend(
+                _detach_shared_google_grant_for_disconnect(
+                    db, user_id=user_id, provider=provider, app_id=app_id
+                )
             )
             providers_to_delete = restrict_to_app_scoped_oauth_grant(
                 expected_app, [provider, app_id]
@@ -5773,11 +6655,13 @@ async def delete_mcp_server(
             if app_info:
                 provider = app_info.get("provider")
                 app_id = app_info.get("id")
-                _detach_shared_google_grant_for_disconnect(
-                    db,
-                    user_id=int(user_id),
-                    provider=provider,
-                    app_id=app_id,
+                builtin_oauth_revocations.extend(
+                    _detach_shared_google_grant_for_disconnect(
+                        db,
+                        user_id=int(user_id),
+                        provider=provider,
+                        app_id=app_id,
+                    )
                 )
 
                 # Delete tokens for this specific app. For apps in
@@ -6055,8 +6939,159 @@ async def get_mcp_server_logs(
         )
 
 
+def _describe_connection_test_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
+    """Raw name, description and ``readOnlyHint`` of each tool a test listed.
+
+    ``read_only_hint`` is what the server claims, an untrusted hint: it is for
+    pre-selecting a checkbox, never for deciding what a tool may do.
+    """
+    from ...core.tools.adapters.vibe.mcp_adapter import MCPWriteHint
+
+    described: list[dict[str, Any]] = []
+    for tool in tools:
+        if len(described) >= _MAX_ALLOWED_TOOLS:
+            break
+        raw = getattr(tool, "mcp_tool", None)
+        name = getattr(raw, "name", None)
+        # A name the save endpoint would refuse cannot be offered for picking.
+        if (
+            not isinstance(name, str)
+            or not name
+            or name != name.strip()
+            or len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH
+        ):
+            continue
+        description = getattr(raw, "description", None)
+        described.append(
+            {
+                "name": name,
+                "description": (
+                    description[:_MAX_TEST_TOOL_DESCRIPTION_LENGTH]
+                    if isinstance(description, str)
+                    else ""
+                ),
+                "read_only_hint": getattr(tool, "write_hint", None)
+                is MCPWriteHint.READ_ONLY,
+            }
+        )
+    return described
+
+
 _TESTABLE_REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 _MCP_CONNECTION_TEST_FOLLOW_REDIRECTS = True
+
+
+def _is_positively_custom_server(
+    db: Session, server: MCPServer, owner_user_id: int
+) -> bool:
+    """Whether ``server`` is one user's own custom definition.
+
+    ``is_owner`` alone is not enough: the OAuth callback gives every user who
+    connects a shared app an ``is_owner`` link to the same definition. A custom
+    server has exactly one owner link (the caller's), claims no catalog or
+    built-in identity, and its name matches no catalog or built-in app.
+    """
+    auth = getattr(server, "auth", None)
+    if isinstance(auth, Mapping) and ("app_id" in auth or "builtin_provenance" in auth):
+        return False
+    if _is_reserved_catalog_name(db, server.name):
+        return False
+    if get_app_for_mcp_server(db, server) is not None:
+        return False
+    owner_ids = [
+        row[0]
+        for row in db.query(UserMCPServer.user_id)
+        .filter(
+            UserMCPServer.mcpserver_id == server.id,
+            UserMCPServer.is_owner.is_(True),
+        )
+        .all()
+    ]
+    return owner_ids == [owner_user_id]
+
+
+def _write_allowed_tools(
+    db: Session, user: User, server_id: int, value: Optional[list[str]]
+) -> MCPServerResponse:
+    """Set or clear the list for a custom server the caller exclusively owns.
+
+    404 when the caller has no link, 403 when the link is not an owner link or
+    the server is not a positively identified custom server (admins get no
+    bypass). The definition row is locked first and ownership is re-read after
+    the wait, so an owner removed while this request waited cannot commit.
+    """
+    link = (
+        db.query(UserMCPServer.id)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .first()
+    )
+    if link is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    server = (
+        db.query(MCPServer)
+        .filter(MCPServer.id == server_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    user_mcp = (
+        db.query(UserMCPServer)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .populate_existing()
+        .first()
+    )
+    if server is None or user_mcp is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    if not user_mcp.is_owner or not _is_positively_custom_server(
+        db, server, int(user.id)
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the owner of a custom server can change the allowed tools",
+        )
+    cast(Any, server).allowed_tools = value
+    db.commit()
+    db.refresh(server)
+    db.refresh(user_mcp)
+    return _db_server_to_response(
+        server,
+        user_mcp,
+        DatabaseMCPServerManager(db),
+        is_admin=getattr(user, "is_admin", False),
+    )
+
+
+@mcp_router.put("/servers/{server_id}/allowed-tools", response_model=MCPServerResponse)
+def set_mcp_server_allowed_tools(
+    server_id: int,
+    body: MCPServerAllowedToolsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Set the tools the model may use on a server the caller owns."""
+    return _write_allowed_tools(db, current_user, server_id, body.allowed_tools)
+
+
+@mcp_router.delete(
+    "/servers/{server_id}/allowed-tools", response_model=MCPServerResponse
+)
+def clear_mcp_server_allowed_tools(
+    server_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Remove the allowlist so every tool the server lists is loaded again."""
+    return _write_allowed_tools(db, current_user, server_id, None)
 
 
 @mcp_router.post(
@@ -6115,6 +7150,9 @@ async def test_mcp_connection(
 
         projection = _project_mcp_tool_load_result(load_result)
         details: dict[str, Any] = {"tool_count": len(projection.tools)}
+        described_tools = _describe_connection_test_tools(projection.tools)
+        if described_tools:
+            details["tools"] = described_tools
         if projection.failures:
             details["failures"] = list(projection.failures)
         if projection.tools:
@@ -6417,6 +7455,22 @@ async def mcp_oauth_callback(
     callback_redirect_after = (
         str(flow_state.redirect_after) if flow_state.redirect_after else None
     )
+    # An earlier callback already claimed this flow (a repeat, with or without
+    # the state cookie). Nothing is left to exchange; only pick the page.
+    repeated = repeated_callback_outcome(db, flow_state, now=_utc_now())
+    if repeated is not None:
+        logger.info(
+            "MCP OAuth callback repeated: server_id=%s outcome=%s",
+            flow_state.mcp_server_id,
+            repeated,
+        )
+        if repeated == "connected":
+            return _mcp_oauth_callback_success_redirect(callback_redirect_after)
+        return _mcp_oauth_callback_error_redirect_for_path(
+            callback_redirect_after,
+            error_code="state_already_consumed",
+            message="OAuth state consumed",
+        )
     try:
         _validate_mcp_oauth_state_cookie(request, state_value)
     except HTTPException as exc:
@@ -6431,7 +7485,12 @@ async def mcp_oauth_callback(
                 or "OAuth callback state did not match this browser session"
             ),
         )
-    state_error = _mcp_oauth_flow_state_error(db, flow_state)
+    team_member_flow = flow_state.access_path == "team_member"
+    state_error = (
+        await asyncio.to_thread(_mcp_oauth_team_flow_state_error, db, flow_state)
+        if team_member_flow
+        else _mcp_oauth_flow_state_error(db, flow_state)
+    )
     if state_error is not None:
         error_code, message = state_error
         return _mcp_oauth_callback_error_redirect_for_path(
@@ -6452,19 +7511,18 @@ async def mcp_oauth_callback(
             message="OAuth client metadata not found",
         )
 
+    flow_identity: _MCPOAuthFlowIdentity | _MCPOAuthTeamFlowIdentity
     try:
-        flow_identity = _mcp_oauth_flow_identity(flow_state)
+        if team_member_flow:
+            flow_identity = _mcp_oauth_team_flow_identity(flow_state)
+        else:
+            flow_identity = _mcp_oauth_flow_identity(flow_state)
     except RuntimeError:
         return _mcp_oauth_callback_error_redirect_for_path(
             callback_redirect_after,
             error_code="invalid_state",
             message="OAuth state is not bound to an MCP server connection lifecycle",
         )
-    association_identity = _MCPOAuthAssociationIdentity(
-        server_id=flow_identity.server_id,
-        user_id=flow_identity.user_id,
-        lifecycle_generation=flow_identity.association_lifecycle_generation,
-    )
 
     try:
         _validate_mcp_oauth_callback_issuer(
@@ -6486,6 +7544,28 @@ async def mcp_oauth_callback(
         )
     code_verifier = decrypt_value(str(flow_state.code_verifier))
     resource = str(flow_state.resource)
+    # A later authorization can update a shared static client's redirect URI.
+    # Exchange this code with the URI the provider saw for this flow. Rows
+    # from a release before this snapshot fall back to their client row, but a
+    # concurrent connect can backfill this legacy row's original URI in the
+    # same transaction that updates the shared client. This session loaded the
+    # row before that commit, so its identity-mapped value can still be NULL
+    # even though the client read above sees the new URI. Re-read just the
+    # column to observe the committed backfill; a row deleted concurrently
+    # reads as NULL here, and the claim below reports the consumed state.
+    pinned_redirect_uri = (
+        str(flow_state.redirect_uri) if flow_state.redirect_uri else None
+    )
+    if pinned_redirect_uri is None:
+        saved_redirect_uri = (
+            db.query(MCPOAuthFlowState.redirect_uri)
+            .filter(
+                MCPOAuthFlowState.id == flow_state.id,
+                MCPOAuthFlowState.state == state_value,
+            )
+            .scalar()
+        )
+        pinned_redirect_uri = str(saved_redirect_uri) if saved_redirect_uri else None
     # The claim commit expires ORM instances. Keep the provider-facing client
     # snapshot detached so a concurrent server deletion cannot make token
     # exchange or compensation reload stale ORM state.
@@ -6532,6 +7612,7 @@ async def mcp_oauth_callback(
             code=code,
             code_verifier=code_verifier,
             resource=resource,
+            redirect_uri=pinned_redirect_uri,
         )
         failure_stage = "snapshot_issued_token"
         issued_token = _mcp_oauth_issued_token_snapshot(
@@ -6539,32 +7620,51 @@ async def mcp_oauth_callback(
             flow_id=flow_identity.id,
             token_data=token_data,
         )
-        failure_stage = "lock_lifecycle"
-        lifecycle = _lock_active_mcp_oauth_lifecycle(
-            db,
-            association_identity=association_identity,
-            flow_identity=flow_identity,
-        )
-        if lifecycle is None:
+        if isinstance(flow_identity, _MCPOAuthTeamFlowIdentity):
+            # Lock, write and commit all happen inside the one worker call.
+            failure_stage = "store_team_member_grant"
+            stored = await asyncio.to_thread(
+                _store_team_member_mcp_oauth_grant,
+                db,
+                flow_identity=flow_identity,
+                resource=resource,
+                token_data=token_data,
+            )
+        else:
+            failure_stage = "lock_lifecycle"
+            lifecycle = _lock_active_mcp_oauth_lifecycle(
+                db,
+                association_identity=_MCPOAuthAssociationIdentity(
+                    server_id=flow_identity.server_id,
+                    user_id=flow_identity.user_id,
+                    lifecycle_generation=flow_identity.association_lifecycle_generation,
+                ),
+                flow_identity=flow_identity,
+            )
+            stored = lifecycle is not None
+            if lifecycle is not None:
+                locked_flow_state = lifecycle[2]
+                if locked_flow_state is None:
+                    raise RuntimeError(
+                        "MCP OAuth lifecycle lock did not return the flow"
+                    )
+                failure_stage = "persist_grant"
+                _upsert_mcp_oauth_grant(
+                    db,
+                    flow_state=locked_flow_state,
+                    token_data=token_data,
+                    required_scope=_explicit_mcp_oauth_required_scope(lifecycle[0]),
+                    selected_scope=_mcp_oauth_selected_scope(lifecycle[0]),
+                )
+                failure_stage = "commit_grant"
+                db.commit()
+        if not stored:
             await _rollback_and_revoke_mcp_oauth_issued_token(db, issued_token)
             return _mcp_oauth_callback_error_redirect_for_path(
                 callback_redirect_after,
                 error_code="invalid_state",
                 message="MCP server connection changed during OAuth authorization",
             )
-        locked_flow_state = lifecycle[2]
-        if locked_flow_state is None:
-            raise RuntimeError("MCP OAuth lifecycle lock did not return the flow")
-        failure_stage = "persist_grant"
-        _upsert_mcp_oauth_grant(
-            db,
-            flow_state=locked_flow_state,
-            token_data=token_data,
-            required_scope=_explicit_mcp_oauth_required_scope(lifecycle[0]),
-            selected_scope=_mcp_oauth_selected_scope(lifecycle[0]),
-        )
-        failure_stage = "commit_grant"
-        db.commit()
     except HTTPException as exc:
         if issued_token is not None:
             await _rollback_and_revoke_mcp_oauth_issued_token(db, issued_token)
@@ -6594,20 +7694,7 @@ async def mcp_oauth_callback(
             message="MCP OAuth authorization failed",
         )
 
-    # Positive success signal: the connect popup's self-close logic keys on
-    # this param instead of inferring success from "no error params", so a
-    # future error param added to the error redirect can't be mistaken for
-    # success by an out-of-date guard.
-    response = RedirectResponse(
-        _mcp_oauth_redirect_after_url(
-            _redirect_after_with_params(
-                callback_redirect_after,
-                (("mcp_oauth_success", "1"),),
-            )
-        )
-    )
-    _clear_mcp_oauth_state_cookie(response)
-    return response
+    return _mcp_oauth_callback_success_redirect(callback_redirect_after)
 
 
 @mcp_router.post("/{server_id}/oauth/discover", response_model=MCPOAuthDiscoverResponse)
@@ -6629,6 +7716,23 @@ async def discover_mcp_oauth(
     return _mcp_oauth_discovery_response(discovery)
 
 
+def _initiated_on_mcp_oauth_callback_site(request: Request) -> bool:
+    """Whether ``request`` reached this deployment on the OAuth callback's site.
+
+    Only a deployment with configured public entries can tell sites apart.
+    Without them ``request_public_entry`` does not read the Host header, so the
+    check passes; a callback that then misses the state cookie fails before the
+    token exchange.
+    """
+    from ..public_entries import request_public_entry
+
+    if not public_entries_configured():
+        return True
+    callback = urlsplit(_mcp_oauth_callback_site_redirect_uri())
+    callback_origin = normalize_public_origin(f"{callback.scheme}://{callback.netloc}")
+    return request_public_entry(request).origin == callback_origin
+
+
 @mcp_router.post("/{server_id}/oauth/connect", response_model=None)
 async def connect_mcp_oauth(
     server_id: int,
@@ -6636,66 +7740,141 @@ async def connect_mcp_oauth(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     accept: Annotated[str | None, Header()] = None,
+    request: Request = None,  # type: ignore[assignment]
 ) -> RedirectResponse | JSONResponse:
     """Start MCP OAuth Authorization Code + PKCE for the current user."""
-    return await _connect_mcp_oauth_for_owner(
-        server_id,
-        request_data,
-        current_user,
-        db,
-        resource_owner_key=_default_resource_owner_key(cast(int, current_user.id)),
-        accept=accept,
-        persistence=_OAuthPersistence.COMMIT,
+    from ..oauth_handoff import handoff_context, regional_launch_requested
+
+    regional_request = (
+        request if request is not None and regional_launch_requested(request) else None
     )
+    if regional_request:
+        handoff_context(request)
+        request_data = request_data.model_copy(
+            update={"redirect_after": "/auth/mcp-complete"}
+        )
 
-
-async def _connect_mcp_oauth_for_owner(
-    server_id: int,
-    request_data: MCPOAuthConnectRequest,
-    current_user: User,
-    db: Session,
-    *,
-    resource_owner_key: str,
-    accept: str | None,
-    persistence: _OAuthPersistence,
-) -> RedirectResponse | JSONResponse:
-    """Start OAuth for one exact owner with an explicit transaction owner."""
     user_id = cast(int, current_user.id)
-    association, server = _get_user_mcp_server_or_404(
+    # The team scope hook is synchronous application code: keep it off the
+    # event loop thread.
+    access = await asyncio.to_thread(
+        _mcp_oauth_route_access_or_404,
         db,
         user_id=user_id,
         server_id=server_id,
-        require_active=persistence is _OAuthPersistence.COMMIT,
+        require_member_oauth=True,
     )
-    association_generation = association.lifecycle_generation
-    if not isinstance(association_generation, UUID):
+    if access.association is not None:
+        return await _connect_mcp_oauth_for_owner(
+            server_id,
+            request_data,
+            current_user,
+            db,
+            resource_owner_key=_default_resource_owner_key(user_id),
+            accept=accept,
+            persistence=_OAuthPersistence.COMMIT,
+            regional_request=regional_request,
+        )
+    # The member path does not take part in the regional OAuth hand-off; it
+    # returns the plain authorization URL. That URL only works from the site
+    # that receives the callback, because the state cookie is set on the
+    # initiating site: refuse any other site before contacting the provider.
+    if regional_request is not None and not _initiated_on_mcp_oauth_callback_site(
+        regional_request
+    ):
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "code": "oauth_lifecycle_changed",
-                "message": "MCP server connection lifecycle is unavailable",
+                "code": "member_regional_oauth_unsupported",
+                "message": (
+                    "Team members must authorize this connector from the site "
+                    "that receives the OAuth callback"
+                ),
             },
         )
-    association_identity = _MCPOAuthAssociationIdentity(
-        server_id=server_id,
-        user_id=user_id,
-        lifecycle_generation=association_generation,
+    return await _connect_team_member_mcp_oauth(
+        access.server, request_data, current_user, db, accept=accept
     )
+
+
+@dataclass(frozen=True)
+class _MCPOAuthConnectDiscovery:
+    auth_config: dict[str, Any]
+    discovery: Any
+    redirect_uri: str
+    selected_issuer: str
+
+
+@dataclass(frozen=True)
+class _PreparedMCPOAuthConnect:
+    discovered: _MCPOAuthConnectDiscovery
+    client_id: str
+    client_secret: str | None
+    token_endpoint_auth_method: str
+    registration_lookup_hash: str | None
+    registration_client_name: str | None
+    selected_scope: str
+    selected_resource: str
+
+
+async def _discover_mcp_oauth_connect(server: MCPServer) -> _MCPOAuthConnectDiscovery:
+    """Read the auth config and discover the provider; no registration request."""
     auth_config = _get_mcp_oauth_config(server)
     # A required scope that is not part of the requested scope is a
     # configuration error; report it before any provider request.
     _validated_mcp_oauth_required_scope(auth_config)
     discovery = await _discover_mcp_oauth_for_server(server, auth_config)
 
-    redirect_uri = (
-        _configured_mcp_oauth_value(None, auth_config, "redirect_uri")
-        or _default_mcp_oauth_redirect_uri()
+    redirect_uri = _configured_mcp_oauth_value(None, auth_config, "redirect_uri")
+    if not redirect_uri:
+        # The older MCP-only setting applies to dynamic registrations. Static
+        # registrations start from the address configured for this deployment.
+        redirect_uri = (
+            _mcp_oauth_callback_site_redirect_uri()
+            if _configured_mcp_oauth_value(None, auth_config, "client_id")
+            else _default_mcp_oauth_redirect_uri()
+        )
+    # The connector-wide switch also moves a pre-registered client's own
+    # standard callback; a custom external return path is left unchanged.
+    redirect_uri = _bounded_mcp_oauth_value(
+        get_connector_oauth_callback_uri(
+            redirect_uri, callback_path=MCP_OAUTH_CALLBACK_PATH
+        ),
+        field_name="redirect_uri",
     )
-    redirect_uri = _bounded_mcp_oauth_value(redirect_uri, field_name="redirect_uri")
     selected_issuer = _bounded_mcp_oauth_value(
         str(discovery.authorization_server.issuer), field_name="issuer"
     )
+    return _MCPOAuthConnectDiscovery(
+        auth_config=auth_config,
+        discovery=discovery,
+        redirect_uri=redirect_uri,
+        selected_issuer=selected_issuer,
+    )
+
+
+async def _resolve_mcp_oauth_connect_client(
+    db: Session,
+    server: MCPServer,
+    discovered: _MCPOAuthConnectDiscovery,
+    *,
+    persistence: _OAuthPersistence,
+) -> _PreparedMCPOAuthConnect:
+    """Pick the static, registered or newly registered client for a connect.
+
+    Side effect: when no static or registered client exists and
+    ``persistence`` is ``COMMIT``, this rolls the session back before the
+    registration request, so no transaction stays open across provider I/O.
+    That discards the caller's pending changes and expires its loaded
+    instances. With ``CALLER`` persistence it never rolls back.
+    """
+    server_id = cast(int, server.id)
+    auth_config = discovered.auth_config
+    discovery = discovered.discovery
+    redirect_uri = discovered.redirect_uri
+    selected_issuer = discovered.selected_issuer
     registration_lookup_hash: str | None = None
+    registration_client_name: str | None = None
     client_id = _configured_mcp_oauth_value(None, auth_config, "client_id")
     client_secret = _configured_mcp_oauth_value(None, auth_config, "client_secret")
     if client_id:
@@ -6720,10 +7899,12 @@ async def _connect_mcp_oauth_for_owner(
                 },
             )
     else:
+        registration_client_name = get_mcp_oauth_client_name()
         registration_lookup_hash = mcp_oauth_client_registration_lookup_hash(
             server_id,
             selected_issuer,
             redirect_uri,
+            client_name=registration_client_name,
         )
         registered_client = (
             db.query(MCPOAuthClient)
@@ -6746,6 +7927,7 @@ async def _connect_mcp_oauth_for_owner(
                 registration = await register_mcp_oauth_public_client(
                     discovery.authorization_server,
                     redirect_uri=redirect_uri,
+                    client_name=registration_client_name,
                 )
             except MCPOAuthDiscoveryError as exc:
                 raise HTTPException(
@@ -6756,41 +7938,40 @@ async def _connect_mcp_oauth_for_owner(
             client_secret = None
             token_endpoint_auth_method = registration.token_endpoint_auth_method
     selected_scope = _scope_string(auth_config.get("scope") or discovery.scopes)
-    resource_owner_key = _bounded_mcp_oauth_value(
-        resource_owner_key,
-        field_name="resource_owner_key",
-        max_length=MCP_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH,
-    )
     selected_resource = _bounded_mcp_oauth_value(
         str(discovery.resource), field_name="resource"
     )
 
-    persisted = _persist_mcp_oauth_connect_flow(
-        db,
-        association_identity=association_identity,
-        discovery=discovery,
+    return _PreparedMCPOAuthConnect(
+        discovered=discovered,
         client_id=client_id,
         client_secret=client_secret,
         token_endpoint_auth_method=token_endpoint_auth_method,
-        redirect_uri=redirect_uri,
         registration_lookup_hash=registration_lookup_hash,
-        resource_owner_key=resource_owner_key,
-        selected_issuer=selected_issuer,
-        selected_resource=selected_resource,
+        registration_client_name=registration_client_name,
         selected_scope=selected_scope,
-        redirect_after=request_data.redirect_after,
-        persistence=persistence,
+        selected_resource=selected_resource,
     )
-    if persisted is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "oauth_lifecycle_changed",
-                "message": "MCP server connection changed during OAuth setup",
-            },
-        )
-    persisted_client_id, state_value, code_verifier = persisted
 
+
+def _mcp_oauth_connect_response(
+    prepared: _PreparedMCPOAuthConnect,
+    *,
+    persisted_client_id: str,
+    state_value: str,
+    code_verifier: str,
+    accept: str | None,
+) -> RedirectResponse | JSONResponse:
+    """Build the authorization redirect for a persisted flow.
+
+    ``persisted_client_id`` is the client the flow was stored with. It can
+    differ from ``prepared.client_id`` when a concurrently registered client
+    was adopted, so the redirect must use it.
+    """
+    discovery = prepared.discovered.discovery
+    redirect_uri = prepared.discovered.redirect_uri
+    selected_resource = prepared.selected_resource
+    selected_scope = prepared.selected_scope
     params = {
         "response_type": "code",
         "client_id": persisted_client_id,
@@ -6814,6 +7995,175 @@ async def _connect_mcp_oauth_for_owner(
     )
     _set_mcp_oauth_state_cookie(redirect_response, state_value)
     return redirect_response
+
+
+async def _connect_team_member_mcp_oauth(
+    server: MCPServer,
+    request_data: MCPOAuthConnectRequest,
+    current_user: User,
+    db: Session,
+    *,
+    accept: str | None,
+) -> RedirectResponse | JSONResponse:
+    """Start OAuth for a team member who holds no association row.
+
+    The authorization code goes to the redirect URI, and the token later goes to
+    the connector URL, both of which the connector's owner controls. So the
+    redirect URI must be this deployment's own callback, and the protected
+    resource must equal the connector URL, both checked before the first
+    registration request.
+    """
+    user_id = cast(int, current_user.id)
+    server_id = cast(int, server.id)
+    refusal = _team_member_mcp_oauth_definition_refusal(server)
+    if refusal is not None:
+        raise refusal
+    discovered = await _discover_mcp_oauth_connect(server)
+    # Taken before the client step: that step may roll the session back, after
+    # which ``server`` would reload whatever the row holds by then.
+    binding_at_discovery = _member_grant_binding(server)
+    if _canonical_resource(str(discovered.discovery.resource)) != _canonical_resource(
+        str(server.url)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "resource_mismatch",
+                "message": (
+                    "MCP OAuth protected resource does not match the connector URL"
+                ),
+            },
+        )
+    # Unlike the owner path, no owner key is passed in to bound here: the
+    # persist step always writes this user's default key, ``xagent:user:{id}``,
+    # which stays far below the owner key length limit.
+    prepared = await _resolve_mcp_oauth_connect_client(
+        db, server, discovered, persistence=_OAuthPersistence.COMMIT
+    )
+    persisted = await asyncio.to_thread(
+        _persist_team_member_mcp_oauth_connect_flow,
+        db,
+        server_id=server_id,
+        user_id=user_id,
+        prepared=prepared,
+        binding_at_discovery=binding_at_discovery,
+        redirect_after=request_data.redirect_after,
+    )
+    if persisted is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "oauth_lifecycle_changed",
+                "message": "MCP server connection changed during OAuth setup",
+            },
+        )
+    persisted_client_id, state_value, code_verifier = persisted
+    return _mcp_oauth_connect_response(
+        prepared,
+        persisted_client_id=persisted_client_id,
+        state_value=state_value,
+        code_verifier=code_verifier,
+        accept=accept,
+    )
+
+
+async def _connect_mcp_oauth_for_owner(
+    server_id: int,
+    request_data: MCPOAuthConnectRequest,
+    current_user: User,
+    db: Session,
+    *,
+    resource_owner_key: str,
+    accept: str | None,
+    persistence: _OAuthPersistence,
+    regional_request: Request | None = None,
+) -> RedirectResponse | JSONResponse:
+    """Start OAuth for one exact owner with an explicit transaction owner."""
+    user_id = cast(int, current_user.id)
+    association, server = _get_user_mcp_server_or_404(
+        db,
+        user_id=user_id,
+        server_id=server_id,
+        require_active=persistence is _OAuthPersistence.COMMIT,
+    )
+    association_generation = association.lifecycle_generation
+    if not isinstance(association_generation, UUID):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "oauth_lifecycle_changed",
+                "message": "MCP server connection lifecycle is unavailable",
+            },
+        )
+    association_identity = _MCPOAuthAssociationIdentity(
+        server_id=server_id,
+        user_id=user_id,
+        lifecycle_generation=association_generation,
+    )
+    discovered = await _discover_mcp_oauth_connect(server)
+    # With COMMIT persistence this may roll the session back before it
+    # registers a client.
+    prepared = await _resolve_mcp_oauth_connect_client(
+        db, server, discovered, persistence=persistence
+    )
+    resource_owner_key = _bounded_mcp_oauth_value(
+        resource_owner_key,
+        field_name="resource_owner_key",
+        max_length=MCP_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH,
+    )
+
+    persisted = _persist_mcp_oauth_connect_flow(
+        db,
+        association_identity=association_identity,
+        discovery=discovered.discovery,
+        client_id=prepared.client_id,
+        client_secret=prepared.client_secret,
+        token_endpoint_auth_method=prepared.token_endpoint_auth_method,
+        redirect_uri=discovered.redirect_uri,
+        registration_lookup_hash=prepared.registration_lookup_hash,
+        registration_client_name=prepared.registration_client_name,
+        resource_owner_key=resource_owner_key,
+        selected_issuer=discovered.selected_issuer,
+        selected_resource=prepared.selected_resource,
+        selected_scope=prepared.selected_scope,
+        redirect_after=request_data.redirect_after,
+        persistence=persistence,
+    )
+    if persisted is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "oauth_lifecycle_changed",
+                "message": "MCP server connection changed during OAuth setup",
+            },
+        )
+    persisted_client_id, state_value, code_verifier = persisted
+    if regional_request is not None:
+        from ..oauth_handoff import HEADERS, issue_handoff
+
+        flow = (
+            db.query(MCPOAuthFlowState)
+            .filter(MCPOAuthFlowState.state == state_value)
+            .one()
+        )
+        result = issue_handoff(
+            regional_request,
+            current_user,
+            kind="mcp",
+            resource={
+                "state": state_value,
+                "client_id": flow.mcp_oauth_client_id,
+                "server_id": server_id,
+            },
+        )
+        return JSONResponse(result, headers=HEADERS)
+    return _mcp_oauth_connect_response(
+        prepared,
+        persisted_client_id=persisted_client_id,
+        state_value=state_value,
+        code_verifier=code_verifier,
+        accept=accept,
+    )
 
 
 @mcp_router.get("/{server_id}/oauth/status", response_model=MCPOAuthStatusResponse)
@@ -6948,4 +8298,8 @@ async def delete_mcp_oauth_grant(
         )
     setattr(grant, "status", "revoked")
     setattr(grant, "revoked_at", _utc_now())
-    db.commit()
+    try:
+        db.commit()
+    except StaleDataError:
+        # A runtime refresh deleted the row while the provider revoke ran.
+        db.rollback()

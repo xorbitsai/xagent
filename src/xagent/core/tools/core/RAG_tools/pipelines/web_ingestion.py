@@ -4,10 +4,10 @@ Crawls a website and imports all discovered pages into the knowledge base.
 """
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import tempfile
-from contextvars import copy_context
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
@@ -20,6 +20,8 @@ from typing import (
     cast,
 )
 
+from xagent.core.utils.blocking import run_blocking
+
 from ..core.schemas import (
     CrawlResult,
     IngestionConfig,
@@ -28,6 +30,7 @@ from ..core.schemas import (
     WebIngestionResult,
 )
 from ..kb.operation_compatibility import _close_awaitable_if_possible
+from ..management.migration_state import admitted_async
 from ..progress import get_progress_manager
 from ..utils.config_utils import coerce_ingestion_config
 from ..utils.string_utils import sanitize_for_doc_id
@@ -48,6 +51,52 @@ logger = logging.getLogger(__name__)
 _REJECTION_LABELS = {
     REJECTED_ROBOTS: "blocked by robots.txt rules",
 }
+
+WEB_PAGE_CRAWLED_PREFIX = "**Crawled:** "
+WEB_PAGE_METADATA_END = "---"
+
+
+def render_web_page_markdown(
+    *, title: str, url: str, crawled_at: datetime, content: str
+) -> str:
+    """Render a crawled page as the markdown file stored in the knowledge base.
+
+    The metadata block ends at the ``WEB_PAGE_METADATA_END`` line; change
+    detection skips the ``WEB_PAGE_CRAWLED_PREFIX`` line inside it.
+    """
+    return (
+        f"# {title}\n\n"
+        f"**Source:** {url}\n\n"
+        f"{WEB_PAGE_CRAWLED_PREFIX}{crawled_at.isoformat()}\n\n"
+        f"{WEB_PAGE_METADATA_END}\n\n"
+        f"{content}"
+    )
+
+
+WEB_PAGE_SOURCE_PREFIX = "**Source:** "
+
+
+def web_page_file_prefix(collection: str, url: str) -> str:
+    """Return the 16-hex prefix that names the stored file of one crawled page.
+
+    ``url`` is the exact string handed to the file handler, which is also the
+    string ``render_web_page_markdown`` writes on the ``**Source:**`` line.
+    """
+    return hashlib.sha256(f"{collection}:{url}".encode()).hexdigest()[:16]
+
+
+def parse_web_page_sources(text: str) -> list[str]:
+    """Return the value of every ``**Source:**`` line in a stored page file.
+
+    The whole text is scanned, not only the metadata block, so a title or body
+    that contains such a line yields an extra entry; callers decide which entry
+    is the page's own by comparing ``web_page_file_prefix`` with the file name.
+    """
+    return [
+        line[len(WEB_PAGE_SOURCE_PREFIX) :].removesuffix("\r")
+        for line in text.split("\n")
+        if line.startswith(WEB_PAGE_SOURCE_PREFIX)
+    ]
 
 
 def _blocked_crawl_explanation(
@@ -386,6 +435,30 @@ async def _run_web_ingestion_impl(
     user_id = scope.user_id
     is_admin = scope.is_admin
 
+    async with admitted_async(collection):
+        return await _run_web_ingestion_body(
+            collection,
+            crawl_config,
+            ingestion_config=ingestion_config,
+            progress_callback=progress_callback,
+            user_id=user_id,
+            is_admin=is_admin,
+            file_handler=file_handler,
+            pipeline_facade=pipeline_facade,
+        )
+
+
+async def _run_web_ingestion_body(
+    collection: str,
+    crawl_config: WebCrawlConfig,
+    *,
+    ingestion_config: Optional[IngestionConfig] = None,
+    progress_callback: Optional[Callable[[str, int, int], None]] = None,
+    user_id: Optional[int] = None,
+    is_admin: Optional[bool] = None,
+    file_handler: Optional[Callable[[Path, str, str, str], FileHandlerResult]] = None,
+    pipeline_facade: Optional["KBPipelineCompatibilityFacade"] = None,
+) -> WebIngestionResult:
     start_time = datetime.now(timezone.utc)
     warnings: list[str] = []
     failed_urls: dict[str, str] = {}
@@ -452,7 +525,6 @@ async def _run_web_ingestion_impl(
         total_embeddings = 0
         pages_started = 0
 
-        loop = asyncio.get_event_loop()
         page_semaphore = asyncio.Semaphore(max(1, ing_cfg.page_ingest_concurrency))
 
         async def _process_page(i: int, crawl_result: CrawlResult) -> None:
@@ -471,7 +543,7 @@ async def _run_web_ingestion_impl(
             nonlocal documents_created, successful_page_ingestions
             nonlocal total_chunks, total_embeddings, pages_started
 
-            page_title = crawl_result.title or f"page_{i + 1}"
+            page_title = crawl_result.title or crawl_result.url
             with pipeline_facade.web_page_operation(
                 collection=collection,
                 url=crawl_result.url,
@@ -496,14 +568,14 @@ async def _run_web_ingestion_impl(
                     temp_file = Path(temp_dir) / f"{i}_{filename}.md"
 
                     with open(temp_file, "w", encoding="utf-8") as f:
-                        # Add metadata header
-                        f.write(f"# {page_title}\n\n")
-                        f.write(f"**Source:** {crawl_result.url}\n\n")
                         f.write(
-                            f"**Crawled:** {crawl_result.timestamp.isoformat()}\n\n"
+                            render_web_page_markdown(
+                                title=page_title,
+                                url=crawl_result.url,
+                                crawled_at=crawl_result.timestamp,
+                                content=crawl_result.content_markdown,
+                            )
                         )
-                        f.write("---\n\n")
-                        f.write(crawl_result.content_markdown)
 
                     logger.debug("Saved %s to %s", crawl_result.url, temp_file)
 
@@ -607,9 +679,9 @@ async def _run_web_ingestion_impl(
 
                         # Copy the current ContextVars after the page child operation is active.
                         # This preserves user scope and lets document ingestion record into the same child.
-                        request_context = copy_context()
-                        ingest_result: IngestionResult = await loop.run_in_executor(
-                            None, lambda: request_context.run(_ingest_file)
+                        # ``run_blocking`` copies the context at this point.
+                        ingest_result: IngestionResult = await run_blocking(
+                            _ingest_file
                         )
 
                         # Track statistics

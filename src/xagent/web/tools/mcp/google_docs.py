@@ -10,9 +10,15 @@ from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from googleapiclient.http import MediaIoBaseUpload  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
 
+from ....config import get_tool_max_output_length
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
+    clamp_limit,
+    google_api_error_status,
+    google_api_error_summary,
     google_file_error_message,
+    is_google_file_access_error,
     resolve_google_file_id,
     setup_proxy_env,
 )
@@ -149,7 +155,7 @@ def _document_end_index(document: dict[str, Any]) -> int:
     return int(content[-1].get("endIndex", 2))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_docs_get_document(document_id: str) -> str:
     """
     Read a Google Doc by document id or full document URL.
@@ -182,7 +188,171 @@ def google_docs_get_document(document_id: str) -> str:
         return _document_error(e, document_id)
 
 
-@mcp.tool()
+# Comment threads are read through the Docs API, under the connector's
+# existing documents scope, so any document the account can open and
+# comment on is covered (Drive's comments.list with drive.file would cover
+# only files created through this app or granted to it). Google requires
+# includeTabsContent (or a field mask naming Document.tabs) with any
+# commentsViewMode, and SUGGESTIONS_INLINE with COMMENTS_VIEW_MODE_INCLUDED.
+# The mask names one tab field so that no document content is returned.
+_COMMENTS_FIELDS = "documentId,title,comments,tabs.tabProperties.tabId"
+_MAX_COMMENTS = 500
+_COMMENT_ACTIONS = {"RESOLVE": "resolve", "REOPEN": "reopen"}
+
+
+def _post_entry(post: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": post.get("postId"),
+        # Absent for an anonymous author.
+        "author": (post.get("author") or {}).get("displayName"),
+        "content": post.get("content", ""),
+        "created_time": post.get("createTime"),
+        "modified_time": post.get("updateTime"),
+    }
+    # The reply that resolved or reopened the thread.
+    action = _COMMENT_ACTIONS.get(post.get("commentAction", ""))
+    if action:
+        entry["action"] = action
+    return entry
+
+
+def _comment_entry(thread: dict[str, Any]) -> dict[str, Any] | None:
+    """Map a Docs CommentThread, or return None for a deleted comment."""
+    head = thread.get("headPost") or {}
+    if head.get("deleted"):
+        return None
+    return {
+        **_post_entry(head),
+        "id": thread.get("commentId"),
+        "quoted_text": thread.get("plainTextQuote"),
+        "resolved": thread.get("status") == "RESOLVED",
+        "replies": [
+            _post_entry(reply)
+            for reply in thread.get("replies", [])
+            if not reply.get("deleted")
+        ],
+    }
+
+
+def _comment_access_error(exc: Exception) -> str:
+    summary = google_api_error_summary(exc, with_reasons=True)
+    return json.dumps(
+        {
+            "status": "error",
+            "message": (
+                "The document opened, but its comments could not be read: "
+                "the connected Google account may have only view access, and "
+                "comments are shown only to people with comment or edit "
+                "access. Ask the user to check this account's access to the "
+                "document (its owner can share it with comment access); its "
+                "text can still be read with google_docs_get_document. "
+                f"Google API response: {summary}"
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _can_open_document(service: Any, doc_id: str) -> bool:
+    try:
+        service.documents().get(documentId=doc_id, fields="documentId").execute()
+    except Exception:
+        return False
+    return True
+
+
+def _capped_comments_response(
+    base: dict[str, Any], comments: list[dict[str, Any]], has_more: bool
+) -> str:
+    """Drop comments from the end until the response fits the tool output
+    limit, marking it truncated."""
+    max_output_length = get_tool_max_output_length()
+    truncated = False
+    while True:
+        response = json.dumps(
+            {
+                **base,
+                "comments": comments,
+                "returned_count": len(comments),
+                "unresolved_count": sum(
+                    1 for comment in comments if not comment["resolved"]
+                ),
+                "has_more": has_more or truncated,
+                "truncated": truncated,
+            },
+            ensure_ascii=False,
+        )
+        if len(response) <= max_output_length or not comments:
+            return response
+        comments = comments[: len(comments) // 2]
+        truncated = True
+
+
+@mcp.tool(annotations=READ_ONLY)
+def google_docs_list_comments(document_id: str, max_results: int = 100) -> str:
+    """
+    List the comments on a Google Doc, by document id or full document URL.
+
+    Returns each comment's author, text, the document text it is attached
+    to (quoted_text), whether it is resolved, and its replies in order.
+    unresolved_count counts the returned comments that are still open.
+    Deleted comments and replies are left out. max_results (1-500, default
+    100) caps how many comments are returned; has_more says whether any
+    were left out.
+
+    Use google_docs_get_document for the document text itself.
+    """
+    try:
+        doc_id = _resolve_document_id(document_id)
+        limit = clamp_limit(max_results, max_limit=_MAX_COMMENTS)
+        service = get_docs_service()
+        try:
+            document = (
+                service.documents()
+                .get(
+                    documentId=doc_id,
+                    commentsViewMode="COMMENTS_VIEW_MODE_INCLUDED",
+                    suggestionsViewMode="SUGGESTIONS_INLINE",
+                    includeTabsContent=True,
+                    fields=_COMMENTS_FIELDS,
+                )
+                .execute()
+            )
+        except Exception as exc:
+            # Docs refuses comments with a 403 to an account that can open
+            # the document but not see its comments. The same 403 can also
+            # mean the document cannot be opened at all, so try opening it
+            # without comments to tell the two apart. A 403 for a rate limit
+            # or a missing scope is not about access and keeps its error.
+            if (
+                google_api_error_status(exc) == 403
+                and is_google_file_access_error(exc)
+                and _can_open_document(service, doc_id)
+            ):
+                logger.error(f"Error listing document comments: {exc}")
+                return _comment_access_error(exc)
+            raise
+
+        comments = [
+            entry
+            for thread in document.get("comments", [])
+            if (entry := _comment_entry(thread)) is not None
+        ]
+        return _capped_comments_response(
+            {
+                "status": "success",
+                "document_id": document.get("documentId", doc_id),
+                "title": document.get("title"),
+            },
+            comments[:limit],
+            len(comments) > limit,
+        )
+    except Exception as e:
+        logger.error(f"Error listing document comments: {e}")
+        return _document_error(e, document_id)
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_create_document(
     title: str,
     content: str = "",
@@ -229,7 +399,7 @@ def google_docs_create_document(
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_append_text(document_id: str, text: str) -> str:
     """
     Append plain text to the end of an existing Google Doc.
@@ -272,7 +442,7 @@ def google_docs_append_text(document_id: str, text: str) -> str:
         return _document_error(e, document_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_replace_text(
     document_id: str, find_text: str, replace_text: str, match_case: bool = True
 ) -> str:
@@ -319,7 +489,7 @@ def google_docs_replace_text(
         return _document_error(e, document_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_batch_update(document_id: str, requests_json: str) -> str:
     """
     Advanced: apply raw Google Docs API batchUpdate requests to a document.

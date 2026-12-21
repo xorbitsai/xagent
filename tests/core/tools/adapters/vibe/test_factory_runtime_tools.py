@@ -1,3 +1,5 @@
+import importlib
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -863,3 +865,48 @@ async def test_whitespace_padded_duplicate_tool_reports_its_provider(
             additional_tools=(runtime_tool,),
             additional_tool_origins={"foo": "browser_runtime"},
         )
+
+
+def _import_tool_modules_for_real() -> None:
+    # Reach the steady state first, so the preload calls below only re-run
+    # imports of loaded modules and register nothing. Restoring
+    # ``_tool_creators`` cannot then drop a creator whose module stays cached.
+    ToolRegistry._import_tool_modules()
+    assert ToolRegistry._modules_imported
+
+
+def test_preload_tool_modules_marks_tool_modules_imported(monkeypatch) -> None:
+    _import_tool_modules_for_real()
+    monkeypatch.setattr(
+        ToolRegistry, "_tool_creators", list(ToolRegistry._tool_creators)
+    )
+    monkeypatch.setattr(ToolRegistry, "_modules_imported", False)
+
+    ToolRegistry.preload_tool_modules()
+
+    assert ToolRegistry._modules_imported is True
+
+
+def test_preload_tool_modules_swallows_an_import_failure(monkeypatch) -> None:
+    _import_tool_modules_for_real()
+    pkg = importlib.import_module("xagent.core.tools.adapters.vibe")
+    audio_tool = pkg.audio_tool
+    monkeypatch.setattr(
+        ToolRegistry, "_tool_creators", list(ToolRegistry._tool_creators)
+    )
+    monkeypatch.setattr(ToolRegistry, "_modules_imported", False)
+    # ``from . import audio_tool`` now raises ImportError: the package
+    # attribute is gone and a ``None`` entry in ``sys.modules`` halts the
+    # import. monkeypatch puts both back after the test.
+    monkeypatch.delattr(pkg, "audio_tool")
+    monkeypatch.setitem(sys.modules, audio_tool.__name__, None)
+
+    ToolRegistry.preload_tool_modules()
+
+    # Not marked imported, so the next call retries, and succeeds once the
+    # module is importable again.
+    assert ToolRegistry._modules_imported is False
+    monkeypatch.setitem(sys.modules, audio_tool.__name__, audio_tool)
+    monkeypatch.setattr(pkg, "audio_tool", audio_tool, raising=False)
+    ToolRegistry.preload_tool_modules()
+    assert ToolRegistry._modules_imported is True

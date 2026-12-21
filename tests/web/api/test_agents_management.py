@@ -2,16 +2,18 @@
 
 import asyncio
 import base64
+import errno
 import io
 import json
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import event, func
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from xagent.config import get_uploads_dir
 from xagent.core.execution_scope import (
@@ -32,18 +34,22 @@ from xagent.web.api.widget import (
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from xagent.web.models.agent import Agent, AgentOrigin, AgentStatus
 from xagent.web.models.agent_api_key import AgentApiKey
+from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.task import Task, TaskStatus
 from xagent.web.models.template_stats import TemplateStats
 from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.models.workforce import Workforce, WorkforceAgent, WorkforceRun
 from xagent.web.services import agent_prompt as _agent_prompt_services
+from xagent.web.services import agent_team_scope
 from xagent.web.services.agent_management import (
     AgentManagementService,
     AgentWorkforceConflictError,
     AgentWorkforceReference,
     TemplateQuickAccessRaceError,
 )
+from xagent.web.services.agent_store import AgentStore
+from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.task_runtime import (
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
     TASK_RUNTIME_BINDINGS_AGENT_CONFIG_KEY,
@@ -747,6 +753,87 @@ def test_resolve_from_template_reports_409_when_a_race_hit_precedes_final_name_c
     assert "name" not in resolved.json()["detail"].lower()
 
 
+def _last_operation_id() -> int:
+    db = _direct_db_session()
+    try:
+        return int(db.query(func.max(ConfigOperation.id)).scalar() or 0)
+    finally:
+        db.close()
+
+
+def _operations_after(baseline: int) -> list[tuple[str, str, int | None, str | None]]:
+    """``(action, actor_kind, actor_user_id, actor_source)`` of the operation
+    rows written after ``baseline``, oldest first."""
+    db = _direct_db_session()
+    try:
+        rows = (
+            db.query(ConfigOperation)
+            .filter(ConfigOperation.id > baseline)
+            .order_by(ConfigOperation.id)
+            .all()
+        )
+        return [
+            (row.action, row.actor_kind, row.actor_user_id, row.actor_source)
+            for row in rows
+        ]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("route", "actions"),
+    [
+        ("promote-team", ["promote_team"]),
+        ("demote-personal", ["demote_personal"]),
+        ("publish", ["publish"]),
+        ("unpublish", ["unpublish"]),
+        ("delete", ["delete"]),
+        ("from-template/resolve", ["create", "publish"]),
+    ],
+)
+def test_web_route_records_the_caller_as_the_actor(
+    monkeypatch: pytest.MonkeyPatch, route: str, actions: list[str]
+) -> None:
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    bob_id = _user_id("bob")
+    monkeypatch.setattr(
+        agent_team_scope,
+        "_agent_team_scope_hook",
+        lambda _db, user_id: AgentTeamScope(team_id=7, is_team_admin=True),
+    )
+    _install_resolve_template_stub(monkeypatch)
+    agent_id = _create_agent(bob)
+    # Bring the agent to the state the route acts on.
+    if route == "demote-personal":
+        assert (
+            client.post(f"/api/agents/{agent_id}/promote-team", headers=bob).status_code
+            == 200
+        )
+    if route == "unpublish":
+        assert (
+            client.post(f"/api/agents/{agent_id}/publish", headers=bob).status_code
+            == 200
+        )
+    baseline = _last_operation_id()
+
+    if route == "delete":
+        response = client.delete(f"/api/agents/{agent_id}", headers=bob)
+    elif route == "from-template/resolve":
+        response = client.post(
+            "/api/agents/from-template/resolve",
+            headers=bob,
+            json={"template_id": "resolve-template"},
+        )
+    else:
+        response = client.post(f"/api/agents/{agent_id}/{route}", headers=bob)
+
+    assert response.status_code == 200, response.text
+    assert _operations_after(baseline) == [
+        (action, "user", bob_id, "web") for action in actions
+    ]
+
+
 def test_manually_created_agent_has_no_template_id() -> None:
     headers = _admin_headers()
     agent_id = _create_agent(headers, name="Hand-built agent")
@@ -958,8 +1045,9 @@ def _create_public_task_file(
     guest_id: str,
     filename: str = "shared-note.txt",
     content: bytes = b"hello from public task",
+    subdir: str = "",
 ) -> str:
-    uploads_root = get_uploads_dir() / f"user_{owner_id}"
+    uploads_root = get_uploads_dir() / f"user_{owner_id}" / subdir
     uploads_root.mkdir(parents=True, exist_ok=True)
     file_path = uploads_root / filename
     file_path.write_bytes(content)
@@ -3518,7 +3606,8 @@ def test_public_file_routes_reject_credentials_in_the_wrong_carrier() -> None:
     # The long-lived guest token is not a ticket.
     as_ticket = client.get(preview_url, params={"ticket": access_token})
     assert as_ticket.status_code == 401, as_ticket.text
-    # A signed-in user's private stream ticket does not open public routes.
+    # A signed-in stream ticket is judged as one: the share file is owned by
+    # this admin, so it opens; a ticket for another file does not.
     stream = client.get(
         f"/api/files/stream-tickets/{file_id}", headers=_admin_headers()
     )
@@ -3528,7 +3617,11 @@ def test_public_file_routes_reject_credentials_in_the_wrong_carrier() -> None:
         response = client.get(
             f"/api/files/public/{route}/{file_id}", params={"ticket": stream_ticket}
         )
-        assert response.status_code == 401, response.text
+        assert response.status_code == 200, response.text
+        replayed = client.get(
+            f"/api/files/public/{route}/{file_id}x", params={"ticket": stream_ticket}
+        )
+        assert replayed.status_code == 401, replayed.text
 
 
 def test_public_file_ticket_redeems_relative_preview_assets() -> None:
@@ -3541,10 +3634,11 @@ def test_public_file_ticket_redeems_relative_preview_assets() -> None:
         guest_id=_share_guest_id(access_token),
         filename="ticket-page.html",
         content=b"<img src='ticket-asset.png'>",
+        subdir="web_task_ticket",
     )
-    (get_uploads_dir() / f"user_{owner_id}" / "ticket-asset.png").write_bytes(
-        b"asset-bytes"
-    )
+    (
+        get_uploads_dir() / f"user_{owner_id}" / "web_task_ticket" / "ticket-asset.png"
+    ).write_bytes(b"asset-bytes")
     ticket = _mint_public_file_ticket(page_id, guest_headers).json()["ticket"]
     url = f"/api/files/public/preview/{page_id}"
 
@@ -3555,6 +3649,21 @@ def test_public_file_ticket_redeems_relative_preview_assets() -> None:
     assert asset.content == b"asset-bytes"
     anonymous = client.get(url, params={"relative_path": "ticket-asset.png"})
     assert anonymous.status_code == 403, anonymous.text
+
+    # A guest file stored directly in the owner's upload root has no private
+    # directory of its own, so a guest cannot ask for neighbours of it.
+    root_page = _create_public_task_file(
+        owner_id=owner_id,
+        agent_id=agent_id,
+        guest_id=_share_guest_id(access_token),
+        filename="root-page.html",
+    )
+    root_ticket = _mint_public_file_ticket(root_page, guest_headers).json()["ticket"]
+    refused = client.get(
+        f"/api/files/public/preview/{root_page}",
+        params={"relative_path": "root-page.html", "ticket": root_ticket},
+    )
+    assert refused.status_code == 403, refused.text
 
 
 def test_public_file_ticket_without_secret_digest_stays_gated_on_live_widget() -> None:
@@ -3665,6 +3774,313 @@ def test_clearing_logo_with_empty_string_nulls_url_and_deletes_file(
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["logo_url"] is None
     assert not logo_path.exists()
+
+
+def _agent_with_logo(headers: dict[str, str]) -> tuple[int, str]:
+    agent_id = _create_agent(headers)
+    uploaded = client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json=_logo_data_url(b"old")
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    return agent_id, uploaded.json()["logo_url"]
+
+
+def _replace_logo(headers: dict[str, str], agent_id: int, endpoint: str) -> Any:
+    if endpoint == "update":
+        return client.put(
+            f"/api/agents/{agent_id}",
+            headers=headers,
+            json={"logo_base64": _logo_data_url(b"new")},
+        )
+    return client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json=_logo_data_url(b"new")
+    )
+
+
+def _stored_logo_url(agent_id: int) -> str | None:
+    with _direct_db_session() as db:
+        return db.query(Agent.logo_url).filter(Agent.id == agent_id).scalar()
+
+
+def _logo_files(uploads_dir: Path) -> list[str]:
+    return sorted(
+        f"/uploads/agent_logos/{path.name}"
+        for path in (uploads_dir / "agent_logos").iterdir()
+    )
+
+
+def test_rejected_update_keeps_the_stored_logo_file(logo_uploads_dir: Path) -> None:
+    _admin_headers()
+    headers = _register_second_user()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    rejected = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": _logo_data_url(b"new"), "visibility": "admins"},
+    )
+
+    assert rejected.status_code == 403, rejected.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert old_url in _logo_files(logo_uploads_dir)
+
+
+def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
+    logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another request commits ``tool_choice="required"`` after this one read the
+    agent: the early check passes on the stale values, and the write is rejected
+    only under the row lock, after the new logo was saved."""
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+    allowed = client.put(
+        f"/api/agents/{agent_id}", headers=headers, json={"tool_choice": "auto"}
+    )
+    assert allowed.status_code == 200, allowed.text
+
+    async def commit_concurrently(*_args: Any) -> None:
+        with _direct_db_session() as db:
+            db.query(Agent).filter(Agent.id == agent_id).update(
+                {"tool_choice": "required"}
+            )
+            db.commit()
+
+    monkeypatch.setattr(
+        agents_api, "_validate_knowledge_bases_exist", commit_concurrently
+    )
+    saved: list[str] = []
+    write_logo = agents_api._write_logo
+
+    def record_write(*args: Any) -> str:
+        saved.append(write_logo(*args))
+        return saved[-1]
+
+    monkeypatch.setattr(agents_api, "_write_logo", record_write)
+
+    rejected = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"reasoning_effort": "high", "logo_base64": _logo_data_url(b"new")},
+    )
+
+    assert rejected.status_code == 422, rejected.text
+    assert len(saved) == 1 and saved[0] != old_url
+    assert _stored_logo_url(agent_id) == old_url
+    assert old_url in _logo_files(logo_uploads_dir)
+
+
+@pytest.mark.parametrize(
+    "logo", [_logo_data_url(b"new"), ""], ids=["replace", "remove"]
+)
+def test_version_conflict_at_the_write_keeps_only_the_stored_logo_file(
+    logo: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another request records a version after this one's early base check, so
+    the write is refused under the row lock, after the new logo was saved."""
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    async def commit_concurrently(*_args: Any) -> None:
+        with _direct_db_session() as db:
+            owner_id = db.query(Agent.user_id).filter(Agent.id == agent_id).scalar()
+            AgentStore(db).update_agent_fields(
+                owner_id, agent_id, {"instructions": "other"}
+            )
+
+    monkeypatch.setattr(
+        agents_api, "_validate_knowledge_bases_exist", commit_concurrently
+    )
+    written: list[str] = []
+    write_logo = agents_api._write_logo
+
+    def record_write(*args: Any) -> str:
+        written.append(write_logo(*args))
+        return written[-1]
+
+    monkeypatch.setattr(agents_api, "_write_logo", record_write)
+
+    refused = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": logo, "instructions": "mine", "base_version_no": 1},
+    )
+
+    assert refused.status_code == 409, refused.text
+    assert len(written) == (1 if logo else 0)
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+@pytest.mark.parametrize("committed", [True, False])
+def test_write_with_unknown_outcome_keeps_both_logo_files(
+    endpoint: str,
+    committed: bool,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost COMMIT acknowledgement: the request sees an error while the
+    server may still apply the change after the request has ended."""
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+    written: list[str] = []
+
+    def lose_connection(
+        _store: Any, _user: int, _agent: int, updates: Any, **_kw: Any
+    ) -> None:
+        written.append(updates["logo_url"])
+        raise OperationalError(
+            "COMMIT",
+            {},
+            Exception("server closed the connection"),
+            connection_invalidated=True,
+        )
+
+    monkeypatch.setattr(agents_api.AgentStore, "save_agent_fields", lose_connection)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == 500, failed.text
+    if committed:
+        with _direct_db_session() as db:
+            db.query(Agent).filter(Agent.id == agent_id).update(
+                {"logo_url": written[0]}
+            )
+            db.commit()
+    assert _stored_logo_url(agent_id) == (written[0] if committed else old_url)
+    assert _logo_files(logo_uploads_dir) == sorted([old_url, written[0]])
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_error_after_the_commit_keeps_the_new_logo_file(
+    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("cache failed")
+
+    monkeypatch.setattr("xagent.web.services.agent_store.invalidate_agent_cache", fail)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == 500, failed.text
+    new_url = _stored_logo_url(agent_id)
+    assert new_url and new_url != old_url
+    assert new_url in _logo_files(logo_uploads_dir)
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_write_finding_no_agent_deletes_only_the_new_logo_file(
+    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+    monkeypatch.setattr(
+        agents_api.AgentStore, "save_agent_fields", lambda *_a, **_k: None
+    )
+
+    missing = _replace_logo(headers, agent_id, endpoint)
+
+    assert missing.status_code == 404, missing.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_committed_replacement_deletes_the_old_logo_file(
+    endpoint: str, logo_uploads_dir: Path
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    replaced = _replace_logo(headers, agent_id, endpoint)
+
+    assert replaced.status_code == 200, replaced.text
+    new_url = _stored_logo_url(agent_id)
+    assert new_url != old_url
+    assert replaced.json()["logo_url"] == new_url
+    assert _logo_files(logo_uploads_dir) == [new_url]
+
+
+# "not an image" fails the data-URL prefix check; the second value has the
+# right prefix and then fails inside the base64 decode (binascii.Error).
+UNREADABLE_LOGOS = ["not an image", "data:image/png;base64,abc"]
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_LOGOS)
+def test_unreadable_upload_keeps_the_stored_logo_file(
+    unreadable: str, logo_uploads_dir: Path
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    rejected = client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json=unreadable
+    )
+
+    assert rejected.status_code == 400, rejected.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize(("endpoint", "status"), [("update", 500), ("upload", 400)])
+def test_full_disk_keeps_the_stored_logo_and_leaves_no_partial_file(
+    endpoint: str,
+    status: int,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    class _FullDisk(io.FileIO):
+        def write(self, data: Any) -> int:
+            super().write(bytes(data)[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(agents_api, "open", _FullDisk, raising=False)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == status, failed.text
+    assert failed.json()["detail"] == "Failed to save logo"
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize(("endpoint", "status"), [("update", 500), ("upload", 400)])
+def test_new_logo_never_overwrites_an_existing_file(
+    endpoint: str,
+    status: int,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    monkeypatch.setattr(agents_api.uuid, "uuid4", lambda: uuid.UUID(int=0))
+    agent_id, old_url = _agent_with_logo(headers)
+
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == status, failed.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+    old_path = logo_uploads_dir / old_url.removeprefix("/uploads/")
+    assert old_path.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_LOGOS)
+def test_update_with_an_unreadable_logo_still_clears_it(
+    unreadable: str, logo_uploads_dir: Path
+) -> None:
+    headers = _admin_headers()
+    agent_id, _ = _agent_with_logo(headers)
+
+    cleared = client.put(
+        f"/api/agents/{agent_id}", headers=headers, json={"logo_base64": unreadable}
+    )
+
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["logo_url"] is None
+    assert _logo_files(logo_uploads_dir) == []
 
 
 def test_delete_logo_removes_a_file_inside_the_uploads_root(
@@ -4097,37 +4513,49 @@ class TestDeleteAgent:
         finally:
             setup_db.close()
 
-        original_snapshot = AgentManagementService._workforce_reference_snapshot
+        # On SQLite the delete holds the database write lock from before the
+        # snapshot, so a discard cannot commit between the snapshot and the
+        # classification inside it. Take the snapshot
+        # first, discard, and let the delete classify that snapshot.
+        snapshot_db = _direct_db_session()
+        try:
+            snapshot_actor = snapshot_db.query(User).filter(User.id == owner_id).one()
+            snapshot = AgentManagementService(
+                snapshot_db
+            )._workforce_reference_snapshot(actor=snapshot_actor, agent_id=target_id)
+        finally:
+            snapshot_db.close()
+        assert [reference.workforce_id for reference in snapshot] == [workforce_id]
+        discard_db = _direct_db_session()
+        try:
+            discard_actor = discard_db.query(User).filter(User.id == owner_id).one()
+            discard_draft_workforce(
+                discard_db,
+                discard_actor,
+                discard_db.get(Workforce, workforce_id),
+            )
+        finally:
+            discard_db.close()
 
-        def snapshot_then_discard(
-            service: AgentManagementService,
-            *,
-            actor: User,
-            agent_id: int,
+        classified: list[int] = []
+
+        def classify_snapshot(
+            _service: AgentManagementService, *, actor: User, agent_id: int
         ):
-            snapshot = original_snapshot(service, actor=actor, agent_id=agent_id)
-            discard_db = _direct_db_session()
-            try:
-                discard_actor = discard_db.query(User).filter(User.id == owner_id).one()
-                discard_draft_workforce(
-                    discard_db,
-                    discard_actor,
-                    discard_db.get(Workforce, workforce_id),
-                )
-            finally:
-                discard_db.close()
+            classified.append(agent_id)
             return snapshot
 
         monkeypatch.setattr(
             AgentManagementService,
             "_workforce_reference_snapshot",
-            snapshot_then_discard,
+            classify_snapshot,
         )
 
         response = client.delete(f"/api/agents/{target_id}", headers=headers)
 
         assert response.status_code == 200, response.text
         assert response.json() == {"message": "Agent deleted successfully"}
+        assert classified == [target_id]
 
         verify_db = _direct_db_session()
         try:
@@ -4514,3 +4942,130 @@ class TestVoiceFromRuntimeUser:
             pass
 
         assert _agent_prompt_services.voice_from_runtime_user(_NotAUser()) is None
+
+
+def _create_loose_file(
+    *, owner_id: int, with_task: bool, upload_source: str | None = None
+) -> str:
+    """A registered file that is not a guest task file.
+
+    ``with_task=False`` is a task-less row, which with ``upload_source`` set to
+    the share-draft marker is a guest draft upload.
+    """
+    path = get_uploads_dir() / f"user_{owner_id}" / f"loose-{secrets.token_hex(4)}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"loose bytes")
+    db = _direct_db_session()
+    try:
+        task_id = None
+        if with_task:
+            task = Task(user_id=owner_id, title="t", description="d")
+            db.add(task)
+            db.commit()
+            task_id = int(task.id)
+        row = UploadedFile(
+            user_id=owner_id,
+            task_id=task_id,
+            filename=path.name,
+            storage_path=str(path),
+            mime_type="text/plain",
+            file_size=11,
+            upload_source=upload_source,
+        )
+        db.add(row)
+        db.commit()
+        return str(row.file_id)
+    finally:
+        db.close()
+
+
+def _published_share_guest(owner_id: int, share_token: str) -> dict[str, str]:
+    _create_agent_row(
+        user_id=owner_id,
+        name=f"Agent {share_token}",
+        status=AgentStatus.PUBLISHED,
+        share_enabled=True,
+        share_token=share_token,
+    )
+    return _authenticate_share_guest(share_token)
+
+
+@pytest.mark.parametrize("with_task", [True, False])
+def test_public_file_routes_refuse_anonymous_and_guest_for_ordinary_files(
+    with_task: bool,
+) -> None:
+    owner_headers = _admin_headers()
+    owner_id = _user_id("admin")
+    file_id = _create_loose_file(owner_id=owner_id, with_task=with_task)
+    guest_headers = _published_share_guest(owner_id, f"refuse-{with_task}")
+    for route in ("preview", "download"):
+        url = f"/api/files/public/{route}/{file_id}"
+        for kwargs in ({}, {"headers": guest_headers}):
+            denied = client.get(url, **kwargs)
+            assert denied.status_code == 403, denied.text
+            assert denied.json()["detail"] == "Public file access token required"
+        assert client.get(url, headers=owner_headers).status_code == 200
+    asset = client.get(
+        f"/api/files/public/preview/{file_id}",
+        params={"relative_path": "x.png"},
+        headers=guest_headers,
+    )
+    assert asset.status_code == 403, asset.text
+    # No ticket is minted for an ordinary file, whoever asks.
+    assert _mint_public_file_ticket(file_id, guest_headers).status_code == 403
+
+
+def test_public_guest_draft_upload_is_scoped_to_its_deployment_owner() -> None:
+    from xagent.web.services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+
+    owner_headers = _admin_headers()
+    owner_id = _user_id("admin")
+    _register_second_user("draft-other")
+    other_id = _user_id("draft-other")
+    draft_id = _create_loose_file(
+        owner_id=owner_id, with_task=False, upload_source=TASKLESS_SHARE_UPLOAD_SOURCE
+    )
+    own_guest = _published_share_guest(owner_id, "draft-own-share")
+    other_guest = _published_share_guest(other_id, "draft-other-share")
+
+    for route in ("preview", "download"):
+        url = f"/api/files/public/{route}/{draft_id}"
+        assert client.get(url, headers=own_guest).status_code == 200
+        foreign = client.get(url, headers=other_guest)
+        assert foreign.status_code == 403, foreign.text
+        assert client.get(url).status_code == 403
+        assert client.get(url, headers=owner_headers).status_code == 200
+
+    # The owner's guest can mint a ticket and redeem it; the other's cannot.
+    minted = _mint_public_file_ticket(draft_id, own_guest)
+    assert minted.status_code == 200, minted.text
+    ticket = minted.json()["ticket"]
+    via_ticket = client.get(
+        f"/api/files/public/preview/{draft_id}", params={"ticket": ticket}
+    )
+    assert via_ticket.status_code == 200, via_ticket.text
+    assert _mint_public_file_ticket(draft_id, other_guest).status_code == 403
+
+
+def test_public_guest_draft_cannot_reach_owner_files_through_relative_path() -> None:
+    from xagent.web.services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+
+    _admin_headers()
+    owner_id = _user_id("admin")
+    draft_id = _create_loose_file(
+        owner_id=owner_id, with_task=False, upload_source=TASKLESS_SHARE_UPLOAD_SOURCE
+    )
+    # An ordinary file of the owner, next to the draft in the upload root,
+    # which exists locally so no per-record check would run for it.
+    secret = get_uploads_dir() / f"user_{owner_id}" / "owner-secret.txt"
+    secret.write_bytes(b"owner secret")
+    guest = _published_share_guest(owner_id, "draft-relative-share")
+
+    response = client.get(
+        f"/api/files/public/preview/{draft_id}",
+        params={"relative_path": "owner-secret.txt"},
+        headers=guest,
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "Access denied"
+    assert b"owner secret" not in response.content

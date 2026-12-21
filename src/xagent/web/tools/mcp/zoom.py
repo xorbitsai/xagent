@@ -9,10 +9,10 @@ from typing import Any
 from dateutil import parser as _date_parser
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
 
 from ....config import get_zoom_meeting_write_enabled
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .utils import offset_datetime_string, resolve_zoneinfo
 
 logging.basicConfig(level=logging.INFO)
@@ -313,7 +313,7 @@ def _create_meeting_failure(exc: _ZoomApiError) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zoom_list_meetings(meeting_type: str = "scheduled", page_token: str = "") -> str:
     """
     List meetings for the connected Zoom user.
@@ -346,7 +346,7 @@ def zoom_list_meetings(meeting_type: str = "scheduled", page_token: str = "") ->
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zoom_get_meeting(meeting_id: str) -> str:
     """
     Get details for one meeting by its numeric id or UUID.
@@ -488,16 +488,14 @@ def _register_meeting_write_tools(server: FastMCP) -> None:
     in builtin_mcp_registry). Without it the tool is not offered at all, so
     the model cannot pick a create that every connection would refuse.
     """
-    server.tool(
-        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False)
-    )(zoom_create_meeting)
+    server.tool(annotations=ADDITIVE_WRITE)(zoom_create_meeting)
 
 
 if get_zoom_meeting_write_enabled():
     _register_meeting_write_tools(mcp)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zoom_list_recordings(meeting_id: str) -> str:
     """
     List cloud recording files for one meeting (audio, video, and transcript files),
@@ -516,7 +514,7 @@ def zoom_list_recordings(meeting_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zoom_get_meeting_transcript(meeting_id: str) -> str:
     """
     Get the spoken text of a meeting's cloud-recording transcript, if one exists
@@ -590,7 +588,7 @@ def zoom_get_meeting_transcript(meeting_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zoom_get_current_user() -> str:
     """
     Get profile info (id, email, name) for the connected Zoom account.

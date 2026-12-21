@@ -3,7 +3,6 @@
 import pytest
 
 from xagent.web.models.agent import Agent
-from xagent.web.services.hot_path_cache import invalidate_agent_cache
 
 from .conftest import _admin_headers, _direct_db_session, client
 
@@ -102,7 +101,6 @@ def test_malformed_stored_declarations_read_as_empty() -> None:
         db.commit()
     finally:
         db.close()
-    invalidate_agent_cache(int(created["user_id"]), agent_id)
 
     fetched = client.get(f"/api/agents/{agent_id}", headers=headers)
     updated = client.put(

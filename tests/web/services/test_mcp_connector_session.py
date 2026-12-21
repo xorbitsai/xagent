@@ -351,6 +351,44 @@ async def test_builtin_oauth_token_is_refreshed_before_the_start(db_users, monke
 
 
 @pytest.mark.asyncio
+async def test_a_rejected_platform_client_is_not_connected_with_its_reason(
+    db_users, monkeypatch
+):
+    """#3580: like the refresh failure it replaces, a rejected platform client
+    leaves the connection not connected, so the tools route keeps answering
+    400, now with the client_rejected reason."""
+    from xagent.web.tools import config as tool_config
+
+    db, user, _ = db_users
+    server = _connect_github(db, user)
+    db.query(UserOAuth).update(
+        {"expires_at": datetime.now(timezone.utc) + timedelta(minutes=1)}
+    )
+    db.commit()
+
+    async def rejected(oauth_db, oauth_account, provider_name):
+        raise tool_config._OAuthRefreshClientRejected("client_rejected:github")
+
+    monkeypatch.setattr(
+        "xagent.web.tools.config.refresh_oauth_token_if_needed", rejected
+    )
+    loader = _Loader()
+    monkeypatch.setattr(LOADER, loader)
+
+    result = await list_connector_tools(
+        db, user=user, server_id=server.id, name_prefix="mcp_"
+    )
+
+    assert result.outcome is ConnectorToolsOutcome.NOT_CONNECTED
+    assert result.reason == "client_rejected:github"
+    assert loader.calls == []
+    with pytest.raises(HTTPException) as exc_info:
+        await get_mcp_server_tools(server.id, user, db)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "client_rejected:github"
+
+
+@pytest.mark.asyncio
 async def test_remote_mcp_oauth_connector_gets_its_grant(db_users, monkeypatch):
     db, user, _ = db_users
     server = _connect_remote_oauth(db, user)
@@ -466,6 +504,50 @@ async def test_a_server_without_the_users_active_link_is_not_found(
         assert result.outcome is ConnectorToolsOutcome.NOT_FOUND
 
     assert loader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_supplied_config_skips_visibility_and_load(db_users, monkeypatch):
+    db, user, other_user = db_users
+    server = _connect_plain_stdio(db, other_user)
+    loader = _Loader()
+    monkeypatch.setattr(LOADER, loader)
+
+    def _unexpected(*_args, **_kwargs):
+        raise AssertionError("the suppliable path must not query visibility")
+
+    async def _unexpected_load(*_args, **_kwargs):
+        raise AssertionError("the suppliable path must not load a config")
+
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.find_visible_server", _unexpected
+    )
+    monkeypatch.setattr(WebToolConfig, "load_mcp_server_config", _unexpected_load)
+    server_config = {
+        "id": server.id,
+        "name": server.name,
+        "transport": "stdio",
+        "config": {
+            "command": "python",
+            "args": ["-m", "custom_server", "--flag"],
+            "env": {"CUSTOM_SETTING": "on"},
+        },
+    }
+
+    result = await list_connector_tools(
+        db,
+        user=user,
+        server_id=server.id,
+        name_prefix="mcp_",
+        server_config=server_config,
+    )
+
+    assert result.outcome is ConnectorToolsOutcome.OK
+    ((connections, _kwargs),) = loader.calls
+    assert set(connections) == {server.name}
+    assert connections[server.name]["command"] == "python"
+    assert connections[server.name]["args"] == ["-m", "custom_server", "--flag"]
+    assert connections[server.name]["env"]["CUSTOM_SETTING"] == "on"
 
 
 @pytest.mark.asyncio

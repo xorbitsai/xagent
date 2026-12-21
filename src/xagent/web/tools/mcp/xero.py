@@ -34,7 +34,9 @@ mcp = FastMCP("xero-mcp")
 # * ``list_overdue_invoices`` reads *every* overdue invoice server-side.
 # * ``list_paid_invoices`` reads *every* paid invoice server-side before
 #   selecting the requested settlement date.  UpdatedDateUTC order is not a
-#   valid boundary for FullyPaidOnDate.
+#   valid boundary for FullyPaidOnDate.  PAID invoices that Xero returns
+#   without FullyPaidOnDate are reported separately instead of failing the
+#   whole scan.
 # * A failed call raises, which FastMCP turns into ``isError``. The upstream
 #   package returned the failure as ordinary text, so it counted as a success.
 # * Authentication failures retain Xero's detail; a 403 also names the OAuth
@@ -60,6 +62,10 @@ OVERDUE_DEFAULT_LIMIT = 50
 OVERDUE_MAX_LIMIT = 200
 PAID_INVOICE_DEFAULT_LIMIT = 100
 PAID_INVOICE_MAX_LIMIT = 200
+# PAID invoices that Xero returns without FullyPaidOnDate cannot be matched to
+# any settlement date. They are counted on every list_paid_invoices response,
+# and up to this many are listed so the model can name them.
+UNDATED_PAID_INVOICE_SAMPLE_LIMIT = 20
 INVOICE_HISTORY_MAX_LIMIT = 200
 OVERDUE_TOP_CONTACTS = 25
 OPEN_INVOICE_EXCLUDES = ["credit_notes", "overpayments", "prepayments"]
@@ -1099,13 +1105,21 @@ def _collect_paid_invoices(
     paid_on: date,
     invoice_type: str,
     contact_ids: list[str] | None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read the complete paid-invoice ledger and select one settlement date.
 
     Xero orders the generic invoice list by update time, not by
     ``FullyPaidOnDate``.  A page containing another payment date therefore
     cannot be used as an end marker.  Keep paging until Xero's own pagination
     metadata says the PAID list is complete, then filter locally.
+
+    Returns ``(matching, undated)``: invoices fully paid on ``paid_on``, and
+    PAID invoices that Xero returned without ``FullyPaidOnDate``.  Xero only
+    documents the field as "returned on fully paid invoices" and does not say
+    which PAID invoices can lack it (third-party reports point to zero-value
+    or fully discounted invoices).  Such a record cannot be matched to any
+    date, so it is reported to the caller instead of being dropped or failing
+    every date's scan.
     """
     params: dict[str, Any] = {
         "where": f'Type=="{invoice_type}"',
@@ -1117,6 +1131,7 @@ def _collect_paid_invoices(
         params["ContactIDs"] = ",".join(_guid_list(contact_ids, "contactIds"))
 
     found: list[dict[str, Any]] = []
+    undated: list[dict[str, Any]] = []
     seen_invoice_ids: set[str] = set()
     for records in _iter_complete_invoice_pages(
         params,
@@ -1129,14 +1144,7 @@ def _collect_paid_invoices(
             if record.get("Type") != invoice_type or record.get("Status") != "PAID":
                 continue
             fully_paid_on = _xero_date(record.get("FullyPaidOnDate"))
-            if not fully_paid_on:
-                identity = record.get("InvoiceID") or record.get("InvoiceNumber")
-                raise RuntimeError(
-                    "Xero returned PAID invoice "
-                    f"{identity or '<unknown>'} without FullyPaidOnDate; refusing "
-                    "to report a settlement-date list as complete"
-                )
-            if date.fromisoformat(fully_paid_on[:10]) != paid_on:
+            if fully_paid_on and date.fromisoformat(fully_paid_on[:10]) != paid_on:
                 continue
             identity = str(
                 record.get("InvoiceID")
@@ -1146,8 +1154,37 @@ def _collect_paid_invoices(
             if identity in seen_invoice_ids:
                 continue
             seen_invoice_ids.add(identity)
-            found.append(_invoice_view(record))
-    return found
+            if fully_paid_on:
+                found.append(_invoice_view(record))
+            else:
+                undated.append(_undated_paid_invoice_view(record))
+    if undated:
+        # Info, not warning: every call rescans the ledger, so a tenant with a
+        # permanently undated invoice would otherwise warn on every request.
+        logger.info(
+            "Xero paid-invoice scan found %s PAID %s invoice(s) without "
+            "FullyPaidOnDate; reporting them as undated (first invoice_id=%s)",
+            len(undated),
+            invoice_type,
+            undated[0].get("invoice_id"),
+        )
+    return found, undated
+
+
+def _undated_paid_invoice_view(record: dict[str, Any]) -> dict[str, Any]:
+    """Identify an undated PAID invoice compactly; it is only a sample."""
+    return _compact(
+        {
+            "invoice_id": record.get("InvoiceID"),
+            "invoice_number": record.get("InvoiceNumber"),
+            "contact": _contact_ref(record),
+            "date": _doc_date(record, "Date"),
+            "currency": record.get("CurrencyCode"),
+            "total": record.get("Total"),
+            "amount_paid": record.get("AmountPaid"),
+            "amount_credited": record.get("AmountCredited"),
+        }
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1177,6 +1214,15 @@ def list_paid_invoices(
     contactIds; the tool fails rather than returning partial results if the
     safety limit is reached.
 
+    Xero can leave FullyPaidOnDate empty on some PAID invoices, so they
+    cannot be matched to any date. Every response reports
+    undated_paid_invoice_count for the whole scanned PAID ledger (or the
+    contactIds subset); it does not depend on paidOnDate and is the same for
+    every date. When it is above zero, those invoices are not in invoices or
+    the totals and a sample is in undated_paid_invoices; say once that they
+    have no settlement date in Xero rather than counting them as paid on the
+    requested date.
+
     paidOnDate: settlement date in YYYY-MM-DD format.
     contactIds: optionally restrict to these contacts (from list_contacts).
     type: ACCREC for customer invoices (default), ACCPAY for bills you paid.
@@ -1185,10 +1231,14 @@ def list_paid_invoices(
     paid_on = _iso_date(paidOnDate, "paidOnDate")
     skip = max(0, int(skip))
     limit = max(1, min(int(limit), PAID_INVOICE_MAX_LIMIT))
-    paid = _collect_paid_invoices(paid_on, type, contactIds)
-    paid.sort(
-        key=lambda view: (view.get("invoice_number", ""), view.get("invoice_id", ""))
-    )
+    paid, undated = _collect_paid_invoices(paid_on, type, contactIds)
+
+    def invoice_order(view: dict[str, Any]) -> tuple[str, str]:
+        return (view.get("invoice_number", ""), view.get("invoice_id", ""))
+
+    paid.sort(key=invoice_order)
+    undated.sort(key=invoice_order)
+    undated_sample = undated[:UNDATED_PAID_INVOICE_SAMPLE_LIMIT]
 
     totals: dict[str, Decimal] = {}
     for view in paid:
@@ -1211,13 +1261,31 @@ def list_paid_invoices(
             "returned": len(shown),
             "has_more": has_more,
             "invoices": shown,
+            "undated_paid_invoice_count": len(undated),
         }
         if has_more:
             payload["next_skip"] = next_skip
         if truncated:
             payload["truncated"] = True
+        if undated:
+            payload["undated_paid_invoices"] = undated_sample
+            if len(undated) > len(undated_sample):
+                payload["undated_paid_invoices_truncated"] = True
+            payload["undated_note"] = (
+                f"{len(undated)} PAID {type} invoice(s) in the scanned ledger "
+                "have no FullyPaidOnDate in Xero. This count does not depend on "
+                "paidOnDate: these invoices cannot be matched to any settlement "
+                "date and are not included in invoices or the totals. "
+                "list_payments(invoiceId=...) shows any payments against one; "
+                "zero-value or fully credited invoices may have none."
+            )
         return payload
 
+    # The undated sample is supplementary, so shrink it before _fit_list starts
+    # dropping the dated invoices the caller actually asked for.
+    max_output_length = get_tool_max_output_length()
+    while undated_sample and len(_success(**build(window, False))) > max_output_length:
+        undated_sample = undated_sample[: len(undated_sample) // 2]
     return _fit_list(build, window)
 
 
@@ -1370,6 +1438,8 @@ def list_overdue_invoices(
     minDaysOverdue: int = 1,
     skip: int = 0,
     limit: int = OVERDUE_DEFAULT_LIMIT,
+    passesDaysOverdue: int | None = None,
+    withinDays: int | None = None,
 ) -> str:
     """
     List ALL currently open overdue invoices in Xero, oldest due date first.
@@ -1379,10 +1449,13 @@ def list_overdue_invoices(
     returned, and this tool reads every page from Xero itself, so there is no
     need to call list_invoices page by page.
 
-    The result always carries the complete open-invoice picture in total_count,
-    total_amount_due_by_currency, ageing_buckets (1-30, 31-60, 61-90, 90+ days)
-    and by_contact (largest balances first), even when only part of the invoice
-    list fits in one response. When has_more is true, call again with next_skip
+    The result always carries the complete picture of the invoices selected
+    (all overdue invoices unless minDaysOverdue or passesDaysOverdue narrow
+    them) in total_count, total_amount_due_by_currency, ageing_buckets (1-30,
+    31-60, 61-90, 90+ days) and by_contact (largest balances first), even when
+    only part of the invoice list fits in one response. Do not report a
+    narrowed total_count as the overall overdue figure. When has_more is true,
+    call again with next_skip
     to read the remaining invoices. Each window re-scans the open ledger, so
     prefer the largest practical limit (up to 200) to conserve Xero's tenant
     request quota.
@@ -1397,12 +1470,53 @@ def list_overdue_invoices(
     type: ACCREC for customer invoices (default), ACCPAY for bills you owe.
     minDaysOverdue: only invoices at least this many days past due (default 1).
     skip, limit: window into the invoice list (limit 1-200, default 50).
+    passesDaysOverdue, withinDays: only invoices that will go past
+        passesDaysOverdue days overdue within the withinDays days after
+        asOfDate (default 7), i.e. those passesDaysOverdue - withinDays + 1 to
+        passesDaysOverdue days overdue on asOfDate. withinDays is only valid
+        with passesDaysOverdue; minDaysOverdue may narrow the window further
+        but not above passesDaysOverdue. An invoice exactly
+        passesDaysOverdue days overdue goes past it tomorrow and is included;
+        one already past it is not. Each invoice gets passes_threshold_on (the
+        first day it is more than passesDaysOverdue days overdue) and
+        days_until_past_threshold, and threshold_crossing states the rule.
+        Use these for questions such as "which invoices will pass 30 days
+        overdue in the next 7 days" and report the invoices returned instead
+        of working the window out yourself. Totals, ageing_buckets and
+        by_contact then cover only these invoices; call once without
+        passesDaysOverdue for the whole overdue picture.
     """
     as_of = _iso_date(asOfDate, "asOfDate") if asOfDate else _organisation_today()
     min_days = max(1, int(minDaysOverdue))
     skip = max(0, int(skip))
     limit = max(1, min(int(limit), OVERDUE_MAX_LIMIT))
+    threshold: int | None = None
+    within = 0
+    if passesDaysOverdue is None:
+        if withinDays is not None:
+            raise ValueError("withinDays requires passesDaysOverdue")
+    else:
+        threshold = int(passesDaysOverdue)
+        within = 7 if withinDays is None else int(withinDays)
+        if threshold < 1:
+            raise ValueError("passesDaysOverdue must be at least 1")
+        if not 1 <= within <= threshold:
+            raise ValueError("withinDays must be between 1 and passesDaysOverdue")
+        if min_days > threshold:
+            raise ValueError("minDaysOverdue cannot exceed passesDaysOverdue")
+        # An invoice d days overdue today is more than `threshold` days
+        # overdue after threshold + 1 - d days, so the window is
+        # threshold - within + 1 .. threshold days overdue today.
+        min_days = max(min_days, threshold - within + 1)
     overdue = _collect_open_invoices(as_of, type, contactIds, min_days_overdue=min_days)
+    if threshold is not None:
+        overdue = [view for view in overdue if view["days_overdue"] <= threshold]
+        for view in overdue:
+            days_left = threshold + 1 - view["days_overdue"]
+            view["passes_threshold_on"] = (
+                as_of + timedelta(days=days_left)
+            ).isoformat()
+            view["days_until_past_threshold"] = days_left
 
     overdue.sort(key=lambda view: (view["due_date"], view.get("invoice_number", "")))
     totals: dict[str, Decimal] = {}
@@ -1484,6 +1598,24 @@ def list_overdue_invoices(
             "has_more": has_more,
             "invoices": shown,
         }
+        if threshold is not None:
+            # The least overdue invoice selected is the last to pass.
+            window_end = as_of + timedelta(days=threshold + 1 - min_days)
+            payload["threshold_crossing"] = {
+                "passes_days_overdue": threshold,
+                "within_days": within,
+                "days_overdue_from": min_days,
+                "days_overdue_to": threshold,
+                "window_end": window_end.isoformat(),
+                "rule": (
+                    f"Invoices {min_days}-{threshold} days overdue on "
+                    f"{as_of.isoformat()}; each becomes more than {threshold} "
+                    f"days overdue between "
+                    f"{(as_of + timedelta(days=1)).isoformat()} and "
+                    f"{window_end.isoformat()}. Invoices already more than "
+                    f"{threshold} days overdue are not included."
+                ),
+            }
         if has_more:
             payload["next_skip"] = next_skip
         if truncated:
@@ -1673,19 +1805,25 @@ def list_contacts(
     page: int = 1,
     searchTerm: str | None = None,
     page_size: int = 50,
+    includeArchived: bool = False,
 ) -> str:
     """
     List contacts (customers and suppliers) in Xero. The result reports
     total_count, has_more and next_page; if has_more is true call again with
-    next_page.
+    next_page. An archived contact's status is ARCHIVED.
 
     searchTerm: case-insensitive search across name, first name, last name,
         contact number and email address.
     page_size: contacts per page, 1-100 (default 50).
+    includeArchived: also return archived contacts. Xero leaves them out by
+        default, so a past or archived customer is only found with this set;
+        set it before reporting that a contact does not exist.
     """
     params: dict[str, Any] = {}
     if searchTerm:
         params["searchTerm"] = searchTerm.strip()
+    if includeArchived:
+        params["includeArchived"] = "true"
     return _list_paged(
         "Contacts",
         "Contacts",

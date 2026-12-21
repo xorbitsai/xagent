@@ -502,6 +502,10 @@ function mcpMutationValues(
   if (isStringRecord(config.env) && isStringRecord(baselineConfigEnv)) {
     config.env = preserveBlankMaskedValues(config.env, baselineConfigEnv)
   }
+  const baselineConfigHeaders = baseline?.config.headers
+  if (isStringRecord(config.headers) && isStringRecord(baselineConfigHeaders)) {
+    config.headers = preserveBlankMaskedValues(config.headers, baselineConfigHeaders)
+  }
   const userEnv = preserveBlankMaskedValues(userEnvValue, baseline?.user_env)
 
   return {
@@ -645,6 +649,7 @@ export function buildMcpServerPayload(
 
 export interface McpOAuthConnectResponse {
   authorization_url: string
+  launch_mode?: string
 }
 
 /** Extract a human-readable message from an MCP OAuth endpoint error body.
@@ -672,6 +677,7 @@ export async function parseMcpOAuthErrorMessage(response: Response, fallback: st
  * not something this constant's naming implies is already covered. */
 export const MCP_OAUTH_POPUP_WINDOW_NAME = "mcp-oauth"
 export const MCP_OAUTH_SUCCESS_PARAM = "mcp_oauth_success"
+export const MCP_OAUTH_STATE_ALREADY_CONSUMED = "state_already_consumed"
 
 /** Whether the tools page, loaded with these search params under this window
  * name, is the mcp_oauth connect popup landing on a successful callback and

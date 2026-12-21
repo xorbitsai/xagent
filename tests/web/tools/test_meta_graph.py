@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from xagent.web.tools.mcp import meta_graph
+from xagent.web.tools.mcp import composio_proxy, meta_graph
 
 
 class MockResponse:
@@ -301,6 +301,81 @@ def test_proxy_get_maps_params_to_query_and_sends_no_authorization(
     }
 
 
+def test_proxy_posts_one_accepted_request(monkeypatch, composio_env):
+    _capture_proxy(monkeypatch, _proxy_response({"id": "fb-user-1"}))
+
+    token = composio_proxy.begin_request_count()
+    try:
+        meta_graph.graph_request("GET", "/me")
+    finally:
+        accepted = composio_proxy.end_request_count(token)
+
+    assert accepted == 1
+
+
+def test_a_refused_proxy_call_accepts_nothing(monkeypatch, composio_env):
+    body = {"error": {"message": "rate limited", "slug": "TooManyRequests"}}
+    _capture_proxy(
+        monkeypatch, MockResponse(body, text=json.dumps(body), status_code=429)
+    )
+
+    token = composio_proxy.begin_request_count()
+    try:
+        with pytest.raises(meta_graph.ComposioProxyError):
+            meta_graph.graph_request("GET", "/me")
+    finally:
+        accepted = composio_proxy.end_request_count(token)
+
+    assert accepted == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"data": {"id": "fb-user-1"}},
+        {"data": {"id": "fb-user-1"}, "status": None},
+        {"data": {"id": "fb-user-1"}, "status": "200"},
+        {"data": {"id": "fb-user-1"}, "status": 200.0},
+        {"data": {"id": "fb-user-1"}, "status": True},
+    ],
+)
+def test_a_proxy_answer_without_an_integer_status_is_refused_and_not_counted(
+    monkeypatch, composio_env, body
+):
+    """An outer 2xx whose envelope has no readable Graph status is not an
+    answer the caller can use, so it adds no accepted request (#3779)."""
+    _capture_proxy(monkeypatch, MockResponse(body, text=json.dumps(body)))
+
+    token = composio_proxy.begin_request_count()
+    try:
+        with pytest.raises(meta_graph.ComposioProxyError) as caught:
+            meta_graph.graph_request("GET", "/me")
+    finally:
+        accepted = composio_proxy.end_request_count(token)
+
+    assert accepted == 0
+    assert "provider's status" in str(caught.value)
+    assert "fb-user-1" not in str(caught.value)
+
+
+def test_a_graph_error_through_the_proxy_is_still_one_accepted_request(
+    monkeypatch, composio_env
+):
+    graph_body = {"error": {"message": "(#100) bad field", "code": 100}}
+    _capture_proxy(monkeypatch, _proxy_response(graph_body, status=400))
+
+    token = composio_proxy.begin_request_count()
+    try:
+        with pytest.raises(meta_graph.GraphAPIError) as caught:
+            meta_graph.graph_request("GET", "/me")
+    finally:
+        accepted = composio_proxy.end_request_count(token)
+
+    assert accepted == 1
+    assert not isinstance(caught.value, meta_graph.ComposioProxyError)
+
+
 @pytest.mark.parametrize(
     "kwargs, path",
     [
@@ -477,3 +552,51 @@ def test_proxy_drops_the_page_token_graph_echoes_into_paging_links(
         "https://graph.facebook.com/v25.0/page-1/feed?fields=id&limit=1&after=CURSOR"
     )
     assert "page-token" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+def test_graph_request_refuses_a_base_url_outside_the_graph_hosts(monkeypatch, proxied):
+    """The token (or the Composio key) is never sent to any other host."""
+    if proxied:
+        monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+        monkeypatch.setenv("COMPOSIO_CONNECTED_ACCOUNT_ID", "ca_123")
+        monkeypatch.setenv("COMPOSIO_USER_ID", "actor-hmac")
+    else:
+        monkeypatch.delenv("COMPOSIO_CONNECTED_ACCOUNT_ID", raising=False)
+        monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    request = Mock()
+    monkeypatch.setattr(meta_graph.requests, "request", request)
+
+    for base_url in (
+        "https://attacker.example/v25.0",
+        "http://graph.instagram.com/v25.0",
+        "https://graph.instagram.com/v25.0/",
+        "https://graph.instagram.com/v24.0",
+        "https://graph.instagram.com.evil/v25.0",
+        "https://graph.facebook.com.evil/v25.0",
+    ):
+        with pytest.raises(ValueError, match="base_url"):
+            meta_graph.graph_request("GET", "/me", base_url=base_url)
+    request.assert_not_called()
+
+
+def test_graph_request_accepts_the_instagram_host_natively(monkeypatch):
+    """The allowlist admits exactly the two Graph hosts; a later loosening
+    of the exact match is caught by the near misses above."""
+    monkeypatch.delenv("COMPOSIO_CONNECTED_ACCOUNT_ID", raising=False)
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    request = Mock(return_value=MockResponse({"id": "1"}, text="{}"))
+    monkeypatch.setattr(meta_graph.requests, "request", request)
+
+    meta_graph.graph_request("GET", "/me", base_url="https://graph.instagram.com/v25.0")
+
+    assert request.call_args.kwargs["url"] == "https://graph.instagram.com/v25.0/me"
+
+
+@pytest.mark.parametrize("serves", [True, False], ids=["composio", "native"])
+def test_uses_composio_proxy_defers_to_the_shared_client(monkeypatch, serves):
+    """The grant check has one definition, in composio_proxy; meta_graph must
+    not keep a second copy that can drift from it."""
+    monkeypatch.setattr(composio_proxy, "serves_composio_grant", lambda: serves)
+
+    assert meta_graph.uses_composio_proxy() is serves

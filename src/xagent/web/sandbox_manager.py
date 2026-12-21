@@ -8,17 +8,20 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
 
 from ..config import (
     SANDBOX_VOLUMES,
-    get_boxlite_home_dir,
     get_external_upload_dirs,
+    get_legacy_source_uploads_dir,
+    get_platform_source_roots,
     get_sandbox_cpus,
+    get_sandbox_enabled,
     get_sandbox_env,
     get_sandbox_host_storage_root,
     get_sandbox_idle_ttl,
@@ -36,9 +39,6 @@ from ..config import (
     get_sandbox_workspace_volume_root,
     get_storage_root,
     get_uploads_dir,
-)
-from ..core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
-    build_code_mount_volumes,
 )
 from ..core.workspace import scoped_user_root
 from ..sandbox import SandboxService
@@ -63,6 +63,7 @@ from ..sandbox.base import (
     grant_sandbox_runtime_access,
     spec_matches_inspection,
 )
+from ..sandbox.settle import await_shielded
 from .sandbox_keys import (
     DURABLE_CHROME_LIFECYCLE_TYPE,
     USER_LIFECYCLE_TYPE,
@@ -78,6 +79,25 @@ _WORKER_LIFECYCLE_MARKER = "::worker::"
 # sites, rather than each falling back to the backend's own (backend-specific,
 # potentially unbounded) default.
 _SANDBOX_STOP_TIMEOUT_SECONDS = 30
+
+# Startup bound for the quiesce, as seconds from its start. It only limits how
+# many further stops are *issued*: an issued stop is never abandoned, because
+# cancelling the awaiter would release the same-name lock and barrier while the
+# daemon call still runs in its thread. Read by ``_quiesce`` only; the legacy
+# cleanup (backends without spec reconciliation) must finish, so it ignores it.
+_QUIESCE_BUDGET_SECONDS: ContextVar[float | None] = ContextVar(
+    "xagent_sandbox_quiesce_budget_seconds", default=None
+)
+
+
+@contextmanager
+def bounded_quiesce(seconds: float) -> Iterator[None]:
+    """Stop issuing new quiesce stops after ``seconds`` within this block."""
+    token = _QUIESCE_BUDGET_SECONDS.set(seconds)
+    try:
+        yield
+    finally:
+        _QUIESCE_BUDGET_SECONDS.reset(token)
 
 
 class SandboxCapacityError(RuntimeError):
@@ -645,6 +665,11 @@ class SandboxManager:
         # reconciliation route only). See the class docstring's destruction
         # matrix for exactly which paths do (and do not) touch this.
         self._reconcile_budget: dict[str, int] = {}
+        # Names of still-running containers a budgeted startup quiesce left
+        # alone. Each is stopped exactly once, under its lifecycle lock, either
+        # by the post-activation drain or by the first reconcile that would
+        # reuse it, so no container keeps the previous generation's processes.
+        self._deferred_stops: set[str] = set()
         # Cached result of ``await service.supports_runtime_spec()``: None
         # until the first caller resolves it (see ``_resolve_backend_probe``).
         # The app-startup readiness step resolves this eagerly in a later
@@ -1149,7 +1174,7 @@ class SandboxManager:
                     if should_create or target.exists():
                         os.makedirs(target, exist_ok=True)
                 except OSError:
-                    # Legacy/BoxLite preparation was historically best effort.
+                    # Backends without a host-access contract remain best effort.
                     # Docker takes the explicit grant path above and still
                     # fails closed when its ownership contract cannot be met.
                     logger.warning(
@@ -1216,7 +1241,7 @@ class SandboxManager:
     ) -> ResolvedSandboxRuntimeSpec:
         """Build the single canonical desired-state spec for one sandbox name.
 
-        The sole normalizer from environment config + code mounts + intent
+        The sole normalizer from environment config + custom mounts + intent
         mounts to ``ResolvedSandboxRuntimeSpec``: both the legacy and the
         reconciliation routes compare against this same spec via the
         process-local ``_config_cache``, and the reconciliation route also
@@ -1233,6 +1258,7 @@ class SandboxManager:
         mounts = self._make_workspace_volume_mounts(
             lifecycle_type, lifecycle_id, mount_intent=mount_intent
         )
+        _reject_platform_source_mounts(volumes)
         return ResolvedSandboxRuntimeSpec.from_parts(
             template_type="image",
             image=image,
@@ -1258,7 +1284,7 @@ class SandboxManager:
         """
         Build default volume mounts.
 
-        Code directories are always mounted read-only.
+        Platform source and tests are never mounted into the guest.
         User workspace is additionally mounted read-write for user lifecycle type.
 
         Args:
@@ -1266,8 +1292,8 @@ class SandboxManager:
             lifecycle_id: e.g. task_id|user_id
             mount_intent: Actual sandbox mount intent, when known
         """
-        # Code mounts are always present (at least src/)
-        volumes: list[tuple[str, str, str]] = list(build_code_mount_volumes())
+        # No platform source is mounted; calls carry an execution-only runtime.
+        volumes: list[tuple[str, str, str]] = []
         path_mapper = SandboxPathMapper.from_env()
 
         if get_sandbox_workspace_mount_mode() == "bind":
@@ -1482,8 +1508,8 @@ class SandboxManager:
     ) -> Sandbox:
         """Untouched legacy path: adopts any existing container silently via
         ``service.get_or_create()``. Used only when
-        ``service.supports_runtime_spec()`` is False (Boxlite today) — #296's
-        reconciliation guarantee does not extend to this backend.
+        ``service.supports_runtime_spec()`` is False — #296's reconciliation
+        guarantee does not extend to this backend.
 
         Caller (``_get_or_create_sandbox_locked``) already holds
         ``_lifecycle_locked(base_name)`` and has already checked the spec
@@ -1553,6 +1579,69 @@ class SandboxManager:
 
     # --- Spec-reconciliation route (backends with supports_runtime_spec()) ---
 
+    async def _stop_deferred_locked(
+        self, name: str, *, raise_on_failure: bool = False
+    ) -> None:
+        """Stop a quiesce-deferred container once; the caller holds its lock.
+
+        The claim is taken before the stop, so the drain and a reconcile never
+        both stop one container, and a name recreated later is never stopped by
+        a stale entry. A failed stop re-queues the name; a reuse path raises so
+        it never adopts a container still running the old generation.
+        """
+        if name not in self._deferred_stops:
+            return
+        self._deferred_stops.discard(name)
+        try:
+            await self._service.stop_existing(
+                name, timeout=_SANDBOX_STOP_TIMEOUT_SECONDS
+            )
+        except SandboxNotFoundError:
+            return
+        except BaseException as exc:
+            # Also on cancel: the named-lock acquire and the inspection ahead of
+            # the shielded stop are cancellable, and the container may still
+            # run the previous generation.
+            self._deferred_stops.add(name)
+            if not isinstance(exc, Exception):
+                raise
+            logger.error("Failed to stop deferred sandbox %s: %s", name, exc)
+            if raise_on_failure:
+                raise SandboxRecoveryRequiredError(
+                    f"Failed to stop deferred sandbox {name!r} before reuse: {exc}"
+                ) from exc
+
+    async def drain_deferred_stops(self) -> None:
+        """Stop the containers the startup quiesce deferred (background task)."""
+        started = time.monotonic()
+        names = sorted(self._deferred_stops)
+        stopped = 0
+        for name in names:
+            try:
+                lifecycle_type, lifecycle_id = self.parse_sandbox_name(name)
+                base_name = self._base_sandbox_name(lifecycle_type, lifecycle_id)
+            except (TypeError, ValueError):
+                # No lifecycle key to lock (for example a leftover warmup
+                # container): stop it directly.
+                logger.warning(
+                    "Stopping deferred sandbox without a lifecycle: %s", name
+                )
+                await self._stop_deferred_locked(name)
+                stopped += name not in self._deferred_stops
+                continue
+            async with self._lifecycle_locked(base_name):
+                if name in self._deferred_stops:
+                    await self._stop_deferred_locked(name)
+                    stopped += name not in self._deferred_stops
+        logger.info(
+            "Deferred sandbox stops finished: queued=%d stopped=%d "
+            "remaining=%d took=%.2fs",
+            len(names),
+            stopped,
+            len(self._deferred_stops),
+            time.monotonic() - started,
+        )
+
     async def _reconcile_sandbox(
         self,
         lifecycle_type: str,
@@ -1569,6 +1658,9 @@ class SandboxManager:
         Caller already holds ``_lifecycle_locked(base_name)`` and has
         already ruled out an in-process spec-cache hit.
         """
+        # A container the startup quiesce deferred still runs the previous
+        # generation's processes: stop it before it can be reused as-is.
+        await self._stop_deferred_locked(sandbox_name, raise_on_failure=True)
         inspection = await self._service.inspect(sandbox_name)
         if inspection is None:
             return await self._reconcile_create(
@@ -2320,8 +2412,8 @@ class SandboxManager:
         """Probe one generation without collapsing backend failures to absence.
 
         The lifecycle digest is embedded in every primary/worker sandbox name,
-        so a successful backend listing is exact-generation evidence.  Docker,
-        Boxlite, and test services all use this same seam; any listing or
+        so a successful backend listing is exact-generation evidence. Docker
+        and test services use this same seam; any listing or
         decoding failure is UNKNOWN and therefore cannot settle ownership.
         """
         if re.fullmatch(r"[0-9a-f]{64}", lifecycle_id) is None:
@@ -2583,6 +2675,14 @@ class SandboxManager:
                 pass
             await self._service.delete(warmup_name)
             logger.info(f"Sandbox image warmup completed: {image}")
+        except asyncio.CancelledError:
+            # Warmup runs as a background task that retirement, shutdown or a
+            # failed activation cancels. A cancel cannot stop a Docker create
+            # or stop already issued, so finish removing the reserved container
+            # before the cancellation is allowed to complete.
+            with suppress(Exception):
+                await await_shielded(self._service.delete(warmup_name))
+            raise
         except Exception as e:
             logger.error(f"Failed to warmup sandbox image: {e}")
 
@@ -2590,11 +2690,10 @@ class SandboxManager:
         """Stop all running sandboxes and reset process-local caches.
 
         Routes on the cached backend-capability probe: backends that
-        support spec reconciliation (Docker today) get ``_quiesce`` — no
+        support spec reconciliation get ``_quiesce`` — no
         config-diff guessing, since first-use reconciliation now owns that
         decision entirely (running both would be two competing judges of
-        the same question). Backends that do not (Boxlite today) keep
-        ``_legacy_cleanup``, unchanged.
+        the same question). Backends that do not keep ``_legacy_cleanup``.
         """
         if await self._resolve_backend_probe():
             await self._quiesce()
@@ -2610,58 +2709,85 @@ class SandboxManager:
         method's. This intentionally replaces the legacy config-diff
         delete-guessing for this backend (see ``_legacy_cleanup``).
         """
-        quiesce_started = time.monotonic()
-        list_failed = False
         try:
-            sandboxes = await self._service.list_sandboxes()
-        except Exception as exc:
-            logger.error(f"Failed to list sandboxes for quiesce: {exc}")
-            sandboxes = []
-            list_failed = True
-
-        seen = len(sandboxes or [])
-        running = 0
-        stopped = 0
-        failed = 0
-        stop_seconds = 0.0
-        for sb in sandboxes or []:
+            quiesce_started = time.monotonic()
+            budget = _QUIESCE_BUDGET_SECONDS.get()
+            deadline = None if budget is None else quiesce_started + budget
+            deferred = 0
+            deferred_names: list[str] = []
+            list_failed = False
             try:
-                lifecycle_type, _ = self.parse_sandbox_name(sb.name)
-            except (TypeError, ValueError):
-                lifecycle_type = None
-            if lifecycle_type == DURABLE_CHROME_LIFECYCLE_TYPE:
-                continue
-            if sb.state != "running":
-                continue
-            running += 1
-            stop_started = time.monotonic()
-            try:
-                await self._service.stop_existing(
-                    sb.name, timeout=_SANDBOX_STOP_TIMEOUT_SECONDS
-                )
-                stopped += 1
-                logger.debug(f"Stopped sandbox: {sb.name}")
+                sandboxes = await self._service.list_sandboxes()
             except Exception as exc:
-                failed += 1
-                logger.error(f"Failed to stop sandbox {sb.name} during quiesce: {exc}")
-            finally:
-                stop_seconds += time.monotonic() - stop_started
+                logger.error(f"Failed to list sandboxes for quiesce: {exc}")
+                sandboxes = []
+                list_failed = True
 
-        self._cache.clear()
-        self._config_cache.clear()
-        self._lease_providers.clear()
-        self._activity.clear()
-        self._reconcile_budget.clear()
+            seen = len(sandboxes or [])
+            running = 0
+            stopped = 0
+            failed = 0
+            stop_seconds = 0.0
+            for sb in sandboxes or []:
+                try:
+                    lifecycle_type, _ = self.parse_sandbox_name(sb.name)
+                except (TypeError, ValueError):
+                    lifecycle_type = None
+                if lifecycle_type == DURABLE_CHROME_LIFECYCLE_TYPE:
+                    continue
+                if sb.state != "running":
+                    continue
+                running += 1
+                if deadline is not None and time.monotonic() >= deadline:
+                    # Out of budget: issue no further stop, and never cut one
+                    # already issued. The name is handed to the post-activation
+                    # drain; a reuse before then stops it first (see
+                    # ``_stop_deferred_locked``).
+                    deferred += 1
+                    deferred_names.append(sb.name)
+                    self._deferred_stops.add(sb.name)
+                    continue
+                stop_started = time.monotonic()
+                try:
+                    await self._service.stop_existing(
+                        sb.name, timeout=_SANDBOX_STOP_TIMEOUT_SECONDS
+                    )
+                    stopped += 1
+                    logger.debug(f"Stopped sandbox: {sb.name}")
+                except Exception as exc:
+                    failed += 1
+                    logger.error(
+                        f"Failed to stop sandbox {sb.name} during quiesce: {exc}"
+                    )
+                finally:
+                    stop_seconds += time.monotonic() - stop_started
+
+        finally:
+            # Also on cancel (the step bound can cut this call): stale process-local
+            # state must never survive a quiesce that was cut short.
+            self._cache.clear()
+            self._config_cache.clear()
+            self._lease_providers.clear()
+            self._activity.clear()
+            self._reconcile_budget.clear()
+        if deferred_names:
+            logger.warning(
+                "Sandbox quiesce budget spent; %d running sandbox(es) will be "
+                "stopped in the background after activation: %s",
+                len(deferred_names),
+                ", ".join(deferred_names),
+            )
         # One summary line per quiesce: stops are serial and each rides the full
         # stop timeout, so stop_time grows with the running count and dominates
         # startup.
         logger.info(
             "Sandbox quiesce completed: seen=%d running=%d stopped=%d failed=%d "
-            "stop_time=%.2fs total=%.2fs status=%s",
+            "deferred=%d stop_time=%.2fs total=%.2fs status=%s",
             seen,
             running,
             stopped,
             failed,
+            deferred,
             stop_seconds,
             time.monotonic() - quiesce_started,
             # status keeps a list-discovery failure from reading as clean empty work
@@ -2689,8 +2815,8 @@ class SandboxManager:
         differs from the current environment so they get recreated
         with the correct settings next time.
 
-        Used only when the backend does not support spec reconciliation
-        (Boxlite today): config-diff delete-guessing, as opposed to
+        Used only when the backend does not support spec reconciliation:
+        config-diff delete-guessing, as opposed to
         ``_quiesce``'s stop-only behavior for backends that do.
 
         Note:
@@ -2846,6 +2972,55 @@ class SandboxManager:
                 time.monotonic() - cleanup_started,
                 status,
             )
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    """Compare lexical paths and existing filesystem aliases (including case)."""
+    if path.is_relative_to(root):
+        return True
+    for ancestor in (path, *path.parents):
+        try:
+            if ancestor.samefile(root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _reject_platform_source_mounts(volumes: list[tuple[str, str, str]]) -> None:
+    """Reject custom mounts that would put backend code back into the guest.
+
+    Check ancestors and descendants, including locally resolvable aliases. The
+    managed uploads subtree is data, even in legacy installations that put it
+    below web/. Sibling Docker's configured host checkout is checked in its own
+    path domain; its source directories are no longer mounted automatically.
+    """
+    roots = get_platform_source_roots()
+    data = Path(get_uploads_dir()).resolve()
+    legacy_data = get_legacy_source_uploads_dir()
+    # A configured uploads root must never exempt web/, core/, or a symlink
+    # pointing back to source. Only the fixed legacy data subtree is exempt.
+    allowed_data = (
+        [data]
+        if legacy_data.resolve() == legacy_data and data.is_relative_to(legacy_data)
+        else []
+    )
+    roots = [root.resolve() for root in roots]
+    for host, _guest, _mode in volumes:
+        candidate = Path(host).resolve()
+        for root in roots:
+            covers_code = _path_is_within(root, candidate)
+            contains_code = _path_is_within(candidate, root)
+            managed_data = any(
+                data != root
+                and data.is_relative_to(root)
+                and candidate.is_relative_to(data)
+                for data in allowed_data
+            )
+            if covers_code or (contains_code and not managed_data):
+                raise SandboxRuntimeConflictError(
+                    "Platform source and test directories cannot be mounted into a task sandbox."
+                )
 
 
 def _check_no_conflicting_readiness_volumes(
@@ -3050,32 +3225,19 @@ async def check_sandbox_static_readiness(sandbox_mgr: "SandboxManager") -> None:
     effect (via ``_resolve_backend_probe()``), so the cleanup step that runs
     right after reads the cached value instead of resolving it again.
 
-    Only meaningful for backends that support spec reconciliation (Docker
-    today): the legacy Boxlite route never reconciles a desired spec against
-    a live container, so there is nothing here for it to protect. In
+    Only meaningful for backends that support spec reconciliation: a legacy
+    backend never reconciles a desired spec against a live container, so there
+    is nothing here for it to protect. In
     ``volume_subpath`` mode, the named-volume configuration and its physical
     root are validated before serving traffic. The later bind-mount conflict
     scan is skipped when neither ``SANDBOX_VOLUMES`` nor
-    ``XAGENT_EXTERNAL_UPLOAD_DIRS`` is configured — code mounts alone never
-    conflict with themselves, and they never land under the uploads guest
-    root either (``build_code_mount_volumes`` mounts fixed ``/app/src`` and
-    ``/app/tests`` paths), so with nothing operator-configured the per-user
-    reserved-subtree check below has nothing to reject; that is also why the
-    reserved-subtree check runs after this early return rather than before
-    it. When the check does run, code mounts are still part of the scanned
-    volume list along with everything else — they are not specially exempted,
-    they simply do not match the reserved shape.
+    ``XAGENT_EXTERNAL_UPLOAD_DIRS`` is configured. Platform source and tests
+    are never default mounts; configured volumes are checked for source exposure
+    before any sandbox is created.
 
-    Domain discipline: ``SANDBOX_VOLUMES`` (via ``get_sandbox_volumes``,
-    using the same ``host_side_sources`` flag the runtime build path uses)
-    and code mounts (``build_code_mount_volumes``) are already host-domain
-    triples and are compared as-is. External upload dirs are backend-domain
-    paths: they are normalized and deduplicated by backend physical identity
-    through ``dedupe_backend_mount_paths`` before being converted to host
-    domain through the same ``SandboxPathMapper`` the runtime mount-building
-    path uses. One stable lexical spelling is retained for sibling-Docker host
-    translation. Conflict detection itself always runs in the post-mapper host
-    domain, over the combined triple set from all three sources.
+    ``SANDBOX_VOLUMES`` already uses host-domain sources. External upload paths
+    are normalized and converted through ``SandboxPathMapper`` before conflict
+    detection over the combined set of mount triples.
 
     Beyond mutual conflicts among the configured mounts, one configured
     mount can also collide with a mount that does not exist yet: every
@@ -3154,12 +3316,12 @@ async def check_sandbox_static_readiness(sandbox_mgr: "SandboxManager") -> None:
         path_mapper,
     )
     volumes = list(custom_volumes)
-    volumes.extend(build_code_mount_volumes())
 
     folded_external = dedupe_backend_mount_paths(external_dirs)
     for backend_dir in folded_external:
         volumes.append(path_mapper.volume_for_backend_path(backend_dir, "rw"))
 
+    _reject_platform_source_mounts(volumes)
     _check_no_conflicting_readiness_volumes(volumes)
     _check_no_reserved_uploads_conflict(volumes, guest_uploads_root, reserved_prefix)
 
@@ -3176,16 +3338,15 @@ def _create_sandbox_service() -> Optional[SandboxService]:
 
     Environment variables:
     - SANDBOX_ENABLED: Enable/disable sandbox (default: true)
-    - SANDBOX_IMPLEMENTATION: Implementation type (default: docker)
-      - docker: Use Docker sandbox
-      - boxlite: Use Boxlite sandbox
-    - BOXLITE_HOME_DIR: Boxlite home directory (optional)
+    - SANDBOX_IMPLEMENTATION: Implementation type: ``docker`` (default) or
+      the experimental ``openshell``. Any other value, including the removed
+      ``boxlite``, fails closed instead of silently selecting a runtime.
 
     Returns:
         SandboxService instance or None if disabled
     """
     # Check if sandbox is enabled
-    sandbox_enabled = os.getenv("SANDBOX_ENABLED", "false").lower() == "true"
+    sandbox_enabled = get_sandbox_enabled()
     if not sandbox_enabled:
         logger.info("Sandbox is disabled via SANDBOX_ENABLED environment variable")
         return None
@@ -3193,42 +3354,55 @@ def _create_sandbox_service() -> Optional[SandboxService]:
     # Get implementation type
     implementation = os.getenv("SANDBOX_IMPLEMENTATION", "docker")
 
-    if implementation == "boxlite":
-        return _create_boxlite_service()
-    elif implementation == "docker":
+    if implementation == "docker":
         return _create_docker_service()
-    else:
+    if implementation == "openshell":
+        return _create_openshell_service()
+    if implementation == "boxlite":
         raise ValueError(
-            "Unknown SANDBOX_IMPLEMENTATION "
-            f"{implementation!r}; expected 'docker' or 'boxlite'"
+            "BoxLite sandbox runtime has been removed; set "
+            "SANDBOX_IMPLEMENTATION='docker' and use "
+            "docker/docker-compose.sandbox.docker.yml. See docker/README.md "
+            "'Migrating from BoxLite'."
         )
+    raise ValueError(
+        f"Unknown SANDBOX_IMPLEMENTATION {implementation!r}; "
+        "expected 'docker' or 'openshell' (experimental)"
+    )
 
 
-def _create_boxlite_service() -> Optional[SandboxService]:
-    """Create Boxlite sandbox service."""
-    try:
-        from ..sandbox import BoxliteSandboxService
-    except ImportError as exc:
+def _create_openshell_service() -> Optional[SandboxService]:
+    """Create OpenShell sandbox service (experimental)."""
+    namespace = get_sandbox_worker_namespace()
+    if namespace is None:
+        # Same rule as Docker: without a stable per-deployment namespace, a
+        # deployment sharing the gateway would resolve the same sandbox names
+        # and could list and delete another deployment's sandboxes.
         raise RuntimeError(
-            "SANDBOX_IMPLEMENTATION=boxlite requires the BoxLite dependency"
+            "XAGENT_SANDBOX_NAMESPACE is required when the OpenShell sandbox "
+            "implementation is enabled; set it to a stable, unique per-"
+            "deployment identifier"
+        )
+    try:
+        from ..sandbox.openshell_sandbox import OpenShellSandboxService
+    except Exception as exc:
+        # Not just ImportError: openshell 0.1.x ships protobuf 6 gencode, so an
+        # older protobuf runtime fails the import with a VersionError.
+        raise RuntimeError(
+            "SANDBOX_IMPLEMENTATION=openshell requires the openshell dependency "
+            "(install the 'openshell' extra)"
         ) from exc
 
-    from .sandbox_store import DBBoxliteStore
+    from .sandbox_store import DBOpenShellStore
 
-    worker_id = get_sandbox_worker_id()
-    store = DBBoxliteStore(namespace=worker_id)
-    home_dir = get_boxlite_home_dir()
-
+    store = DBOpenShellStore(namespace=namespace if get_sandbox_worker_id() else None)
     try:
-        service = BoxliteSandboxService(
-            store=store, home_dir=None if home_dir is None else str(home_dir)
-        )
-        logger.info(
-            f"Created Boxlite sandbox service (home_dir={home_dir or 'default'})"
-        )
-    except Exception as e:
-        raise RuntimeError("Failed to initialize the BoxLite sandbox runtime") from e
-
+        service = OpenShellSandboxService(store=store, namespace=namespace)
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to initialize the OpenShell sandbox runtime"
+        ) from exc
+    logger.info("Created OpenShell sandbox service")
     return service
 
 
@@ -3246,7 +3420,7 @@ def _create_docker_service() -> Optional[SandboxService]:
             "deployment identifier. Under Docker Compose use the Compose "
             "project name (COMPOSE_PROJECT_NAME); other deployment modes "
             "(pip/systemd) must pick their own stable value (see "
-            "docker/README.md 'Sandbox Runtime Overlays' and example.env)"
+            "docker/README.md 'Sandbox Runtime Overlay' and example.env)"
         )
     network = get_sandbox_network()
     if network is None:

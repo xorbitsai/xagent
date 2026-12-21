@@ -4,7 +4,6 @@ from xagent.web.services import hot_path_cache
 from xagent.web.services.hot_path_cache import (
     InMemoryTTLCache,
     RedisJsonCache,
-    agent_detail_key,
     agent_list_key,
     cache_delete_prefix,
     cache_get,
@@ -51,7 +50,8 @@ def test_team_agent_write_invalidates_every_member_cache() -> None:
     team_id = 100
     a_list = agent_list_key(1, team_id, False)
     b_list = agent_list_key(2, team_id, False)
-    b_detail = agent_detail_key(2, 5, team_id, False)
+    # Written by instances of an earlier release; nothing writes it now.
+    b_detail = f"agent:detail:team:{team_id}:2:m:5"
     cache_set(a_list, {"hit": True}, ttl_seconds=30)
     cache_set(b_list, {"hit": True}, ttl_seconds=30)
     cache_set(b_detail, {"hit": True}, ttl_seconds=30)

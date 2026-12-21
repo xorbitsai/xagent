@@ -147,6 +147,7 @@ class KBCoreManagementCompatibilityFacade:
         collection: str,
         user_id: Optional[int] = None,
         is_admin: bool = False,
+        require_writable: bool = True,
     ) -> CollectionOperationResult:
         from .coordinator import _run_in_separate_loop
 
@@ -155,6 +156,7 @@ class KBCoreManagementCompatibilityFacade:
                 collection=collection,
                 user_id=user_id,
                 is_admin=is_admin,
+                require_writable=require_writable,
             )
         )
 
@@ -165,6 +167,7 @@ class KBCoreManagementCompatibilityFacade:
         is_admin: bool = False,
         doc_ids: Optional[List[str]] = None,
         delete_orphaned_metadata: bool = True,
+        require_writable: bool = True,
     ) -> CollectionOperationResult:
         """Delete a collection through the coordinator handle boundary."""
         return await self._active_coordinator().delete_collection(
@@ -173,6 +176,7 @@ class KBCoreManagementCompatibilityFacade:
             is_admin=is_admin,
             doc_ids=doc_ids,
             delete_orphaned_metadata=delete_orphaned_metadata,
+            require_writable=require_writable,
         )
 
     def retry_document(

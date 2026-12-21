@@ -96,6 +96,135 @@ async def test_async_sdk_never_probes_sync_and_all_handles_use_public_connectors
 
 
 @pytest.mark.asyncio
+async def test_chat_discovery_keeps_public_connector_and_auth_headers(monkeypatch):
+    client = PublicAsyncXinferenceClient(
+        "https://xinference.example", api_key="test-key"
+    )
+    describe = AsyncMock(
+        return_value={
+            "model_type": "LLM",
+            "model_ability": ["chat"],
+            "supports_chat_session_affinity": True,
+            "supports_agent_cache_lifecycle": True,
+            "supports_chat_priority": True,
+        }
+    )
+    monkeypatch.setattr(client, "describe_model", describe)
+    try:
+        handle, supports_affinity = await client.get_chat_model("model-id")
+        try:
+            assert isinstance(handle.session.connector, PublicTCPConnector)
+            assert handle.auth_headers == {"Authorization": "Bearer test-key"}
+            assert supports_affinity is True
+            assert client.supports_agent_cache_lifecycle("model-id")
+            assert client.supports_chat_priority("model-id")
+            describe.assert_awaited_once_with("model-id")
+        finally:
+            await handle.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", [None, "test-key"])
+@pytest.mark.parametrize(
+    "model_uid,quoted", [("model-id", "model-id"), ("a/b ?", "a%2Fb%20%3F")]
+)
+@pytest.mark.parametrize("status", [200, 401, 404, 503])
+async def test_cache_control_uses_guarded_session_and_auth_headers(
+    monkeypatch, api_key, model_uid, quoted, status
+):
+    from unittest.mock import MagicMock
+
+    client = PublicAsyncXinferenceClient("https://xinference.example", api_key=api_key)
+    response = MagicMock(status=status)
+    response.read = AsyncMock(return_value=b'{"accepted": true}')
+    if status != 200:
+        response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+            request_info=MagicMock(),
+            history=(),
+            status=status,
+        )
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=response)
+    context.__aexit__ = AsyncMock(return_value=False)
+    post = MagicMock(return_value=context)
+    monkeypatch.setattr(client.session, "post", post)
+    try:
+        assert isinstance(client.session.connector, PublicTCPConnector)
+        payload = {"id": "run", "revision": 1, "phase": "waiting"}
+        if status == 200:
+            await client.update_cache_session(model_uid, payload)
+            response.read.assert_awaited_once()
+        else:
+            with pytest.raises(aiohttp.ClientResponseError) as exc:
+                await client.update_cache_session(model_uid, payload)
+            assert exc.value.status == status
+            response.read.assert_not_awaited()
+        assert post.call_args.args == (
+            f"https://xinference.example/v1/models/{quoted}/cache_sessions",
+        )
+        assert post.call_args.kwargs["headers"] == (
+            {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        )
+        assert post.call_args.kwargs["json"] == payload
+        assert post.call_args.kwargs["allow_redirects"] is False
+        assert post.call_args.kwargs["timeout"].total == 2.5
+        response.raise_for_status.assert_called_once()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [307, 308])
+async def test_cache_redirect_triggers_cooldown_without_replaying(
+    monkeypatch, caplog, status
+):
+    from collections import OrderedDict
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_warned_providers", OrderedDict())
+    calls = []
+
+    async def redirect(request):
+        calls.append(request.path)
+        return web.Response(status=status, headers={"Location": "/other"})
+
+    app = web.Application()
+    app.router.add_post("/control", redirect)
+    app.router.add_post("/other", redirect)
+    client = PublicAsyncXinferenceClient("https://xinference.example")
+    try:
+        async with TestServer(app) as server, aiohttp.ClientSession() as transport:
+            # Route the control POST to a real local response with aiohttp's
+            # normal 3xx handling and the client's original redirect policy.
+            def post(url, **kwargs):
+                return transport.post(server.make_url("/control"), **kwargs)
+
+            monkeypatch.setattr(client.session, "post", post)
+            session = hints.AgentCacheSession()
+            key = ("example", "model")
+            session.register(
+                key, lambda body: client.update_cache_session("model", body)
+            )
+            await session.transition("waiting")
+            await session.transition("active")
+            await session._publisher
+            assert key in session._retry_after
+            await session.transition("finished")
+            await session._publisher
+        assert calls == ["/control", "/control"]
+        warnings = [r.getMessage() for r in caplog.records if r.name == hints.__name__]
+        assert len(warnings) == 1 and f"status={status}" in warnings[0]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "client_class", [PublicXinferenceClient, PublicAsyncXinferenceClient]
 )

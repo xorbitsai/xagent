@@ -14,6 +14,7 @@ from ....utils.encryption import decrypt_value
 from ...core.api_tool import call_api, has_auth_credentials
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 from .connector_runtime import (
+    CONNECTOR_TYPE_CUSTOM_API,
     MISSING_RUNTIME_VALUE,
     RUNTIME_INPUT_CONTEXT,
     RUNTIME_INPUT_SECRETS,
@@ -113,6 +114,7 @@ class CustomApiToolResult(BaseModel):
     error: Optional[str] = Field(default=None, description="Error message if any")
     is_error: bool = False
     failure_code: Literal["authentication_required"] | None = None
+    blocked_by_policy: bool = False
 
 
 class CustomApiTool(AbstractBaseTool):
@@ -180,6 +182,7 @@ class CustomApiTool(AbstractBaseTool):
         from .selection_spec import normalize_mcp_server_name
 
         self.source_server = normalize_mcp_server_name(name)
+        self.source_kind = CONNECTOR_TYPE_CUSTOM_API
 
         default_info = ""
         if url:
@@ -351,6 +354,10 @@ class CustomApiTool(AbstractBaseTool):
                 body=result.get("body"),
                 error=result.get("error"),
             )
+            if result.get("blocked_by_policy"):
+                # Set only for a refusal, so other results keep their shape
+                # (the result is dumped with exclude_unset=True).
+                response.blocked_by_policy = True
             # Only attribute a real 401 to this connection when the caller
             # has not changed its origin or credentials. A 403 or response
             # text alone is not an authentication signal.

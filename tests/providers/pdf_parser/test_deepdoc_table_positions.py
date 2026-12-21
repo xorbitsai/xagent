@@ -694,3 +694,30 @@ class TestDeepDocTablePositions:
         assert result.text_segments[0].metadata["custom_field"] == "custom_value"
         assert result.text_segments[0].metadata["user_id"] == 12345
         assert result.text_segments[0].metadata["doc_id"] == doc_id
+
+
+class TestFigureCaptionStandIn:
+    """The text a caption-less figure needs for chunking, and how it is marked.
+
+    Chunking requires a non-empty text, so a figure the parser found no caption
+    for gets one; metadata has to say whose text that is, because a caption that
+    really reads "Figure" is indistinguishable from it by string comparison.
+    """
+
+    def test_a_figure_without_a_caption_keeps_its_text_and_says_it_is_ours(self):
+        result = _translate_pdf_bboxes(
+            "test_doc_123", [{"layout_type": "figure", "text": "  "}]
+        )
+
+        figure = result.figures[0]
+        assert figure.text == "Figure"
+        assert figure.metadata["caption_placeholder"] is True
+
+    def test_a_caption_that_reads_figure_is_the_documents_own(self):
+        result = _translate_pdf_bboxes(
+            "test_doc_123", [{"layout_type": "figure", "text": "Figure"}]
+        )
+
+        figure = result.figures[0]
+        assert figure.text == "Figure"
+        assert "caption_placeholder" not in figure.metadata

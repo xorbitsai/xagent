@@ -3,7 +3,7 @@ import os
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from ..types import StreamChunk
-from .openai import OpenAILLM
+from .openai import OpenAICompatibleLLM, OpenAILLM
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,27 @@ class DashScopeLLM(OpenAILLM):
             updated_extra_body["enable_thinking"] = False
 
         return updated_extra_body
+
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """DashScope does not act on an ``agent_reasoning_effort``."""
+        return False
+
+    def _apply_provider_reasoning_effort(
+        self,
+        completion_params: Dict[str, Any],
+        *,
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Set no ``reasoning_effort``, as before ``OpenAILLM`` gained one.
+
+        ``OpenAILLM`` lowers GLM-5.3 reasoning effort for generic
+        OpenAI-compatible servers. DashScope controls reasoning through its own
+        ``enable_thinking`` field, so it keeps the base behavior.
+        """
+        return OpenAICompatibleLLM._apply_provider_reasoning_effort(
+            self, completion_params, thinking=thinking
+        )
 
     @classmethod
     def _requires_thinking_disabled(

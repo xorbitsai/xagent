@@ -7,6 +7,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import count
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, TypeVar, Union, cast
@@ -22,7 +23,9 @@ from ...config import (
 from ...core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
+from ...core.agent.context.memory_tool import build_memory_tools
 from ...core.agent.service import AgentService
+from ...core.agent.structured_output import StructuredOutputFormat
 from ...core.execution_scope import (
     EXECUTION_SCOPE_NOT_PROVIDED,
     ExecutionScope,
@@ -38,6 +41,7 @@ from ...core.memory.access_scope import (
 )
 from ...core.memory.base import MemoryStore
 from ...core.memory.in_memory import InMemoryMemoryStore
+from ...core.memory.provenance import MemoryProvenance
 from ...core.model.chat.basic.adapter import attach_chat_retry_wrapper
 from ...core.model.chat.basic.base import BaseLLM
 from ...core.model.chat.basic.deepseek import DeepSeekLLM
@@ -95,10 +99,12 @@ from .execution_budget import budget_policy_provider
 from .llm_utils import AutoModelUnavailableError, resolve_llms_from_names
 from .managed_file_ref import ensure_uploaded_file_local_path
 from .mcp_runtime import (
+    MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
     MCPBuiltinOAuthActorPolicyMismatchError,
     MCPBuiltinOAuthActorPolicyRequiredError,
+    team_member_mcp_grants_allowed_for_task,
 )
 from .memory_availability import (
     GENERIC_MEMORY_AVAILABILITY_REASON as GENERIC_MEMORY_AVAILABILITY_REASON,
@@ -152,6 +158,7 @@ from .task_lease_service import (
 )
 from .task_runtime import (
     FILE_OPERATION_ACCESS_VERSION_KEY,
+    MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
     TaskRuntimeExtensionError,
     build_task_runtime,
@@ -163,8 +170,10 @@ from .task_setup_snapshot import (
     MemoryPolicyTaskFields,
     RuntimeUserFields,
     TaskModelOverride,
+    TaskModelOverrideError,
     TaskOwnerMismatchError,
     TaskSetupSnapshot,
+    apply_task_model_override,
     detach_runtime_user_fields,
     load_memory_policy_task_fields_sync,
     load_task_setup_snapshot_sync,
@@ -174,6 +183,7 @@ from .task_workspace_cleanup import (
     capture_workspace_cleanup_target,
     remove_task_workspace,
 )
+from .turn_settlement import TurnUsage
 from .workforce_runtime import (
     WorkforceTaskRuntime,
     release_task_lease_with_workforce_sync,
@@ -323,11 +333,20 @@ def _optional_task_int(task: Any, field: str) -> int | None:
 
 def _adapt_memory_tools_factory(
     factory: MemoryToolFactory | None,
+    *,
+    provenance: MemoryProvenance | None,
 ) -> Callable[..., list[Any]] | None:
-    """Adapt the public frozen request contract to the core runtime callback."""
+    """Adapt the public frozen request contract to the core runtime callback.
+
+    Without a host factory, provenance is bound onto core's default
+    ``build_memory_tools``; with neither, ``None`` keeps the pattern on its
+    built-in default path exactly as before provenance existed.
+    """
 
     if factory is None:
-        return None
+        if provenance is None:
+            return None
+        return partial(build_memory_tools, provenance=provenance)
 
     def build_tools(
         *,
@@ -342,6 +361,9 @@ def _adapt_memory_tools_factory(
                 task=task,
                 runtime=runtime,
                 context=context,
+                # A plain dict: host factories may serialize or store it,
+                # which a read-only mapping proxy would not survive.
+                provenance=None if provenance is None else dict(provenance),
             )
         )
         if isinstance(tools, (str, bytes)) or not isinstance(tools, Sequence):
@@ -366,6 +388,7 @@ def _compose_memory_binding(
     policy_scope: MemoryAccessScope | None,
     enabled: bool,
     availability_reason: str | None,
+    provenance: MemoryProvenance | None,
 ) -> AgentServiceMemoryPolicy:
     """Combine backend selection with the legacy eligibility authority.
 
@@ -404,7 +427,9 @@ def _compose_memory_binding(
         memory_access_scope=selected_scope,
         backend_identity=binding.backend_identity,
         route_generation=binding.route_generation,
-        memory_tools_factory=_adapt_memory_tools_factory(binding.memory_tools_factory),
+        memory_tools_factory=_adapt_memory_tools_factory(
+            binding.memory_tools_factory, provenance=provenance
+        ),
     )
 
 
@@ -463,12 +488,14 @@ def resolve_agent_service_memory_policy(
         return _inert_memory_policy(MEMORY_BINDING_RESOLUTION_FAILURE_REASON)
 
     policy_scope = override.memory_access_scope if override is not None else None
+    provenance = override.memory_provenance if override is not None else None
     if binding is not None:
         return _compose_memory_binding(
             binding=binding,
             policy_scope=policy_scope,
             enabled=enabled,
             availability_reason=None if override is None else override.reason,
+            provenance=provenance,
         )
 
     try:
@@ -508,6 +535,7 @@ def resolve_agent_service_memory_policy(
         memory_available=True if override is None else override.available,
         memory_availability_reason=None if override is None else override.reason,
         memory_access_scope=access_scope,
+        memory_tools_factory=_adapt_memory_tools_factory(None, provenance=provenance),
     )
 
 
@@ -649,6 +677,13 @@ def _spec_wants_mcp(tool_selection_spec: Optional[Any]) -> bool:
     return should_load_mcp_server_configs(tool_selection_spec)
 
 
+def _snapshot_agent_version(snapshot: Optional[TaskSetupSnapshot]) -> Optional[int]:
+    """The agent version a snapshot was read at; ``None`` without an agent."""
+    if snapshot is None or snapshot.agent is None:
+        return None
+    return int(snapshot.agent.version_no)
+
+
 def _task_model_override_excluded_categories(
     snapshot: Optional[TaskSetupSnapshot],
 ) -> frozenset[str]:
@@ -671,6 +706,24 @@ def _task_model_override_excluded_categories(
     return snapshot.model_override.excluded_tool_categories
 
 
+def _task_model_override_excluded_model_ids(
+    snapshot: Optional[TaskSetupSnapshot],
+) -> frozenset[str]:
+    """Media model ids this run's task model override excludes; empty without one."""
+    if snapshot is None or snapshot.model_override is None:
+        return frozenset()
+    return snapshot.model_override.excluded_model_ids
+
+
+def _task_model_override_allowed_model_ids(
+    snapshot: Optional[TaskSetupSnapshot],
+) -> frozenset[str] | None:
+    """Media model ids this run's task model override allows; None without one."""
+    if snapshot is None or snapshot.model_override is None:
+        return None
+    return snapshot.model_override.allowed_model_ids
+
+
 def _build_tool_selection_spec_for_task(
     agent_config: Optional[dict],
     workforce_runtime: Optional[WorkforceTaskRuntime],
@@ -679,15 +732,19 @@ def _build_tool_selection_spec_for_task(
     omit_published_agent_tools: bool = False,
     include_mcp_tools: bool = False,
     excluded_tool_categories: frozenset[str] = frozenset(),
+    announce: bool = True,
 ) -> Any:
-    """Single SSOT normalizer for chat reconstruct + snapshot paths.
+    """Single SSOT normalizer from raw inputs to a :class:`ToolSelectionSpec`.
 
-    Both ``_build_tools_for_task`` (reconstruct) and
-    ``get_agent_for_task`` (snapshot) translate the same raw inputs
-    (``agent_config['tool_categories']`` + optional workforce worker
-    tool names) into a :class:`ToolSelectionSpec`. Centralising the
-    call here keeps the two paths in lockstep and avoids the 30-line
-    copy / paste that used to live in each.
+    Translates ``agent_config['tool_categories']`` + optional workforce
+    worker tool names into the spec. Its three readers --
+    ``_build_tools_for_task`` (reconstruct), ``get_agent_for_task``
+    (snapshot build) and ``_sync_tool_selection`` (a reused runtime) -- do
+    not call it directly: they go through ``_resolve_task_tool_selection``,
+    which also derives the exclusion set and the MCP gate, so the three
+    cannot drift apart.
+
+    ``announce=False`` skips the log line, for a reader that only compares.
 
     ``excluded_tool_categories`` is the task model override's requested
     exclusion set (see ``_task_model_override_excluded_categories``); a plain
@@ -722,6 +779,8 @@ def _build_tool_selection_spec_for_task(
         spec = with_mcp_tools(spec)
     if omit_published_agent_tools:
         spec = without_published_agent_tools(spec)
+    if not announce:
+        return spec
     if spec.is_all():
         logger.info(
             f"Task {task_id} has no tool_categories restriction "
@@ -733,6 +792,65 @@ def _build_tool_selection_spec_for_task(
             f"{type(spec).__name__} with categories={tool_categories}"
         )
     return spec
+
+
+def _include_mcp_tools(tool_selection_spec: Optional[Any], *, force: bool) -> bool:
+    """A tool config's MCP gate: forced, or asked for by the selection itself.
+
+    Actor-marked tasks must load their exact owner-scoped builtin servers.
+    Ordinary agents retain the explicit-category cost gate.
+    """
+    return force or _spec_wants_mcp(tool_selection_spec)
+
+
+@dataclass(frozen=True)
+class _TaskToolSelection:
+    """What a task run's tool config is built from: the selection and the MCP gate."""
+
+    spec: Any
+    force_mcp_tools: bool
+
+    @property
+    def include_mcp_tools(self) -> bool:
+        return _include_mcp_tools(self.spec, force=self.force_mcp_tools)
+
+
+def _resolve_task_tool_selection(
+    agent_config: Optional[dict],
+    workforce_runtime: Optional[WorkforceTaskRuntime],
+    model_override_snapshot: Optional[TaskSetupSnapshot],
+    *,
+    task_id: int,
+    actor_marked: bool,
+    announce: bool = True,
+) -> _TaskToolSelection:
+    """The one derivation of a task run's tool selection and MCP gate.
+
+    Shared by the reconstruct build, the snapshot build and the sync of a
+    reused runtime. ``model_override_snapshot`` is the snapshot the run's
+    task model override was applied to (or a plain one): its requested
+    exclusion set turns off the actor-marked ``mcp`` add-back and the forced
+    MCP config load together, and only ever removes tools (see
+    ``_task_model_override_excluded_categories``). ``agent_config`` must be
+    that same snapshot's, so the categories the override removed are already
+    gone from it.
+    """
+    excluded_tool_categories = _task_model_override_excluded_categories(
+        model_override_snapshot
+    )
+    spec = _build_tool_selection_spec_for_task(
+        agent_config,
+        workforce_runtime,
+        task_id=task_id,
+        omit_published_agent_tools=actor_marked,
+        include_mcp_tools=actor_marked,
+        excluded_tool_categories=excluded_tool_categories,
+        announce=announce,
+    )
+    return _TaskToolSelection(
+        spec=spec,
+        force_mcp_tools=actor_marked and "mcp" not in excluded_tool_categories,
+    )
 
 
 def _mcp_failure_policy_for_task_source(source: object) -> MCPFailurePolicy:
@@ -841,6 +959,9 @@ async def create_default_tools(
     file_operation_access_version: Any = None,
     agent_creator_user_id: Optional[int] = None,
     declared_knowledge_bases: Optional[List[str]] = None,
+    excluded_model_ids: frozenset[str] = frozenset(),
+    mcp_team_member_grants_allowed: bool = False,
+    allowed_model_ids: frozenset[str] | None = None,
 ) -> tuple[list[Any], Any]:
     """Create default tools and tool_config for AgentService using ToolFactory.
 
@@ -853,7 +974,11 @@ async def create_default_tools(
     ``connector_team_id`` is the *governing agent's* owning team, never the
     calling user's own team membership. It threads into ``WebToolConfig`` so
     the connector-visibility team-scope hook (when installed) resolves that
-    team's connectors instead of the run owner's personal set only.
+    team's connectors instead of the run owner's personal set only. On this
+    path the same team also governs knowledge-base resolution, so it is
+    forwarded as ``WebToolConfig``'s separate ``knowledge_base_team_id`` as
+    well; delegated sub-agents build their own config and set the two
+    independently.
 
     ``db_task_id`` and ``file_operation_access_version`` are appended to the
     historical positional signature. Runtime callers pass them by keyword so
@@ -862,7 +987,7 @@ async def create_default_tools(
 
     ``agent_creator_user_id`` and ``declared_knowledge_bases`` thread the same
     governing agent's creator and its *stored* ``knowledge_bases`` list
-    alongside ``connector_team_id`` into ``WebToolConfig``, so the
+    alongside that team into ``WebToolConfig``, so the
     knowledge-base search path can resolve a declared name against the
     governing team, fall back to the creator's own collection, and report a
     name the team never received rather than reaching for the runner's own
@@ -870,6 +995,10 @@ async def create_default_tools(
     place ``allowed_collections`` already is (the agent's own configuration)
     and is never the model-supplied value on a search request -- the two stay
     distinct all the way to the resolution point.
+
+    ``mcp_team_member_grants_allowed`` is the task-source gate's verdict (see
+    :func:`team_member_mcp_grants_allowed_for_task`). It defaults to ``False``;
+    only the two task builders pass it, so every other caller is closed.
     """
     if not user:
         raise ValueError("User is required for tool creation")
@@ -920,9 +1049,9 @@ async def create_default_tools(
             "durable_storage_segments": durable_storage_segments,
         },
         execution_scope=scope,
-        # Actor-marked tasks must load their exact owner-scoped builtin
-        # servers. Ordinary agents retain the explicit-category cost gate.
-        include_mcp_tools=force_mcp_tools or _spec_wants_mcp(tool_selection_spec),
+        include_mcp_tools=_include_mcp_tools(
+            tool_selection_spec, force=force_mcp_tools
+        ),
         task_id=task_id,  # Pass task_id for browser session tracking
         browser_tools_enabled=True,  # Enable browser automation tools
         allowed_collections=allowed_collections,  # Agent Builder knowledge bases
@@ -949,8 +1078,12 @@ async def create_default_tools(
         mcp_load_summary_tracer=mcp_load_summary_tracer,
         mcp_load_summary_trace_task_id=mcp_load_summary_trace_task_id,
         connector_team_id=connector_team_id,
+        knowledge_base_team_id=connector_team_id,
         agent_creator_user_id=agent_creator_user_id,
         declared_knowledge_bases=declared_knowledge_bases,
+        excluded_model_ids=excluded_model_ids,
+        mcp_team_member_grants_allowed=mcp_team_member_grants_allowed,
+        allowed_model_ids=allowed_model_ids,
     )
 
     # Store excluded_agent_id in tool_config for agent tool filtering
@@ -1485,6 +1618,43 @@ _IDLE_RUNTIME_SOFT_CAP = 128
 _IDLE_SWEEP_INTERVAL_SECONDS = 60.0
 
 
+@dataclass(frozen=True)
+class ResumeReply:
+    """A user reply that resumes a paused run in place of a fresh start."""
+
+    execution_message: str
+    display_message: str | None = None
+    turn_id: str | None = None
+    files: list[dict[str, Any]] | None = None
+    message_metadata: dict[str, Any] | None = None
+    # True when the caller claimed ``turn_id``'s delivery row in this attempt.
+    # A recovered claim must leave it False: a refusal is then recorded as
+    # outcome unknown, never resendable.
+    delivery_claimed_fresh: bool = False
+    # Refuses the reply when the task's run is no longer this one.
+    run_id: str | None = None
+    # Recomputed by the host from current state, as the resume resolver does;
+    # checked against the persisted owner and stdio authority, never replayed.
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None
+
+
+class ResumeReplyNotAcceptedError(RuntimeError):
+    """The reply was not recorded, or this call did not run the resume (for
+    example another worker holds the lease). Quota refusals return a status dict.
+
+    ``delivery_left_pending`` is True when nothing was written to the reply's
+    delivery row: the host settles it. When False the row is already settled.
+    """
+
+    def __init__(self, message: str = "", *, delivery_left_pending: bool = False):
+        super().__init__(message)
+        self.delivery_left_pending = delivery_left_pending
+
+
+class ResumeCheckpointMissingError(RuntimeError):
+    """The task has no checkpoint to resume from; it was restored, not started over."""
+
+
 class AgentServiceManager:
     """Manage AgentService instances for different tasks"""
 
@@ -1547,6 +1717,13 @@ class AgentServiceManager:
         self._agent_model_overrides: Dict[
             int, tuple[AgentService, TaskModelOverride]
         ] = {}
+        # Agent version (``AgentRuntimeFields.version_no``) each cached
+        # AgentService was built from, with the service it belongs to. A
+        # request whose snapshot carries another version rebuilds it once its
+        # run is no longer in progress or waiting. Every block that drops a
+        # cached service drops its entry too; recording "no model override"
+        # (``_record_model_override``) is not one.
+        self._agent_built_versions: Dict[int, tuple[AgentService, int]] = {}
         # Ephemeral trusted actor policy bound once to an actor-marked task.
         # The durable task marker survives restarts; the credential owner does
         # not, so generic reconstruction remains unsupported.
@@ -1639,6 +1816,7 @@ class AgentServiceManager:
         self._agent_sandbox_providers.pop(task_key, None)
         self._agent_scope_fingerprints.pop(task_key, None)
         self._agent_model_overrides.pop(task_key, None)
+        self._agent_built_versions.pop(task_key, None)
         raise RuntimeError(
             f"The sandbox for task {task_key} was reclaimed before "
             "execution started (idle reclamation or capacity "
@@ -1670,6 +1848,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_key, None)
             self._agent_scope_fingerprints.pop(task_key, None)
             self._agent_model_overrides.pop(task_key, None)
+            self._agent_built_versions.pop(task_key, None)
             logger.info(
                 "Evicted cached AgentService for task %s after releasing sandbox %s",
                 task_key,
@@ -1888,6 +2067,19 @@ class AgentServiceManager:
             logger.warning(
                 f"Cannot set memory similarity threshold for non-existent task {task_id}"
             )
+
+    def agent_for_run(self, task_id: int, run_id: str | None) -> AgentService | None:
+        """The cached runtime of ``task_id`` if run ``run_id`` owns it.
+
+        Builds, advances and swaps nothing, so a hot path may call it. ``None``
+        when no runtime is cached, when the cached one belongs to another run,
+        or when ``run_id`` is ``None``: a runtime cached without a run id cannot
+        be told apart from one built for a different run. The runtime is
+        returned whether or not it is executing right now.
+        """
+        if run_id is None or self._agent_run_ids.get(task_id) != run_id:
+            return None
+        return self._agents.get(task_id)
 
     def _load_persisted_conversation_history(self, task_id: int, db: Session) -> None:
         """Hydrate an agent's chat transcript from persisted task chat messages."""
@@ -2197,9 +2389,10 @@ class AgentServiceManager:
         mcp_actor_execution_identity: MCPActorExecutionIdentity | None = None,
     ) -> tuple[list[Any], Any]:
         """Build the tool set configured for a web task."""
-        excluded_tool_categories = _task_model_override_excluded_categories(
+        excluded_model_ids = _task_model_override_excluded_model_ids(
             task_setup_snapshot
         )
+        allowed_model_ids = _task_model_override_allowed_model_ids(task_setup_snapshot)
         if task_setup_snapshot is not None:
             workforce_runtime = task_setup_snapshot.workforce_runtime
             excluded_agent_id = task_setup_snapshot.excluded_agent_id
@@ -2266,15 +2459,14 @@ class AgentServiceManager:
                         "agent tools"
                     )
 
-        actor_execution = mcp_runtime_authorization_policy is not None
-        tool_selection_spec = _build_tool_selection_spec_for_task(
+        tool_selection = _resolve_task_tool_selection(
             agent_config,
             workforce_runtime,
+            task_setup_snapshot,
             task_id=task_id,
-            omit_published_agent_tools=actor_execution,
-            include_mcp_tools=actor_execution,
-            excluded_tool_categories=excluded_tool_categories,
+            actor_marked=mcp_runtime_authorization_policy is not None,
         )
+        tool_selection_spec = tool_selection.spec
         workspace_owner_id = int(task.user_id)
         # Actor-logical access policy + CA mount intent, built by
         # the single shared projection (see build_chat_workspace_binding's
@@ -2339,10 +2531,7 @@ class AgentServiceManager:
             connector_runtime_turn_id=connector_runtime_turn_id,
             mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
             mcp_actor_execution_identity=mcp_actor_execution_identity,
-            # Same override exclusion as the selection-spec add-back above;
-            # only removes tools (see
-            # ``_task_model_override_excluded_categories``).
-            force_mcp_tools=actor_execution and "mcp" not in excluded_tool_categories,
+            force_mcp_tools=tool_selection.force_mcp_tools,
             mcp_failure_policy=_mcp_failure_policy_for_task_source(task.source),
             mcp_load_summary_tracer=parent_tracer,
             mcp_load_summary_trace_task_id=str(task_id),
@@ -2351,6 +2540,11 @@ class AgentServiceManager:
             declared_knowledge_bases=agent_config["knowledge_bases"]
             if agent_config
             else None,
+            excluded_model_ids=excluded_model_ids,
+            mcp_team_member_grants_allowed=team_member_mcp_grants_allowed_for_task(
+                task
+            ),
+            allowed_model_ids=allowed_model_ids,
         )
 
     @agent_setup.measure()
@@ -2427,6 +2621,11 @@ class AgentServiceManager:
 
         ``task_mode=ACTOR_INTERACTION`` permits reconstruction only after the
         channel boundary claims the exact waiting actor task as a new run.
+
+        ``task_mode=ACTOR_RESUME`` is reserved for ``resume_task``: it permits
+        reconstruction of a PAUSED actor task, but only
+        with a host-recomputed policy whose identity matches the persisted one
+        and whose stdio capability does not exceed the persisted one.
         """
         # Track whether this invocation already tried the worker-owned snapshot
         # boundary. Active-task reconstruction and normal creation must share
@@ -2479,16 +2678,39 @@ class AgentServiceManager:
                     f"Task {task_id} MCP actor policy does not match its durable identity"
                 )
             if (
-                task_mode is ChannelTaskMode.ACTOR_INTERACTION
+                task_mode
+                in {
+                    ChannelTaskMode.ACTOR_INTERACTION,
+                    ChannelTaskMode.ACTOR_RESUME,
+                }
                 and persisted_policy_identity is None
             ):
                 raise MCPBuiltinOAuthActorPolicyRequiredError(
                     f"Task {task_id} has no durable MCP actor policy identity"
                 )
+            if task_mode is ChannelTaskMode.ACTOR_RESUME:
+                persisted_stdio = (
+                    persisted_agent_config.get(
+                        MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY
+                    )
+                    if isinstance(persisted_agent_config, dict)
+                    else None
+                )
+                if mcp_runtime_authorization_policy.allow_builtin_stdio and (
+                    persisted_stdio is not True
+                ):
+                    raise MCPBuiltinOAuthActorPolicyMismatchError(
+                        f"Task {task_id} resume policy widens the persisted "
+                        "stdio capability"
+                    )
 
             bound_policy = self._mcp_actor_policies.get(task_id)
+            # ACTOR_RESUME leaves a differing binding alone here and lets the
+            # scheduled run replace it (``rebind_actor_policy``) once it owns
+            # the lease; every other mode refuses it.
             if (
-                bound_policy is not None
+                task_mode is not ChannelTaskMode.ACTOR_RESUME
+                and bound_policy is not None
                 and bound_policy != mcp_runtime_authorization_policy
             ):
                 raise MCPBuiltinOAuthActorPolicyMismatchError(
@@ -2520,7 +2742,15 @@ class AgentServiceManager:
                 task_mode is ChannelTaskMode.ACTOR_INTERACTION
                 and marked_status == TaskStatus.RUNNING
             )
-            if not (fresh_direct_build or actor_interaction_reconstruction):
+            actor_resume_reconstruction = (
+                task_mode is ChannelTaskMode.ACTOR_RESUME
+                and marked_status is TaskStatus.PAUSED
+            )
+            if not (
+                fresh_direct_build
+                or actor_interaction_reconstruction
+                or actor_resume_reconstruction
+            ):
                 raise MCPBuiltinOAuthActorPolicyRequiredError(
                     f"Task {task_id} actor-marked reuse or reconstruction is unsupported"
                 )
@@ -2635,6 +2865,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
         # Scope invariant: the cached instance baked its sandbox key (and,
         # later, workspace paths and memory dimensions) in at build time.
@@ -2677,6 +2908,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
         # Model override invariant: the cached instance holds the models it
         # was built with, in its slots and in its tools. A request carrying a
@@ -2716,8 +2948,37 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
-        # A cache hit re-checks owner, scope and model override invariants; memory policy
+        # Agent version invariant: a save or rollback since the cached
+        # instance was built reaches the next turn. While its run is in
+        # progress or waiting -- pause, resume, a reply to a question -- the
+        # instance keeps serving it, and the rebuild waits for a later turn.
+        # A lookup without a snapshot, or for a task without an agent, does
+        # not compare.
+        requested_agent_version = _snapshot_agent_version(task_setup_snapshot)
+        if (
+            task_id in self._agents
+            and requested_agent_version is not None
+            and self._cached_agent_version(task_id) != requested_agent_version
+            and not self._agent_run_in_progress(task_id)
+        ):
+            logger.info(
+                "Rebuilding cached AgentService for task %s: built from agent "
+                "version %s, now %s",
+                task_id,
+                self._cached_agent_version(task_id),
+                requested_agent_version,
+            )
+            del self._agents[task_id]
+            self._agent_owner_ids.pop(task_id, None)
+            self._agent_sandbox_keys.pop(task_id, None)
+            self._agent_sandbox_providers.pop(task_id, None)
+            self._agent_scope_fingerprints.pop(task_id, None)
+            self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
+
+        # A cache hit re-checks owner, scope, model override and agent version invariants; memory policy
         # is resolved on construction. Remembered here so the fall-through can
         # reconcile the cached service before it is handed to the next turn.
         rebuilt_this_call = task_id not in self._agents
@@ -2759,6 +3020,8 @@ class AgentServiceManager:
                             description="Auto-created task",
                             status=TaskStatus.PENDING,
                             connector_runtime_selected_refs=[],
+                            # Legacy missing-row fallback: always V1, never rolled out.
+                            conversation_storage_version=1,
                         )
                         db.add(new_task)
                         db.commit()
@@ -2840,6 +3103,7 @@ class AgentServiceManager:
                             self._record_model_override(
                                 task_id, requested_model_override
                             )
+                            self._record_agent_version(task_id, task_setup_snapshot)
                             self._sync_connector_runtime_turn(
                                 task_id, connector_runtime_turn_id
                             )
@@ -2862,6 +3126,7 @@ class AgentServiceManager:
                         self._agent_sandbox_providers.pop(task_id, None)
                         self._agent_scope_fingerprints.pop(task_id, None)
                         self._agent_model_overrides.pop(task_id, None)
+                        self._agent_built_versions.pop(task_id, None)
                         raise
                     except Exception as e:
                         # Clean up any partial reconstruction that might have occurred
@@ -2875,6 +3140,7 @@ class AgentServiceManager:
                             self._agent_sandbox_providers.pop(task_id, None)
                             self._agent_scope_fingerprints.pop(task_id, None)
                             self._agent_model_overrides.pop(task_id, None)
+                            self._agent_built_versions.pop(task_id, None)
                         if is_database_pool_timeout(e):
                             raise
                         logger.warning(
@@ -3106,17 +3372,16 @@ class AgentServiceManager:
                     prepare_root=workspace_binding.prepare_root,
                 )
 
-                excluded_tool_categories = _task_model_override_excluded_categories(
-                    snapshot
-                )
-                tool_selection_spec = _build_tool_selection_spec_for_task(
+                excluded_model_ids = _task_model_override_excluded_model_ids(snapshot)
+                allowed_model_ids = _task_model_override_allowed_model_ids(snapshot)
+                tool_selection = _resolve_task_tool_selection(
                     agent_config,
                     workforce_runtime,
+                    snapshot,
                     task_id=task_id,
-                    omit_published_agent_tools=actor_marked,
-                    include_mcp_tools=actor_marked,
-                    excluded_tool_categories=excluded_tool_categories,
+                    actor_marked=actor_marked,
                 )
+                tool_selection_spec = tool_selection.spec
 
                 tools = await create_default_tools(
                     db,
@@ -3175,11 +3440,7 @@ class AgentServiceManager:
                     connector_runtime_turn_id=connector_runtime_turn_id,
                     mcp_runtime_authorization_policy=(mcp_runtime_authorization_policy),
                     mcp_actor_execution_identity=mcp_actor_execution_identity,
-                    # Same override exclusion as the selection-spec add-back
-                    # above; only removes tools (see
-                    # ``_task_model_override_excluded_categories``).
-                    force_mcp_tools=actor_marked
-                    and "mcp" not in excluded_tool_categories,
+                    force_mcp_tools=tool_selection.force_mcp_tools,
                     mcp_failure_policy=_mcp_failure_policy_for_task_source(
                         task.source if task is not None else None
                     ),
@@ -3205,6 +3466,11 @@ class AgentServiceManager:
                     declared_knowledge_bases=agent_config["knowledge_bases"]
                     if agent_config
                     else None,
+                    excluded_model_ids=excluded_model_ids,
+                    mcp_team_member_grants_allowed=(
+                        team_member_mcp_grants_allowed_for_task(task)
+                    ),
+                    allowed_model_ids=allowed_model_ids,
                 )
 
                 with UserContext(runtime_user_id):
@@ -3290,6 +3556,14 @@ class AgentServiceManager:
                             ambient_execution_scope=scope,
                         ),
                         system_prompt=system_prompt,  # Pass agent builder instructions
+                        agent_tool_choice=(
+                            agent_config.get("tool_choice") if agent_config else None
+                        ),
+                        agent_reasoning_effort=(
+                            agent_config.get("reasoning_effort")
+                            if agent_config
+                            else None
+                        ),
                         workspace=(
                             tool_config.get_task_runtime_workspace()
                             if tool_config is not None
@@ -3407,10 +3681,121 @@ class AgentServiceManager:
         self._agent_owner_ids[task_id] = runtime_user_id
         self._agent_scope_fingerprints[task_id] = fingerprint
         self._record_model_override(task_id, requested_model_override)
+        if rebuilt_this_call:
+            self._record_agent_version(task_id, snapshot)
+        if not rebuilt_this_call:
+            await self._sync_tool_selection(
+                task_id,
+                task_setup_snapshot,
+                actor_marked=actor_marked,
+                model_override=requested_model_override,
+                task_owner_user_id=runtime_user_id,
+                db=db,
+            )
         self._sync_connector_runtime_turn(task_id, connector_runtime_turn_id)
         self._sync_mcp_actor_execution_identity(task_id, mcp_actor_execution_identity)
         self._sync_execution_scope(task_id, scope)
         return self._agents[task_id]
+
+    async def _sync_tool_selection(
+        self,
+        task_id: int,
+        task_setup_snapshot: Optional[TaskSetupSnapshot],
+        *,
+        actor_marked: bool,
+        model_override: Optional[TaskModelOverride],
+        task_owner_user_id: Optional[int],
+        db: Optional[Session],
+    ) -> None:
+        """Apply the task's current tool selection to a reused AgentService.
+
+        The selection is baked into the cached tool config when the runtime is
+        built. Without this, a task whose agent's ``tool_categories`` changed
+        (edited in the builder, or by a host that just connected an app for
+        it) keeps running warm or waiting on the old selection until the
+        cached instance expires.
+
+        What is refreshed is the selection spec and the MCP gate, derived by
+        ``_resolve_task_tool_selection`` exactly as a build derives them.
+        Everything else fixed at build time stays as built: knowledge bases,
+        skills, and a workforce run's worker agents and tool overrides. A
+        workforce task is therefore left alone altogether, because its spec
+        names the worker agents and must not disagree with the build-time
+        ``allowed_agent_ids`` next to it.
+
+        ``model_override`` is the override this instance runs with, which a
+        lookup without one keeps while the run is in progress or waiting. The
+        selection is derived with that override applied, so the categories it
+        excluded stay excluded; when it can no longer be applied to the
+        agent's selection, the selection is left as it is.
+
+        A lookup without a setup snapshot (the reply and A2A resume paths)
+        loads one here, since those paths resume the waiting run on this same
+        instance. A failed load leaves the selection alone.
+
+        Timing: a run reported as running is left alone and the next lookup
+        applies the change. The swap itself only marks the tools for a
+        rebuild; a tool list already built is not changed under the turn using
+        it, and ``AgentService`` repeats a build the invalidation lands in the
+        middle of.
+        """
+        agent = self._agents.get(task_id)
+        tool_config = getattr(agent, "tool_config", None)
+        if (
+            agent is None
+            or tool_config is None
+            or not hasattr(tool_config, "set_tool_selection_spec")
+        ):
+            return
+        if self._agent_run_executing(agent, task_id):
+            return
+        snapshot = task_setup_snapshot
+        if snapshot is None:
+            try:
+                snapshot = await _load_task_setup_snapshot_for_agent(
+                    task_id, task_owner_user_id, db
+                )
+            except Exception:  # noqa: BLE001 - the turn keeps its built selection
+                logger.warning(
+                    "Failed to load the tool selection of cached task %s; "
+                    "its selection is left as built",
+                    task_id,
+                    exc_info=True,
+                )
+                return
+            if snapshot is None or self._agent_run_executing(agent, task_id):
+                return
+        if snapshot.workforce_runtime is not None:
+            return
+        if model_override is not None and snapshot.model_override is not model_override:
+            try:
+                snapshot = apply_task_model_override(snapshot, model_override)
+            except TaskModelOverrideError:
+                return
+        selection = _resolve_task_tool_selection(
+            snapshot.agent_config,
+            snapshot.workforce_runtime,
+            snapshot,
+            task_id=task_id,
+            actor_marked=actor_marked,
+            announce=False,
+        )
+        if tool_config.set_tool_selection_spec(
+            selection.spec, include_mcp_tools=selection.include_mcp_tools
+        ):
+            logger.info(
+                "Refreshing tools for task %s: its tool selection changed", task_id
+            )
+            agent.invalidate_tools()
+
+    @staticmethod
+    def _agent_run_executing(agent: Any, task_id: int) -> bool:
+        """Whether the service reports a turn of the task as running."""
+        try:
+            status = agent.get_execution_status(str(task_id))
+            return bool(status and status.get("is_running"))
+        except Exception:  # noqa: BLE001 - unknown: leave a possible live run alone
+            return True
 
     def _agent_run_in_progress(self, task_id: int) -> bool:
         """Whether the cached AgentService has a running or resumable execution."""
@@ -3438,6 +3823,23 @@ class AgentServiceManager:
             self._agent_model_overrides.pop(task_id, None)
         else:
             self._agent_model_overrides[task_id] = (agent, override)
+
+    def _cached_agent_version(self, task_id: int) -> Optional[int]:
+        """The agent version the cached AgentService was built from."""
+        entry = self._agent_built_versions.get(task_id)
+        if entry is None or entry[0] is not self._agents.get(task_id):
+            return None
+        return entry[1]
+
+    def _record_agent_version(
+        self, task_id: int, snapshot: Optional[TaskSetupSnapshot]
+    ) -> None:
+        agent = self._agents.get(task_id)
+        version = _snapshot_agent_version(snapshot)
+        if agent is None or version is None:
+            self._agent_built_versions.pop(task_id, None)
+        else:
+            self._agent_built_versions[task_id] = (agent, version)
 
     async def _reconcile_cached_agent_memory_policy(
         self,
@@ -3570,6 +3972,25 @@ class AgentServiceManager:
                 task_id,
                 connector_runtime_turn_id,
             )
+
+    def rebind_actor_policy(
+        self, task_id: int, policy: MCPBuiltinOAuthActorPolicy
+    ) -> None:
+        """Replace the task's actor policy with an already validated one.
+
+        Called by a resumed run that holds its lease. A cached agent was built
+        under the previous policy, so its tool config is switched and its
+        tools invalidated.
+        """
+
+        if self._mcp_actor_policies.get(task_id) == policy:
+            return
+        self._mcp_actor_policies[task_id] = policy
+        cached_agent = self._agents.get(task_id)
+        if cached_agent is not None:
+            if cached_agent.tool_config is not None:
+                cached_agent.tool_config.set_mcp_runtime_authorization_policy(policy)
+            cached_agent.invalidate_tools()
 
     def _sync_mcp_actor_execution_identity(
         self,
@@ -3716,6 +4137,7 @@ class AgentServiceManager:
                 self._agent_sandbox_providers.pop(task_id, None)
                 self._agent_scope_fingerprints.pop(task_id, None)
                 self._agent_model_overrides.pop(task_id, None)
+                self._agent_built_versions.pop(task_id, None)
                 self._agent_evicted_scope_fingerprints.pop(task_id, None)
                 evicted_task_ids.append(task_id)
             finally:
@@ -3747,6 +4169,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers,
             self._agent_scope_fingerprints,
             self._agent_model_overrides,
+            self._agent_built_versions,
             self._agent_run_ids,
             self._agent_run_generations,
             self._agent_evicted_scope_fingerprints,
@@ -3943,13 +4366,17 @@ class AgentServiceManager:
         expected_run_id: Optional[str] = None,
         expected_run_generation: Optional[int] = None,
         workspace_target: Optional[WorkspaceCleanupTarget] = None,
-    ) -> None:
+    ) -> bool:
         """Clean a task runtime only for the run that scheduled cleanup.
 
         ``workspace_target`` is used only when no agent is cached: a cached one
         knows its own workspace path and needs no capture. Deletion callers
         pass a target captured before the task row was deleted, because the
         path is no longer derivable once the row is gone.
+
+        Returns ``False`` when the run fence skipped the cleanup -- a later
+        acquisition owns the runtime, so neither it nor the workspace was
+        touched -- and ``True`` once the runtime was removed.
         """
         current_run_id = self._agent_run_ids.get(task_id)
         current_generation = self._agent_run_generations.get(task_id)
@@ -3970,7 +4397,7 @@ class AgentServiceManager:
                 expected_run_generation,
                 current_generation,
             )
-            return
+            return False
         if expected_run_id is not None and (
             (current_run_id is not None and current_run_id != expected_run_id)
             or (build_lock is not None and build_lock.locked())
@@ -3981,7 +4408,7 @@ class AgentServiceManager:
                 expected_run_id,
                 current_run_id,
             )
-            return
+            return False
 
         agent = self._agents.get(task_id)
         cleanup_user_id = user_id
@@ -4025,6 +4452,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
             self._agent_evicted_scope_fingerprints.pop(task_id, None)
             self._mcp_actor_policies.pop(task_id, None)
 
@@ -4034,6 +4462,7 @@ class AgentServiceManager:
             if build_lock is not None and not build_lock.locked():
                 self._agent_build_locks.pop(task_id, None)
             logger.info("Removed AgentService runtime for task %s", task_id)
+        return True
 
     async def execute_task(
         self,
@@ -4049,6 +4478,9 @@ class AgentServiceManager:
         task_lease_heartbeat_task: (
             asyncio.Task[TaskLeaseHeartbeatOutcome] | None
         ) = None,
+        turn_usage_sink: Callable[[TurnUsage], None] | None = None,
+        structured_output_format: StructuredOutputFormat | None = None,
+        resume_reply: ResumeReply | None = None,
     ) -> Dict[str, Any]:
         """
         Execute task with automatic token tracking.
@@ -4081,6 +4513,25 @@ class AgentServiceManager:
             task_lease_heartbeat_task: Heartbeat owned by an inline transport
                 for ``task_lease``. When provided, definitive ownership loss
                 cancels and drains agent execution before this method returns.
+            turn_usage_sink: Handed to the run's tracker, which passes it this
+                run's usage whenever tracking completion returns, including
+                when the final write was not persisted because the database
+                ownership check failed. Not called when tracking is off, when
+                completion raises (a pool timeout), or when this method has
+                already seen lease ownership lost and only stops the tracker.
+                Its own failure is logged and never changes the run's result.
+            structured_output_format: The result shape to extract from the
+                final answer. It is handed to ``agent_service.execute_task``
+                only when it is not None.
+            resume_reply: Resumes the task's paused run instead of starting
+                one, through the same path as every user-reply resume (lease,
+                terminal-status refusal, interaction close, delivery marks,
+                settlement). That path owns the lease, tracker and settlement,
+                so ``task``, ``context``, the lease and tracker arguments,
+                ``turn_usage_sink`` and ``structured_output_format`` are
+                unused (no usage is reported through the sink); the run-start
+                quota gates above still apply. Cancelling the caller does not
+                cancel the resume.
 
         Returns:
             Execution result dictionary
@@ -4088,7 +4539,25 @@ class AgentServiceManager:
         Raises:
             RuntimeError: Shared task execution is enabled and the run would
                 hold no task lease.
+            ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded,
+                the run was not resumable or was cancelled (a cancelled run
+                may already have recorded the reply), the injection was
+                fenced as retryable (the task is then paused), its
+                ``actor_resume_policy`` is outside the task's persisted
+                authority or no actor identity could be bound, or its
+                ``run_id`` no longer matches. ``delivery_left_pending`` on the
+                error says whether the delivery row is untouched (PENDING, the
+                caller settles it) or already settled; an identity-unavailable
+                refusal marks it ``failed`` once the task was restored.
+            ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
+                to resume from; the task was restored, not started over.
+            TaskLeaseLostError: the task changed owner after the reply was
+                accepted.
+            RuntimeError: the reply's injection outcome is unknown (the task
+                is paused), or the resume failed otherwise.
         """
+        if resume_reply is not None and not task_id:
+            raise ValueError("resume_reply requires task_id")
         # Initialize tracker if db_session and task_id are provided
         tracker = None
         tracker_task_id = tracking_task_id or task_id
@@ -4096,7 +4565,8 @@ class AgentServiceManager:
         # settlement by the current lease. A run without one would write them
         # unfenced, so refuse it before any side effect instead of running it.
         if (
-            task_lease is None
+            resume_reply is None
+            and task_lease is None
             and not (manage_task_lease and tracker_task_id)
             and get_shared_task_execution_enabled()
         ):
@@ -4248,6 +4718,25 @@ class AgentServiceManager:
                     exc_info=True,
                 )
 
+        if resume_reply is not None:
+            from .task_execution import resume_task_with_reply
+
+            assert task_id
+            return await resume_task_with_reply(
+                int(task_id),
+                agent_service,
+                {
+                    "execution_message": resume_reply.execution_message,
+                    "display_message": resume_reply.display_message,
+                    "files": resume_reply.files,
+                    "message_metadata": resume_reply.message_metadata,
+                    "turn_id": resume_reply.turn_id,
+                },
+                delivery_claimed_fresh=resume_reply.delivery_claimed_fresh,
+                expected_run_id=resume_reply.run_id,
+                actor_resume_policy=resume_reply.actor_resume_policy,
+            )
+
         if manage_task_lease and tracker_task_id:
             from .task_execution_controller import (
                 task_execution_controller,
@@ -4322,6 +4811,9 @@ class AgentServiceManager:
                             else None
                         ),
                     )
+                    # The tracker hands this run's usage to the sink each
+                    # time its completion returns.
+                    tracker.turn_usage_sink = turn_usage_sink
                     await tracker.start_tracking()
                     # Enforce quota mid-run: the pattern loop polls this every step
                     # (each LLM reply / tool call) and stops the run once its live
@@ -4366,18 +4858,26 @@ class AgentServiceManager:
             # reused service observes the exact current run.
             execution_lease = lease or task_lease
 
+            format_kwargs: Dict[str, Any] = (
+                {}
+                if structured_output_format is None
+                else {"structured_output_format": structured_output_format}
+            )
+
             async def execute_agent_task() -> Dict[str, Any]:
                 if execution_lease is None:
                     return await agent_service.execute_task(
                         task=task,
                         context=context,
                         task_id=task_id,
+                        **format_kwargs,
                     )
                 with bind_task_lease_context(execution_lease):
                     return await agent_service.execute_task(
                         task=task,
                         context=context,
                         task_id=task_id,
+                        **format_kwargs,
                     )
 
             async def execute_owned_turn() -> Dict[str, Any]:
@@ -4731,6 +5231,12 @@ class AgentServiceManager:
                     allowed_external_dirs=allowed_external_dirs,
                     scope_segments=scope_segments,
                     task_id=str(task_id),
+                    agent_tool_choice=(
+                        agent_config.get("tool_choice") if agent_config else None
+                    ),
+                    agent_reasoning_effort=(
+                        agent_config.get("reasoning_effort") if agent_config else None
+                    ),
                     memory_similarity_threshold=memory_similarity_threshold,
                     memory_enabled=memory_policy.memory_enabled,
                     memory_available=memory_policy.memory_available,

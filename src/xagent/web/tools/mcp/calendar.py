@@ -18,6 +18,15 @@ from googleapiclient.errors import HttpError  # type: ignore
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
+from .calendar_meeting_time import (
+    EXCLUSIONS,
+    basis_line,
+    exclusion_reason,
+    last_week,
+    summarize,
+    today_in,
+)
 from .utils import (
     InsufficientScopeError,
 )
@@ -1080,7 +1089,7 @@ def _normalize_search_event(event: Any, tz_name: str) -> Any:
     return normalized
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_calendar_search_events(
     query: str | None = None,
     time_min: str | None = None,
@@ -1089,6 +1098,7 @@ def google_calendar_search_events(
 ) -> str:
     """
     Search and list Google Calendar events with optional query and label filters.
+    For total meeting time or the number of meetings over whole days, call google_calendar_meeting_time instead of adding up events from this tool.
     Optionally filter by time_min and time_max (RFC3339 formatted, e.g., '2024-01-01T00:00:00Z').
     Every returned event keeps Google's original fields and adds local_start,
     local_end, local_timezone and rescheduled. local_start/local_end are the
@@ -1134,6 +1144,167 @@ def google_calendar_search_events(
 
     except Exception as e:
         logger.error(f"Error listing events: {e}")
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+_MEETING_TIME_MAX_DAYS = 92
+
+# The only fields counting needs: the start and end to clip and time, the type,
+# the attendee fields that say who else is on the event and how the user
+# answered, and the whole organizer. Google leaves out a boolean at its default
+# value and an object it empties; self, resource and organizer all default to
+# false, which is the value this code reads as "not that", and organizer.email
+# is optional ("if available") even for an outside organizer, so asking for
+# organizer(email,self) can answer with no organizer at all, and a dropped
+# false self would read as "not the user". Only the organizer object itself
+# says there is one; whether it is the user comes from its own self and the
+# user's own attendee entry.
+_MEETING_TIME_FIELDS = (
+    "nextPageToken,items(start,end,eventType,"
+    "attendees(email,self,resource,responseStatus,organizer),"
+    "organizer)"
+)
+
+
+def _meeting_time_date(name: str, value: str) -> date:
+    """One YYYY-MM-DD argument as a date, or a ValueError saying what to pass."""
+    if not is_bare_date(value):
+        raise ValueError(
+            f"{name} must be a YYYY-MM-DD date such as 2026-12-07. "
+            "Pass both start_date and end_date, or neither for last week."
+        )
+    return date.fromisoformat(value.strip())
+
+
+def _meeting_time_period(
+    start_date: str | None, end_date: str | None
+) -> tuple[date, date] | None:
+    """The inclusive period to count, or None to count last week.
+
+    Both dates or neither, end on or after start, and at most 92 days counting
+    both ends. Each rejection says what to pass instead.
+    """
+    if start_date is None and end_date is None:
+        return None
+    if start_date is None or end_date is None:
+        raise ValueError(
+            "Pass both start_date and end_date as YYYY-MM-DD, or neither for last week."
+        )
+    first = _meeting_time_date("start_date", start_date)
+    last = _meeting_time_date("end_date", end_date)
+    if last < first:
+        raise ValueError(
+            f"end_date {last.isoformat()} is before start_date "
+            f"{first.isoformat()}; pass an end_date on or after start_date."
+        )
+    days = (last - first).days + 1
+    if days > _MEETING_TIME_MAX_DAYS:
+        raise ValueError(
+            f"{first.isoformat()} to {last.isoformat()} is {days} days; pass at "
+            f"most {_MEETING_TIME_MAX_DAYS} days, both ends included. For a "
+            "longer period, tell the user it counts at most "
+            f"{_MEETING_TIME_MAX_DAYS} days at a time; do not shorten the "
+            "period or add up several calls."
+        )
+    return first, last
+
+
+def _meeting_time_events(
+    service: Any, time_min: str, time_max: str
+) -> list[dict[str, Any]]:
+    """Every expanded event instance that overlaps [time_min, time_max).
+
+    The loop follows `nextPageToken` until a response has none, including from
+    an empty page, so no event of the period is left out. `pageToken` starts as
+    None, which googleapiclient drops from the request.
+    """
+    events: list[dict[str, Any]] = []
+    page_token: str | None = None
+    while True:
+        page = (
+            service.events()
+            .list(
+                calendarId="primary",
+                timeMin=time_min,
+                timeMax=time_max,
+                singleEvents=True,
+                maxResults=2500,
+                fields=_MEETING_TIME_FIELDS,
+                pageToken=page_token,
+            )
+            .execute()
+        )
+        events.extend(page.get("items", []))
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            return events
+
+
+@mcp.tool(annotations=READ_ONLY)
+def google_calendar_meeting_time(
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> str:
+    """
+    How many hours of meetings and how many meetings the user had (or has) over whole days on their primary Google Calendar, computed with fixed rules. For "last week", call it with no dates: it uses Monday to Sunday of the previous week in the calendar's time zone.
+
+    Use this instead of google_calendar_search_events when the user asks for total meeting time, the number of meetings, or which day had the most meeting time over a period. For any period other than last week, pass start_date and end_date as YYYY-MM-DD days in the calendar's time zone, both included, at most 92 days. It applies only its fixed rules (see basis) and cannot filter by person, title or response; use google_calendar_search_events for those questions.
+
+    Answer with total and meeting_count exactly as returned and include basis so the user knows what was counted. Do not add up, recount or adjust events yourself; by_day and excluded are there to explain the total. When it returns an error about a date argument, fix that argument as the message says and call it again, unless the message says to tell the user; any other error, such as one Google returns or a time it cannot read on an event, means the total could not be worked out and is for the user to hear. Either way, do not add the total up from the events google_calendar_search_events returns.
+    """
+    try:
+        period = _meeting_time_period(start_date, end_date)
+        service = get_calendar_service()
+        # events.list already reports the calendar's own time zone on the
+        # response, so no calendars().get() metadata read (and its permission)
+        # is needed to find out which "last week" the user means.
+        time_zone = (
+            service.events()
+            .list(calendarId="primary", maxResults=1, fields="timeZone")
+            .execute()["timeZone"]
+        )
+        zone = resolve_zoneinfo(time_zone)
+        first, last = period or last_week(today_in(zone))
+        time_min, time_max = _calendar_day_bounds(
+            first.isoformat(), time_zone, days=(last - first).days + 1
+        )
+
+        excluded = {exclusion.key: 0 for exclusion in EXCLUSIONS}
+        intervals: list[tuple[datetime, datetime]] = []
+        for event in _meeting_time_events(service, time_min, time_max):
+            reason = exclusion_reason(event)
+            if reason is not None:
+                excluded[reason] += 1
+                continue
+            start = _event_boundary_key(event["start"], time_zone)
+            end = _event_boundary_key(event["end"], time_zone)
+            if start is None or end is None:
+                raise ValueError(
+                    "Could not read the start or end time of an event on the calendar."
+                )
+            intervals.append((start, end))
+
+        return json.dumps(
+            {
+                "status": "success",
+                "period": {
+                    "start_date": first.isoformat(),
+                    "end_date": last.isoformat(),
+                    "time_zone": time_zone,
+                },
+                **summarize(intervals, first, last, zone),
+                "excluded": excluded,
+                "basis": basis_line(first, last, time_zone),
+            }
+        )
+
+    except HttpError as e:
+        message = f"Google Calendar returned HTTP {e.status_code}: {e.reason}"
+        logger.error(f"Error computing meeting time: {message}")
+        return json.dumps({"status": "error", "message": message})
+
+    except Exception as e:
+        logger.error(f"Error computing meeting time: {e}")
         return json.dumps({"status": "error", "message": str(e)})
 
 
@@ -1422,7 +1593,7 @@ def _event_response(event: dict[str, Any]) -> str:
     return success_with_capped_dict("event", event, extra_fields=extra)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_calendar_create_events(
     summary: str,
     start_time: str,
@@ -1625,7 +1796,7 @@ def google_calendar_create_events(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_calendar_get_event(event_id: str) -> str:
     """
     Get a specific event from Google Calendar. If the event has a Google Meet
@@ -1642,7 +1813,7 @@ def google_calendar_get_event(event_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_calendar_update_events(
     event_id: str,
     summary: str | None = None,
@@ -3015,7 +3186,7 @@ def google_calendar_update_events(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_calendar_delete_events(event_id: str) -> str:
     """
     Delete an existing event in Google Calendar.
@@ -3031,7 +3202,7 @@ def google_calendar_delete_events(event_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_calendar_respond_to_event(
     event_id: str,
     response: str,

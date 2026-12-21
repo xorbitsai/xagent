@@ -3,6 +3,8 @@ import { flushSync } from "react-dom"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { TaskConversationPanel } from "@/components/task/task-conversation-panel"
+
 type TestWebSocketMessage = {
   type: string
   timestamp: string
@@ -164,6 +166,7 @@ vi.mock("sonner", () => ({
 import {
   AppProvider,
   VERSIONED_TASK_EVENT_TYPES,
+  acceptTaskControlVersion,
   createInitialState,
   extractTaskControlEnvelope,
   initialSessionStop,
@@ -177,6 +180,8 @@ import {
 } from "./app-context-chat"
 import { ChatStartScreen } from "@/components/chat/ChatStartScreen"
 import { MessageDeliveryError } from "@/hooks/use-websocket"
+import type { ClientErrorCode } from "@/lib/client-errors"
+import { isAwaitingAnswer } from "./session-message-queue"
 import {
   RESEND_RECONNECT_DEADLINE_MS,
   ResendWaiters,
@@ -218,6 +223,7 @@ function StateProbe() {
             isResult: message.isResult,
             isSystemNotice: message.isSystemNotice,
             interactionRequestId: message.interactionRequestId,
+            resultCard: message.resultCard,
             status: message.status,
           }))
         )}
@@ -246,6 +252,8 @@ function StateProbe() {
       <div data-testid="waiting-interactions">{JSON.stringify(state.currentTask?.waitingInteractions || [])}</div>
       <div data-testid="task-dag-terminated-at">{state.currentTask?.dagTerminatedAt ?? ""}</div>
       <div data-testid="task-title">{state.currentTask?.title || ""}</div>
+      <div data-testid="task-model-name">{state.currentTask?.modelName || ""}</div>
+      <div data-testid="task-is-dag">{String(state.currentTask?.isDag ?? "")}</div>
       <div data-testid="task-id">{state.taskId ?? ""}</div>
       <div data-testid="task-runtime-extensions">
         {JSON.stringify(state.taskRuntimeExtensions)}
@@ -385,7 +393,7 @@ const makeSessionConnection = (identity = "session-one") => ({
 
 const makeSessionTransport = (
   connection: ReturnType<typeof makeSessionConnection> | null = makeSessionConnection(),
-  capabilities?: { taskStop?: "enabled" | "disabled" },
+  capabilities?: { taskStop?: "enabled" | "disabled"; messageQueue?: "enabled" | "disabled" },
 ) => ({
   uploadFiles: vi.fn(),
   ...(capabilities ? { capabilities } : {}),
@@ -690,6 +698,14 @@ describe("AppProvider websocket message routing", () => {
     localStorage.clear()
   })
 
+  it.each(["connected", "reconnecting", "lost"])("exposes the socket's connection phase (%s)", (phase) => {
+    wsHarness.connectionPhase = phase
+    let seen: string | undefined
+    function PhaseProbe() { seen = useApp().connectionPhase; return null }
+    render(<AppProvider token="token"><PhaseProbe /></AppProvider>)
+    expect(seen).toBe(phase)
+  })
+
   it.each([false, true])("clears pending connection callbacks on unmount (history expired: %s)", (expireHistory) => {
     const timeoutSpy = vi.spyOn(globalThis, "setTimeout")
     const clearSpy = vi.spyOn(globalThis, "clearTimeout")
@@ -882,6 +898,65 @@ describe("AppProvider websocket message routing", () => {
     send("interrupted")
     send("running")
     expect(JSON.parse(screen.getByTestId("message-statuses").textContent || "[]")).toEqual(["interrupted"])
+  })
+
+  it.each([
+    ["shared live frames", { stream_run_id: "run-1", stream_attempt_id: "attempt-1" }, (sequence: number) => ({ _sequence: sequence })],
+    ["sequenced frames", {}, (sequence: number) => ({ execution_sequence: sequence })],
+  ])("interrupted start keeps text and a second answer streams in the same run [%s]", (_path, envelope, sequenced) => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    let sequence = 10
+    const send = (type: string, data: Record<string, unknown>) => act(() => {
+      sequence += 1
+      const extra = sequenced(sequence)
+      delete (extra as { _sequence?: number })._sequence
+      webSocketOptions.current?.onMessage?.({
+        type, task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...envelope, ...extra, ...data,
+      } as never)
+    })
+    const bubbles = () => (JSON.parse(screen.getByTestId("messages").textContent || "[]") as
+      Array<{ id: string; status: string; content: string }>).map(({ id, status, content }) => ({ id, status, content }))
+    send("final_answer_start", { message_id: "final_answer_1" })
+    send("final_answer_delta", { message_id: "final_answer_1", delta: "PARTIAL sydney" })
+    send("final_answer_start", { message_id: "final_answer_1", status: "interrupted" })
+    expect(bubbles()).toEqual([{ id: "final_answer_1", status: "interrupted", content: "PARTIAL sydney" }])
+
+    send("final_answer_start", { message_id: "final_answer_2" })
+    send("final_answer_delta", { message_id: "final_answer_2", delta: "NEW mel" })
+    expect(bubbles()).toEqual([
+      { id: "final_answer_1", status: "interrupted", content: "PARTIAL sydney" },
+      { id: "final_answer_2", status: "running", content: "NEW mel" },
+    ])
+    send("final_answer_end", { message_id: "final_answer_2", content: "NEW melbourne answer" })
+    expect(bubbles()).toEqual([
+      { id: "final_answer_1", status: "interrupted", content: "PARTIAL sydney" },
+      { id: "final_answer_2", status: "completed", content: "NEW melbourne answer" },
+    ])
+    expect(screen.getByTestId("stream-recovery").textContent).toBe("")
+  })
+
+  it("replayed interrupted empty answer keeps its tool steps", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    const send = (message: Record<string, unknown>) => act(() => {
+      webSocketOptions.current?.onMessage?.({ task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...message } as never)
+    })
+    const tool = (eventType: string, eventId: string, sequence: number) => send({
+      type: "trace_event", execution_sequence: sequence, step_id: "step-1",
+      data: { event_id: eventId, event_type: eventType, data: { tool_name: "search" } },
+    })
+    const staged = () => JSON.parse(screen.getByTestId("staged-trace-events").textContent || "[]") as string[]
+    tool("tool_execution_start", "tool-start", 11)
+    tool("tool_execution_end", "tool-end", 12)
+    expect(staged()).toEqual([expect.stringMatching(/^trace-tool-start-/), expect.stringMatching(/^trace-tool-end-/)])
+
+    send({ type: "final_answer_start", message_id: "final_answer_1", status: "interrupted", execution_sequence: 13 })
+    const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+    expect(messages).toHaveLength(1)
+    expect(messages[0]).toMatchObject({ id: "final_answer_1", status: "interrupted", content: "" })
+    expect(staged()).toEqual([])
+    expect(JSON.parse(screen.getByTestId("trace-events").textContent || "[]").map(
+      (event: { event_type: string }) => event.event_type,
+    )).toEqual(["tool_execution_start", "tool_execution_end"])
   })
 
   it("continues the current V2 attempt after an older history terminal arrives", () => {
@@ -1158,6 +1233,62 @@ describe("AppProvider websocket message routing", () => {
     // still-unresolved interruption before anything confirms recovery.
     send({ run_id: "run-1", state_version: 2, control_state: "running", status: "running", data: {} })
     expect(screen.getByTestId("stream-recovery").textContent).toBe("1")
+  })
+
+  describe("a new run announced by task_started", () => {
+    const runFrame = (eventType: string, runId: string, text: string) => {
+      const data = eventType === "user_message"
+        ? { message: text, turn_id: `turn-${runId}` }
+        : eventType === "ai_message"
+          ? { status: "completed", content: text, pattern: "react", execution_id: `x-${runId}` }
+          : { success: true, result: { output: text, meta_marker: text } }
+      return {
+        type: "trace_event", event_type: eventType, stream_run_id: runId,
+        data: { event_id: `${eventType}-${runId}`, data },
+      }
+    }
+    const setup = () => {
+      render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+      const send = (message: Record<string, unknown>) => act(() => {
+        webSocketOptions.current?.onMessage?.({
+          task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...message,
+        } as never)
+      })
+      send({ type: "task_started", run_id: "run-a", state_version: 1, status: "running", control_state: "running" })
+      send({ type: "task_completed", run_id: "run-a", state_version: 2, status: "completed",
+        control_state: "completed", task: { id: 1, status: "completed" }, success: true })
+      return send
+    }
+
+    it.each(["user_message", "ai_message", "task_completion"])(
+      "processes a later run's %s event after its task_started",
+      (eventType) => {
+        const send = setup()
+        // task_started carries no stream_run_id (the lease context binds later).
+        send({ type: "task_started", run_id: "run-b", state_version: 3, status: "running", control_state: "running" })
+        expect(screen.getByTestId("task-status").textContent).toBe("running")
+        send(runFrame(eventType, "run-b", "RUN B TEXT"))
+        // A completion renders as non-string content, so assert a bubble exists.
+        const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+        expect(messages.length).toBeGreaterThan(0)
+        if (eventType !== "task_completion") {
+          expect(JSON.stringify(messages)).toContain("RUN B TEXT")
+        }
+      },
+    )
+
+    it("drops the later run's events when no task_started announced it", () => {
+      const send = setup()
+      send(runFrame("ai_message", "run-b", "UNANNOUNCED"))
+      expect(screen.getByTestId("messages").textContent).toBe("[]")
+    })
+
+    it("still drops a late event of the previous run", () => {
+      const send = setup()
+      send({ type: "task_started", run_id: "run-b", state_version: 3, status: "running", control_state: "running" })
+      send(runFrame("ai_message", "run-a", "LATE RUN A"))
+      expect(screen.getByTestId("messages").textContent).not.toContain("LATE RUN A")
+    })
   })
 
   it("reconciles a gapped shared stream without appending later deltas or accepting an old run", () => {
@@ -1706,6 +1837,52 @@ describe("AppProvider websocket message routing", () => {
         }),
       ])
     })
+  })
+
+  it("never stores a user turn the server marks display none, live or on history replay", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    const send = (event_id: string, data: Record<string, unknown>) => act(() => {
+      webSocketOptions.current?.onMessage?.({
+        type: "trace_event", task_id: 1, timestamp: "2026-05-27T05:00:00Z",
+        data: { event_id, event_type: "user_message", data },
+      } as never)
+    })
+    send("u1", { message: "Check the customer data", turn_id: "t1" })
+    // Live, then the same turn again as a history replay.
+    const hidden = { message: "[connector settled]", metadata: { display: "none", kind: "connector_settled", interaction_id: "i-1" } }
+    send("u2", { ...hidden, turn_id: "t2" })
+    send("u2", { ...hidden, turn_id: "t2", source: "chat_history" })
+    // Only the literal "none" hides; the old hidden flag does not.
+    send("u3", { message: "visible", turn_id: "t3", metadata: { display: "chat", hidden: true } })
+    const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+    expect(messages.map((m: { content: string }) => m.content)).toEqual(["Check the customer data", "visible"])
+  })
+
+  it("turns a result_card agent_message into an assistant message carrying the card", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    const card = {
+      title: "Query · top customers by revenue",
+      source: { name: "Azure Cosmos DB", app_id: "cosmos", logo: { mark: "◎", bg: "#0078D4", fg: "#fff", icon_url: null } },
+      items: ["Contoso Ltd · $182,400"], footnote: "1 of 1,284 customers", created_at: "2026-11-17T06:00:00Z",
+    }
+    const send = (event_id: string) => act(() => {
+      webSocketOptions.current?.onMessage?.({
+        type: "trace_event", event_type: "agent_message", event_id, task_id: 1, timestamp: "2026-05-27T05:00:00Z",
+        data: {
+          message: card.title, display: "chat", message_type: "result_card", expect_response: false,
+          metadata: { display: "result_card", result_card: card },
+        },
+      } as never)
+    })
+    // Two cards with the same title are two messages; a replay of one is not a third.
+    send("rc-1")
+    send("rc-2")
+    send("rc-1")
+    const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+    expect(messages).toHaveLength(2)
+    expect(messages[0]).toMatchObject({ role: "assistant", content: card.title, isResult: true })
+    expect(messages[0].resultCard).toMatchObject({ title: card.title, items: card.items, footnote: card.footnote })
+    expect(messages[0].resultCard.source.name).toBe("Azure Cosmos DB")
   })
 
   it("keeps a second user turn whose text repeats an unreconciled optimistic turn", async () => {
@@ -3512,6 +3689,125 @@ describe("AppProvider websocket message routing", () => {
       expect(screen.getByTestId("task-status").textContent).toBe("running")
     })
     expect(autoRecovery()).toBeNull()
+  })
+
+  it("keeps the model and the pending interaction when a settled pause's task_info leaves them out", async () => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <StateProbe />
+      </AppProvider>
+    )
+
+    const onMessage = webSocketOptions.current?.onMessage
+    const waitingInteractions = () => JSON.parse(screen.getByTestId("waiting-interactions").textContent || "[]")
+    const modelName = () => screen.getByTestId("task-model-name").textContent
+    const isDag = () => screen.getByTestId("task-is-dag").textContent
+    const bindings = () => JSON.parse(screen.getByTestId("task-runtime-extension-bindings").textContent || "[]")
+
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        run_id: "run-1",
+        state_version: 2,
+        control_state: "running",
+        model_name: "test-model",
+        is_dag: true,
+        runtime_extension_bindings: ["local_browser"],
+      }))
+    })
+    await waitFor(() => {
+      expect(modelName()).toBe("test-model")
+    })
+    expect(isDag()).toBe("true")
+    expect(bindings()).toEqual(["local_browser"])
+
+    // The run asks to connect an app: the live question carries the card.
+    act(() => {
+      onMessage?.({
+        type: "trace_event",
+        timestamp: "2026-05-27T05:00:01Z",
+        data: {
+          event_id: "connect-question-1",
+          event_type: "agent_message",
+          data: {
+            message: "Connect Gmail to continue",
+            expect_response: true,
+            metadata: {
+              interactions: [{
+                type: "connect_connector",
+                field: "connect",
+                interaction_id: "connect-1",
+              }],
+            },
+          },
+        },
+      })
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
+    })
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
+
+    // The settled pause's frame, from a backend that sends neither the models
+    // nor the waiting fields, and never is_dag or the extension bindings: none
+    // of them may be erased.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "waiting_for_user",
+        run_id: "run-1",
+        state_version: 3,
+        control_state: "waiting_for_user",
+      }))
+    })
+    expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
+    expect(modelName()).toBe("test-model")
+    expect(isDag()).toBe("true")
+    expect(bindings()).toEqual(["local_browser"])
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
+
+    // A waiting frame that carries the interactions replaces the held ones.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "waiting_for_user",
+        run_id: "run-1",
+        state_version: 3,
+        control_state: "waiting_for_user",
+        waiting_question: "Connect Slack to continue",
+        waiting_interactions: [{
+          type: "connect_connector",
+          field: "connect",
+          interaction_id: "connect-2",
+        }],
+      }))
+    })
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-2" }])
+
+    // A frame for a task that no longer waits clears the wait, not the model.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "running",
+        run_id: "run-2",
+        state_version: 4,
+        control_state: "running",
+      }))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId("task-status").textContent).toBe("running")
+    })
+    expect(waitingInteractions()).toEqual([])
+    expect(modelName()).toBe("test-model")
+
+    // An explicit null is a value: it clears the held model.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "running",
+        run_id: "run-2",
+        state_version: 5,
+        control_state: "running",
+        model_name: null,
+      }))
+    })
+    expect(modelName()).toBe("")
   })
 
   it("restores automatic resume from task_info without letting a stale snapshot replace a live notice", async () => {
@@ -6326,6 +6622,369 @@ describe("AppProvider websocket message routing", () => {
         "sneaky", { clientMessageId: "no-cap" }, [], { uploadedFiles: uploaded },
       )).rejects.toThrow("Attachments are not available")
       expect(sendChatMessageMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("a delivery declaration on a send", () => {
+    const mount = (transport: "session" | "task") => {
+      render(transport === "session"
+        ? <AppProvider token="token" transport={makeSessionTransport()}><SessionControlsProbe /></AppProvider>
+        : <AppProvider token="token"><SeedRunningTask /><SessionControlsProbe /></AppProvider>)
+      act(() => webSocketOptions.current?.onConnect?.())
+    }
+    const send = (config: Record<string, unknown>) => act(async () => getSessionControls()
+      .sendMessage("continue", config)
+      .then(() => "ok", (error: unknown) => error))
+
+    const announce = (capabilities: readonly string[]) =>
+      act(() => webSocketOptions.current?.onConnectionCapabilities?.(capabilities))
+    const NEW_TURN_CAPABILITIES = ["heartbeat", "conversation_attached", "delivery_new_turn"]
+
+    it("passes a new-turn declaration to the chat frame on the Session transport", async () => {
+      mount("session")
+      announce(NEW_TURN_CAPABILITIES)
+
+      expect(await send({ clientMessageId: "declared", delivery: "new_turn" })).toBe("ok")
+      expect(await send({ clientMessageId: "declared-source", delivery: "new_turn", sourceTaskId: 101 })).toBe("ok")
+
+      expect(sendChatMessageMock.mock.calls).toEqual([
+        ["continue", undefined, undefined, "declared", undefined, undefined, undefined, "new_turn"],
+        ["continue", undefined, undefined, "declared-source", undefined, undefined, 101, "new_turn"],
+      ])
+    })
+
+    it("passes a spoken send to the chat frame with the voice marker as the ninth argument", async () => {
+      mount("session")
+
+      expect(await send({ clientMessageId: "spoken", inputMode: "voice" })).toBe("ok")
+
+      expect(sendChatMessageMock.mock.calls).toEqual([
+        ["continue", undefined, undefined, "spoken", undefined, undefined, undefined, undefined, "voice"],
+      ])
+    })
+
+    it.each([
+      ["a new-turn declaration", { delivery: "new_turn" }],
+      ["a send-now declaration", { delivery: "send_now" }],
+      ["a conversation source", { sourceTaskId: 101 }],
+    ] as const)("a spoken send refuses %s", async (_label, extra) => {
+      mount("session")
+      announce(NEW_TURN_CAPABILITIES)
+
+      const outcome = await send({ clientMessageId: "spoken-both", inputMode: "voice", ...extra })
+
+      expect(outcome).toBeInstanceOf(MessageDeliveryError)
+      expect(outcome).toMatchObject({
+        message: "A spoken message cannot carry a delivery declaration or a source.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+    })
+
+    it("passes a declaration together with uploaded files", async () => {
+      const transport = makeSessionTransport()
+      const fileId = "0b1e5c9e-3f1a-4a63-9b0e-6c1d2f3a4b5c"
+      render(
+        <AppProvider
+          token="token"
+          transport={{ ...transport, session: { ...transport.session, attachments: { accept: ".pdf", maxFiles: 3, maxFileBytes: 1024 } } }}
+        >
+          <SessionControlsProbe />
+        </AppProvider>
+      )
+      act(() => webSocketOptions.current?.onConnect?.())
+      announce(NEW_TURN_CAPABILITIES)
+
+      await act(async () => {
+        await getSessionControls().sendMessage(
+          "continue",
+          { clientMessageId: "both", delivery: "new_turn" },
+          [],
+          { uploadedFiles: [{ kind: "uploaded", fileId, name: "a.pdf", size: 1, type: "application/pdf" }] },
+        )
+      })
+
+      expect(sendChatMessageMock).toHaveBeenLastCalledWith(
+        "continue", [], undefined, "both", undefined, { fileIds: [fileId], maxFileIds: 3 }, undefined, "new_turn",
+      )
+    })
+
+    it("treats an empty request id as no request id", async () => {
+      mount("session")
+      announce(NEW_TURN_CAPABILITIES)
+
+      expect(await send({
+        clientMessageId: "blank", delivery: "new_turn", metadata: { request_id: "" },
+      })).toBe("ok")
+
+      expect(sendChatMessageMock.mock.calls.at(-1)?.[4]).toBeUndefined()
+      expect(sendChatMessageMock.mock.calls.at(-1)?.[7]).toBe("new_turn")
+    })
+
+    it.each([
+      ["no capabilities frame has arrived", null],
+      ["the capabilities frame does not list the capability", ["heartbeat", "conversation_attached"]],
+    ])("refuses a declaration when %s", async (_name, capabilities) => {
+      mount("session")
+      if (capabilities) announce(capabilities)
+
+      expect(await send({ clientMessageId: "undeclared", delivery: "new_turn" })).toMatchObject({
+        message: "Message not sent: this connection does not take a delivery declaration.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+    })
+
+    it("refuses a declaration on a new connection until its own capabilities frame arrives, though the previous one announced it", async () => {
+      const tree = (identity: string) => (
+        <AppProvider token="token" transport={makeSessionTransport(makeSessionConnection(identity))}>
+          <SessionControlsProbe />
+        </AppProvider>
+      )
+      const { rerender } = render(tree("session-one"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      announce(NEW_TURN_CAPABILITIES)
+      expect(getSessionControls().newTurnDelivery).toBe("supported")
+
+      rerender(tree("session-two"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      expect(getSessionControls().newTurnDelivery).toBe("supported")
+
+      expect(await send({ clientMessageId: "stale", delivery: "new_turn" })).toMatchObject({
+        message: "Message not sent: this connection does not take a delivery declaration.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+
+      announce(NEW_TURN_CAPABILITIES)
+      expect(await send({ clientMessageId: "fresh", delivery: "new_turn" })).toBe("ok")
+      expect(sendChatMessageMock.mock.calls.at(-1)?.[7]).toBe("new_turn")
+    })
+
+    it("refuses an unknown declaration, and any declaration off the Session transport, before sending", async () => {
+      mount("session")
+      expect(await send({ clientMessageId: "unknown", delivery: "inject" })).toMatchObject({
+        message: "Message not sent: the delivery declaration is not valid.",
+        disposition: "not_sent",
+      })
+      expect(await send({
+        clientMessageId: "answer", delivery: "new_turn", metadata: { request_id: "req-1" },
+      })).toMatchObject({
+        message: "A delivery declaration cannot accompany an answer to a request.",
+        disposition: "not_sent",
+      })
+      cleanup()
+      mount("task")
+      expect(await send({ clientMessageId: "task", delivery: "new_turn" })).toMatchObject({
+        message: "A delivery declaration is not supported for this connection.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("a conversation source on a send", () => {
+    const SOURCES = [
+      ["no source", undefined],
+      ["a number", 101],
+      ["a numeric string", "5"],
+      ["null", null],
+    ] as const
+    const TRANSPORTS = ["session", "task"] as const
+    const CASES = SOURCES.flatMap(([label, source]) => TRANSPORTS.map((transport) => [label, transport, source] as const))
+
+    const mount = (transport: "session" | "task") => {
+      render(transport === "session"
+        ? <AppProvider token="token" transport={makeSessionTransport()}><SessionControlsProbe /></AppProvider>
+        : <AppProvider token="token"><SeedRunningTask /><SessionControlsProbe /></AppProvider>)
+      act(() => webSocketOptions.current?.onConnect?.())
+    }
+
+    it.each(CASES)("handles %s on the %s transport", async (_label, transport, source) => {
+      mount(transport)
+      const config = source === undefined
+        ? { clientMessageId: "with-source" }
+        : { clientMessageId: "with-source", sourceTaskId: source }
+
+      const outcome = await act(async () => getSessionControls()
+        .sendMessage("continue", config)
+        .then(() => "ok", (error: unknown) => error))
+
+      if (source === undefined) {
+        expect(outcome).toBe("ok")
+        // The same arguments a send made without a source has always passed.
+        expect(sendChatMessageMock.mock.calls).toEqual([
+          ["continue", undefined, undefined, "with-source", undefined],
+        ])
+        expect(sendChatMessageMock.mock.calls[0]).toHaveLength(5)
+        return
+      }
+      if (transport === "session" && typeof source === "number") {
+        expect(outcome).toBe("ok")
+        expect(sendChatMessageMock.mock.calls).toEqual([
+          ["continue", undefined, undefined, "with-source", undefined, undefined, source],
+        ])
+        return
+      }
+      expect(outcome).toBeInstanceOf(MessageDeliveryError)
+      expect(outcome).toMatchObject({
+        message: typeof source === "number"
+          ? "A conversation source is not supported for this connection."
+          : "Message not sent: the conversation source is not valid.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+    })
+
+    it("refuses a source while a conversation is bound and sends nothing", async () => {
+      mount("session")
+      act(() => webSocketOptions.current?.onMessage?.(taskInfoMessage(150)))
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("bound")
+
+      const outcome = await act(async () => getSessionControls()
+        .sendMessage("continue", { clientMessageId: "bound-source", sourceTaskId: 101 })
+        .then(() => "ok", (error: unknown) => error))
+
+      expect(outcome).toBeInstanceOf(MessageDeliveryError)
+      expect(outcome).toMatchObject({
+        message: "Message not sent: a conversation source can only start a new conversation.",
+        disposition: "not_sent",
+      })
+      expect(sendChatMessageMock).not.toHaveBeenCalled()
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("bound")
+    })
+
+    it("carries a source on the message that starts the replacement conversation", async () => {
+      mount("session")
+      const onMessage = webSocketOptions.current?.onMessage
+      act(() => onMessage?.(taskInfoMessage(150)))
+      const reset = getSessionControls().startNewConversation()
+      await act(async () => {
+        onMessage?.({ type: "conversation_reset", timestamp: "2026-05-27T05:00:03Z", data: {} })
+        await reset
+      })
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("replacement_ready")
+
+      void getSessionControls().sendMessage("continue", { clientMessageId: "replacement-source", sourceTaskId: 101 })
+      await act(async () => {})
+
+      expect(sendChatMessageMock.mock.calls).toEqual([
+        ["continue", undefined, undefined, "replacement-source", undefined, undefined, 101],
+      ])
+    })
+
+    it("passes the uploaded file ids and the source together", async () => {
+      const transport = makeSessionTransport()
+      const fileId = "0b1e5c9e-3f1a-4a63-9b0e-6c1d2f3a4b5c"
+      render(
+        <AppProvider
+          token="token"
+          transport={{ ...transport, session: { ...transport.session, attachments: { accept: ".pdf", maxFiles: 3, maxFileBytes: 1024 } } }}
+        >
+          <SessionControlsProbe />
+        </AppProvider>
+      )
+      act(() => webSocketOptions.current?.onConnect?.())
+
+      await act(async () => {
+        await getSessionControls().sendMessage(
+          "continue",
+          { clientMessageId: "both", sourceTaskId: 101 },
+          [],
+          { uploadedFiles: [{ kind: "uploaded", fileId, name: "a.pdf", size: 1, type: "application/pdf" }] },
+        )
+      })
+
+      expect(sendChatMessageMock).toHaveBeenLastCalledWith(
+        "continue", [], undefined, "both", undefined, { fileIds: [fileId], maxFileIds: 3 }, 101,
+      )
+    })
+
+    it("resends a send with a source once on the new connection with the same id and source", async () => {
+      sendChatMessageMock.mockRejectedValueOnce(
+        new MessageDeliveryError("lost", "outcome_unknown", { connectionLost: true }),
+      )
+      const sessionTree = (identity: string) => (
+        <AppProvider token="token" transport={makeSessionTransport(makeSessionConnection(identity))}>
+          <SessionControlsProbe />
+        </AppProvider>
+      )
+      const { rerender } = render(sessionTree("session-one"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("unbound")
+      const outcome = getSessionControls()
+        .sendMessage("continue", { clientMessageId: "resent-source", sourceTaskId: 101 })
+        .then(() => "ok", (error: Error) => error)
+      await act(async () => {})
+
+      rerender(sessionTree("session-two"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      await act(async () => { expect(await outcome).toBe("ok") })
+
+      expect(sendChatMessageMock.mock.calls.map((call) => [call[3], call[6]])).toEqual([
+        ["resent-source", 101],
+        ["resent-source", 101],
+      ])
+    })
+
+    it("resends a spoken send with the voice marker on the new connection", async () => {
+      sendChatMessageMock.mockRejectedValueOnce(
+        new MessageDeliveryError("lost", "outcome_unknown", { connectionLost: true }),
+      )
+      const sessionTree = (identity: string) => (
+        <AppProvider token="token" transport={makeSessionTransport(makeSessionConnection(identity))}>
+          <SessionControlsProbe />
+        </AppProvider>
+      )
+      const { rerender } = render(sessionTree("session-one"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("unbound")
+      const outcome = getSessionControls()
+        .sendMessage("hello", { clientMessageId: "resent-spoken", inputMode: "voice" })
+        .then(() => "ok", (error: Error) => error)
+      await act(async () => {})
+
+      rerender(sessionTree("session-two"))
+      act(() => webSocketOptions.current?.onConnect?.())
+      await act(async () => { expect(await outcome).toBe("ok") })
+
+      expect(sendChatMessageMock.mock.calls.map((call) => [call[3], call[8]])).toEqual([
+        ["resent-spoken", "voice"],
+        ["resent-spoken", "voice"],
+      ])
+    })
+  })
+
+  it("refuses a second send from the same call stack while the first one starts the replacement conversation", async () => {
+    const acknowledgement = deferred<{ client_message_id: string; turn_id: string }>()
+    sendChatMessageMock.mockReturnValueOnce(acknowledgement.promise)
+    render(
+      <AppProvider token="token" transport={makeSessionTransport()}>
+        <SessionControlsProbe />
+      </AppProvider>
+    )
+    const onMessage = webSocketOptions.current?.onMessage
+    act(() => onMessage?.(taskInfoMessage(150)))
+    const reset = getSessionControls().startNewConversation()
+    await act(async () => {
+      onMessage?.({ type: "conversation_reset", timestamp: "2026-05-27T05:00:03Z", data: {} })
+      await reset
+    })
+    expect(screen.getByTestId("session-conversation-state").textContent).toBe("replacement_ready")
+
+    const { sendMessage } = getSessionControls()
+    const first = sendMessage("first", { clientMessageId: "same-stack-1" })
+    const second = sendMessage("second", { clientMessageId: "same-stack-2", sourceTaskId: 101 })
+
+    await expect(second).rejects.toThrow("The replacement conversation is already starting.")
+    expect(sendChatMessageMock).toHaveBeenCalledTimes(1)
+    expect(sendChatMessageMock.mock.calls[0][0]).toBe("first")
+    await waitFor(() => {
+      expect(screen.getByTestId("session-conversation-state").textContent).toBe("replacement_sending")
+    })
+    await act(async () => {
+      acknowledgement.resolve({ client_message_id: "same-stack-1", turn_id: "same-stack-1" })
+      await first
     })
   })
 
@@ -9454,6 +10113,39 @@ describe("session conversation attachment", () => {
       expect(attachment()).toBe("unsupported")
     })
 
+    it("the new-turn capability is read from the current connection and survives a drop", () => {
+      const newTurnDelivery = () => getSessionControls().newTurnDelivery
+      const NEW_TURN_CAPABILITIES = [...ATTACH_CAPABILITIES, "delivery_new_turn"]
+      const view = render(tree(makeSessionTransport()))
+      act(() => socket()?.onConnect?.())
+      expect(newTurnDelivery()).toBe("unknown")
+
+      act(() => socket()?.onConnectionCapabilities?.(NEW_TURN_CAPABILITIES))
+      expect(newTurnDelivery()).toBe("supported")
+
+      // A drop does not reset it; only the next capabilities frame changes it.
+      wsHarness.isConnected = false
+      view.rerender(tree(makeSessionTransport()))
+      expect(newTurnDelivery()).toBe("supported")
+
+      wsHarness.isConnected = true
+      view.rerender(tree(makeSessionTransport(makeSessionConnection("session-two"))))
+      act(() => socket()?.onConnect?.())
+      expect(newTurnDelivery()).toBe("supported")
+      act(() => socket()?.onConnectionCapabilities?.(ATTACH_CAPABILITIES))
+      expect(newTurnDelivery()).toBe("unsupported")
+    })
+
+    it("ignores a capabilities frame from a socket that is no longer current", () => {
+      const view = render(tree(makeSessionTransport()))
+      const previousOnCapabilities = socket()?.onConnectionCapabilities
+      act(() => socket()?.onConnect?.())
+      view.rerender(tree(makeSessionTransport(makeSessionConnection("session-two"))))
+
+      act(() => previousOnCapabilities?.([...ATTACH_CAPABILITIES, "delivery_new_turn"]))
+      expect(getSessionControls().newTurnDelivery).toBe("unknown")
+    })
+
     it("returns to pending once the connection drops", () => {
       const { rerender, transport } = renderAttached()
       wsHarness.isConnected = false
@@ -9736,6 +10428,112 @@ describe("terminal error frames", () => {
     // The turn is untouched: still running, still processing.
     expect(screen.getByTestId("task-status").textContent).toBe("running")
     expect(screen.getByTestId("processing").textContent).toBe("true")
+  })
+
+  it.each([
+    ["input_review_blocked", "clientErrors.inputReviewBlocked"],
+    ["input_review_unavailable", "clientErrors.inputReviewUnavailable"],
+  ])("renders each %s notice in the conversation panel", async (code, translation) => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <TaskConversationPanel mode="embedded-preview" showProcessView={false} />
+      </AppProvider>
+    )
+
+    const onMessage = webSocketOptions.current?.onMessage
+    expect(onMessage).toBeDefined()
+    act(() => {
+      for (const turnId of ["refusal-1", "refusal-1", "refusal-2"]) {
+        onMessage?.({
+          type: "error",
+          timestamp: "2026-05-27T05:00:02Z",
+          task_id: 1,
+          data: { error_code: code, turn_id: turnId },
+        })
+      }
+    })
+    await waitFor(() => expect(screen.getAllByText(translation)).toHaveLength(2))
+  })
+
+  it("keeps one completed input refusal across live delivery and history replay", async () => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <TaskConversationPanel mode="embedded-preview" showProcessView={false} />
+        <StateProbe />
+      </AppProvider>
+    )
+
+    const refusal = "This request didn't pass input review. Please rephrase it."
+    const payload = {
+      message: refusal,
+      message_type: "input_review_rejected",
+      role: "assistant",
+      display: "chat",
+    }
+    const frame = {
+      type: "trace_event",
+      task_id: 1,
+      timestamp: "2026-05-27T05:00:02Z",
+    }
+    const onMessage = webSocketOptions.current?.onMessage
+    expect(onMessage).toBeDefined()
+    const sendLive = (id: string) => onMessage?.({
+      ...frame,
+      event_type: "agent_message",
+      event_id: id,
+      data: { ...payload, status: "completed" },
+    } as TestWebSocketMessage)
+    const sendReplay = (id: string) => onMessage?.({
+      ...frame,
+      data: {
+        event_type: "agent_message",
+        event_id: id,
+        data: { ...payload, source: "chat_history" },
+      },
+    })
+    const expectRefusalCount = (count: number) => {
+      expect(screen.getAllByText(refusal)).toHaveLength(count)
+      const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+      expect(messages.filter((m: { content: string }) => m.content === refusal)).toEqual(
+        Array.from({ length: count }, () => expect.objectContaining({ status: "completed" }))
+      )
+    }
+
+    act(() => sendLive("chat_message_21"))
+    await waitFor(() => expectRefusalCount(1))
+    expect(screen.getByTestId("task-status")).toHaveTextContent("running")
+    act(() => sendReplay("chat_message_21"))
+    expectRefusalCount(1)
+    act(() => sendLive("chat_message_24"))
+    expectRefusalCount(2)
+  })
+
+  it("does not infer completion from an input refusal replay without a status", async () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+
+    act(() => webSocketOptions.current?.onMessage?.({
+      type: "trace_event",
+      task_id: 1,
+      timestamp: "2026-05-27T05:00:02Z",
+      data: {
+        event_type: "agent_message",
+        event_id: "chat_message_21",
+        data: {
+          message: "Input review temporarily unavailable.",
+          message_type: "input_review_rejected",
+          role: "assistant",
+          display: "chat",
+          source: "chat_history",
+        },
+      },
+    }))
+    const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]")
+    expect(messages).toContainEqual(expect.objectContaining({
+      content: "Input review temporarily unavailable.",
+      status: "running",
+    }))
   })
 
   // The waiting half. A refused resume arrives on the root "error" type
@@ -12573,7 +13371,7 @@ describe("opens the first gate and the session check from one place each", () =>
   // Comments go first: prose may name these actions.
   const code = (file: string) => readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "")
   const callers = (pattern: RegExp) => productionSources(root)
-    .map(file => ({ file: path.relative(root, file), calls: Array.from(code(file).matchAll(pattern)).length }))
+    .map(file => ({ file: path.relative(root, file).split(path.sep).join("/"), calls: Array.from(code(file).matchAll(pattern)).length }))
     .filter(({ calls }) => calls > 0)
 
   it("calls openFirstGate once, from the app context", () => {
@@ -13071,5 +13869,1564 @@ describe("sends in flight", () => {
     await delivery
     expect(renders[renders.length - 1]).toEqual({ taskId: 77, inFlight: false })
     expect(failure).toMatchObject({ disposition: "not_sent" })
+  })
+})
+
+describe("a turn about to start", () => {
+  let latestApp: ReturnType<typeof useApp> | null = null
+  function TurnProbe() {
+    latestApp = useApp()
+    return null
+  }
+  const app = () => {
+    if (!latestApp) throw new Error("TurnProbe is not mounted")
+    return latestApp
+  }
+  const receive = (type: string, fields: Partial<TestWebSocketMessage> = {}) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type, timestamp: "2026-11-17T00:00:00Z", task_id: 5, ...fields,
+    })
+  })
+  const showTask = (status: string, stateVersion: number, fields: Record<string, unknown> = {}) => act(() => {
+    webSocketOptions.current?.onMessage?.(taskInfoMessage(5, { status, state_version: stateVersion, ...fields }))
+  })
+  const send = async () => {
+    sendChatMessageMock.mockResolvedValueOnce({ client_message_id: "turn-1", turn_id: "turn-1" })
+    await act(async () => { await app().sendMessage("hi", { clientMessageId: "turn-1" }) })
+  }
+
+  beforeEach(async () => {
+    latestApp = null
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    wsHarness.loginIdentity = "auth:0"
+    sendChatMessageMock.mockReset()
+    localStorage.clear()
+    render(<AppProvider token="token"><TurnProbe /></AppProvider>)
+    act(() => app().setTaskId(5, { navigate: false }))
+    act(() => webSocketOptions.current?.onConnect?.())
+    showTask("completed", 2)
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+  })
+
+  it("is reported from an accepted send until the task's state moves on", async () => {
+    expect(app().isTurnStarting).toBe(false)
+    await send()
+    expect(app().isTurnStarting).toBe(true)
+
+    // The server shows the finished turn once more before it starts the next.
+    showTask("completed", 2)
+    expect(app().isTurnStarting).toBe(true)
+    showTask("running", 3)
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it.each(["agent_error", "error"])("ends when the server answers the accepted message with %s", async (type) => {
+    await send()
+
+    receive(type, { task_id: 6, error_code: "task_busy", message: "busy" })
+    expect(app().isTurnStarting).toBe(true)
+    receive(type, { error_code: "task_busy", message: "busy" })
+
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("ends when the turn fails before anything else shows it", async () => {
+    await send()
+    receive("task_error", { state_version: 3, status: "failed", message: "failed" })
+    expect(app().state.currentTask?.status).toBe("failed")
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("ends when a task asked to go on fails instead", () => {
+    showTask("paused", 3, { control_state: "resume_requested" })
+    receive("task_error", { state_version: 4, status: "failed", message: "failed" })
+    expect(app().state.currentTask?.status).toBe("failed")
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("is reported for a task stopped only to take in a message", () => {
+    showTask("paused", 3, { control_state: "resume_requested" })
+    expect(app().isTurnStarting).toBe(true)
+
+    showTask("paused", 4, { control_state: "paused" })
+    expect(app().isTurnStarting).toBe(false)
+  })
+})
+
+describe("the task state version gate", () => {
+  const frame = (
+    type: string,
+    fields: Partial<TestWebSocketMessage> = {},
+  ): TestWebSocketMessage => ({ type, timestamp: "2026-11-17T00:00:00Z", task_id: 5, ...fields })
+  const accept = (
+    versions: Map<number, { version: number; runId?: string | null; status?: string }>,
+    message: TestWebSocketMessage,
+  ) => acceptTaskControlVersion(
+    message as Parameters<typeof acceptTaskControlVersion>[0],
+    extractTaskControlEnvelope(message as Parameters<typeof extractTaskControlEnvelope>[0]),
+    versions as Parameters<typeof acceptTaskControlVersion>[2],
+  )
+
+  it("the version gate records the status of an accepted versioned frame and keeps it only across the same version", () => {
+    const versions = new Map<number, { version: number; runId?: string | null; status?: string }>()
+
+    // A frame with a status records it with its version.
+    expect(accept(versions, frame("task_completed", { state_version: 2, status: "completed" }))).toBe(true)
+    expect(versions.get(5)).toMatchObject({ version: 2, status: "completed" })
+
+    // A replayed task_info at the same version that reports no status keeps
+    // the recorded status. Defensive: a frame carrying a version normally
+    // carries its status too, and dropping a known status would only lose
+    // information.
+    expect(accept(versions, taskInfoMessage(5, { state_version: 2, status: undefined }))).toBe(true)
+    expect(versions.get(5)).toMatchObject({ version: 2, status: "completed" })
+
+    // A frame the gate drops as older writes nothing.
+    expect(accept(versions, frame("task_error", { state_version: 1, status: "failed" }))).toBe(false)
+    expect(versions.get(5)).toMatchObject({ version: 2, status: "completed" })
+
+    // A same-version frame of another run does not inherit the status either.
+    expect(accept(versions, frame("task_started", { state_version: 2, run_id: "r2" }))).toBe(true)
+    expect(versions.get(5)).toMatchObject({ version: 2, runId: "r2" })
+    expect(versions.get(5)?.status).toBeUndefined()
+
+    // A newer frame that reports no status does not inherit the older one.
+    expect(accept(versions, frame("task_resumed", { state_version: 3 }))).toBe(true)
+    expect(versions.get(5)?.version).toBe(3)
+    expect(versions.get(5)?.status).toBeUndefined()
+
+    // An unversioned error frame writes nothing, even with a status.
+    expect(accept(versions, frame("agent_error", { status: "failed" }))).toBe(true)
+    expect(versions.get(5)?.version).toBe(3)
+    expect(versions.get(5)?.status).toBeUndefined()
+  })
+})
+
+describe("session message queue", () => {
+  const TASK = 7
+  const CAPABILITIES = ["heartbeat", "conversation_attached", "delivery_new_turn"]
+  type Status = "pending" | "running" | "completed" | "failed" | "paused" | "waiting_for_user"
+  const socket = () => webSocketOptions.current
+  const push = (message: TestWebSocketMessage) => act(async () => { socket()?.onMessage?.(message) })
+
+  // The task row and what the Session server does with a chat frame. A frame
+  // appended to a finished task only reserves a start: the row stays as it was
+  // until the task process takes the start up, and a frame arriving before then
+  // is refused as busy. The row's state reaches the page as frames or snapshots.
+  const makeServer = (initial: { status: Status; version: number }) => {
+    const server = {
+      ...initial,
+      startPending: false,
+      windDown: false,
+      deferAnswers: false,
+      ackGate: null as null | ReturnType<typeof deferred<void>>,
+      refuseHead: null as null | (() => Error),
+      refuseDirect: null as null | (() => Error),
+      accepted: new Set<string>(),
+      frame(type: string, extra: Partial<TestWebSocketMessage> = {}): TestWebSocketMessage {
+        return {
+          type, timestamp: "2026-11-17T00:00:00Z", task_id: TASK, state_version: server.version,
+          status: server.status, task: { id: TASK, status: server.status }, ...extra,
+        }
+      },
+      snapshot: () => server.frame("task_stream_snapshot"),
+      handover() { server.startPending = false; server.status = "running"; server.version += 1 },
+      end(status: Status = "completed") {
+        server.status = status
+        server.version += 1
+        return server.frame(status === "paused" ? "task_paused" : "task_completed")
+      },
+      ask() {
+        server.status = "waiting_for_user"
+        server.version += 1
+        return taskInfoMessage(TASK, { status: server.status, state_version: server.version })
+      },
+      chat: async (...args: unknown[]) => {
+        const id = args[3] as string
+        const declared = args[7] === "new_turn"
+        await server.ackGate?.promise
+        // A message the server already took is acknowledged again, unchanged.
+        if (server.accepted.has(id)) return { client_message_id: id, turn_id: id }
+        if (declared && server.refuseHead) throw server.refuseHead()
+        if (!declared && server.refuseDirect) throw server.refuseDirect()
+        const refuse = (code: "task_busy" | "interaction_response_required") =>
+          new MessageDeliveryError("refused", "rejected", { errorCode: code })
+        if (server.status === "waiting_for_user") {
+          if (declared) throw refuse("interaction_response_required")
+          if (!server.deferAnswers) { server.status = "running"; server.version += 1 }
+        } else if (server.startPending || server.windDown || server.status === "running") {
+          throw refuse("task_busy")
+        } else {
+          server.startPending = true
+        }
+        server.accepted.add(id)
+        return { client_message_id: id, turn_id: id }
+      },
+    }
+    return server
+  }
+
+  const tree = (identity = "session-one") => (
+    <AppProvider token="token" transport={makeSessionTransport(makeSessionConnection(identity), { messageQueue: "enabled" })}>
+      <SessionControlsProbe />
+    </AppProvider>
+  )
+  const connect = async (capabilities: readonly string[] = CAPABILITIES) => {
+    act(() => socket()?.onConnect?.())
+    act(() => socket()?.onConnectionCapabilities?.(capabilities))
+    await push({ type: "conversation_attached", timestamp: "2026-11-17T00:00:00Z", data: { type: "conversation_attached" } })
+  }
+  const mount = async (initial: { status: Status; version: number } = { status: "completed", version: 2 }) => {
+    const server = makeServer(initial)
+    sendChatMessageMock.mockImplementation(server.chat)
+    const view = render(tree())
+    await connect()
+    await push(taskInfoMessage(TASK, { status: initial.status, state_version: initial.version }))
+    return { server, view }
+  }
+  const submit = (text: string) => act(async () => {
+    const id = `id-${text}`
+    const send = () => getSessionControls().sendMessage(text, { clientMessageId: id })
+    return getSessionControls().messageQueue!.submit(text, { hasFiles: false, clientMessageId: id }, send)
+      .then(outcome => outcome, (error: unknown) => error)
+  })
+  const queue = () => getSessionControls().messageQueue!.state
+  const phase = () => queue().phase
+  const sent = () => sendChatMessageMock.mock.calls.map(call => [call[0], call[7] ?? null])
+  const toasts = () => vi.mocked(toast.error).mock.calls.map(call => call[0])
+  // A queued head the task has not yet taken: A is sent, B waits behind it.
+  const startedTurnWithWaitingB = async () => {
+    const mounted = await mount()
+    await submit("A")
+    await submit("B")
+    return mounted
+  }
+
+  beforeEach(() => {
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    sessionControls = null
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    sendRawMessageMock.mockReset()
+    sendRawMessageMock.mockReturnValue("sent")
+    sendChatMessageMock.mockReset()
+    vi.mocked(toast.error).mockClear()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+  })
+
+  it("queue scripts follow the frame order the Session server produces: consecutive messages", async () => {
+    const { server } = await mount()
+    expect(await submit("A")).toBe("sent")
+    expect(await submit("B")).toBe("queued")
+    expect(await submit("C")).toBe("queued")
+    expect(phase()).toMatchObject({ kind: "waiting", since: 2 })
+
+    // The start has not been taken up yet: the retry is refused and unseen.
+    await push(server.snapshot())
+    expect(sent()).toEqual([["A", null], ["B", "new_turn"]])
+    expect(phase()).toMatchObject({ kind: "waiting", since: 2 })
+
+    server.handover()
+    await push(server.snapshot())
+    await push(server.end())
+    expect(sent().slice(2)).toEqual([["B", "new_turn"]])
+    expect(queue().items.map(item => item.text)).toEqual(["C"])
+
+    server.handover()
+    await push(server.snapshot())
+    await push(server.end())
+    server.handover()
+    await push(server.snapshot())
+    await push(server.end())
+    expect(sent().slice(3)).toEqual([["C", "new_turn"]])
+    expect(queue()).toMatchObject({ items: [], phase: { kind: "idle" } })
+    expect(toasts()).toEqual([])
+  })
+
+  it("queue scripts follow the frame order the Session server produces: a start that was never taken up", async () => {
+    const { server } = await startedTurnWithWaitingB()
+    server.startPending = false
+    for (let snapshots = 0; snapshots < 3; snapshots += 1) await push(server.snapshot())
+    // The row never changed, so the first snapshot sends B and the server takes it.
+    expect(sent()).toEqual([["A", null], ["B", "new_turn"]])
+    expect(queue().items).toEqual([])
+    expect(toasts()).toEqual([])
+  })
+
+  it("queue scripts follow the frame order the Session server produces: a refusal while an answered turn winds down", async () => {
+    // The turn that resumed after the visitor's inline answer runs in the web
+    // process, which still refuses new messages for a moment after the turn's
+    // end frame.
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(server.ask())
+    await submit("X")
+    await push(server.frame("task_resumed"))
+    server.windDown = true
+    await push(server.end())
+    expect(sent().at(-1)).toEqual(["B", "new_turn"])
+    expect(phase()).toMatchObject({ kind: "waiting" })
+    expect(toasts()).toEqual([])
+
+    server.windDown = false
+    await push(server.snapshot())
+    expect(sent().filter(([text]) => text === "B")).toHaveLength(2)
+    expect(queue().items).toEqual([])
+  })
+
+  it("queue scripts follow the frame order the Session server produces: a question answered inline", async () => {
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(server.snapshot())
+    await push(server.ask())
+    expect(sent()).toEqual([["A", null]])
+    expect(isAwaitingAnswer(queue())).toBe(true)
+
+    // The visitor answers: sent as a plain message the server takes as the answer.
+    expect(await submit("X")).toBe("sent")
+    expect(sent().at(-1)).toEqual(["X", null])
+    await push(server.frame("task_resumed"))
+    expect(isAwaitingAnswer(queue())).toBe(false)
+    expect(sent()).toHaveLength(2)
+
+    await push(server.end())
+    expect(sent().at(-1)).toEqual(["B", "new_turn"])
+  })
+
+  it("queue scripts follow the frame order the Session server produces: a question answered later", async () => {
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(server.ask())
+    server.deferAnswers = true
+    await submit("X")
+    // The answer is accepted but the row does not move: nothing goes out, and
+    // an unversioned error frame does not read as the turn ending.
+    await push({ type: "agent_error", timestamp: "2026-11-17T00:00:01Z", task_id: TASK, message: "late" })
+    for (let snapshots = 0; snapshots < 3; snapshots += 1) await push(server.snapshot())
+    expect(sent()).toEqual([["A", null], ["X", null]])
+    expect(isAwaitingAnswer(queue())).toBe(false)
+
+    server.deferAnswers = false
+    server.status = "running"
+    server.version += 1
+    await push(server.snapshot())
+    await push(server.end())
+    expect(sent().at(-1)).toEqual(["B", "new_turn"])
+  })
+
+  it.each([
+    ["no one has answered", false],
+    ["the answer is still on its way", true],
+  ])("queue scripts follow the frame order the Session server produces: continuing while a question waits and %s", async (_name, answered) => {
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(server.end("failed"))
+    expect(phase()).toMatchObject({ kind: "held", reason: "turn_failed" })
+    await push(server.ask())
+    if (answered) {
+      server.deferAnswers = true
+      await submit("X")
+    }
+    await act(async () => getSessionControls().messageQueue!.continueSending())
+    // The server refuses the head until the question is answered; no alert.
+    expect(sent().filter(([, delivery]) => delivery).length).toBe(1)
+    expect(phase()).toMatchObject({ kind: "waiting", answerRequired: true })
+    expect(isAwaitingAnswer(queue())).toBe(true)
+    expect(toasts()).toEqual([])
+
+    if (!answered) {
+      await submit("X")
+      await push(server.frame("task_resumed"))
+    } else {
+      server.deferAnswers = false
+      server.status = "running"
+      server.version += 1
+      await push(server.snapshot())
+    }
+    expect(isAwaitingAnswer(queue())).toBe(false)
+    await push(server.end())
+    expect(sent().at(-1)).toEqual(["B", "new_turn"])
+    expect(sent().filter(([text]) => text === "B").length).toBe(2)
+  })
+
+  it.each([
+    ["a failed turn", (server: ReturnType<typeof makeServer>) => server.end("failed"), "turn_failed"],
+    ["a paused turn", (server: ReturnType<typeof makeServer>) => server.end("paused"), "turn_paused"],
+    ["an interrupted turn", (server: ReturnType<typeof makeServer>) => {
+      server.status = "failed"
+      server.version += 1
+      return server.frame("task_error", { code: "external_turn_interrupted" } as Partial<TestWebSocketMessage>)
+    }, "turn_failed"],
+    ["a turn that ended without a frame", (server: ReturnType<typeof makeServer>) => {
+      server.status = "failed"
+      server.version += 1
+      return server.snapshot()
+    }, "turn_failed"],
+  ])("queue scripts follow the frame order the Session server produces: %s holds the queue", async (_name, end, reason) => {
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(end(server))
+    await push(server.snapshot())
+    expect(phase()).toEqual({ kind: "held", reason })
+    expect(sent()).toEqual([["A", null]])
+
+    await submit("D")
+    expect(queue().items.map(item => item.text)).toEqual(["B", "D"])
+    await act(async () => getSessionControls().messageQueue!.continueSending())
+    expect(sent().at(-1)).toEqual(["B", "new_turn"])
+  })
+
+  it("queue scripts follow the frame order the Session server produces: the end frame before the acknowledgement", async () => {
+    const { server } = await mount()
+    server.ackGate = deferred<void>()
+    const first = submit("A")
+    await act(async () => {})
+    expect(await submit("B")).toBe("queued")
+    // The turn fails and says so before the server's answer to A arrives.
+    server.status = "failed"
+    server.version += 1
+    await push(server.frame("task_completed"))
+    server.ackGate.resolve()
+    await first
+    expect(phase()).toEqual({ kind: "held", reason: "turn_failed" })
+    expect(sent()).toEqual([["A", null]])
+  })
+
+  it("holds a message queued behind a direct send that then fails, until the visitor continues", async () => {
+    const { server } = await mount()
+    server.ackGate = deferred<void>()
+    server.refuseDirect = () => new MessageDeliveryError("lost", "outcome_unknown", { errorCode: "message_outcome_unknown" })
+    // A send that does not go through the queue, as a spoken message does.
+    let direct!: Promise<unknown>
+    act(() => { direct = getSessionControls().sendMessage("D", { clientMessageId: "id-D" }, []).catch((error: unknown) => error) })
+    await act(async () => {})
+    expect(await submit("B")).toBe("queued")
+
+    await act(async () => server.ackGate!.resolve())
+    expect(await direct).toMatchObject({ disposition: "outcome_unknown" })
+    expect(sent()).toEqual([["D", null]])
+    expect(phase()).toEqual({ kind: "held", reason: "earlier_send_failed" })
+    expect(queue().items.map(entry => `${entry.text}:${entry.status}`)).toEqual(["B:waiting"])
+    expect(toasts()).toEqual([])
+
+    server.refuseDirect = null
+    await act(async () => getSessionControls().messageQueue!.continueSending())
+    expect(sent()).toEqual([["D", null], ["B", "new_turn"]])
+  })
+
+  it("leaves a direct send refused as busy out of the queue and still sends the message queued behind it", async () => {
+    const { server } = await mount()
+    server.ackGate = deferred<void>()
+    server.refuseDirect = () => new MessageDeliveryError("refused", "rejected", { errorCode: "task_busy" })
+    // A send that does not go through the queue, as a spoken message does.
+    let direct!: Promise<unknown>
+    act(() => { direct = getSessionControls().sendMessage("D", { clientMessageId: "id-D" }, []).catch((error: unknown) => error) })
+    await act(async () => {})
+    expect(await submit("B")).toBe("queued")
+
+    await act(async () => server.ackGate!.resolve())
+    expect(await direct).toMatchObject({ disposition: "rejected", errorCode: "task_busy" })
+    await waitFor(() => expect(sent()).toEqual([["D", null], ["B", "new_turn"]]))
+    expect(queue().items).toEqual([])
+    expect(phase()).toMatchObject({ kind: "waiting" })
+    expect(toasts()).toEqual([])
+  })
+
+  it("puts a direct send refused as busy back in submission order, without holding, while a later message is queued", async () => {
+    const { server } = await mount()
+    server.ackGate = deferred<void>()
+    const first = submit("A")
+    await act(async () => {})
+    expect(await submit("B")).toBe("queued")
+    server.status = "running"
+    await act(async () => server.ackGate!.resolve())
+    expect(await first).toBe("queued")
+    expect(queue().items.map(entry => entry.text)).toEqual(["A", "B"])
+    expect(phase()).toMatchObject({ kind: "waiting" })
+    expect(toasts()).toEqual([])
+  })
+
+  describe("a refused or failed send of the head", () => {
+    const refusal = (disposition: "not_sent" | "rejected" | "outcome_unknown", errorCode: ClientErrorCode | null, retryWithNewId = false) =>
+      () => new MessageDeliveryError("refused", disposition, { errorCode, retryWithNewId })
+    it.each([
+      ["busy", refusal("rejected", "task_busy"), "waiting", false],
+      ["still processing on another connection", refusal("outcome_unknown", "message_acceptance_pending"), "waiting", false],
+      ["not sent", refusal("not_sent", null), "waiting", false],
+      ["id unusable", refusal("rejected", "message_not_accepted", true), "held", true],
+      ["task unavailable", refusal("rejected", "task_unavailable"), "held", true],
+      ["outcome unknown", refusal("outcome_unknown", null), "held", true],
+      ["not a delivery error", () => new Error("boom"), "held", true],
+    ])("lands in its own outcome: %s", async (_name, error, expected, alert) => {
+      const { server } = await startedTurnWithWaitingB()
+      server.handover()
+      server.refuseHead = error
+      await push(server.end())
+      expect(phase().kind).toBe(expected)
+      expect(toasts()).toEqual(alert ? ["messageQueue.held.sendFailed"] : [])
+      expect(queue().items[0].status).toBe(alert ? "failed" : "waiting")
+      if (_name === "id unusable") expect(queue().items[0].clientMessageId).not.toBe("id-B")
+      else expect(queue().items[0].clientMessageId).toBe("id-B")
+      if (!alert) {
+        // Another turn now runs: snapshots at one version neither send again
+        // nor alert while the queue waits it out.
+        const before = sent().length
+        server.handover()
+        for (let snapshots = 0; snapshots < 20; snapshots += 1) await push(server.snapshot())
+        expect(sent()).toHaveLength(before)
+        expect(toasts()).toEqual([])
+        expect(queue().items.map(item => item.status)).toEqual(["waiting"])
+      }
+    })
+  })
+
+  it("the queue is dropped and never sent into another conversation", async () => {
+    await startedTurnWithWaitingB()
+    const callsBefore = sendChatMessageMock.mock.calls.length
+    const reset = getSessionControls().startNewConversation()
+    await act(async () => {
+      socket()?.onMessage?.({ type: "conversation_reset", timestamp: "2026-11-17T00:00:03Z", data: {} })
+      await reset
+    })
+    expect(queue()).toMatchObject({ items: [], phase: { kind: "idle" } })
+    expect(sendChatMessageMock.mock.calls).toHaveLength(callsBefore)
+  })
+
+  it("the queue survives what does not end the conversation", async () => {
+    const { view } = await startedTurnWithWaitingB()
+    // A replaced connection of the same conversation, whose server still takes new turns.
+    view.rerender(tree("session-two"))
+    await connect()
+    expect(queue().items.map(item => item.text)).toEqual(["B"])
+    expect(phase().kind).toBe("waiting")
+  })
+
+  it("holds the queue as failed, once, when a new connection's server stops taking new turns", async () => {
+    const { server, view } = await startedTurnWithWaitingB()
+    expect(getSessionControls().newTurnDelivery).toBe("supported")
+    view.rerender(tree("session-two"))
+    await connect(["heartbeat", "conversation_attached"])
+    expect(getSessionControls().newTurnDelivery).toBe("unsupported")
+    expect(queue().items.map(item => item.status)).toEqual(["failed"])
+    expect(phase()).toEqual({ kind: "held", reason: "send_failed" })
+    expect(toasts()).toEqual(["messageQueue.supportLost"])
+
+    // Nothing is sent, the visitor's own sends go out as before, and continue does nothing.
+    await act(async () => getSessionControls().messageQueue!.continueSending())
+    server.handover()
+    await push(server.end())
+    expect(sent()).toEqual([["A", null]])
+    expect(await submit("N")).toBe("sent")
+    expect(sent().at(-1)).toEqual(["N", null])
+  })
+
+  describe("what a submit does while a message has not finished", () => {
+    const submitWithFiles = (text: string, hasFiles: boolean) => act(async () => {
+      const id = `id-${text}`
+      const send = () => getSessionControls().sendMessage(text, { clientMessageId: id })
+      return getSessionControls().messageQueue!.submit(text, { hasFiles, clientMessageId: id }, send)
+        .then(outcome => outcome, (error: unknown) => error)
+    })
+
+    it.each([
+      ["a message behind a running turn is held", { status: "completed" as const, version: 2 }, async () => {
+        await submit("A")
+        expect(await submit("B")).toBe("queued")
+        return { items: 1, alerts: [] }
+      }],
+      ["a sixth message is refused", { status: "completed" as const, version: 2 }, async () => {
+        await submit("A")
+        for (const text of ["B", "C", "D", "E", "F"]) expect(await submit(text)).toBe("queued")
+        expect(await submit("G")).toMatchObject({ notificationHandled: true })
+        return { items: 5, alerts: ['messageQueue.full:{"count":5}'] }
+      }],
+      ["a message with files is not held", { status: "completed" as const, version: 2 }, async () => {
+        await submit("A")
+        expect(await submitWithFiles("B", true)).toMatchObject({ notificationHandled: true })
+        return { items: 0, alerts: ["messageQueue.filesNotQueued"] }
+      }],
+      ["a direct send refused as busy joins the queue", { status: "running" as const, version: 3 }, async () => {
+        expect(await submit("A")).toBe("queued")
+        return { items: 1, alerts: [] }
+      }],
+      ["a direct send with files refused as busy is not held", { status: "running" as const, version: 3 }, async () => {
+        expect(await submitWithFiles("A", true)).toMatchObject({ notificationHandled: true })
+        return { items: 0, alerts: ["messageQueue.filesNotQueued"] }
+      }],
+    ])("%s", async (_name, initial, run) => {
+      await mount(initial)
+      const expected = await run()
+      expect(queue().items).toHaveLength(expected.items)
+      expect(toasts()).toEqual(expected.alerts)
+    })
+
+    it("a direct send refused as busy is not held once the queue is full", async () => {
+      const { server } = await startedTurnWithWaitingB()
+      for (const text of ["C", "D", "E", "F"]) await submit(text)
+      server.handover()
+      await push(server.ask())
+      // Another tab answered; this page has not heard yet and sends its own answer.
+      server.status = "running"
+      expect(await submit("X")).toMatchObject({ notificationHandled: true })
+      expect(queue().items).toHaveLength(5)
+      expect(toasts()).toEqual(['messageQueue.full:{"count":5}'])
+    })
+
+    it("a direct send refused as busy is not held when the connection stops taking new turns during the send", async () => {
+      const { server } = await mount({ status: "running", version: 3 })
+      server.ackGate = deferred<void>()
+      const first = submit("A")
+      await act(async () => {})
+      act(() => socket()?.onConnectionCapabilities?.(["heartbeat", "conversation_attached"]))
+      server.ackGate.resolve()
+      expect(await first).toMatchObject({ disposition: "rejected", errorCode: "task_busy" })
+      expect(queue().items).toEqual([])
+      expect(toasts()).toEqual([])
+    })
+
+    it("a direct send refused for any other reason throws as it is and is not held", async () => {
+      const { server } = await mount()
+      server.refuseDirect = () => new MessageDeliveryError("gone", "rejected", { errorCode: "task_unavailable" })
+      expect(await submit("A")).toMatchObject({ errorCode: "task_unavailable", disposition: "rejected" })
+      expect(queue()).toMatchObject({ items: [], phase: { kind: "idle" } })
+      expect(toasts()).toEqual([])
+    })
+  })
+
+  describe("the queue is inert unless the page, the transport and the server all offer it", () => {
+    const WITHOUT_NEW_TURNS = ["heartbeat", "conversation_attached"]
+    it.each([
+      ["the page does not ask", undefined],
+      ["the page switches it off", { messageQueue: "disabled" as const }],
+    ])("%s", async (_name, capabilities) => {
+      render(
+        <AppProvider token="token" transport={makeSessionTransport(makeSessionConnection(), capabilities)}>
+          <SessionControlsProbe />
+        </AppProvider>,
+      )
+      await connect()
+      expect(getSessionControls().messageQueue).toBeNull()
+    })
+
+    it("a transport without a Session ignores the page's request", () => {
+      render(
+        <AppProvider token="token" transport={{ capabilities: { messageQueue: "enabled" } }}>
+          <SessionControlsProbe />
+        </AppProvider>,
+      )
+      expect(getSessionControls().messageQueue).toBeNull()
+    })
+
+    it.each([
+      ["the server does not declare new turns", WITHOUT_NEW_TURNS],
+      ["the server's capabilities have not arrived", null],
+    ])("sends as before when %s", async (_name, frames) => {
+      const server = makeServer({ status: "running", version: 3 })
+      sendChatMessageMock.mockImplementation(server.chat)
+      render(tree())
+      if (frames) await connect(frames)
+      else {
+        act(() => socket()?.onConnect?.())
+        await push({ type: "conversation_attached", timestamp: "2026-11-17T00:00:00Z", data: { type: "conversation_attached" } })
+      }
+      await push(taskInfoMessage(TASK, { status: "running", state_version: 3 }))
+      // The refusal reaches the caller as it is: nothing is held or alerted.
+      expect(await submit("A")).toMatchObject({ disposition: "rejected", errorCode: "task_busy" })
+      expect(sent()).toEqual([["A", null]])
+      expect(queue().items).toEqual([])
+      expect(toasts()).toEqual([])
+      server.handover()
+      await push(server.snapshot())
+      await push(server.end())
+      expect(sent()).toEqual([["A", null]])
+    })
+  })
+
+  describe("the head waits for every send check", () => {
+    // B is the head and its turn has ended, but something still holds it back.
+    const onceHeld = async (hold: (server: ReturnType<typeof makeServer>) => Promise<void> | void) => {
+      const { server, view } = await startedTurnWithWaitingB()
+      server.handover()
+      await hold(server)
+      await push(server.end())
+      return { server, view }
+    }
+    const headSends = () => sent().filter(([text]) => text === "B")
+
+    it("another delivery is in flight", async () => {
+      let release!: () => void
+      const { server } = await onceHeld(async current => {
+        current.ackGate = deferred<void>()
+        release = () => current.ackGate!.resolve()
+        void getSessionControls().sendMessage("Z", { clientMessageId: "id-Z" }).catch(() => undefined)
+        await act(async () => {})
+      })
+      expect(phase()).toEqual({ kind: "ready" })
+      expect(headSends()).toHaveLength(0)
+      await act(async () => release())
+      expect(headSends()).toHaveLength(1)
+      expect(server.accepted.has("id-Z")).toBe(true)
+    })
+
+    it("the new connection has not announced attach completion", async () => {
+      const { server, view } = await startedTurnWithWaitingB()
+      server.handover()
+      view.rerender(tree("session-two"))
+      act(() => socket()?.onConnect?.())
+      expect(getSessionControls().sessionConversationState).toBe("bound")
+      await push(server.end())
+      expect(phase()).toEqual({ kind: "ready" })
+      expect(headSends()).toHaveLength(0)
+      await connect()
+      expect(headSends()).toHaveLength(1)
+    })
+
+    it("the conversation is no longer bound", async () => {
+      let release!: () => void
+      const { server } = await onceHeld(async current => {
+        current.ackGate = deferred<void>()
+        release = () => current.ackGate!.resolve()
+        void getSessionControls().sendMessage("Z", { clientMessageId: "id-Z" }).catch(() => undefined)
+        await act(async () => {})
+      })
+      await push({ type: "conversation_reload_required", timestamp: "2026-11-17T00:00:02Z", task_id: TASK })
+      expect(getSessionControls().sessionConversationState).toBe("reload_required")
+      await act(async () => release())
+      expect(headSends()).toHaveLength(0)
+      expect(server.accepted.has("id-B")).toBe(false)
+      // Nothing was attempted: the head is still ready and untouched.
+      expect(phase()).toEqual({ kind: "ready" })
+      expect(queue().items.map(item => item.status)).toEqual(["waiting"])
+      expect(toasts()).toEqual([])
+    })
+  })
+
+  describe("a head in flight when the connection changes", () => {
+    it("is sent again on the new connection as the same declared message", async () => {
+      const { server, view } = await startedTurnWithWaitingB()
+      server.handover()
+      sendChatMessageMock.mockImplementationOnce(async () => {
+        throw new MessageDeliveryError("lost", "outcome_unknown", { connectionLost: true })
+      })
+      await push(server.end())
+      expect(headCalls()).toHaveLength(1)
+      view.rerender(tree("session-two"))
+      act(() => socket()?.onConnect?.())
+      await connect()
+      expect(headCalls()).toHaveLength(2)
+      expect(headCalls().map(call => [call[3], call[7]])).toEqual([["id-B", "new_turn"], ["id-B", "new_turn"]])
+      expect(queue().items).toEqual([])
+      expect(phase()).toMatchObject({ kind: "waiting" })
+      expect(toasts()).toEqual([])
+    })
+
+    it("is dropped on acknowledgement when the new server stops taking new turns, and sent again as the same message once it does", async () => {
+      const { server, view } = await startedTurnWithWaitingB()
+      server.handover()
+      server.ackGate = deferred<void>()
+      await push(server.end())
+      expect(queue().items.map(item => item.status)).toEqual(["sending"])
+
+      view.rerender(tree("session-two"))
+      await connect(["heartbeat", "conversation_attached"])
+      expect(queue().items.map(item => item.status)).toEqual(["failed"])
+      expect(toasts()).toEqual(["messageQueue.supportLost"])
+      await act(async () => server.ackGate!.resolve())
+      // The late acknowledgement is not applied.
+      expect(queue().items.map(item => [item.clientMessageId, item.status])).toEqual([["id-B", "failed"]])
+      expect(toasts()).toEqual(["messageQueue.supportLost"])
+
+      view.rerender(tree("session-three"))
+      await connect()
+      await act(async () => getSessionControls().messageQueue!.continueSending())
+      expect(headCalls().map(call => [call[3], call[7]])).toEqual([["id-B", "new_turn"], ["id-B", "new_turn"]])
+      expect(queue().items).toEqual([])
+      expect(phase()).toMatchObject({ kind: "waiting" })
+    })
+    const headCalls = () => sendChatMessageMock.mock.calls.filter(call => call[0] === "B")
+  })
+
+  it("holds a message sent after the one that created the task", async () => {
+    const server = makeServer({ status: "completed", version: 0 })
+    sendChatMessageMock.mockImplementation(server.chat)
+    render(tree())
+    await connect()
+    expect(await submit("A")).toBe("sent")
+    // The server created the task and announced it after acknowledging A.
+    server.startPending = false
+    server.status = "pending"
+    server.version = 1
+    expect(phase()).toMatchObject({ kind: "waiting", since: undefined })
+    await push(taskInfoMessage(TASK, { status: "pending", state_version: 1 }))
+    expect(phase()).toMatchObject({ kind: "waiting", since: undefined })
+    expect(await submit("B")).toBe("queued")
+    expect(sent()).toEqual([["A", null]])
+
+    server.status = "running"
+    server.version = 2
+    await push(server.snapshot())
+    await push(server.end())
+    expect(sent()).toEqual([["A", null], ["B", "new_turn"]])
+    expect(queue().items).toEqual([])
+  })
+
+  it("an unchanged observation leaves the queue's state object alone", async () => {
+    const { server } = await startedTurnWithWaitingB()
+    server.handover()
+    await push(server.snapshot())
+    const before = queue()
+    await push(server.snapshot())
+    expect(queue()).toBe(before)
+  })
+
+  describe("sending a queued message into the turn in progress", () => {
+    const NOW_CAPABILITIES = [...CAPABILITIES, "delivery_send_now"]
+    const refusal = (code: ClientErrorCode, retryWithNewId = false) =>
+      new MessageDeliveryError("refused", "rejected", { errorCode: code, retryWithNewId })
+    const lost = () => new MessageDeliveryError("lost", "outcome_unknown", { connectionLost: true })
+    const liveFrames = () => sendChatMessageMock.mock.calls.filter(call => call[7] === "send_now").map(call => call[3])
+    const newTurnFrames = () => sendChatMessageMock.mock.calls.filter(call => call[7] === "new_turn").map(call => [call[0], call[3]])
+    const sendNow = (id: string) => act(async () => getSessionControls().messageQueue!.sendNow(id))
+    const echo = (id: string) => push({
+      type: "trace_event", task_id: TASK, timestamp: "2026-11-17T00:00:02Z",
+      data: { event_id: `echo-${id}`, event_type: "user_message", data: { message: id, turn_id: id } },
+    })
+    // The socket layer nests the server's own fields of a frame it has no
+    // shape for inside `data`; the provider is fed what that layer produces.
+    const returned = (id: string, reason: string, taskId = TASK) => push({
+      type: "live_input_returned", task_id: taskId, timestamp: "2026-11-17T00:00:02Z", data: { turn_id: id, reason },
+    } as TestWebSocketMessage)
+    // In steps, because a retry is scheduled by an effect that runs once the
+    // step's updates have been applied.
+    const advance = async (ms: number) => {
+      for (let left = ms; left > 0; left -= 1000) await act(async () => { await vi.advanceTimersByTimeAsync(Math.min(left, 1000)) })
+    }
+    const insert = (id: string) => queue().items.find(entry => entry.clientMessageId === id)?.insert
+
+    // A running turn with A and B queued behind it. `live.reply` answers each
+    // request into the turn: it may refuse, wait or return.
+    const startRunning = async (capabilities: readonly string[] = NOW_CAPABILITIES) => {
+      const server = makeServer({ status: "running", version: 3 })
+      const live = {
+        attempts: 0, active: 0, mostActive: 0,
+        // When set, the acknowledgement says the message is already in the
+        // conversation.
+        applied: false,
+        reply: (async () => undefined) as (id: string, attempt: number) => Promise<void>,
+      }
+      sendChatMessageMock.mockImplementation(async (...args: unknown[]) => {
+        if (args[7] !== "send_now") return server.chat(...args)
+        live.attempts += 1
+        live.active += 1
+        live.mostActive = Math.max(live.mostActive, live.active)
+        try {
+          await live.reply(args[3] as string, live.attempts)
+          return { client_message_id: args[3], turn_id: args[3], ...(live.applied ? { live_input: "applied" } : {}) }
+        } finally {
+          live.active -= 1
+        }
+      })
+      const view = render(tree())
+      await connect(capabilities)
+      await push(taskInfoMessage(TASK, { status: "running", state_version: 3 }))
+      expect(await submit("A")).toBe("queued")
+      expect(await submit("B")).toBe("queued")
+      return { server, live, view }
+    }
+    const statuses = () => queue().items.map(entry => `${entry.text}:${entry.status}${entry.next ? ":next" : ""}`)
+
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+
+    it.each([
+      ["only a heartbeat", ["heartbeat"], false],
+      ["attach completion", ["heartbeat", "conversation_attached"], false],
+      ["new turns", CAPABILITIES, true],
+    ])("hides send-now and never sends it without the capability [%s]", async (_name, capabilities, holdsMessages) => {
+      const server = makeServer({ status: "running", version: 3 })
+      sendChatMessageMock.mockImplementation(server.chat)
+      render(tree())
+      await connect(capabilities)
+      await push(taskInfoMessage(TASK, { status: "running", state_version: 3 }))
+      if (holdsMessages) {
+        expect(await submit("A")).toBe("queued")
+        expect(queue().items).toHaveLength(1)
+      }
+      expect(getSessionControls().sendNowDelivery).toBe("unsupported")
+      const before = queue()
+      await sendNow("id-A")
+      expect(queue()).toBe(before)
+      expect(liveFrames()).toEqual([])
+    })
+
+    it("sends the message first, once, without a bubble of its own", async () => {
+      await startRunning()
+      await sendNow("id-B")
+      await sendNow("id-B")
+      expect(liveFrames()).toEqual(["id-B"])
+      expect(statuses()).toEqual(["B:inserting", "A:waiting"])
+      expect(getSessionControls().state.messages).toEqual([])
+      await echo("id-B")
+      expect(statuses()).toEqual(["A:waiting"])
+    })
+
+    it("does not send into a turn that waits on an answer", async () => {
+      const { server } = await startRunning()
+      await push(server.ask())
+      await sendNow("id-A")
+      expect(liveFrames()).toEqual([])
+      expect(statuses()).toEqual(["A:waiting", "B:waiting"])
+    })
+
+    it.each([
+      ["no run", () => refusal("live_input_not_running"), ["A:waiting:next", "B:waiting"], null],
+      ["a pending question", () => refusal("interaction_response_required"), ["A:waiting:next", "B:waiting"], null],
+      ["unavailable", () => refusal("live_input_unavailable"), ["A:failed", "B:waiting"], "messageQueue.held.sendFailed"],
+      ["outcome unknown", () => refusal("live_input_outcome_unknown"), ["A:failed", "B:waiting"], "clientErrors.liveInputOutcomeUnknown"],
+      ["an unusable id", () => refusal("message_id_conflict", true), ["A:failed", "B:waiting"], "messageQueue.held.sendFailed"],
+      ["not sent", () => new MessageDeliveryError("no", "not_sent", {}), ["A:waiting", "B:waiting"], null],
+    ])("a refusal for %s lands in its own outcome", async (_name, error, expected, alert) => {
+      const { live } = await startRunning()
+      live.reply = async () => { throw error() }
+      await sendNow("id-A")
+      expect(statuses()).toEqual(expected)
+      expect(toasts()).toEqual(alert ? [alert] : [])
+      if (alert) expect(phase().kind).toBe("held")
+    })
+
+    it.each([
+      ["has", true],
+      ["lacks", false],
+    ])("waits for the new connection's capabilities before sending again [the new connection %s send-now]", async (_name, has) => {
+      const { live, view } = await startRunning()
+      live.reply = async () => { throw lost() }
+      await sendNow("id-A")
+      live.reply = async () => undefined
+      view.rerender(tree("session-two"))
+      act(() => socket()?.onConnect?.())
+      expect(liveFrames()).toEqual(["id-A"])
+      await connect(has ? NOW_CAPABILITIES : CAPABILITIES)
+      if (has) {
+        expect(liveFrames()).toEqual(["id-A", "id-A"])
+        expect(statuses()[0]).toBe("A:inserting")
+        expect(insert("id-A")).toMatchObject({ connection: "session-two", confirmed: true })
+      } else {
+        expect(liveFrames()).toEqual(["id-A"])
+        expect(statuses()).toEqual(["A:failed", "B:waiting"])
+        expect(phase()).toEqual({ kind: "held", reason: "send_now_unknown" })
+        expect(toasts()).toEqual(["clientErrors.liveInputOutcomeUnknown"])
+      }
+    })
+
+    it.each([
+      ["run_ended", "waiting"], ["run_ended", "ready"], ["run_ended", "held"],
+      ["not_applied", "waiting"], ["not_applied", "ready"], ["not_applied", "held"],
+    ])("a returned message goes first [%s %s]", async (reason, when) => {
+      const { server } = await startRunning()
+      await sendNow("id-A")
+      if (when !== "waiting") await push(server.end(when === "held" ? "failed" : "completed"))
+      await returned("id-A", reason)
+      // A ready queue sends the head at once, so only the other two phases
+      // still show it first in the list.
+      const head = queue().items[0]
+      if (when !== "ready") expect(head).toMatchObject({ text: "A", status: "waiting", next: true, seq: 0 })
+      if (when === "waiting") await push(server.end())
+      if (when === "held") await act(async () => getSessionControls().messageQueue!.continueSending())
+      const [first] = newTurnFrames()
+      expect(first[0]).toBe("A")
+      if (reason === "not_applied") expect(first[1]).not.toBe("id-A")
+      else expect(first[1]).toBe("id-A")
+      if (when !== "ready") expect(first[1]).toBe(head.clientMessageId)
+    })
+
+    it("sends no queued message as a new turn while a send-now acknowledgement is pending", async () => {
+      const { server, live } = await startRunning()
+      // A could not join this turn and now goes out first on the next one, so
+      // the head is a waiting message and only the pending acknowledgement
+      // keeps it from going out when the turn ends.
+      live.reply = async () => { throw refusal("live_input_not_running") }
+      await sendNow("id-A")
+      const ack = deferred<void>()
+      live.reply = () => ack.promise
+      await sendNow("id-B")
+      expect(statuses()).toEqual(["A:waiting:next", "B:inserting"])
+      await push(server.end())
+      await push(server.snapshot())
+      expect(newTurnFrames()).toEqual([])
+      await act(async () => { ack.resolve() })
+      expect(newTurnFrames()[0]).toEqual(["A", "id-A"])
+    })
+
+    it("sends again once when the turn ended without the message being taken in", async () => {
+      const { server, live } = await startRunning()
+      await sendNow("id-A")
+      live.reply = async (_id, attempt) => { if (attempt === 2) throw refusal("live_input_not_running") }
+      await push(server.end())
+      await push(server.snapshot())
+      await push(server.snapshot())
+      expect(liveFrames()).toEqual(["id-A", "id-A"])
+      expect(newTurnFrames()[0]).toEqual(["A", "id-A"])
+    })
+
+    describe("when the turn has not started yet", () => {
+      const notStarted = (until: number) => async (_id: string, attempt: number) => {
+        if (attempt <= until) throw refusal("live_input_not_started")
+      }
+      it("sends again after a second and the message is taken in", async () => {
+        const { live } = await startRunning()
+        live.reply = notStarted(1)
+        await sendNow("id-A")
+        expect(statuses()[0]).toBe("A:inserting")
+        expect(liveFrames()).toHaveLength(1)
+        await advance(999)
+        expect(liveFrames()).toHaveLength(1)
+        await advance(1)
+        expect(liveFrames()).toHaveLength(2)
+        expect(insert("id-A")).toMatchObject({ confirmed: true, retries: 1, retryAt: undefined })
+        expect(live.mostActive).toBe(1)
+      })
+
+      it("gives up after six sends and goes first on the next turn", async () => {
+        const { live } = await startRunning()
+        live.reply = notStarted(99)
+        await sendNow("id-A")
+        await advance(10_000)
+        expect(liveFrames()).toHaveLength(6)
+        expect(statuses()).toEqual(["A:waiting:next", "B:waiting"])
+        expect(live.mostActive).toBe(1)
+      })
+
+      it.each([
+        ["the visitor deletes it", (id: string) => getSessionControls().messageQueue!.remove(id)],
+        ["the visitor clears the queue", () => getSessionControls().messageQueue!.clear()],
+      ])("stops when %s", async (_name, act_) => {
+        const { live } = await startRunning()
+        live.reply = notStarted(99)
+        await sendNow("id-A")
+        await act(async () => act_("id-A"))
+        await advance(10_000)
+        expect(liveFrames()).toHaveLength(1)
+        expect(queue().items.some(entry => entry.text === "A")).toBe(false)
+      })
+
+      it("keeps the count across a disconnect and sends once the new connection has the capability", async () => {
+        const { live, view } = await startRunning()
+        live.reply = notStarted(1)
+        await sendNow("id-A")
+        view.rerender(tree("session-two"))
+        act(() => socket()?.onConnect?.())
+        await advance(3000)
+        expect(liveFrames()).toHaveLength(1)
+        await connect(NOW_CAPABILITIES)
+        expect(liveFrames()).toHaveLength(2)
+        expect(insert("id-A")).toMatchObject({ retries: 1, confirmed: true })
+      })
+
+      it("fails the message when the new connection has no capability", async () => {
+        const { live, view } = await startRunning()
+        live.reply = notStarted(99)
+        await sendNow("id-A")
+        view.rerender(tree("session-two"))
+        await connect(CAPABILITIES)
+        await advance(10_000)
+        expect(liveFrames()).toHaveLength(1)
+        expect(statuses()).toEqual(["A:failed", "B:waiting"])
+        expect(phase()).toEqual({ kind: "held", reason: "send_now_unknown" })
+      })
+
+      it("goes first on the next turn when the turn failed to start", async () => {
+        const { server, live } = await startRunning()
+        live.reply = async (_id, attempt) => {
+          throw refusal(attempt === 1 ? "live_input_not_started" : "live_input_not_running")
+        }
+        await sendNow("id-A")
+        await advance(1000)
+        expect(statuses()).toEqual(["A:waiting:next", "B:waiting"])
+        await push(server.end("failed"))
+        await act(async () => getSessionControls().messageQueue!.continueSending())
+        expect(newTurnFrames()[0]).toEqual(["A", "id-A"])
+      })
+
+      it("does not send again early when the turn ends while the retry waits", async () => {
+        const { server, live } = await startRunning()
+        live.reply = async (_id, attempt) => {
+          throw refusal(attempt === 1 ? "live_input_not_started" : "live_input_not_running")
+        }
+        await sendNow("id-A")
+        await push(server.end())
+        await push(server.snapshot())
+        expect(liveFrames()).toHaveLength(1)
+        await advance(999)
+        expect(liveFrames()).toHaveLength(1)
+        await advance(1)
+        expect(liveFrames()).toHaveLength(2)
+        expect(live.mostActive).toBe(1)
+      })
+
+      it("late ack after not started keeps the retry wait", async () => {
+        const { live } = await startRunning()
+        const gate = deferred<void>()
+        live.reply = async (_id, attempt) => { if (attempt === 1) await gate.promise }
+        await sendNow("id-A")
+        await returned("id-A", "not_started")
+        await act(async () => gate.resolve())
+        expect(insert("id-A")).toMatchObject({ confirmed: false, inFlight: false, retries: 1 })
+        expect(insert("id-A")?.retryAt).toEqual(expect.any(Number))
+        await advance(1000)
+        expect(liveFrames()).toHaveLength(2)
+        await advance(5000)
+        expect(liveFrames()).toHaveLength(2)
+      })
+    })
+
+    it("history replay bubble does not mark send-now applied", async () => {
+      const { view } = await startRunning()
+      await sendNow("id-A")
+      view.rerender(tree("session-two"))
+      act(() => socket()?.onConnect?.())
+      act(() => socket()?.onConnectionCapabilities?.(NOW_CAPABILITIES))
+      await echo("id-A")
+      expect(statuses()[0]).toBe("A:inserting")
+      await push({ type: "conversation_attached", timestamp: "2026-11-17T00:00:00Z", data: { type: "conversation_attached" } })
+      await echo("id-A")
+      expect(statuses()).toEqual(["B:waiting"])
+    })
+
+    describe("an acknowledgement saying the message is already in the conversation", () => {
+      const userBubbles = (id: string) =>
+        getSessionControls().state.messages.filter(m => m.role === "user" && m.id === `msg-user-turn-${id}`)
+
+      it("a resend after the replay removes the row and leaves one bubble", async () => {
+        const { live, view } = await startRunning()
+        live.reply = async (_id, attempt) => { if (attempt === 1) throw lost() }
+        await sendNow("id-A")
+        view.rerender(tree("session-two"))
+        act(() => socket()?.onConnect?.())
+        act(() => socket()?.onConnectionCapabilities?.(NOW_CAPABILITIES))
+        await echo("id-A")
+        expect(statuses()[0]).toBe("A:inserting")
+        live.applied = true
+        await push({ type: "conversation_attached", timestamp: "2026-11-17T00:00:00Z", data: { type: "conversation_attached" } })
+        await advance(1000)
+        expect(liveFrames()).toHaveLength(2)
+        expect(statuses()).toEqual(["B:waiting"])
+        expect(userBubbles("id-A")).toHaveLength(1)
+      })
+
+      it("a resend after the turn ended removes the row", async () => {
+        const { server, live } = await startRunning()
+        await sendNow("id-A")
+        expect(insert("id-A")).toMatchObject({ confirmed: true })
+        live.applied = true
+        await push(server.end())
+        await push(server.snapshot())
+        await advance(1000)
+        expect(liveFrames()).toHaveLength(2)
+        expect(statuses()).not.toContain("A:inserting")
+        expect(queue().items.some(entry => entry.clientMessageId === "id-A")).toBe(false)
+      })
+
+      it("draws the bubble that no echo brought, once", async () => {
+        const { server, live } = await startRunning()
+        await sendNow("id-A")
+        expect(userBubbles("id-A")).toHaveLength(0)
+        live.applied = true
+        await push(server.end())
+        await push(server.snapshot())
+        await advance(1000)
+        expect(queue().items.some(entry => entry.clientMessageId === "id-A")).toBe(false)
+        const bubbles = userBubbles("id-A")
+        expect(bubbles).toHaveLength(1)
+        expect(bubbles[0]).toMatchObject({ content: "A", isOptimistic: true })
+        await echo("id-A")
+        expect(userBubbles("id-A")).toHaveLength(1)
+        expect(userBubbles("id-A")[0].isOptimistic).toBeFalsy()
+      })
+
+      it("after the live echo leaves one bubble that is not optimistic", async () => {
+        const { live } = await startRunning()
+        const gate = deferred<void>()
+        live.reply = async () => { await gate.promise }
+        await sendNow("id-A")
+        await echo("id-A")
+        expect(queue().items.some(entry => entry.clientMessageId === "id-A")).toBe(false)
+        expect(userBubbles("id-A")).toHaveLength(1)
+        live.applied = true
+        await act(async () => gate.resolve())
+        const bubbles = userBubbles("id-A")
+        expect(bubbles).toHaveLength(1)
+        expect(bubbles[0].isOptimistic).toBeFalsy()
+      })
+
+      it("for a message no longer listed changes nothing", async () => {
+        const { live } = await startRunning()
+        const gate = deferred<void>()
+        live.reply = async () => { await gate.promise }
+        await sendNow("id-A")
+        await echo("id-A")
+        expect(queue().items.some(entry => entry.clientMessageId === "id-A")).toBe(false)
+        const before = queue()
+        const messagesBefore = getSessionControls().state.messages
+        live.applied = true
+        await act(async () => gate.resolve())
+        expect(queue()).toBe(before)
+        expect(getSessionControls().state.messages).toBe(messagesBefore)
+      })
+
+      it("for a message whose row went away without a bubble draws none", async () => {
+        const { live } = await startRunning()
+        const gate = deferred<void>()
+        live.reply = async () => { await gate.promise }
+        await sendNow("id-A")
+        await returned("id-A", "taken")
+        expect(queue().items.some(entry => entry.clientMessageId === "id-A")).toBe(false)
+        expect(userBubbles("id-A")).toHaveLength(0)
+        live.applied = true
+        await act(async () => gate.resolve())
+        expect(userBubbles("id-A")).toHaveLength(0)
+      })
+
+      it("is not assumed when the acknowledgement has no marker", async () => {
+        await startRunning()
+        await sendNow("id-A")
+        expect(statuses()[0]).toBe("A:inserting")
+        expect(insert("id-A")).toMatchObject({ confirmed: true })
+        expect(userBubbles("id-A")).toHaveLength(0)
+      })
+    })
+
+    it.each([
+      ["an unknown reason", "id-A", "something_new"],
+      ["a turn id that is not in the list", "unknown-id", "run_ended"],
+    ])("ignores a returned message with %s", async (_name, id, reason) => {
+      await startRunning()
+      await sendNow("id-A")
+      const before = queue()
+      await returned(id, reason)
+      expect(queue()).toBe(before)
+      expect(statuses()[0]).toBe("A:inserting")
+    })
+
+    it("a returned message for another task requires a reload and leaves the queue as it was", async () => {
+      await startRunning()
+      await sendNow("id-A")
+      const before = queue()
+      await returned("id-A", "run_ended", TASK + 1)
+      expect(getSessionControls().sessionConversationState).toBe("reload_required")
+      expect(queue()).toBe(before)
+    })
+
+    it("ignores a returned message that names no task", async () => {
+      await startRunning()
+      await sendNow("id-A")
+      const before = queue()
+      await push({
+        type: "live_input_returned", timestamp: "2026-11-17T00:00:02Z", data: { turn_id: "id-A", reason: "run_ended" },
+      } as TestWebSocketMessage)
+      expect(queue()).toBe(before)
+      expect(statuses()[0]).toBe("A:inserting")
+    })
+
+    // Both server-side causes (an injection proven unwritten, a claim that failed
+    // to commit and was withdrawn) arrive as the same frame, so one case covers
+    // what the browser does with either.
+    it("not applied send-now switches to a new id", async () => {
+      const { server } = await startRunning()
+      await sendNow("id-A")
+      await returned("id-A", "not_applied")
+      const [head] = queue().items
+      expect(head).toMatchObject({ text: "A", status: "waiting", next: true, seq: 0 })
+      expect(head.clientMessageId).not.toBe("id-A")
+      await push(server.end())
+      expect(newTurnFrames()[0]).toEqual(["A", head.clientMessageId])
+    })
+  })
+
+  describe("opening the chat with a message while the queue sends", () => {
+    const resetConfirmed = () => push({ type: "conversation_reset", timestamp: "2026-11-17T00:00:03Z", data: {} } as TestWebSocketMessage)
+    // A is sent, B waits behind it, and the turn ends so that B is next.
+    const nextIsB = async () => {
+      const mounted = await startedTurnWithWaitingB()
+      mounted.server.handover()
+      return mounted
+    }
+
+    it("sends nothing from the old conversation once the new one is requested", async () => {
+      const { server } = await nextIsB()
+      let reset!: Promise<void>
+      act(() => { reset = getSessionControls().startNewConversation() })
+      await push(server.end())
+      expect(sent()).toEqual([["A", null]])
+      // The held message is not failed or reported: it is simply not sent.
+      expect(toasts()).toEqual([])
+      expect(queue().items.map(item => item.status)).toEqual(["waiting"])
+      await resetConfirmed()
+      await act(async () => reset)
+      expect(queue()).toMatchObject({ items: [], phase: { kind: "idle" } })
+      await act(async () => getSessionControls().sendMessage("host", { clientMessageId: "id-host" }))
+      expect(sent()).toEqual([["A", null], ["host", null]])
+    })
+
+    it("does not send a held queue's head when the visitor continues while a new conversation is being started", async () => {
+      const { server } = await nextIsB()
+      server.refuseHead = () => new MessageDeliveryError("refused", "rejected", { errorCode: "task_unavailable" })
+      await push(server.end())
+      expect(queue().items.map(item => item.status)).toEqual(["failed"])
+      expect(toasts()).toEqual(["messageQueue.held.sendFailed"])
+      const callsBefore = sendChatMessageMock.mock.calls.length
+
+      let reset!: Promise<void>
+      act(() => { reset = getSessionControls().startNewConversation() })
+      await act(async () => getSessionControls().messageQueue!.continueSending())
+      expect(sendChatMessageMock.mock.calls).toHaveLength(callsBefore)
+      expect(toasts()).toEqual(["messageQueue.held.sendFailed"])
+      expect(queue().items.map(item => item.status)).toEqual(["waiting"])
+
+      await resetConfirmed()
+      await act(async () => reset)
+    })
+
+    it("refuses the new conversation while the head is in flight and keeps the queue as it was", async () => {
+      const { server } = await nextIsB()
+      server.ackGate = deferred<void>()
+      await push(server.end())
+      expect(sent()).toEqual([["A", null], ["B", "new_turn"]])
+      await expect(act(async () => getSessionControls().startNewConversation())).rejects.toThrow(/blocked/)
+      expect(getSessionControls().sessionConversationState).toBe("bound")
+      expect(queue().items.map(item => [item.text, item.status])).toEqual([["B", "sending"]])
+
+      await act(async () => server.ackGate!.resolve())
+      expect(queue()).toMatchObject({ items: [], phase: { kind: "waiting" } })
+      expect(toasts()).toEqual([])
+    })
+  })
+})
+
+describe("assistant answer identity across live delivery and replay", () => {
+  const ANSWER = "The refund was issued."
+  const SECOND = "A different question."
+
+  beforeEach(() => {
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    apiRequestMock.mockReset()
+    localStorage.clear()
+    ;(window as typeof window & { clearDuplicateMessageCache?: () => void })
+      .clearDuplicateMessageCache?.()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.useRealTimers()
+  })
+
+  const mount = () => render(
+    <AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>,
+  )
+
+  const deliver = (frame: Record<string, unknown>) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type: "trace_event", task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...frame,
+    } as never)
+  })
+
+  const aiMessage = (event_id: string, content = ANSWER, extra: Record<string, unknown> = {}) => deliver({
+    event_type: "ai_message", event_id,
+    data: { content, status: "completed", ...extra },
+  })
+
+  // The transcript copy of an answer: an agent_message row that carries its
+  // own event id, different from the trace row's.
+  const chatRecord = (event_id: string, content = ANSWER, extra: Record<string, unknown> = {}) => deliver({
+    event_type: "agent_message", event_id,
+    data: {
+      message: content, role: "assistant", source: "chat_history", display: "chat",
+      expect_response: false, ...extra,
+    },
+  })
+
+  const elapse = (ms: number) => act(() => { vi.advanceTimersByTime(ms) })
+
+  const shown = (content: string) => (
+    JSON.parse(screen.getByTestId("messages").textContent || "[]") as Array<{
+      id: string; role: string; content: string
+    }>
+  ).filter(message => message.role === "assistant" && message.content === content)
+
+  // The replayed copy of an answer can carry rewritten file links, so the two
+  // deliveries of one event differ in text. The first delivery stays mounted.
+  const LIVE_COPY = "Report ready: file:abc"
+  const REPLAY_COPY = "Report ready: /files/abc"
+
+  it("keeps the live copy when its replay with rewritten links arrives later", () => {
+    mount()
+    aiMessage("event-1", LIVE_COPY)
+    elapse(31_000)
+    aiMessage("event-1", REPLAY_COPY)
+    expect(shown(LIVE_COPY)).toHaveLength(1)
+    expect(shown(REPLAY_COPY)).toHaveLength(0)
+  })
+
+  it("keeps the replayed copy when the live frame with original links arrives later", () => {
+    mount()
+    act(() => { webSocketOptions.current?.onConnect?.() })
+    aiMessage("event-1", REPLAY_COPY)
+    elapse(31_000)
+    aiMessage("event-1", LIVE_COPY)
+    expect(shown(REPLAY_COPY)).toHaveLength(1)
+    expect(shown(LIVE_COPY)).toHaveLength(0)
+  })
+
+  it("shows one answer when the live frame arrives before an identical replay", () => {
+    mount()
+    aiMessage("event-1")
+    elapse(31_000)
+    aiMessage("event-1")
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  it("shows one answer after consecutive reconnect replays", () => {
+    mount()
+    aiMessage("event-1")
+    for (let reconnect = 0; reconnect < 4; reconnect += 1) {
+      elapse(31_000)
+      aiMessage("event-1")
+    }
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  it("keeps two answers with identical text that are more than 30 seconds apart", () => {
+    mount()
+    aiMessage("event-1")
+    elapse(31_000)
+    aiMessage("event-2")
+    expect(shown(ANSWER)).toHaveLength(2)
+  })
+
+  it("keeps the content dedup for a trace row plus an identical transcript row", () => {
+    mount()
+    aiMessage("trace-row-1")
+    chatRecord("chat-row-1")
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  it("keeps the content dedup when the transcript row arrives first", () => {
+    mount()
+    chatRecord("chat-row-1")
+    aiMessage("trace-row-1")
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  it("keeps ai_message under the content dedup when it carries a result card", () => {
+    mount()
+    const card = {
+      title: "Query · top customers", items: ["Contoso Ltd · $182,400"],
+      source: { name: "Cosmos", app_id: "cosmos", logo: { mark: "C", bg: "#0078D4", fg: "#fff", icon_url: null } },
+      footnote: "1 of 1", created_at: "2026-11-17T06:00:00Z",
+    }
+    const cardExtra = {
+      message_type: "result_card", display: "chat",
+      metadata: { display: "result_card", result_card: card },
+    }
+    aiMessage("trace-row-1", card.title, cardExtra)
+    // The same answer delivered twice under one identity is one bubble even
+    // though it carries a card.
+    elapse(31_000)
+    aiMessage("trace-row-1", card.title, cardExtra)
+    expect(shown(card.title)).toHaveLength(1)
+    // A transcript row for the card is an agent_message and keeps its own
+    // card-identity exemption from the content dedup, as it did before.
+    chatRecord("chat-row-1", card.title, cardExtra)
+    expect(shown(card.title)).toHaveLength(2)
+  })
+
+  it("shows one result card when it is delivered live and then replayed under the same identity", () => {
+    mount()
+    const card = {
+      title: "Query · top customers", items: ["Contoso Ltd · $182,400"],
+      source: { name: "Cosmos", app_id: "cosmos", logo: { mark: "C", bg: "#0078D4", fg: "#fff", icon_url: null } },
+      footnote: "1 of 1", created_at: "2026-11-17T06:00:00Z",
+    }
+    const cardExtra = {
+      message_type: "result_card", display: "chat", expect_response: false,
+      metadata: { display: "result_card", result_card: card },
+    }
+    const cardFrame = () => deliver({
+      event_type: "agent_message", event_id: "card-event-1",
+      data: { message: card.title, ...cardExtra },
+    })
+    cardFrame()
+    elapse(31_000)
+    cardFrame()
+    expect(shown(card.title)).toHaveLength(1)
+  })
+
+  it("keeps a repeat of the same ai_message identity as one answer without a turn identity on the user", () => {
+    mount()
+    const user = (event_id: string) => deliver({
+      event_type: "user_message", event_id, data: { message: "refund please" },
+    })
+    user("user-event-1")
+    aiMessage("event-1")
+    elapse(31_000)
+    user("user-event-1")
+    aiMessage("event-1")
+    const messages = JSON.parse(screen.getByTestId("messages").textContent || "[]") as Array<{ role: string }>
+    expect(messages.filter(message => message.role === "user")).toHaveLength(1)
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  it("keeps the streamed answer under its final_answer_ identity", () => {
+    mount()
+    const raw = (message: Record<string, unknown>) => act(() => {
+      webSocketOptions.current?.onMessage?.({
+        task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...message,
+      } as never)
+    })
+    raw({ type: "final_answer_start", message_id: "final_answer_s1" })
+    raw({ type: "final_answer_end", message_id: "final_answer_s1", content: ANSWER })
+    aiMessage("event-1", ANSWER, { stream_message_id: "final_answer_s1" })
+    elapse(31_000)
+    aiMessage("event-1", ANSWER, { stream_message_id: "final_answer_s1" })
+    const answers = shown(ANSWER)
+    expect(answers).toHaveLength(1)
+    expect(answers[0].id).toBe("final_answer_s1")
+  })
+
+  it("new frontend with an old backend: differing live and replay ids inside 30 seconds still show one answer", () => {
+    mount()
+    aiMessage("random-live-uuid")
+    elapse(5_000)
+    aiMessage("persisted-row-id")
+    expect(shown(ANSWER)).toHaveLength(1)
+  })
+
+  // New backend with an old frontend is not expressible here: the code under
+  // test is always the new frontend. The old frontend's merge-by-id handling of
+  // user messages, question messages and step records is not changed by this
+  // PR and is covered by the existing cases in this file.
+
+  it("does not merge a different answer into an earlier one", () => {
+    mount()
+    aiMessage("event-1")
+    aiMessage("event-2", SECOND)
+    expect(shown(ANSWER)).toHaveLength(1)
+    expect(shown(SECOND)).toHaveLength(1)
   })
 })

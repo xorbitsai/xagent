@@ -41,6 +41,14 @@ def workspace(tmp_path: Path) -> TaskWorkspace:
     return TaskWorkspace("asset-test", base_dir=str(tmp_path))
 
 
+class _FailingBody(httpx.AsyncByteStream):
+    """A response body whose read times out after the headers arrived."""
+
+    async def __aiter__(self):
+        raise httpx.ReadTimeout("timed out")
+        yield b""  # pragma: no cover - makes this an async generator
+
+
 @pytest.fixture(autouse=True)
 def allow_public_test_hosts():
     with patch(
@@ -56,7 +64,7 @@ def test_download_web_asset_tool_contract(workspace: TaskWorkspace) -> None:
     assert tool.name == "download_web_asset"
     assert tool.args_type() is DownloadWebAssetArgs
     assert tool.return_type() is DownloadWebAssetResult
-    assert tool.metadata.category.value == "web_search"
+    assert tool.metadata.category.value == "web_tools"
     assert tool.metadata.read_only is False
 
 
@@ -84,6 +92,111 @@ async def test_download_web_asset_registers_exact_image(
     saved_path = workspace.output_dir / "logo.png"
     assert saved_path.read_bytes() == content
     assert result["file_ref"]["file_path"] == str(saved_path.resolve())
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_retries_a_refusal_with_the_fallback_user_agent(
+    workspace: TaskWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "FirstBot/1.0")
+    monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "FallbackBot/1.0")
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    refused = httpx.Response(403, request=request)
+    content = _png_bytes()
+    served = httpx.Response(
+        200, content=content, headers={"content-type": "image/png"}, request=request
+    )
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream",
+        side_effect=[_ResponseContext(refused), _ResponseContext(served)],
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert result["success"] is True
+    assert (workspace.output_dir / "logo.png").read_bytes() == content
+    assert [c.kwargs["headers"]["User-Agent"] for c in stream.call_args_list] == [
+        "FirstBot/1.0",
+        "FallbackBot/1.0",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_keeps_the_refusal_when_the_fallback_gets_no_answer(
+    workspace: TaskWorkspace,
+) -> None:
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    refused = httpx.Response(403, request=request)
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream",
+        side_effect=[_ResponseContext(refused), httpx.ReadTimeout("timed out")],
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert stream.call_count == 2
+    assert result["success"] is False
+    assert "403" in result["error"]
+    assert "timed out" not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_reports_a_body_failure_after_the_fallback_is_served(
+    workspace: TaskWorkspace,
+) -> None:
+    # Through the real client, so httpx reports the fallback's 200 before its
+    # body fails: the site accepted this client, it did not refuse it.
+    served = httpx.Response(
+        200, headers={"content-type": "image/png"}, stream=_FailingBody()
+    )
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch.object(
+        httpx.AsyncHTTPTransport,
+        "handle_async_request",
+        new=AsyncMock(side_effect=[httpx.Response(403), served]),
+    ) as send:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert send.await_count == 2
+    assert result["success"] is False
+    assert "timed out" in result["error"]
+    assert "403" not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_reports_a_network_error_on_the_first_attempt(
+    workspace: TaskWorkspace,
+) -> None:
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream", side_effect=httpx.ReadTimeout("timed out")
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert stream.call_count == 1
+    assert result["success"] is False
+    assert "timed out" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_does_not_retry_a_missing_asset(
+    workspace: TaskWorkspace,
+) -> None:
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    missing = httpx.Response(404, request=request)
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream", return_value=_ResponseContext(missing)
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert result["success"] is False
+    assert stream.call_count == 1
 
 
 @pytest.mark.asyncio

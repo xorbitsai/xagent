@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/contexts/i18n-context", () => ({
-  useI18n: () => ({ t: (key: string) => key }),
+  useI18n: () => ({
+    t: (key: string, vars?: Record<string, string | number>) =>
+      vars ? `${key}:${JSON.stringify(vars)}` : key,
+  }),
 }))
 
 import { AgentFlowView, type AgentFlowViewProps } from "./agent-flow-view"
@@ -176,5 +179,33 @@ describe("AgentFlowView", () => {
       expect(screen.queryByDisplayValue("First step")).not.toBeInTheDocument()
       expect(props.onInstructionsChange).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe("AgentFlowView instructions popover", () => {
+  function openPopover() {
+    fireEvent.click(screen.getByText("builds.editor.flow.agent.edit"))
+    const textarea = document.querySelector("textarea") as HTMLTextAreaElement
+    expect(textarea.value).toBe("1. First step\n2. Second step")
+    return textarea
+  }
+
+  it("shows the draft's character count and saves a long draft unchanged", () => {
+    const props = makeProps()
+    render(<AgentFlowView {...props} />)
+
+    fireEvent.change(openPopover(), { target: { value: "x".repeat(25000) } })
+    expect(
+      screen.getByText(
+        `builds.editor.flow.instructionsPopover.charCount:${JSON.stringify({
+          count: (25000).toLocaleString(),
+        })}`
+      )
+    ).toBeInTheDocument()
+    const save = screen.getByText("builds.editor.flow.instructionsPopover.save").closest("button")!
+    expect(save).not.toBeDisabled()
+    fireEvent.click(save)
+
+    expect(props.onInstructionsChange).toHaveBeenCalledWith("x".repeat(25000))
   })
 })

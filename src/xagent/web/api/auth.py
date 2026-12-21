@@ -11,7 +11,9 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Annotated, Any, Dict, List, Literal, NamedTuple, Optional, cast
 from urllib.parse import urlparse
 
@@ -33,14 +35,13 @@ from pydantic import (
     StrictStr,
     field_validator,
 )
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy import or_, text
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.orm import Session, object_session
 from starlette.responses import JSONResponse
 
 from ...builtin_identity import owned_catalog_marker
 from ...config import (
-    get_app_base_url,
     get_auth_login_account_limit,
     get_auth_login_ip_limit,
     get_auth_login_pair_limit,
@@ -49,11 +50,13 @@ from ...config import (
     get_auth_recovery_email_limit,
     get_auth_recovery_ip_limit,
     get_auth_recovery_pair_limit,
+    get_connector_oauth_callback_uri,
     get_email_change_target_limit,
     get_email_confirmation_expire_minutes,
     get_google_restricted_scopes,
     get_google_shared_oauth_grants_enabled,
     get_password_reset_expire_minutes,
+    get_primary_public_site_url,
 )
 from ...core.agent.voice_policy import VALID_VOICES as _CORE_VALID_VOICES
 from ...core.runtime_performance import (
@@ -65,7 +68,9 @@ from ...core.runtime_performance import (
 )
 from ...core.utils.api_key import verify_dummy
 from ...core.utils.security import host_matches_suffix
+from .. import browser_idle
 from .. import jwt_codec as jwt
+from .. import zoho_desk_oauth
 from ..auth_config import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     JWT_ALGORITHM,
@@ -76,9 +81,13 @@ from ..auth_config import (
 from ..auth_dependencies import get_current_user, get_user_from_token
 from ..auth_sessions import (
     commit_refresh_credentials,
+    hash_refresh_token,
     lock_current_session_epoch,
     matches_user_session,
     new_session_epoch,
+    refresh_token_lookup_values,
+    refresh_token_matches,
+    token_browser_session_id,
     user_session_claims,
 )
 from ..builtin_mcp_registry import GOOGLE_RESTRICTED_SCOPES
@@ -96,9 +105,9 @@ from ..models.database import (
     get_session_local,
     release_db_connection_if_clean,
 )
-from ..models.system_setting import SystemSetting
+from ..models.system_setting import SETUP_COMPLETED_SETTING_KEY, SystemSetting
 from ..models.user import User, email_confirmation_clear_values
-from ..models.user_oauth import UserOAuth
+from ..models.user_oauth import COMPOSIO_TOKEN_TYPE, UserOAuth
 from ..oauth_account_hosts import (
     OAuthAccountError,
     get_oauth_account_host,
@@ -109,6 +118,7 @@ from ..oauth_provider_quirks import (
     requires_json_accept_header,
     requires_pkce,
 )
+from ..oauth_scope_check import missing_required_scopes
 from ..schemas.voice_preferences import VoiceConversationPreferences
 from ..services import gmail_provisioning
 from ..services.auth_attempts import (
@@ -125,13 +135,36 @@ from ..services.auth_email import (
     send_email_changed_notice,
     send_password_reset_email,
 )
-from ..services.db_runtime import await_task_settlement, propagate_deferred_cancellation
+from ..services.db_runtime import (
+    await_task_settlement,
+    propagate_deferred_cancellation,
+    run_db_io_cancellation_safe,
+)
+from ..services.oauth_revocation_fences import (
+    close_oauth_revocation_fence,
+    lock_oauth_revocation_fence,
+    oauth_revocation_call_allowed,
+    oauth_revocation_fence_is_open,
+    oauth_revocation_fence_refuses,
+    open_oauth_revocation_fence,
+)
 from ..services.oauth_state_claims import claim_oauth_state
+from ..services.shopify_store_locks import (
+    lock_shopify_store,
+    shopify_store_holder,
+)
 from ..services.trigger_rate_limit import remote_ip_from_request
 from ..services.user_oauth import (
     delete_scoped_user_oauth_accounts,
     normalize_user_oauth_resource_owner_key,
     scoped_user_oauth_query,
+)
+from ..shopify_oauth import (
+    ShopifyOAuthError,
+    fetch_shopify_shop_identity,
+    is_shopify_provider,
+    require_shopify_scopes,
+    verify_shopify_callback,
 )
 from ..utils.graphql_errors import graphql_errors_message, truncate_error_text
 from ..utils.script_json import script_safe_json
@@ -141,7 +174,6 @@ logger = logging.getLogger(__name__)
 auth_router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 REGISTRATION_ENABLED_SETTING_KEY = "registration_enabled"
-SETUP_COMPLETED_SETTING_KEY = "setup_completed"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _MAX_USER_ID = 2_147_483_647
 _ACTOR_OAUTH_FLOW_TTL = timedelta(minutes=10)
@@ -555,13 +587,53 @@ def _resolve_oauth_client_per_field(provider: str, db_provider: Any) -> tuple[st
     )
 
 
-def _resolve_oauth_redirect_uri(provider: str, db_provider: Any) -> str:
+def _registered_oauth_redirect_uri(provider: str, db_provider: Any) -> str:
     if getattr(db_provider, "redirect_uri", None):
         return str(db_provider.redirect_uri)
     return os.environ.get(
         _oauth_env_name(provider, "REDIRECT_URI"),
         f"http://localhost:8000/api/auth/{provider}/callback",
     )
+
+
+def _resolve_oauth_redirect_uri(provider: str, db_provider: Any) -> str:
+    """The provider-facing callback for a new authorization.
+
+    The configured URI (database row, else environment) is the registration's
+    own source of truth; the default-off connector callback origin replaces
+    only its origin, and only for this provider's standard callback path.
+    """
+    return get_connector_oauth_callback_uri(
+        _registered_oauth_redirect_uri(provider, db_provider),
+        callback_path=f"/api/auth/{provider}/callback",
+    )
+
+
+def _oauth_completion_origin(provider_callback_origin: str) -> str:
+    """The browser page origin the opener must trust after the callback.
+
+    A provider returns to the advertised callback origin; the ingress may
+    forward that request to the entry that started the flow. The completion
+    page is then served from that entry, which posts ``oauth-success`` to the
+    opener. ``XAGENT_OAUTH_CALLBACK_ORIGIN_MAP`` names those historical
+    callback-to-completion aliases explicitly; an unmapped origin completes
+    on itself.
+
+    Keep the previous behavior when no map is configured: a deployment may use
+    a local service name (``http://xagent_web:3000``) that the strict public
+    origin validator deliberately rejects. Only a configured map opts into
+    normalization of the source origin.
+    """
+    from ...config import get_oauth_callback_origin_map, normalize_public_origin
+
+    callback_map = get_oauth_callback_origin_map()
+    if not callback_map:
+        return provider_callback_origin
+    try:
+        normalized = normalize_public_origin(provider_callback_origin)
+    except ValueError:
+        return provider_callback_origin
+    return callback_map.get(normalized, provider_callback_origin)
 
 
 def _oauth_provider_config_error(
@@ -611,7 +683,12 @@ def _oauth_scope_separator(provider: str) -> str:
     # Linear's authorize endpoint documents scope as "a comma separated list
     # of scopes" -- unlike most providers here, which accept a space-joined
     # list.
-    if provider.lower() in ("meta", "linear"):
+    # Zoho's authorize endpoint takes a comma-separated scope list too.
+    if provider.lower() in (
+        "meta",
+        "linear",
+        zoho_desk_oauth.PROVIDER_NAME,
+    ) or is_shopify_provider(provider):
         return ","
     return " "
 
@@ -755,7 +832,7 @@ def _microsoft_admin_consent_required_response(admin_consent_url: str) -> HTMLRe
             "<p>Your Microsoft 365 organization requires an administrator "
             "to approve this connector before anyone in your organization "
             "can use it. This is a one-time approval done by Microsoft, "
-            "not by Xagent.</p>"
+            "not by us.</p>"
             "<p>Send this link to your Microsoft 365 administrator, or open "
             f"it yourself if you are one. It stays valid for {validity_hours} "
             "hours:</p>"
@@ -820,7 +897,7 @@ def _handle_microsoft_admin_consent_return(
             content=(
                 "<h1>Response received</h1>"
                 f"<p>Microsoft sent back a response for {app_label}, but "
-                "Xagent has no way to independently confirm from this "
+                "we have no way to independently confirm from this "
                 "redirect alone that your organization's admin actually "
                 "granted consent -- that record lives entirely on "
                 "Microsoft's side.</p>"
@@ -1466,6 +1543,8 @@ def create_refresh_token(data: Dict[str, Any]) -> str:
     # unbounded UTF-8 claim to keep the signed token within VARCHAR(255).
     # Access tokens retain sub; verification still accepts existing refresh JWTs.
     to_encode = {"user_id": data["user_id"]}
+    if "sid" in data:
+        to_encode["sid"] = data["sid"]
     expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     # Rotation must change the stored value even within one JWT timestamp second.
     to_encode.update(
@@ -1698,6 +1777,8 @@ class RefreshTokenResponse(BaseModel):
     refresh_token: Annotated[StrictStr, Field(min_length=1)]
     expires_in: Annotated[StrictInt, Field(gt=0)]
     refresh_expires_in: Annotated[StrictInt, Field(gt=0)]
+    # See docs/browser-idle-timeout.md; absent from older servers.
+    idle_session: Optional[Dict[str, Any]] = None
 
     @field_validator("access_token", "refresh_token")
     @classmethod
@@ -1804,7 +1885,7 @@ def get_app_name() -> str:
 
 
 def build_password_reset_url(token: str) -> str:
-    base_url = get_app_base_url()
+    base_url = get_primary_public_site_url()
     if not base_url:
         raise RuntimeError(
             "XAGENT_APP_BASE_URL must be configured for password reset emails"
@@ -2101,13 +2182,20 @@ def _prepare_login_response(user: User | None, request: LoginRequest) -> Dict[st
     if needs_password_rehash(str(user.password_hash)):
         setattr(user, "password_hash", hash_password(request.password))
     with observe_duration("xagent.auth.login.token_creation.duration"):
-        identity = user_session_claims(user)
+        # Every login is a new browser session; commit_refresh_credentials
+        # makes it current from the refresh token's sid claim.
+        sid = browser_idle.new_browser_session_id()
+        identity = {
+            **user_session_claims(user),
+            **browser_idle.browser_session_claims(sid),
+        }
         access_token = create_access_token(
             data=identity,
             expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
         )
         token = create_refresh_token(data=identity)
-    setattr(user, "refresh_token", token)
+    # Only the digest is ever stored; commit_refresh_credentials writes the same.
+    setattr(user, "refresh_token", hash_refresh_token(token))
     setattr(
         user,
         "refresh_token_expires_at",
@@ -2123,6 +2211,9 @@ def _prepare_login_response(user: User | None, request: LoginRequest) -> Dict[st
         "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         "refresh_expires_in": REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60,
         "user_id": user.id,
+        "idle_session": browser_idle.idle_session_fields(
+            user, sid, last_activity_at=browser_idle.utcnow(), db=object_session(user)
+        ),
     }
 
 
@@ -2914,14 +3005,25 @@ def _prepare_refresh_response(
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     token = getattr(user, "refresh_token", None)
     expires = getattr(user, "refresh_token_expires_at", None)
-    if token != request.refresh_token or expires is None:
+    if not refresh_token_matches(token, request.refresh_token) or expires is None:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     now = datetime.now(timezone.utc)
     if getattr(expires, "tzinfo", None) is None:
         now = now.replace(tzinfo=None)
     if expires < now:
         raise HTTPException(status_code=401, detail="Refresh token has expired")
-    identity = user_session_claims(user)
+    # Raises BrowserSessionRejected for an idle-expired login. Refresh never
+    # moves the idle deadline; the new tokens keep the login's sid.
+    db = object_session(user)
+    if db is None:
+        raise RuntimeError("refresh needs the user loaded in a database session")
+    sid, last_activity = browser_idle.check_browser_session(
+        db, user, token_browser_session_id(request.refresh_token)
+    )
+    identity = {
+        **user_session_claims(user),
+        **browser_idle.browser_session_claims(sid),
+    }
     access_token = create_access_token(
         data=identity, expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
@@ -2933,6 +3035,12 @@ def _prepare_refresh_response(
         refresh_token=new_token,
         expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         refresh_expires_in=REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60,
+        idle_session=browser_idle.idle_session_fields(
+            user,
+            sid,
+            last_activity_at=last_activity or browser_idle.utcnow(),
+            db=db,
+        ),
     )
 
 
@@ -2943,33 +3051,55 @@ def _refresh_in_worker(
 ) -> RefreshTokenResponse:
     with session_factory() as session:
         user = session.query(User).filter(User.id == user_id).first()
-        response = _prepare_refresh_response(user, request)
+        try:
+            response = _prepare_refresh_response(user, request)
+        except browser_idle.BrowserSessionRejected:
+            raise browser_idle.rejection_http_exception() from None
         assert user is not None
+        presented_sid = token_browser_session_id(request.refresh_token)
+        issued_sid = token_browser_session_id(response.refresh_token)
         previous_epoch = user.session_epoch
+        # Read before the rollback expires ``user``: reloading it would fail if
+        # the user were deleted meanwhile, and that refresh must stay a 401.
+        role = browser_idle.UserRole(id=int(user.id), is_admin=bool(user.is_admin))
         # End the read snapshot before competing for a write. In SQLite this
         # avoids a deferred read-to-write lock upgrade; the conditional UPDATE
         # below, not the preceding SELECT, is the authority on token consumption.
         session.rollback()
         now = datetime.now(timezone.utc)
+        continues_login = issued_sid is not None and issued_sid == presented_sid
+        # Lock the login's row before users (same order as logout) and repeat
+        # the idle and revocation checks, so expiry racing this refresh wins.
+        if continues_login and not browser_idle.fence_browser_session_for_refresh(
+            session, role, str(issued_sid), now=now
+        ):
+            session.rollback()
+            raise browser_idle.rejection_http_exception()
         changed = (
             session.query(User)
             .filter(
                 User.id == user_id,
-                User.refresh_token == request.refresh_token,
+                User.refresh_token.in_(
+                    refresh_token_lookup_values(request.refresh_token)
+                ),
                 User.refresh_token_expires_at >= now,
                 User.session_epoch == previous_epoch,
             )
             .update(
                 {
-                    User.refresh_token: response.refresh_token,
+                    User.refresh_token: hash_refresh_token(response.refresh_token),
                     User.refresh_token_expires_at: now
                     + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+                    User.browser_session_id: issued_sid,
                 },
                 synchronize_session=False,
             )
         )
         if changed != 1:
             raise HTTPException(status_code=401, detail="Invalid refresh token")
+        if issued_sid is not None and not continues_login:
+            # A pre-release login moving onto a browser session (policy off).
+            browser_idle.add_browser_session(session, int(user_id), issued_sid, now=now)
         session.commit()
         return response
 
@@ -3000,25 +3130,53 @@ async def refresh_token(
 
 
 @auth_router.post("/logout")
-async def logout(
+def logout(
     request: Optional[LogoutRequest] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Revoke the user's rotating refresh session at logout."""
-    # A stale tab must not revoke a newer session that replaced its refresh
-    # token. Omitting the body preserves the endpoint's legacy revoke-all
-    # behavior for API clients that only send the access token.
-    if (
-        request is not None
-        and request.refresh_token is not None
-        and request.refresh_token != getattr(user, "refresh_token", None)
-    ):
-        return {"success": True, "message": "Logged out successfully"}
-    setattr(user, "refresh_token", None)
-    setattr(user, "refresh_token_expires_at", None)
+    # With the idle policy on, this login's sid is revoked so its remaining
+    # access tokens stop too; it never names another login. Its row is locked
+    # before users, the same order refresh uses.
+    sid = browser_idle.request_session_id(user)
+    if sid is not None and browser_idle.get_browser_idle_policy().enabled:
+        browser_idle.revoke_browser_session(
+            db, sid, reason="logout", user_id=int(user.id)
+        )
+    presented = request.refresh_token if request is not None else None
+    _clear_refresh_token_at_logout(db, user, sid=sid, presented=presented)
     db.commit()
     return {"success": True, "message": "Logged out successfully"}
+
+
+def _clear_refresh_token_at_logout(
+    db: Session, user: User, *, sid: str | None, presented: str | None
+) -> None:
+    """Clear the stored refresh token only if this logout owns it.
+
+    The ownership test is part of the UPDATE, so a newer login committed in
+    the meantime keeps its token:
+
+    - a presented refresh token must match the stored one (a stale tab never
+      revokes a newer login), and the stored value must still be the one that
+      was matched;
+    - without one, an access token's ``sid`` must hold the refresh token;
+    - an access token without ``sid`` (issued before browser sessions) keeps
+      the legacy revoke-all behaviour, which cannot tell logins apart.
+    """
+    stored = getattr(user, "refresh_token", None)
+    query = db.query(User).filter(User.id == user.id, User.refresh_token.isnot(None))
+    if presented is not None:
+        if not refresh_token_matches(stored, presented):
+            return
+        query = query.filter(User.refresh_token == stored)
+    elif sid is not None:
+        query = query.filter(User.browser_session_id == sid)
+    query.update(
+        {User.refresh_token: None, User.refresh_token_expires_at: None},
+        synchronize_session=False,
+    )
 
 
 @auth_router.get("/check")
@@ -3028,14 +3186,45 @@ async def check_auth() -> Dict[str, Any]:
 
 
 @auth_router.get("/verify")
-async def verify_current_token(
+def verify_current_token(
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Verify current token validity"""
+    """Verify current token validity without counting as user activity."""
+    sid = browser_idle.request_session_id(current_user)
     return {
         "success": True,
         "message": "Token is valid",
         "user": serialize_auth_user(current_user),
+        "idle_session": browser_idle.idle_session_fields(
+            current_user,
+            sid,
+            last_activity_at=browser_idle.last_activity(db, current_user, sid),
+            db=db,
+        ),
+    }
+
+
+@auth_router.post("/activity")
+def report_browser_activity(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Record a user-initiated interaction for the idle policy.
+
+    Only this endpoint and login move the idle deadline. Frequent reports are
+    coalesced server-side and still return 200.
+    """
+    sid = browser_idle.request_session_id(current_user)
+    try:
+        last_activity = browser_idle.record_activity(db, current_user, sid)
+    except browser_idle.BrowserSessionRejected:
+        raise browser_idle.rejection_http_exception() from None
+    return {
+        "success": True,
+        "idle_session": browser_idle.idle_session_fields(
+            current_user, sid, last_activity_at=last_activity, db=db
+        ),
     }
 
 
@@ -3048,6 +3237,7 @@ def generic_oauth_login(
     db_provider: Optional[Any] = None,
     account: Optional[str] = None,
     force_google_consent: bool = False,
+    auth_backend: str | None = None,
 ) -> Any:
     """Start ordinary OAuth with a per-state browser-binding cookie."""
     return _generic_oauth_login(
@@ -3062,6 +3252,7 @@ def generic_oauth_login(
         actor_flow_nonce=None,
         account=account,
         force_google_consent=force_google_consent,
+        auth_backend=auth_backend,
     )
 
 
@@ -3086,12 +3277,12 @@ def is_actor_oauth_cookie_header(value: str) -> bool:
     )
 
 
-def _actor_oauth_cookie_scope(provider: str, db_provider: Any) -> tuple[bool, str]:
-    """Match the browser cookie to the configured callback URL."""
+def _oauth_cookie_scope_for(callback_url: str) -> tuple[bool, str]:
+    """``(secure, path)`` of a cookie the browser sends back to ``callback_url``."""
     from urllib.parse import urlparse
 
-    redirect_uri = urlparse(_resolve_oauth_redirect_uri(provider, db_provider))
-    return redirect_uri.scheme.lower() == "https", redirect_uri.path or "/"
+    parsed = urlparse(callback_url)
+    return parsed.scheme.lower() == "https", parsed.path or "/"
 
 
 def _encrypt_actor_owner_claim(owner_key: str) -> str:
@@ -3167,6 +3358,75 @@ def _lock_actor_link(db: Session, *, user_id: int, provider: str, app_id: str) -
         .all()
     )
     _require_one_actor_link(links, app_id)
+
+
+class ActorOAuthFlowRejected(ValueError):
+    """An actor OAuth flow failed one of its checks; ``reason`` names which."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def check_actor_oauth_flow(
+    db: Session,
+    request: Any,
+    *,
+    provider: str,
+    user_id: Any,
+    app_id: Any,
+    nonce: Any,
+    owner_claim: Any,
+) -> str:
+    """Run the actor-flow checks shared by every actor OAuth callback.
+
+    Checks the signed claims' shape, decrypts the owner, compares the browser
+    proof cookie, and requires the user and its personal link to still exist.
+    Returns the owner key, or raises ``ActorOAuthFlowRejected`` naming the
+    failed check. The caller owns the transaction and the flow row.
+    """
+    if (
+        not isinstance(nonce, str)
+        or len(nonce) != 64
+        or any(character not in "0123456789abcdef" for character in nonce)
+        or not isinstance(app_id, str)
+        or not app_id
+        or user_id is None
+    ):
+        raise ActorOAuthFlowRejected("claims_invalid")
+    try:
+        if not isinstance(owner_claim, str):
+            raise ValueError("missing actor owner")
+        owner_key = normalize_user_oauth_resource_owner_key(
+            _decrypt_actor_owner_claim(owner_claim)
+        )
+        if owner_key is None:
+            raise ValueError("missing actor owner")
+    except ValueError:
+        raise ActorOAuthFlowRejected("owner_invalid") from None
+    cookie_value = request.cookies.get(_actor_oauth_cookie_name(nonce))
+    cookie_digest = (
+        hashlib.sha256(cookie_value.encode()).hexdigest()
+        if isinstance(cookie_value, str)
+        else ""
+    )
+    if not secrets.compare_digest(cookie_digest, nonce):
+        raise ActorOAuthFlowRejected(
+            "cookie_mismatch"
+            if isinstance(cookie_value, str) and cookie_value
+            else "cookie_missing"
+        )
+    if db.query(User.id).filter(User.id == user_id).one_or_none() is None:
+        raise ActorOAuthFlowRejected("user_missing")
+    try:
+        _require_actor_oauth_personal_link(
+            db, user_id=user_id, provider=provider, app_id=app_id
+        )
+    except BuiltinOAuthServerDefinitionError:
+        raise ActorOAuthFlowRejected("catalog_invalid") from None
+    except ValueError:
+        raise ActorOAuthFlowRejected("link_invalid") from None
+    return owner_key
 
 
 # Only values of this shape are shown or logged from a callback request. An
@@ -3256,8 +3516,10 @@ def _log_oauth_callback_rejection(
     )
 
 
-def _oauth_popup_feedback_response(title: str, *paragraphs: str) -> HTMLResponse:
-    """Render an actionable, uncacheable 400 page for the OAuth popup.
+def _oauth_popup_feedback_response(
+    title: str, *paragraphs: str, status_code: int = 400
+) -> HTMLResponse:
+    """Render an actionable, uncacheable error page for the OAuth popup.
 
     ``title`` and ``paragraphs`` are trusted HTML; callers escape every
     request-derived value they include.
@@ -3274,7 +3536,7 @@ def _oauth_popup_feedback_response(title: str, *paragraphs: str) -> HTMLResponse
             "<p>If this window doesn't close, close it from your browser.</p>"
             "</body></html>"
         ),
-        status_code=400,
+        status_code=status_code,
         headers={"Cache-Control": "no-store"},
     )
 
@@ -3463,7 +3725,13 @@ def start_builtin_oauth_for_resource_owner(
     if owner_key is None:  # pragma: no cover - normalization preserves only None
         raise ValueError("resource_owner_key must not be null")
     app_id = app_id.strip()
-    if error_response := _google_gmail_error(provider, app_id):
+    from .. import composio_auth
+
+    composio_app = composio_auth.composio_app(provider, app_id)
+    via_composio = composio_app is not None
+    # Composio's Google app holds Google's restricted-scope approval; only a
+    # native Gmail start obeys our review gate (#3649).
+    if not via_composio and (error_response := _google_gmail_error(provider, app_id)):
         return error_response
 
     _require_actor_oauth_personal_link(
@@ -3472,6 +3740,11 @@ def start_builtin_oauth_for_resource_owner(
         provider=provider,
         app_id=app_id,
     )
+
+    if composio_app is not None and (
+        refusal := composio_auth.start_preflight(composio_app.app_id)
+    ):
+        return refusal
 
     browser_nonce = secrets.token_urlsafe(32)
     nonce_digest = hashlib.sha256(browser_nonce.encode()).hexdigest()
@@ -3488,11 +3761,17 @@ def start_builtin_oauth_for_resource_owner(
         actor_flow_nonce=nonce_digest,
         account=account,
         force_google_consent=force_google_consent,
+        auth_backend=composio_auth.AUTH_BACKEND if via_composio else None,
     )
     if not isinstance(response, RedirectResponse):
         return response
+    # The Composio begin route already carries the signed state for this flow.
+    if via_composio:
+        callback_url = response.headers["location"]
+    else:
+        callback_url = _resolve_oauth_redirect_uri(provider, db_provider)
+    cookie_secure, cookie_path = _oauth_cookie_scope_for(callback_url)
     db.add(ActorOAuthFlowState(nonce=nonce_digest, expires_at=expires_at))
-    cookie_secure, cookie_path = _actor_oauth_cookie_scope(provider, db_provider)
     response.set_cookie(
         _actor_oauth_cookie_name(nonce_digest),
         browser_nonce,
@@ -3568,12 +3847,90 @@ def _revoke_github_oauth_grant(
         )
 
 
+_GOOGLE_OAUTH_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+# OAuth providers whose grants a disconnect revokes provider-side (see
+# revoke_resolved_builtin_oauth_grant); their callbacks honor the revocation
+# fence.
+BUILTIN_OAUTH_REVOCATION_PROVIDERS = frozenset({"github", "google"})
+
+
+def _revoke_google_oauth_token(
+    token: str, *, kind: Literal["refresh_token", "access_token"]
+) -> None:
+    """Best-effort revoke of one Google OAuth grant through one of its tokens.
+
+    Google's revoke endpoint takes either token of a grant and revokes the
+    whole grant: revoking a refresh token invalidates every access token
+    issued from it, and revoking an access token also revokes its refresh
+    token. The grant is per Google account and OAuth client, not per token,
+    so this also cuts off every other token this deployment holds for the
+    same Google account -- which is why callers must clear
+    :func:`has_other_builtin_oauth_reference` first. Afterwards the next
+    authorize request shows Google's consent screen again, and the old
+    tokens are rejected by Google immediately. ``kind`` names which of the
+    grant's tokens ``token`` is, only to tell the outcomes apart in the log.
+
+    The token goes in the form body, never the query string, so it can't
+    end up in a proxy's or Google's request log. The endpoint needs no
+    client authentication.
+
+    Never raises, for the same reason and with the same exception-logging
+    shape as :func:`_revoke_github_oauth_grant`: this runs after the local
+    disconnect has already committed. Deployments that restrict outbound
+    traffic must allow oauth2.googleapis.com, which token refresh already
+    needs.
+    """
+    try:
+        response = requests.post(
+            _GOOGLE_OAUTH_REVOKE_URL,
+            data={"token": token},
+            timeout=10,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Google OAuth token revocation request failed (exception_type=%s)",
+            type(exc).__name__,
+        )
+        return
+    # 200: revoked. 400 ``invalid_token`` on a refresh token: Google already
+    # considers the grant gone (revoked, or never valid) -- also a successful
+    # outcome. The same answer on an access token only says that token
+    # expired: the grant behind it may still be alive, and nothing here can
+    # revoke it, so that is logged rather than treated as done. Every other
+    # answer, including any other 400, is a genuine (still non-raising)
+    # failure.
+    if response.status_code == 200:
+        logger.info("Google OAuth grant revoked")
+    elif response.status_code == 400 and "invalid_token" in response.text:
+        if kind == "access_token":
+            logger.info(
+                "Google OAuth grant not revoked: its access token was rejected "
+                "as invalid or expired and no refresh token was stored"
+            )
+    else:
+        logger.warning(
+            "Google OAuth token revocation returned unexpected status %s",
+            response.status_code,
+        )
+
+
 class BuiltinOAuthRevocation(NamedTuple):
     """Everything needed to revoke one builtin OAuth grant after its local
     ``UserOAuth`` row has already been deleted and committed, plus the
     upstream identity (``provider_user_id``) needed to check whether another
     local connection still needs that same grant alive -- see
     :func:`has_other_builtin_oauth_reference`.
+
+    ``provider`` is the OAuth provider that issued the grant (``github`` or
+    ``google``) -- the row's recorded ``UserOAuth.oauth_provider`` -- not the
+    ``UserOAuth.provider`` key the row was stored under: a Google grant is
+    stored under its app id (``gmail``, ``google-drive``, a custom app id) or
+    the bare ``google`` key. ``client_id``/``client_secret``
+    authenticate GitHub's grant-delete call; Google's revoke endpoint is
+    unauthenticated, so they are empty for Google. ``refresh_token`` is only
+    used for Google, where it is the token revoked whenever it is present:
+    an access token may already have expired, and Google rejects an expired
+    access token without revoking the grant behind it.
     """
 
     provider: str
@@ -3581,40 +3938,99 @@ class BuiltinOAuthRevocation(NamedTuple):
     client_id: str
     client_secret: str
     provider_user_id: str | None
+    refresh_token: str | None = None
 
     def __repr__(self) -> str:
-        # The default NamedTuple repr would print access_token/client_secret
+        # The default NamedTuple repr would print the tokens/client_secret
         # in plain text -- a stray logger.debug(revocation) or an
         # uncaught-exception traceback that includes this value as a local
-        # variable must not leak either one.
+        # variable must not leak any of them.
         return (
             f"BuiltinOAuthRevocation(provider={self.provider!r}, "
             f"access_token=<redacted>, client_id={self.client_id!r}, "
             f"client_secret=<redacted>, "
-            f"provider_user_id={self.provider_user_id!r})"
+            f"provider_user_id={self.provider_user_id!r}, "
+            f"refresh_token=<redacted>)"
         )
 
 
 def resolve_builtin_oauth_revocation(
     db: Session,
     *,
-    provider: str,
+    oauth_provider: str | None,
     access_token: str,
     provider_user_id: str | None,
+    refresh_token: str | None = None,
+    token_type: str | None = None,
 ) -> BuiltinOAuthRevocation | None:
     """Resolve one deleted ``UserOAuth`` row into a network-free revocation
     record, decrypting the stored client_id/secret the same way
     generic_oauth_login/generic_oauth_callback already do for this row.
 
-    Returns ``None`` when there's nothing to revoke -- an unsupported
-    provider, an empty token, no configured provider row, or a missing
-    secret -- so callers can skip revocation outright. Only reads the
+    ``oauth_provider`` is the row's recorded issuer
+    (``UserOAuth.oauth_provider``), so a Gmail, Drive or custom-app row whose
+    tokens Google issued resolves to a Google revocation whatever the catalog
+    says about its app today: an admin may since have deleted the app,
+    retargeted its ``provider_name``, or re-created the same id for another
+    provider, none of which changes who issued the stored tokens. The catalog
+    is never consulted for the issuer.
+
+    ``oauth_provider=None`` on a native row means the issuer is unknown (a
+    row the backfill migration could not prove). That outcome is explicit:
+    a warning is logged and ``None`` is returned, so the row is never
+    revoked against a guessed provider -- failing closed leaves a grant
+    alive rather than sending a token to the wrong issuer. A caller that
+    must tell "issuer unknown" apart from "nothing to revoke" reads the
+    row's ``oauth_provider`` itself before calling. Pass the row's
+    ``refresh_token`` and
+    ``token_type`` too: Google revokes through the refresh token, and a
+    Composio-backed row (``token_type == COMPOSIO_TOKEN_TYPE``) holds a
+    Composio connected-account id rather than a provider token -- its grant
+    belongs to Composio's own OAuth app and is removed by deleting that
+    account (``delete_scoped_user_oauth_accounts``), never here.
+
+    A Google row with no recorded ``provider_user_id`` (legacy rows) is never
+    revoked: Google revokes the account's whole grant for this client, and
+    without the upstream identity nothing can prove that no other
+    connection -- the same user's Drive, another user's Gmail -- still
+    relies on that grant.
+
+    Returns ``None`` when there's nothing to revoke -- a Composio-backed row,
+    an unknown issuer, a provider with no revoke implementation (only GitHub
+    and Google have one), a Google row without an upstream identity, an
+    empty token, no configured provider row, or a missing secret -- so
+    callers can skip revocation outright. Only reads the
     database and makes no network call, so it is safe to call while still
     holding a disconnect transaction's locks; do the actual provider call
     (:func:`revoke_builtin_oauth_grant_if_unreferenced`) only after that
     commits.
     """
-    if provider != "github" or not access_token:
+    if token_type == COMPOSIO_TOKEN_TYPE:
+        return None
+    if oauth_provider is None:
+        logger.warning(
+            "Skipping OAuth grant revocation: the connection recorded no "
+            "issuing provider, so it cannot be revoked without guessing"
+        )
+        return None
+    if oauth_provider == "google":
+        if not (refresh_token or access_token):
+            return None
+        if provider_user_id is None:
+            logger.info(
+                "Skipping Google OAuth grant revocation: the connection "
+                "recorded no Google account id"
+            )
+            return None
+        return BuiltinOAuthRevocation(
+            provider="google",
+            access_token=access_token,
+            client_id="",
+            client_secret="",
+            provider_user_id=provider_user_id,
+            refresh_token=refresh_token or None,
+        )
+    if oauth_provider != "github" or not access_token:
         return None
     from ..models.oauth_provider import OAuthProvider
 
@@ -3659,17 +4075,74 @@ def resolve_builtin_oauth_revocation(
     )
 
 
+def snapshot_builtin_oauth_revocations(
+    db: Session, accounts: Iterable[UserOAuth]
+) -> list[BuiltinOAuthRevocation]:
+    """Resolve the revocation of every loaded ``UserOAuth`` row a disconnect
+    is about to delete (see :func:`resolve_builtin_oauth_revocation`).
+
+    Must run before the delete -- a bulk delete never loads rows, and an
+    orphan cleanup deletes rows the caller never selected -- so this is the
+    only chance to read their tokens. Only reads the database; the caller
+    revokes after its own commit through :func:`revoke_builtin_oauth_grants`.
+    """
+    resolved = []
+    for account in accounts:
+        if not account.access_token:
+            continue
+        snapshot = resolve_builtin_oauth_revocation(
+            db,
+            oauth_provider=cast(str | None, account.oauth_provider),
+            access_token=str(account.access_token),
+            # is not None, not a truthy check: an empty-string
+            # provider_user_id is still a real (if unlikely) identity value,
+            # and coercing it to None here would silently disable
+            # has_other_builtin_oauth_reference's cross-user protection --
+            # only an actual NULL column means "no known identity".
+            provider_user_id=(
+                str(account.provider_user_id)
+                if account.provider_user_id is not None
+                else None
+            ),
+            refresh_token=cast(str | None, account.refresh_token),
+            token_type=cast(str | None, account.token_type),
+        )
+        if snapshot is not None:
+            resolved.append(snapshot)
+    return resolved
+
+
 def has_other_builtin_oauth_reference(
     db: Session, *, provider: str, provider_user_id: str | None
 ) -> bool:
     """True if any current ``UserOAuth`` row -- any local user, any owner
-    namespace -- still points at the same upstream (provider,
-    provider_user_id) identity.
+    namespace, any app key -- still points at the same upstream
+    (provider, provider_user_id) identity.
 
-    GitHub's grant-delete revokes every token issued to that GitHub
-    account for this OAuth App, not just the one this disconnect deleted --
-    a different XAgent user (or actor namespace) connected to the *same*
+    ``provider`` is the OAuth provider (``BuiltinOAuthRevocation.provider``),
+    matched against each row's recorded issuer (``UserOAuth.oauth_provider``),
+    never against the catalog: a row stays a reference after an admin
+    deletes or retargets the app it was connected through. A native row
+    whose issuer is unknown (NULL) counts as well, because nothing can prove
+    it was not issued by ``provider``; that keeps a revoke from cutting off a
+    connection the backfill could not classify. GitHub's grant-delete revokes
+    every token issued to that GitHub account for this OAuth App, and
+    Google's revoke revokes the account's whole grant for this OAuth client,
+    not just the one token this disconnect deleted -- a different XAgent
+    user (or actor namespace), or a sibling app sharing the client (Drive
+    still connected while Gmail disconnects), connected to the *same*
     upstream account would silently lose their own, still-active token.
+    Composio-backed rows don't count: they hold a Composio connected-account
+    id for a grant issued to Composio's OAuth app, which a revoke through
+    this deployment's own client never touches. For Google, every row with
+    no recorded ``provider_user_id`` (legacy rows) counts too, whichever
+    user or owner namespace holds it: it may be a connection to the very
+    Google account whose whole grant this revoke would kill -- the same
+    user's Gmail, or another xagent user's -- and nothing can prove it
+    isn't. That keeps Google revocation off while any such row survives,
+    which is the safe failure: a grant left alive, never another
+    connection cut off.
+
     This must be checked with a fresh read taken as late as possible (right
     before the network call, never at snapshot/pre-commit time): the row
     that matters may not exist yet when the disconnect that triggered this
@@ -3700,17 +4173,45 @@ def has_other_builtin_oauth_reference(
     why: a cancelled request's ``db.close()`` can otherwise race a worker
     thread still mid-query on that same Session).
     """
+    return bool(
+        _builtin_oauth_references(
+            db, provider=provider, provider_user_id=provider_user_id
+        )
+    )
+
+
+def _builtin_oauth_references(
+    db: Session, *, provider: str, provider_user_id: str | None
+) -> list[UserOAuth]:
+    """The live rows :func:`has_other_builtin_oauth_reference` counts, so a
+    caller can tell *why* a revoke is blocked: rows recording the same
+    account, and -- for Google only -- rows recording no account at all.
+    Either kind must have been issued by ``provider`` or have an unknown
+    issuer."""
     if not provider_user_id:
-        return False
+        return []
+    same_identity = UserOAuth.provider_user_id == provider_user_id
+    if provider == "google":
+        same_identity = or_(
+            same_identity,
+            UserOAuth.provider_user_id.is_(None),
+        )
     candidates = (
         db.query(UserOAuth)
         .filter(
-            UserOAuth.provider == provider,
-            UserOAuth.provider_user_id == provider_user_id,
+            or_(
+                UserOAuth.oauth_provider == provider,
+                UserOAuth.oauth_provider.is_(None),
+            ),
+            same_identity,
+            or_(
+                UserOAuth.token_type.is_(None),
+                UserOAuth.token_type != COMPOSIO_TOKEN_TYPE,
+            ),
         )
         .all()
     )
-    return any(candidate.access_token for candidate in candidates)
+    return [candidate for candidate in candidates if candidate.access_token]
 
 
 def revoke_resolved_github_oauth_grant(revocation: BuiltinOAuthRevocation) -> None:
@@ -3742,8 +4243,154 @@ def revoke_resolved_github_oauth_grant(revocation: BuiltinOAuthRevocation) -> No
     )
 
 
+def revoke_resolved_builtin_oauth_grant(revocation: BuiltinOAuthRevocation) -> None:
+    """Database-free provider call for one already-resolved revocation,
+    dispatched on the provider that issued it.
+
+    Google revokes through the refresh token when the row had one, else the
+    access token (see :func:`_revoke_google_oauth_token`); GitHub goes
+    through :func:`revoke_resolved_github_oauth_grant`. A provider with no
+    revoke implementation is logged and skipped -- it can only come from a
+    hand-built record, never from :func:`resolve_builtin_oauth_revocation`.
+    Same contract as that function: no Session, never raises, and the caller
+    must already have cleared :func:`has_other_builtin_oauth_reference`.
+    """
+    match revocation.provider:
+        case "google" if revocation.refresh_token:
+            _revoke_google_oauth_token(revocation.refresh_token, kind="refresh_token")
+        case "google":
+            _revoke_google_oauth_token(revocation.access_token, kind="access_token")
+        case "github":
+            revoke_resolved_github_oauth_grant(revocation)
+        case _:
+            logger.warning(
+                "Skipping OAuth grant revocation: no revoke implementation for "
+                "provider %r",
+                revocation.provider,
+            )
+
+
+class _RevocationClaim(NamedTuple):
+    """A revocation cleared to reach its provider.
+
+    ``deadline`` is the fence deadline its provider call must start well
+    before (see ``services.oauth_revocation_fences``); ``None`` for a row
+    with no recorded upstream account, which has neither a reference check
+    nor a fence to hold.
+    """
+
+    deadline: datetime | None
+
+
+def _claim_builtin_oauth_revocation(
+    db: Session, revocation: BuiltinOAuthRevocation, *, context: str
+) -> _RevocationClaim | None:
+    """Reference-check one revocation under its upstream account's fence and,
+    when nothing references the account any more, open the fence.
+
+    The fence row stays locked from before the reference check until this
+    commits, and an OAuth callback for the same account takes the same lock
+    before storing its credentials. So a callback either committed first and
+    the reference check sees its row, or it finds the opened fence and is
+    refused instead of storing tokens this revoke may kill. A revoker that
+    finds the fence already open (another revocation of the account is in
+    flight, or only just ended) skips too: that call revokes the same grant,
+    and a second holder closing the fence early could let a reconnect
+    through. Returns ``None`` when the revoke must not go ahead. Commits
+    ``db``; raises on database failure.
+
+    ``context`` names the disconnect path in the skip log lines.
+    """
+    if revocation.provider_user_id is None:
+        return _RevocationClaim(deadline=None)
+    fence = lock_oauth_revocation_fence(
+        db,
+        provider=revocation.provider,
+        provider_user_id=revocation.provider_user_id,
+    )
+    references = _builtin_oauth_references(
+        db,
+        provider=revocation.provider,
+        provider_user_id=revocation.provider_user_id,
+    )
+    if references:
+        # Decided before the commit, which expires the loaded rows.
+        only_unidentified = all(row.provider_user_id is None for row in references)
+        db.commit()
+        # Once an unidentified legacy Google row exists, every Google revoke
+        # is skipped (see has_other_builtin_oauth_reference), so say which
+        # rule fired for operators wondering why grants linger.
+        logger.info(
+            "Skipping %s OAuth grant revocation (%s): %s",
+            revocation.provider,
+            context,
+            "a legacy connection with no recorded account id may share this grant"
+            if only_unidentified
+            else "another local connection still references this account",
+        )
+        return None
+    if oauth_revocation_fence_is_open(fence):
+        db.commit()
+        logger.info(
+            "Skipping %s OAuth grant revocation (%s): another revocation of "
+            "this account is in flight",
+            revocation.provider,
+            context,
+        )
+        return None
+    deadline = open_oauth_revocation_fence(fence)
+    db.commit()
+    return _RevocationClaim(deadline=deadline)
+
+
+def _claimed_revocation_may_call(
+    revocation: BuiltinOAuthRevocation, claim: _RevocationClaim
+) -> bool:
+    """Whether the provider call can still start safely inside the fence."""
+    if claim.deadline is None or oauth_revocation_call_allowed(claim.deadline):
+        return True
+    logger.warning(
+        "Skipping %s OAuth grant revocation: it was delayed past its fence",
+        revocation.provider,
+    )
+    return False
+
+
+def _release_builtin_oauth_revocation(
+    db: Session, revocation: BuiltinOAuthRevocation, claim: _RevocationClaim
+) -> None:
+    """Close the fence once the provider call is over, so a reconnect whose
+    exchange starts from now on (past the close margin) is accepted. Commits
+    ``db``.
+
+    Never raises: it runs in ``finally`` blocks, where an exception would
+    replace a propagating cancellation. A failed release leaves the deadline
+    in place, which only delays reconnects until it lapses.
+    """
+    if claim.deadline is None or revocation.provider_user_id is None:
+        return
+    try:
+        close_oauth_revocation_fence(
+            db,
+            provider=revocation.provider,
+            provider_user_id=revocation.provider_user_id,
+            deadline=claim.deadline,
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning(
+            "%s OAuth revocation fence release failed (exception_type=%s)",
+            revocation.provider,
+            type(exc).__name__,
+        )
+
+
 def revoke_builtin_oauth_grant_if_unreferenced(
-    db: Session, revocation: BuiltinOAuthRevocation
+    db: Session,
+    revocation: BuiltinOAuthRevocation,
+    *,
+    context: str = "synchronous disconnect",
 ) -> None:
     """Best-effort provider-side revoke of one already-resolved builtin
     OAuth grant, skipped if another local connection (any owner, any user)
@@ -3751,55 +4398,54 @@ def revoke_builtin_oauth_grant_if_unreferenced(
 
     Must run strictly after the disconnect that produced ``revocation`` has
     committed: the reference check is a fresh read of current ``UserOAuth``
-    rows (see :func:`has_other_builtin_oauth_reference` for exactly what
-    that does and does not make safe). Never raises: unlike
-    :func:`revoke_resolved_github_oauth_grant`, the reference check here
-    does real database work that can fail (a dropped connection, a pool
-    timeout), and this function -- not just its network-only half --
-    promises never to raise, so that failure is caught here too, rolling
-    the session back first so a caller that keeps using ``db`` afterward
-    doesn't inherit a transaction Postgres has already poisoned.
+    rows, taken under the account's revocation fence (see
+    :func:`_claim_builtin_oauth_revocation`). Commits ``db``. Never raises:
+    unlike :func:`revoke_resolved_builtin_oauth_grant`, the fence and the
+    reference check do real database work that can fail (a dropped
+    connection, a pool timeout), and this function -- not just its
+    network-only half -- promises never to raise, so that failure is caught
+    here too, rolling the session back first so a caller that keeps using
+    ``db`` afterward doesn't inherit a transaction Postgres has already
+    poisoned. ``context`` names the disconnect path in the skip log lines.
 
-    For a fully synchronous caller only (Toby's disconnect path, via
-    :func:`revoke_builtin_oauth_grant`, and this module's own tests): the
-    Session it does real query work on is ``db``, the caller's own, on
-    whatever thread the caller itself is already running on. An async
-    caller must NOT hand this whole function to ``asyncio.to_thread`` with
-    its request-scoped session -- see :func:`has_other_builtin_oauth_reference`
-    and :func:`revoke_resolved_github_oauth_grant` for the safe async shape.
+    For a fully synchronous caller only (:func:`revoke_builtin_oauth_grant`
+    and this module's own tests): the Session it does real query work on is
+    ``db``, the caller's own, on whatever thread the caller itself is
+    already running on. An async caller must NOT hand this whole function to
+    ``asyncio.to_thread`` with its request-scoped session -- see
+    :func:`revoke_builtin_oauth_grants` for the safe async shape.
     """
     try:
-        if has_other_builtin_oauth_reference(
-            db,
-            provider=revocation.provider,
-            provider_user_id=revocation.provider_user_id,
-        ):
-            logger.info(
-                "Skipping GitHub OAuth grant revocation: another local "
-                "connection still references this account"
-            )
-            return
+        claim = _claim_builtin_oauth_revocation(db, revocation, context=context)
     except Exception as exc:
         db.rollback()
         logger.warning(
-            "GitHub OAuth grant reference check failed (exception_type=%s)",
+            "%s OAuth grant reference check failed (exception_type=%s)",
+            revocation.provider,
             type(exc).__name__,
         )
         return
-    revoke_resolved_github_oauth_grant(revocation)
+    if claim is None:
+        return
+    if _claimed_revocation_may_call(revocation, claim):
+        revoke_resolved_builtin_oauth_grant(revocation)
+    _release_builtin_oauth_revocation(db, revocation, claim)
 
 
 def revoke_builtin_oauth_grant(
     db: Session,
     *,
-    provider: str,
+    oauth_provider: str | None,
     access_token: str,
     provider_user_id: str | None,
+    refresh_token: str | None = None,
+    token_type: str | None = None,
 ) -> None:
     """Best-effort provider-side revoke of one deleted ``UserOAuth`` row.
 
-    Called after the local disconnect has committed. Only GitHub is
-    implemented today (see :func:`_revoke_github_oauth_grant`); every other
+    Called after the local disconnect has committed. Only GitHub (see
+    :func:`_revoke_github_oauth_grant`) and Google (see
+    :func:`_revoke_google_oauth_token`) are implemented today; every other
     provider is a deliberate no-op here -- add a branch as each provider's
     own "silently reuses an existing grant" behavior needs the same fix.
     Never raises. A fully synchronous convenience wrapper around
@@ -3808,13 +4454,16 @@ def revoke_builtin_oauth_grant(
     already run off the event loop (e.g. inside ``anyio.to_thread.run_sync``);
     an async caller should call those two directly instead, so credential
     resolution can happen before its commit and the reference check plus
-    network call after.
+    network call after. No production disconnect path calls it today: the
+    async endpoints use :func:`revoke_builtin_oauth_grants`.
     """
     resolved = resolve_builtin_oauth_revocation(
         db,
-        provider=provider,
+        oauth_provider=oauth_provider,
         access_token=access_token,
         provider_user_id=provider_user_id,
+        refresh_token=refresh_token,
+        token_type=token_type,
     )
     if resolved is None:
         return
@@ -3831,33 +4480,42 @@ async def revoke_builtin_oauth_grants(
     The single shared implementation for every async disconnect endpoint
     (mcp.py's ``delete_mcp_server`` and ``teardown_mcp_app_server``,
     cloud_storage.py's ``delete_connected_account``) -- so the
-    reference-check-then-revoke sequence, and its cancellation-safety
-    shape, has exactly one place to get right instead of being copied at
-    each call site. Each entry's reference check
-    (:func:`has_other_builtin_oauth_reference`) runs synchronously on the
-    event loop against the caller's own ``db`` -- never via
-    ``asyncio.to_thread``, per that function's own docstring -- and only
-    the resulting network call is offloaded. Never raises: a dead network,
-    a still-live sibling reference, or a failed reference-check query must
-    not turn an already-successful local disconnect into a failed request.
+    fence-check-revoke sequence, and its cancellation-safety shape, has
+    exactly one place to get right instead of being copied at each call
+    site. Each entry's fence and reference check
+    (:func:`_claim_builtin_oauth_revocation`) run synchronously on the event
+    loop against the caller's own ``db`` -- never via ``asyncio.to_thread``,
+    per :func:`has_other_builtin_oauth_reference`'s docstring -- and only
+    the resulting network call is offloaded. Commits ``db``. Never raises: a
+    dead network, a still-live sibling reference, or a failed database step
+    must not turn an already-successful local disconnect into a failed
+    request.
 
     ``context`` is folded into the warning log line so a failure can be
-    traced back to which disconnect path it came from.
+    traced back to which disconnect path it came from. Identical records --
+    one row snapshotted by two cleanup steps of the same disconnect -- are
+    revoked once. A cancelled request still finishes its in-flight provider
+    call and closes its fence before the cancellation propagates.
     """
-    for revocation in revocations:
+    for revocation in dict.fromkeys(revocations):
         try:
-            if has_other_builtin_oauth_reference(
-                db,
-                provider=revocation.provider,
-                provider_user_id=revocation.provider_user_id,
-            ):
-                logger.info(
-                    "Skipping GitHub OAuth grant revocation (%s): another "
-                    "local connection still references this account",
-                    context,
-                )
+            claim = _claim_builtin_oauth_revocation(db, revocation, context=context)
+            if claim is None:
                 continue
-            await asyncio.to_thread(revoke_resolved_github_oauth_grant, revocation)
+            try:
+                if _claimed_revocation_may_call(revocation, claim):
+                    # Drained, not abandoned, when this task is cancelled:
+                    # the fence may only close once the provider call has
+                    # really ended, never while its thread is still in flight.
+                    await run_db_io_cancellation_safe(
+                        partial(revoke_resolved_builtin_oauth_grant, revocation)
+                    )
+            finally:
+                # Also on cancellation (which is no ``Exception``): the call
+                # is over by now, and a fence left open would refuse
+                # reconnects for the rest of its deadline. Synchronous and
+                # non-raising, so cancellation still propagates after it.
+                _release_builtin_oauth_revocation(db, revocation, claim)
         except Exception:
             db.rollback()
             logger.warning("Builtin OAuth grant revocation failed (%s)", context)
@@ -3877,23 +4535,54 @@ def _generic_oauth_login(
     account: str | None,
     trusted_session_epoch: str | None = None,
     force_google_consent: bool = False,
+    auth_backend: str | None = None,
 ) -> Any:
-    """Build an ordinary or trusted actor provider authorization redirect."""
+    """Build a native, ordinary Composio, or trusted actor OAuth redirect.
+
+    ``auth_backend`` is ``None`` for a native start, or Composio's backend for
+    a start of an app that goes through Composio, actor or ordinary. Any other
+    value is a programming error and raises ``ValueError`` before anything is
+    read.
+    """
+    from .. import composio_auth
+
+    if auth_backend not in (None, composio_auth.AUTH_BACKEND):
+        raise ValueError("unsupported OAuth auth_backend")
+    # Every native-only rule below (our client id, the Google gates, shared
+    # grants) keys on this one flag (#3649).
+    native_start = auth_backend is None
+    composio_ordinary = not native_start and actor_flow_nonce is None
     if db is None:
         raise RuntimeError("db session is required")
-    if not db_provider:
-        return HTMLResponse(
-            content="<h1>Error: Provider not configured</h1>", status_code=500
+    if native_start:
+        if not db_provider:
+            return HTMLResponse(
+                content="<h1>Error: Provider not configured</h1>", status_code=500
+            )
+        client_id = _resolve_oauth_secret(provider, db_provider.client_id, "CLIENT_ID")
+        if not client_id:
+            return _oauth_provider_config_error(
+                provider, [_oauth_env_name(provider, "CLIENT_ID")]
+            )
+        auth_url = db_provider.auth_url
+        registered_callback = _registered_oauth_redirect_uri(provider, db_provider)
+        redirect_uri = get_connector_oauth_callback_uri(
+            registered_callback, callback_path=f"/api/auth/{provider}/callback"
         )
-
-    client_id = _resolve_oauth_secret(provider, db_provider.client_id, "CLIENT_ID")
-    if not client_id:
-        return _oauth_provider_config_error(
-            provider, [_oauth_env_name(provider, "CLIENT_ID")]
+        default_scopes = db_provider.default_scopes
+    else:
+        client_id = ""
+        auth_url = ""
+        registered_callback = composio_auth.registered_callback_url(
+            db,
+            (
+                db_provider
+                if provider == composio_auth.DEFAULT_CALLBACK_PROVIDER
+                else None
+            ),
         )
-    auth_url = db_provider.auth_url
-
-    redirect_uri = _resolve_oauth_redirect_uri(provider, db_provider)
+        redirect_uri = composio_auth.advertised_callback_url(registered_callback)
+        default_scopes = None
 
     user_id = trusted_user_id
     session_epoch: str | None = trusted_session_epoch
@@ -3909,7 +4598,8 @@ def _generic_oauth_login(
             status_code=401,
         )
 
-    if error_response := _google_gmail_error(provider, app_id):
+    # A Composio start never reaches Google, so this gate is native-only.
+    if native_start and (error_response := _google_gmail_error(provider, app_id)):
         return error_response
 
     if not app_id:
@@ -3972,11 +4662,21 @@ def _generic_oauth_login(
         "redirect": redirect,
         "session_epoch": session_epoch,
     }
+    # Only the opt-in first-party replacement needs a snapshot. Older states
+    # and unchanged custom registrations keep their original configured URI.
+    if redirect_uri != registered_callback:
+        state_payload["connector_callback_uri"] = redirect_uri
     if browser_state_nonce is not None:
         browser_nonce_hash = hashlib.sha256(
             browser_state_nonce.encode("ascii")
         ).hexdigest()
         state_payload["browser_nonce_hash"] = browser_nonce_hash
+    if composio_ordinary:
+        # The one-time claim and flow row an actor flow spends, without the
+        # owner claim that would make the callback read it as an actor flow.
+        assert browser_nonce_hash is not None
+        state_payload["actor_flow_nonce"] = browser_nonce_hash
+        state_payload[composio_auth.AUTH_BACKEND_CLAIM] = auth_backend
     if bound_account is not None:
         state_payload["oauth_account"] = bound_account
     # Newer Salesforce orgs enforce PKCE on this authorization-code grant at
@@ -4043,6 +4743,8 @@ def _generic_oauth_login(
             resource_owner_key=encrypted_owner_key,
             actor_flow_nonce=actor_flow_nonce,
         )
+        if not native_start:
+            state_payload[composio_auth.AUTH_BACKEND_CLAIM] = auth_backend
     app_scopes: list[str] | None = None
     app_optional_scopes: list[str] = []
     app_info: dict[str, Any] | None = None
@@ -4074,9 +4776,7 @@ def _generic_oauth_login(
                 app_scopes = app_info["oauth_scopes"]
             app_optional_scopes = app_info.get("optional_oauth_scopes") or []
 
-    scopes, scope_str = _merged_oauth_scopes(
-        db_provider.default_scopes, app_scopes, provider
-    )
+    scopes, scope_str = _merged_oauth_scopes(default_scopes, app_scopes, provider)
     # Sent via the authorize request's own optional_scope parameter (see
     # get_builtin_execution_fields_and_optional_scopes) rather than merged
     # into `scopes` above: a scope tier-gated on the connected account's
@@ -4100,8 +4800,12 @@ def _generic_oauth_login(
 
     google_shared_has_refresh_token = False
     google_restricted_scopes = False
+    # A Composio start never enters shared-grant mode: it authorizes with
+    # Composio's Google app, not our client, and its grant is the app's own
+    # row (#3649).
     google_shared_mode = (
         get_google_shared_oauth_grants_enabled()
+        and native_start
         and provider.lower() == "google"
         and isinstance(app_id, str)
         and bool(app_id.strip())
@@ -4109,9 +4813,13 @@ def _generic_oauth_login(
     )
     if provider.lower() == "google":
         google_restricted_scopes = get_google_restricted_scopes()
-        # Provider defaults and custom apps must obey the same review gate.
-        if not google_restricted_scopes and GOOGLE_RESTRICTED_SCOPES.intersection(
-            scopes + app_optional_scopes
+        # Provider defaults and custom apps must obey the same review gate on
+        # a native start. A Composio start sends none of these scopes: it
+        # authorizes with Composio's Google app and its own scopes (#3649).
+        if (
+            native_start
+            and not google_restricted_scopes
+            and GOOGLE_RESTRICTED_SCOPES.intersection(scopes + app_optional_scopes)
         ):
             logger.warning("Rejected Google restricted scopes: app_id=%s", app_id)
             return HTMLResponse(
@@ -4148,7 +4856,7 @@ def _generic_oauth_login(
 
     state = create_access_token(data=state_payload, expires_delta=timedelta(minutes=10))
 
-    from urllib.parse import urlencode
+    from urllib.parse import urlencode, urlsplit
 
     params = {
         "response_type": "code",
@@ -4165,16 +4873,43 @@ def _generic_oauth_login(
         # Repeated prompt=consent calls mint additional refresh tokens until
         # Google evicts an older one. Once this owner/client boundary has a
         # reusable token, account selection is enough; incremental scopes are
-        # requested explicitly above and the callback preserves that token.
+        # requested explicitly above, and the callback keeps that token only
+        # when Google confirms it covers them (otherwise it restarts this
+        # request with a forced consent).
+        #
+        # prompt=consent alone does not show the account chooser: with one
+        # Google session in the browser, Google goes straight to that
+        # account's consent screen. Every connect without a reusable shared
+        # token (with shared grants off, that is every connect and
+        # reconnect) therefore adds select_account (prompt is
+        # space-delimited). The forced-consent retry keeps consent alone so
+        # the user is not asked to pick an account twice in a row; it sends
+        # no login_hint, so with several Google sessions it is not pinned to
+        # the account picked on the request it restarts.
+        # google_shared_has_refresh_token is only ever set in shared mode.
         params["prompt"] = (
-            "select_account"
-            if google_shared_mode
-            and google_shared_has_refresh_token
-            and not force_google_consent
-            else "consent"
+            "consent"
+            if force_google_consent
+            else (
+                "select_account"
+                if google_shared_has_refresh_token
+                else "select_account consent"
+            )
         )
+    if provider.lower() == "github":
+        # GitHub signs in the browser's sole GitHub session without asking;
+        # select_account forces its account picker.
+        params["prompt"] = "select_account"
     if provider.lower() == "zoom":
         params["prompt"] = "login"
+    if provider.lower() == "microsoft":
+        # Without a prompt, Entra ID signs in the sole Microsoft account that
+        # already has a session in this browser, so the connector binds it
+        # with no chance to pick another. select_account
+        # interrupts that single sign-on with the account picker (which
+        # offers "Use another account") without forcing a fresh password/MFA
+        # the way prompt=login would.
+        params["prompt"] = "select_account"
     if code_verifier:
         digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
         params["code_challenge"] = (
@@ -4208,6 +4943,12 @@ def _generic_oauth_login(
         # consent screen. Without this, the callback's businessId guard
         # (see _normalize_myob_business_id) would reject every connection.
         params["prompt"] = "consent"
+    if provider.lower() == zoho_desk_oauth.PROVIDER_NAME:
+        # Zoho issues a refresh token only for access_type=offline, and only
+        # on a consent screen; without prompt=consent a reconnect would get
+        # an access token that dies within the hour.
+        params["access_type"] = "offline"
+        params["prompt"] = "consent"
     meta_config_id = _meta_login_config_id(app_id) if provider.lower() == "meta" else ""
     if meta_config_id:
         params["config_id"] = meta_config_id
@@ -4217,24 +4958,38 @@ def _generic_oauth_login(
         if optional_scope_str:
             params["optional_scope"] = optional_scope_str
 
-    separator = "&" if "?" in auth_url else "?"
-    full_auth_url = f"{auth_url}{separator}{urlencode(params)}"
-    response = RedirectResponse(full_auth_url)
-    if browser_state_nonce is not None:
-        from urllib.parse import urlsplit
+    cookie_secure: bool
+    cookie_path: str = "/"
+    if not native_start:
+        response = RedirectResponse(composio_auth.begin_location(redirect_uri, state))
+        cookie_secure, cookie_path = _oauth_cookie_scope_for(redirect_uri)
+    else:
+        separator = "&" if "?" in auth_url else "?"
+        full_auth_url = f"{auth_url}{separator}{urlencode(params)}"
+        response = RedirectResponse(full_auth_url)
+        cookie_secure = urlsplit(redirect_uri).scheme.lower() == "https"
 
+    if composio_ordinary:
+        assert browser_nonce_hash is not None
+        # Committed before the redirect returns: the browser follows it at
+        # once. Begin only checks this row; the verify or denied trip spends it.
+        db.add(
+            ActorOAuthFlowState(
+                nonce=browser_nonce_hash,
+                expires_at=datetime.now(timezone.utc) + _ACTOR_OAUTH_FLOW_TTL,
+            )
+        )
+        db.commit()
+    if browser_state_nonce is not None:
         assert browser_nonce_hash is not None
         response.set_cookie(
             _ordinary_oauth_cookie_name(browser_nonce_hash),
             browser_state_nonce,
             max_age=600,
             httponly=True,
-            # Match the callback URL's transport, rather than an environment
-            # label. Development can run behind HTTPS and production can be
-            # reached over HTTP during local health checks; the cookie must
-            # follow the browser-visible OAuth origin.
-            secure=urlsplit(redirect_uri).scheme.lower() == "https",
+            secure=cookie_secure,
             samesite="lax",
+            path=cookie_path,
         )
     return response
 
@@ -4355,6 +5110,149 @@ def _ensure_user_mcp_server(
         db.add(user_mcp)
 
 
+def _oauth_success_response(
+    *, redirect_url: Any, email: Any, provider_label: str
+) -> HTMLResponse:
+    """Tell the opener the connect succeeded, then close the popup."""
+    from urllib.parse import urlparse
+
+    target_origin = "window.location.origin"
+    if redirect_url:
+        try:
+            parsed = urlparse(redirect_url)
+            if parsed.scheme and parsed.netloc:
+                target_origin = script_safe_json(f"{parsed.scheme}://{parsed.netloc}")
+        except Exception:
+            pass
+
+    return HTMLResponse(
+        content=f"""
+        <html>
+            <head>
+                <title>Connected</title>
+                <script>
+                    window.opener.postMessage({{
+                        type: 'oauth-success',
+                        email: {script_safe_json(email)},
+                        provider: {script_safe_json(provider_label)}
+                    }}, {target_origin});
+                    window.close();
+                </script>
+            </head>
+            <body>
+                <h1>Connected Successfully</h1>
+                <p>You can close this window now.</p>
+            </body>
+        </html>
+        """
+    )
+
+
+class _StoredGoogleRefresh(NamedTuple):
+    """A stored Google refresh token and what Google confirmed it yields."""
+
+    token: str
+    # None when the request names no connector scope, so nothing was asked.
+    confirmed_scopes: frozenset[str] | None
+
+
+def _verify_stored_google_refresh_token(
+    *,
+    token_url: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    requested_scopes: list[str],
+) -> _StoredGoogleRefresh | None:
+    """Ask Google whether a stored refresh token still yields the requested scopes.
+
+    Google issues a refresh token only on the first consent, so an incremental
+    authorization often has none of its own and the callback would reuse the
+    stored one. Whether that token covers the new scopes is Google's to say: the
+    ``scope`` of a refresh response lists what the access token it mints is
+    allowed to do. Anything short of a clear yes (a revoked token, an outage, a
+    response without scopes) returns None, which sends the user through the
+    consent page, where Google issues a token for the whole request.
+    """
+    from ..services.google_oauth_grants import (
+        google_connector_scopes,
+        normalize_google_oauth_scopes,
+    )
+
+    required = google_connector_scopes(requested_scopes)
+    if not required:
+        return _StoredGoogleRefresh(refresh_token, None)
+    try:
+        response = requests.post(
+            token_url,
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            timeout=10.0,
+        )
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        logger.warning("Google refresh check failed: no usable response")
+        return None
+    if response.status_code != 200 or not isinstance(payload, dict):
+        logger.warning(
+            "Google refresh check failed: status=%s error=%s",
+            response.status_code,
+            str(payload.get("error", "unknown"))[:_OAUTH_ERROR_MESSAGE_LIMIT]
+            if isinstance(payload, dict)
+            else "unparsable",
+        )
+        return None
+    confirmed = normalize_google_oauth_scopes(payload.get("scope"))
+    missing = required - confirmed
+    if missing:
+        logger.warning(
+            "Stored Google refresh token does not cover %d requested scope(s)",
+            len(missing),
+        )
+        return None
+    return _StoredGoogleRefresh(refresh_token, confirmed)
+
+
+def _same_subject_legacy_oauth_account(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    connector_key: str,
+    provider_user_id: str,
+) -> UserOAuth | None:
+    """The app's own row for this Google subject, the one a callback reuses.
+
+    A Composio grant of the same subject holds no Google token to reuse, so it is
+    never returned.
+    """
+    return (
+        scoped_user_oauth_query(
+            db,
+            user_id=user_id,
+            resource_owner_key=resource_owner_key,
+        )
+        .filter(
+            UserOAuth.provider == connector_key,
+            UserOAuth.provider_user_id == provider_user_id,
+            or_(
+                UserOAuth.token_type.is_(None),
+                UserOAuth.token_type != COMPOSIO_TOKEN_TYPE,
+            ),
+        )
+        .order_by(UserOAuth.id.desc())
+        .first()
+    )
+
+
 def generic_oauth_callback(
     provider: str,
     request: Request,
@@ -4362,6 +5260,27 @@ def generic_oauth_callback(
     db_provider: Optional[Any] = None,
 ) -> Any:
     """Handle generic OAuth callback"""
+    try:
+        return _generic_oauth_callback(provider, request, db, db_provider)
+    finally:
+        # A Shopify callback locks its store until its transaction ends. A
+        # stored grant was committed; any other way out ends the transaction
+        # here, so the store is free as soon as the callback returns rather
+        # than when the request's session closes.
+        if db is not None and is_shopify_provider(provider) and db.in_transaction():
+            try:
+                db.rollback()
+            except SQLAlchemyError:
+                # The session closes with the request and rolls back then.
+                logger.warning("Could not end the Shopify callback transaction")
+
+
+def _generic_oauth_callback(
+    provider: str,
+    request: Request,
+    db: Optional[Session] = None,
+    db_provider: Optional[Any] = None,
+) -> Any:
     # Computed once and reused at every Deputy-specific branch below
     # (`provider` is this function's own parameter, never reassigned) --
     # matches tools/config.py's refresh_oauth_token_if_needed's
@@ -4369,8 +5288,16 @@ def generic_oauth_callback(
     # the same string five separate times across the function.
     is_deputy = provider.lower() == "deputy"
     is_myob = provider.lower() == "myob"
+    is_zoho_desk = provider.lower() == zoho_desk_oauth.PROVIDER_NAME
     if db is None:
         raise RuntimeError("db session is required")
+    from .. import composio_auth
+
+    if (
+        provider.lower() == composio_auth.DEFAULT_CALLBACK_PROVIDER
+        and (step := composio_auth.callback_step(request.query_params)) is not None
+    ):
+        return composio_auth.handle_callback(step, request, db, db_provider)
     if (
         provider.lower() == "microsoft"
         and request.query_params.get("admin_consent") is not None
@@ -4399,6 +5326,19 @@ def generic_oauth_callback(
         if is_myob
         else None
     )
+    # Zoho reports the account's data center on the redirect itself. Both
+    # values are untrusted query input: the code must be in the table and the
+    # accounts server must be that code's host (zoho_desk_oauth).
+    zoho_desk_data_center: Optional[str] = None
+    zoho_desk_data_center_error = ""
+    if is_zoho_desk:
+        try:
+            zoho_desk_data_center = zoho_desk_oauth.data_center_from_callback(
+                request.query_params.get("location"),
+                request.query_params.get("accounts-server"),
+            )
+        except zoho_desk_oauth.ZohoDeskOAuthError as exc:
+            zoho_desk_data_center_error = str(exc)
     provider_error = _oauth_callback_provider_error(
         provider, error, request.query_params.get("error_description")
     )
@@ -4454,6 +5394,16 @@ def generic_oauth_callback(
         return HTMLResponse(
             content="<h1>Error: Invalid or expired state</h1>", status_code=400
         )
+    if payload.get(composio_auth.AUTH_BACKEND_CLAIM) is not None:
+        # A Composio flow's state is never spent on a provider code exchange.
+        _log_oauth_callback_rejection(
+            provider,
+            "state_invalid",
+            app_id=payload.get("app_id"),
+            actor_flow=True,
+            provider_error=provider_error,
+        )
+        return _actor_oauth_flow_rejected_response("state_invalid")
 
     browser_nonce_hash = payload.get("browser_nonce_hash")
     is_actor_flow = (
@@ -4633,59 +5583,20 @@ def generic_oauth_callback(
     resource_owner_key: str | None = None
 
     if is_actor_flow:
-        # Each step names the check it is about to make, so a rejection can
-        # be logged by reason without logging any value of the flow itself.
-        rejection_reason = "claims_invalid"
+        # A rejection is logged by reason, without any value of the flow itself.
         try:
-            if (
-                not isinstance(actor_flow_nonce, str)
-                or len(actor_flow_nonce) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in actor_flow_nonce
-                )
-                or not isinstance(app_id, str)
-                or not app_id
-                or user_id is None
-            ):
-                raise ValueError("invalid actor OAuth claims")
-            rejection_reason = "owner_invalid"
-            if not isinstance(actor_owner_claim, str):
-                raise ValueError("missing actor owner")
-            resource_owner_key = normalize_user_oauth_resource_owner_key(
-                _decrypt_actor_owner_claim(actor_owner_claim)
-            )
-            if resource_owner_key is None:
-                raise ValueError("missing actor owner")
-            cookie_value = request.cookies.get(
-                _actor_oauth_cookie_name(actor_flow_nonce)
-            )
-            rejection_reason = (
-                "cookie_mismatch"
-                if isinstance(cookie_value, str) and cookie_value
-                else "cookie_missing"
-            )
-            cookie_digest = (
-                hashlib.sha256(cookie_value.encode()).hexdigest()
-                if isinstance(cookie_value, str)
-                else ""
-            )
-            if not secrets.compare_digest(cookie_digest, actor_flow_nonce):
-                raise ValueError("actor OAuth browser cookie mismatch")
-            rejection_reason = "user_missing"
-            if db.query(User.id).filter(User.id == user_id).one_or_none() is None:
-                raise ValueError("actor OAuth user no longer exists")
-            rejection_reason = "link_invalid"
-            _require_actor_oauth_personal_link(
+            resource_owner_key = check_actor_oauth_flow(
                 db,
-                user_id=user_id,
+                request,
                 provider=provider,
+                user_id=user_id,
                 app_id=app_id,
+                nonce=actor_flow_nonce,
+                owner_claim=actor_owner_claim,
             )
-        except ValueError as exc:
+        except ActorOAuthFlowRejected as exc:
             db.rollback()
-            if isinstance(exc, BuiltinOAuthServerDefinitionError):
-                rejection_reason = "catalog_invalid"
+            rejection_reason = exc.reason
             _log_oauth_callback_rejection(
                 provider,
                 rejection_reason,
@@ -4844,8 +5755,27 @@ def generic_oauth_callback(
             status_code=400,
         )
 
+    if is_zoho_desk and zoho_desk_data_center is None:
+        # Like MYOB's businessId: decided by the redirect alone, so refused
+        # before the single-use code is spent and before any prior grant is
+        # touched.
+        _log_oauth_callback_rejection(
+            provider, "data_center_invalid", app_id=app_id, actor_flow=is_actor_flow
+        )
+        return HTMLResponse(
+            content=(
+                "<h1>Error exchanging token</h1>"
+                f"<p>{html.escape(zoho_desk_data_center_error)}</p>"
+            ),
+            status_code=400,
+        )
+
     token_url = db_provider.token_url
     userinfo_url = db_provider.userinfo_url
+    if zoho_desk_data_center is not None:
+        # The code is exchanged on the account's own data center, never on
+        # the provider row's URL.
+        token_url = zoho_desk_oauth.token_url(zoho_desk_data_center)
 
     # The account bound at login comes only from the signed state, never
     # from this callback's query string, and is re-resolved here since DNS
@@ -4872,8 +5802,91 @@ def generic_oauth_callback(
         token_url = account_endpoints.token_url
         userinfo_url = account_endpoints.userinfo_url
         bound_account = account_endpoints.account
+        if is_shopify_provider(provider):
+            try:
+                verify_shopify_callback(
+                    request.query_params.multi_items(),
+                    client_secret=client_secret,
+                    bound_account=bound_account,
+                )
+            except ShopifyOAuthError as exc:
+                _log_oauth_callback_rejection(
+                    provider, exc.reason, app_id=app_id, actor_flow=is_actor_flow
+                )
+                return _oauth_popup_feedback_response(
+                    "Cannot connect Shopify", html.escape(exc.message)
+                )
+            # One live grant per store: a new grant would retire the current
+            # owner's token. Locked until this callback commits, so a refresh
+            # or another callback for the store waits for the stored grant.
+            try:
+                lock_shopify_store(db, provider=provider, store=bound_account)
+                holder = shopify_store_holder(
+                    db,
+                    provider=provider,
+                    store=bound_account,
+                    user_id=user_id,
+                    resource_owner_key=resource_owner_key,
+                    connector_key=app_id or provider,
+                )
+            except OperationalError as exc:
+                # A lock or busy timeout while another callback or refresh
+                # for the store holds it. Nothing was exchanged, but this
+                # flow's state is spent: the merchant starts over.
+                logger.warning(
+                    "Shopify store lock unavailable (%s)", type(exc).__name__
+                )
+                _log_oauth_callback_rejection(
+                    provider,
+                    "store_lock_unavailable",
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                return _oauth_popup_feedback_response(
+                    "Cannot connect Shopify",
+                    "The connection could not be completed. Close this window "
+                    "and start connecting the store again.",
+                    status_code=503,
+                )
+            # The callback's own transaction ends when it returns, releasing
+            # the store (see generic_oauth_callback).
+            if holder == "another_owner":
+                _log_oauth_callback_rejection(
+                    provider,
+                    "store_connected_elsewhere",
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                return _oauth_popup_feedback_response(
+                    "Cannot connect Shopify",
+                    "This Shopify store is already connected by another user. "
+                    "To connect it yourself, ask them to disconnect it first.",
+                    status_code=409,
+                )
+            if holder == "another_connection":
+                _log_oauth_callback_rejection(
+                    provider,
+                    "store_connected_through_another_connector",
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                return _oauth_popup_feedback_response(
+                    "Cannot connect Shopify",
+                    "This Shopify store is already connected through another "
+                    "connection of yours. Disconnect that connection first.",
+                    status_code=409,
+                )
 
-    redirect_uri = _resolve_oauth_redirect_uri(provider, db_provider)
+    # Exchange the code with the URI this authorization actually sent. A state
+    # minted after the switch carries that URI; older states and unchanged
+    # registrations fall back to the configured URI, not to a re-resolved
+    # advertised one, so a flow started before the switch still matches.
+    callback_snapshot = payload.get("connector_callback_uri")
+    redirect_uri = (
+        callback_snapshot
+        if isinstance(callback_snapshot, str) and callback_snapshot
+        else _registered_oauth_redirect_uri(provider, db_provider)
+    )
 
     try:
         data = {
@@ -4984,10 +5997,14 @@ def generic_oauth_callback(
             # only (no provider needs both quirks at once yet).
             headers["Content-Type"] = "application/json"
             post_kwargs = {"json": data}
-        if bound_account is not None:
+        if bound_account is not None or zoho_desk_data_center is not None:
             # The client secret and code go only to the bound account host.
             post_kwargs["allow_redirects"] = False
 
+        # Before the exchange: a grant revocation for this upstream account
+        # that may reach the provider after this point would kill the tokens
+        # the exchange is about to be issued (see the fence check below).
+        exchange_started_at = datetime.now(timezone.utc)
         token_response = requests.post(
             token_url,
             headers=headers,
@@ -5118,6 +6135,43 @@ def generic_oauth_callback(
                 status_code=400,
             )
 
+        if bound_account is not None and is_shopify_provider(provider):
+            # The merchant can change scopes on the consent screen, so check
+            # what was granted before storing anything (shopify_oauth).
+            try:
+                token_data["scope"] = require_shopify_scopes(token_data.get("scope"))
+            except ShopifyOAuthError as exc:
+                _log_oauth_callback_rejection(
+                    provider, exc.reason, app_id=app_id, actor_flow=is_actor_flow
+                )
+                return _oauth_popup_feedback_response(
+                    "Cannot connect Shopify", html.escape(exc.message)
+                )
+
+        # The user (or an admin) can grant fewer scopes than the authorize
+        # request asked for. Reject before anything is stored, so the
+        # connector is not shown as connected with tools that would fail.
+        required_scopes, _ = _merged_oauth_scopes(
+            db_provider.default_scopes,
+            target_app_info.get("oauth_scopes")
+            if app_id and isinstance(target_app_info, dict)
+            else None,
+            provider,
+        )
+        missing_scopes = missing_required_scopes(
+            provider, required_scopes, token_data.get("scope")
+        )
+        if missing_scopes:
+            _log_oauth_callback_rejection(
+                provider, "scope_missing", app_id=app_id, actor_flow=is_actor_flow
+            )
+            return _oauth_popup_feedback_response(
+                "Permissions missing",
+                f"{html.escape(provider)} did not grant all required permissions "
+                f"(missing: {html.escape(', '.join(missing_scopes))}).",
+                "Please connect again and approve all requested permissions.",
+            )
+
         salesforce_instance_url = token_data.get("instance_url")
         if _is_salesforce_provider(provider) and (
             not isinstance(salesforce_instance_url, str) or not salesforce_instance_url
@@ -5167,6 +6221,7 @@ def generic_oauth_callback(
 
         provider_user_id = None
         email = None
+        zoho_desk_instance_url: Optional[str] = None
 
         if provider.lower() == "linear":
             # Checked before the generic userinfo_url branch below (not
@@ -5248,6 +6303,34 @@ def generic_oauth_callback(
                     "provider_user_id for this grant",
                     type(raw_provider_user_id).__name__,
                 )
+        elif is_zoho_desk:
+            # The Desk organization the token was granted for, and the
+            # connected agent (zoho_desk_oauth.fetch_identity). Refusing here,
+            # before persistence, keeps a prior working grant intact.
+            assert zoho_desk_data_center is not None
+            try:
+                zoho_desk_identity = zoho_desk_oauth.fetch_identity(
+                    access_token, zoho_desk_data_center
+                )
+            except zoho_desk_oauth.ZohoDeskOAuthError as e:
+                _log_oauth_callback_rejection(
+                    provider,
+                    "identity_unverified",
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                return HTMLResponse(
+                    content=(
+                        "<h1>Error verifying the connected account</h1>"
+                        f"<p>{html.escape(str(e))}</p>"
+                    ),
+                    status_code=400,
+                )
+            provider_user_id = zoho_desk_identity.agent_id
+            email = zoho_desk_identity.email
+            zoho_desk_instance_url = zoho_desk_oauth.ZohoDeskConnection(
+                zoho_desk_data_center, zoho_desk_identity.org_id
+            ).instance_url()
         elif is_deputy:
             # Deputy's userinfo_url is deliberately left empty (see the
             # registry row's comment) -- the host itself is per-account, so
@@ -5403,6 +6486,20 @@ def generic_oauth_callback(
                     ),
                     status_code=400,
                 )
+        elif bound_account is not None and is_shopify_provider(provider):
+            # Shopify has no userinfo endpoint and authenticates the Admin
+            # API with X-Shopify-Access-Token, not a Bearer header.
+            try:
+                provider_user_id = fetch_shopify_shop_identity(
+                    bound_account, access_token
+                )
+            except ShopifyOAuthError as exc:
+                _log_oauth_callback_rejection(
+                    provider, exc.reason, app_id=app_id, actor_flow=is_actor_flow
+                )
+                return _oauth_popup_feedback_response(
+                    "Error verifying the connected account", html.escape(exc.message)
+                )
         elif userinfo_url and access_token:
             info_headers = {"Authorization": f"Bearer {access_token}"}
             if account_host is not None:
@@ -5514,6 +6611,68 @@ def generic_oauth_callback(
                 status_code=400,
             )
 
+        google_shared_scopes_claim = payload.get("google_shared_scopes")
+        google_shared_state = bool(
+            provider.lower() == "google"
+            and payload.get("google_shared_mode") is True
+            and isinstance(app_id, str)
+            and app_id.strip()
+            and target_app_info is not None
+            and isinstance(google_shared_scopes_claim, list)
+            and google_shared_scopes_claim
+            and all(
+                isinstance(scope, str) and bool(scope.strip())
+                for scope in google_shared_scopes_claim
+            )
+        )
+        google_shared_callback = bool(
+            get_google_shared_oauth_grants_enabled() and google_shared_state
+        )
+
+        # Google issues a refresh token only on the first consent, so a callback
+        # without one would reuse the stored token. Ask Google whether that token
+        # covers this request now, before the locks below: the check is a network
+        # call with a 10 second timeout and must not hold a database lock.
+        stored_google_refresh: _StoredGoogleRefresh | None = None
+        if (
+            google_shared_callback
+            and user_id
+            and provider_user_id
+            and not token_data.get("refresh_token")
+        ):
+            from ..services.google_oauth_grants import (
+                stored_google_refresh_token_for_callback,
+            )
+
+            same_subject_legacy = _same_subject_legacy_oauth_account(
+                db,
+                user_id=user_id,
+                resource_owner_key=resource_owner_key,
+                connector_key=cast(str, app_id),
+                provider_user_id=str(provider_user_id),
+            )
+            stored_refresh_token = stored_google_refresh_token_for_callback(
+                db,
+                user_id=user_id,
+                resource_owner_key=resource_owner_key,
+                oauth_client_id=client_id,
+                google_subject=str(provider_user_id),
+                legacy_refresh_token=(
+                    str(same_subject_legacy.refresh_token)
+                    if same_subject_legacy is not None
+                    and same_subject_legacy.refresh_token
+                    else None
+                ),
+            )
+            if stored_refresh_token:
+                stored_google_refresh = _verify_stored_google_refresh_token(
+                    token_url=token_url,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    refresh_token=stored_refresh_token,
+                    requested_scopes=cast(list[str], google_shared_scopes_claim),
+                )
+
         if is_actor_flow:
             assert user_id is not None
             assert isinstance(app_id, str)
@@ -5564,23 +6723,42 @@ def generic_oauth_callback(
                 return HTMLResponse(
                     content="<h1>Error: Invalid or expired state</h1>", status_code=400
                 )
-            google_shared_scopes_claim = payload.get("google_shared_scopes")
-            google_shared_state = bool(
-                provider.lower() == "google"
-                and payload.get("google_shared_mode") is True
-                and isinstance(app_id, str)
-                and app_id.strip()
-                and target_app_info is not None
-                and isinstance(google_shared_scopes_claim, list)
-                and google_shared_scopes_claim
-                and all(
-                    isinstance(scope, str) and bool(scope.strip())
-                    for scope in google_shared_scopes_claim
+            # A disconnect of the same upstream account may have revoked its
+            # whole grant after this exchange started, killing these tokens.
+            # The fence lock is held until this callback commits, so a
+            # revocation that has not opened it yet will see this
+            # credential in its reference check instead.
+            if (
+                provider.lower() in BUILTIN_OAUTH_REVOCATION_PROVIDERS
+                and provider_user_id
+                and oauth_revocation_fence_refuses(
+                    lock_oauth_revocation_fence(
+                        db,
+                        provider=provider.lower(),
+                        provider_user_id=str(provider_user_id),
+                    ),
+                    exchange_started_at=exchange_started_at,
                 )
-            )
-            google_shared_callback = bool(
-                get_google_shared_oauth_grants_enabled() and google_shared_state
-            )
+            ):
+                db.rollback()
+                rejection_reason = "grant_revoked_during_exchange"
+                _log_oauth_callback_rejection(
+                    provider,
+                    rejection_reason,
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                if is_actor_flow:
+                    return _actor_oauth_flow_rejected_response(rejection_reason)
+                return HTMLResponse(
+                    content=(
+                        "<h1>Connection interrupted</h1>"
+                        f"<p>This {html.escape(provider)} account was being "
+                        "disconnected while you connected it. Please connect "
+                        "again.</p>"
+                    ),
+                    status_code=409,
+                )
             if google_shared_callback and not provider_user_id:
                 db.rollback()
                 _log_oauth_callback_rejection(
@@ -5602,19 +6780,16 @@ def generic_oauth_callback(
                 # Preserve an exact same-subject legacy row so an incremental
                 # response that omits refresh_token can reuse the credential
                 # proved by the previous callback. Never reuse it after the
-                # user selects another Google account.
-                oauth_account = (
-                    scoped_user_oauth_query(
-                        db,
-                        user_id=user_id,
-                        resource_owner_key=resource_owner_key,
-                    )
-                    .filter(
-                        UserOAuth.provider == connector_key,
-                        UserOAuth.provider_user_id == str(provider_user_id),
-                    )
-                    .order_by(UserOAuth.id.desc())
-                    .first()
+                # user selects another Google account. A Composio grant of
+                # the same subject holds no Google token to reuse; it is
+                # replaced below through the delete path, which also deletes
+                # its Composio account.
+                oauth_account = _same_subject_legacy_oauth_account(
+                    db,
+                    user_id=user_id,
+                    resource_owner_key=resource_owner_key,
+                    connector_key=connector_key,
+                    provider_user_id=str(provider_user_id),
                 )
                 if oauth_account is None:
                     oauth_account = _matching_gmail_reconnect_tombstone(
@@ -5756,6 +6931,12 @@ def generic_oauth_callback(
                 "provider_user_id",
                 str(provider_user_id) if provider_user_id else None,
             )
+            # The issuer of the tokens written below is the provider whose
+            # route served this callback (an ``OAuthProvider.provider_name``),
+            # whatever app key the row is stored under. Recorded on every
+            # write, new or revived row alike, so a later revocation never
+            # has to infer it from the mutable catalog.
+            setattr(oauth_account, "oauth_provider", provider)
 
             setattr(oauth_account, "access_token", access_token)
             setattr(oauth_account, "token_type", token_data.get("token_type", "Bearer"))
@@ -5787,6 +6968,10 @@ def generic_oauth_callback(
                 )
             setattr(oauth_account, "scope", token_scope)
             setattr(oauth_account, "email", email)
+            # The grant remembers the exact callback its authorization sent.
+            # Deputy's refresh repeats this value, so a later configuration
+            # change must not make an existing connection unrefreshable.
+            setattr(oauth_account, "redirect_uri", redirect_uri)
             if not google_shared_state:
                 setattr(oauth_account, "refresh_token", None)
             if "refresh_token" in token_data:
@@ -5810,6 +6995,9 @@ def generic_oauth_callback(
                 # myob_business_id is the already-guarded value from above
                 # (MYOB can't reach this branch without it).
                 resolved_instance_url = myob_business_id
+            elif is_zoho_desk:
+                # <data center>:<org id>, set by the identity lookup above.
+                resolved_instance_url = zoho_desk_instance_url
             elif bound_account is not None:
                 # The account bound at login, never a token-response value.
                 resolved_instance_url = bound_account
@@ -5827,8 +7015,22 @@ def generic_oauth_callback(
                 from ..services.google_oauth_grants import (
                     GoogleOAuthRefreshTokenRequired,
                     GoogleOAuthScopeConsentRequired,
+                    google_scopes_confirmed_by_refresh,
                     write_google_shared_oauth_callback,
                 )
+
+                # Without a refresh token of its own the stored one is reused,
+                # so only the token Google confirmed above may be, and only the
+                # connector scopes it was shown to yield are recorded.
+                verified_refresh_token: str | None = None
+                scopes_to_record: Any = token_scope
+                if stored_google_refresh is not None and not token_data.get(
+                    "refresh_token"
+                ):
+                    verified_refresh_token = stored_google_refresh.token
+                    scopes_to_record = google_scopes_confirmed_by_refresh(
+                        token_scope, stored_google_refresh.confirmed_scopes
+                    )
 
                 try:
                     _shared_account, oauth_account, _association = (
@@ -5845,7 +7047,7 @@ def generic_oauth_callback(
                                 if token_data.get("refresh_token")
                                 else None
                             ),
-                            granted_scopes=token_scope,
+                            granted_scopes=scopes_to_record,
                             requested_scopes=cast(
                                 list[str], google_shared_scopes_claim
                             ),
@@ -5853,6 +7055,7 @@ def generic_oauth_callback(
                             token_type=str(token_data.get("token_type", "Bearer")),
                             expires_at=cast(datetime | None, oauth_account.expires_at),
                             legacy_oauth_account=oauth_account,
+                            verified_refresh_token=verified_refresh_token,
                         )
                     )
                     if resource_owner_key is None:
@@ -6016,6 +7219,18 @@ def generic_oauth_callback(
                             provider,
                         )
                         continue
+                    # While the review gate is closed Gmail stays gated here
+                    # even when its Composio switch shows it for Toby's
+                    # Composio connect (#3649): this bare grant carries no
+                    # Gmail scope, so linking Gmail would show it connected on
+                    # a grant its tools cannot use.
+                    if _google_gmail_error(provider, app_info.get("id")):
+                        logger.info(
+                            "Skipping gated app %s during bare %s OAuth batch connect",
+                            app_info.get("id"),
+                            provider,
+                        )
+                        continue
                     # This bare app_id-less login only ever requests
                     # db_provider.default_scopes (see the app_scopes=None
                     # branch above), never an app's own oauth_scopes. Creating
@@ -6061,40 +7276,10 @@ def generic_oauth_callback(
                     **side_effect_kwargs,
                 )
 
-        from urllib.parse import urlparse
-
-        redirect_url = payload.get("redirect")
-        target_origin = "window.location.origin"
-        if redirect_url:
-            try:
-                parsed = urlparse(redirect_url)
-                if parsed.scheme and parsed.netloc:
-                    target_origin = script_safe_json(
-                        f"{parsed.scheme}://{parsed.netloc}"
-                    )
-            except Exception:
-                pass
-
-        return HTMLResponse(
-            content=f"""
-        <html>
-            <head>
-                <title>Connected</title>
-                <script>
-                    window.opener.postMessage({{
-                        type: 'oauth-success',
-                        email: {script_safe_json(email)},
-                        provider: {script_safe_json(app_id or provider)}
-                    }}, {target_origin});
-                    window.close();
-                </script>
-            </head>
-            <body>
-                <h1>Connected Successfully</h1>
-                <p>You can close this window now.</p>
-            </body>
-        </html>
-        """
+        return _oauth_success_response(
+            redirect_url=payload.get("redirect"),
+            email=email,
+            provider_label=app_id or provider,
         )
     except Exception:
         # str(e) is not rendered to the client: db.add(oauth_account)/db.commit()
@@ -6126,15 +7311,30 @@ def oauth_login(
     db: Session = Depends(get_db),
 ) -> Any:
     """In-process adapter; never expose its token argument as an HTTP query."""
+    from .. import composio_auth
     from ..models.oauth_provider import OAuthProvider
 
+    composio_app = composio_auth.composio_web_app(provider, app_id)
     db_provider = (
         db.query(OAuthProvider).filter(OAuthProvider.provider_name == provider).first()
     )
-    if not db_provider:
+    if db_provider is None and composio_app is None:
         return HTMLResponse(
             content=f"<h1>Unsupported provider: {html.escape(provider)}</h1>",
             status_code=400,
+        )
+    if composio_app is not None:
+        if (refusal := composio_auth.start_preflight(composio_app.app_id)) is not None:
+            return refusal
+        return generic_oauth_login(
+            provider,
+            token,
+            app_id,
+            redirect,
+            db,
+            db_provider,
+            account=account,
+            auth_backend=composio_auth.AUTH_BACKEND,
         )
 
     # But now everything can be routed through generic
@@ -6205,6 +7405,7 @@ def redeem_oauth_launch(
         user is None
         or user.username != payload.get("sub")
         or not matches_user_session(user, payload)
+        or browser_idle.session_rejected(db, user, payload)
     ):
         raise HTTPException(
             401,
@@ -6245,13 +7446,21 @@ def redeem_oauth_launch(
             "Invalid or expired authorization ticket",
             headers=_OAUTH_LAUNCH_HEADERS,
         )
+    from .. import composio_auth
     from ..models.oauth_provider import OAuthProvider
 
+    composio_app = composio_auth.composio_web_app(provider, options.app_id)
     db_provider = (
         db.query(OAuthProvider).filter(OAuthProvider.provider_name == provider).first()
     )
-    if db_provider is None:
+    if db_provider is None and composio_app is None:
         raise HTTPException(400, "Unsupported provider", headers=_OAUTH_LAUNCH_HEADERS)
+    if (
+        composio_app is not None
+        and (refusal := composio_auth.start_preflight(composio_app.app_id)) is not None
+    ):
+        refusal.headers.update(_OAUTH_LAUNCH_HEADERS)
+        return refusal
     response = _generic_oauth_login(
         provider,
         token=None,
@@ -6264,6 +7473,7 @@ def redeem_oauth_launch(
         resource_owner_key=None,
         actor_flow_nonce=None,
         account=options.account,
+        auth_backend=(composio_auth.AUTH_BACKEND if composio_app is not None else None),
     )
     response.headers.update(_OAUTH_LAUNCH_HEADERS)
     return response
@@ -6306,14 +7516,29 @@ def start_oauth_authorization(
         raise HTTPException(
             400, "Invalid authorization options", headers=private_headers
         ) from None
+    from .. import composio_auth
+
+    composio_app = composio_auth.composio_web_app(provider, payload.app_id)
     db_provider = (
         db.query(OAuthProvider).filter(OAuthProvider.provider_name == provider).first()
     )
-    if db_provider is None:
+    if db_provider is None and composio_app is None:
         raise HTTPException(
             status_code=400, detail="Unsupported provider", headers=private_headers
         )
-    callback = urlparse(_resolve_oauth_redirect_uri(provider, db_provider))
+    if composio_app is not None:
+        if (refusal := composio_auth.start_preflight(composio_app.app_id)) is not None:
+            refusal.headers.update(private_headers)
+            return refusal
+        callback_url = composio_auth.shared_callback_url(
+            db,
+            db_provider
+            if provider.lower() == composio_auth.DEFAULT_CALLBACK_PROVIDER
+            else None,
+        )
+    else:
+        callback_url = _resolve_oauth_redirect_uri(provider, db_provider)
+    callback = urlparse(callback_url)
     if (
         callback.scheme not in {"http", "https"}
         or not callback.netloc
@@ -6323,12 +7548,51 @@ def start_oauth_authorization(
         raise HTTPException(
             400, "Invalid OAuth callback configuration", headers=private_headers
         )
-    callback_origin = f"{callback.scheme}://{callback.netloc}"
+    provider_callback_origin = f"{callback.scheme}://{callback.netloc}"
+    # The frontend validates the popup's completion message against the page
+    # that actually finishes the flow, which an ingress alias may serve on the
+    # entry that started it. Keep the provider-facing origin separately for
+    # smoke checks and diagnostics.
+    completion_origin = _oauth_completion_origin(provider_callback_origin)
+    from ..oauth_handoff import (
+        issue_handoff,
+        oauth_alias_entry_origin,
+        regional_launch_requested,
+        validate_builtin_resource,
+    )
+
+    if regional_launch_requested(request):
+        from ..public_entries import request_public_entry
+
+        validate_builtin_resource(db, provider, payload.app_id)
+        payload.redirect = request_public_entry(request).origin
+        # A callback (native, or Composio's shared one) registered on another
+        # trusted entry (an alias domain) runs the whole flow on that entry,
+        # so the page that finishes it is the callback's own origin rather
+        # than a mapped one.
+        alias_origin = oauth_alias_entry_origin(callback_url)
+        if alias_origin is not None:
+            completion_origin = alias_origin
+        result = issue_handoff(
+            request,
+            user,
+            kind="builtin",
+            resource={
+                "provider": provider,
+                "options": payload.model_dump(),
+            },
+            authorization_entry_origin=alias_origin,
+        )
+        result["callback_origin"] = completion_origin
+        result["provider_callback_origin"] = provider_callback_origin
+        return JSONResponse(result, headers=private_headers)
+
     from urllib.parse import quote, urlencode
 
     ticket = create_access_token(
         {
             **user_session_claims(user),
+            **browser_idle.request_session_claims(user),
             "type": "oauth_launch",
             "provider": provider,
             "jti": secrets.token_urlsafe(24),
@@ -6340,9 +7604,24 @@ def start_oauth_authorization(
     # trust arbitrary forwarded Host headers to choose a credential destination.
     path = f"/api/auth/{quote(provider, safe='')}/login?{urlencode({'ticket': ticket})}"
     return JSONResponse(
-        {"authorization_url": path, "callback_origin": callback_origin},
+        {
+            "authorization_url": path,
+            "callback_origin": completion_origin,
+            "provider_callback_origin": provider_callback_origin,
+        },
         headers=private_headers,
     )
+
+
+@auth_router.get("/composio/callback")
+def composio_oauth_callback(request: Request, db: Session = Depends(get_db)) -> Any:
+    """Composio-backed connects' trips (#3645); needs no OAuthProvider row.
+
+    Registered before ``/{provider}/callback`` so it matches first.
+    """
+    from .. import composio_auth
+
+    return composio_auth.handle_dedicated_callback(request, db)
 
 
 @auth_router.get("/{provider}/callback")

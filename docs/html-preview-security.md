@@ -66,7 +66,26 @@ minted over the guest's Authorization header (`POST
 the preview is prepared; assets the document requests only after that (lazy
 images, in-document media, in-preview navigations) fail until the preview is
 reopened. Re-signing on a timer would re-deliver the document and reset its
-scroll, form and playback state each period, so it is intentionally not done. File API asset URLs are made absolute before
+scroll, form and playback state each period, so it is intentionally not done.
+
+For signed-in users, the default access policy signs the same way, with a
+signed-in file stream ticket (`GET /api/files/stream-tickets/{file_id}`)
+minted with the user's login Bearer; the ticket is reused for at most two
+minutes per file, per scope and per login session. Every managed-file
+reference in the HTML (`file:<id>`, `/api/files/public/preview/<id>`, relative
+assets) is minted with `scope_file_id=<the HTML's own file id>`. The server
+(`check_ticket_scope`) then requires that the viewer can access the HTML file
+and that the referenced file is owned by the same user as the HTML, so a
+document can only obtain tickets for its author's own files, even when
+the viewer is an administrator. Anything else is a 403 and the reference
+keeps its plain, unsigned URL. That URL fails to load once public file routes
+refuse anonymous access (#4130 step 3, #4138); until then the route may still
+serve it without credentials. Guest tickets are unaffected: they are
+bound to the guest's task. Deployments that wrap `GET
+/api/files/stream-tickets/{file_id}` must forward `scope_file_id` and call
+`check_ticket_scope`, or the protection does not apply to them.
+
+File API asset URLs are made absolute before
 delivery so an empty API URL still targets the app origin, not the runner host.
 
 Docker frontend builds accept the same named build argument. Official

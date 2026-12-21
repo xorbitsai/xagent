@@ -20,7 +20,7 @@ from typing import (
 
 from sqlalchemy.orm import Session
 
-from .....config import get_uploads_dir
+from .....config import get_sandbox_enabled, get_uploads_dir
 from .....core.task_runtime import FILE_OPERATION_ACCESS_VERSION_KEY
 from .....core.workspace import TaskWorkspace
 from ...core.knowledge_base_scope import KnowledgeBaseScopeError
@@ -142,7 +142,7 @@ class ToolRegistry:
 
         Usage (with categories — registry can skip this creator when a
         ToolSelectionSpec excludes all declared categories):
-            @register_tool(categories={"basic"})
+            @register_tool(categories={"basic_tools"})
             def create_basic_tools(config: BaseToolConfig) -> List[Tool]:
                 return [BasicTool(...)]
 
@@ -166,6 +166,33 @@ class ToolRegistry:
         return _do_register
 
     @classmethod
+    def preload_tool_modules(cls) -> None:
+        """Import and register every tool module now, ahead of the first task.
+
+        Task-executing processes call this during startup, before they claim
+        task commands. The imports are synchronous and pull in heavy optional
+        dependencies (document parsers, ML libraries). Left to the first
+        ``create_registered_tools`` call, they would run on the event loop of a
+        process that is already serving, and every other coroutine on that loop
+        would wait until they finish.
+
+        Callers run this on the event loop thread, the thread that performs the
+        lazy import, so module import-time behaviour is unchanged.
+
+        The cost depends on what the process has already imported. A standalone
+        worker (``xagent.web.worker``) has loaded none of the heavy dependencies
+        by then and pays the full import here, one to a few seconds. A process
+        that runs ``xagent.web.app`` (a combined host or a standby) has already
+        imported most of them through its API routes, so this adds tens of
+        milliseconds.
+
+        Same import path and failure policy as the lazy call: a failure is
+        logged, the modules are not marked imported, and the next
+        ``create_registered_tools`` call retries.
+        """
+        cls._import_tool_modules()
+
+    @classmethod
     def _import_tool_modules(cls):
         """Import tool modules to trigger @register_tool decorator registration."""
         if cls._modules_imported:
@@ -183,12 +210,14 @@ class ToolRegistry:
                 browser_tools,
                 current_time_tool,
                 custom_api_factory,
+                find_app_connection_tool,
                 image_tool,
                 knowledge_tools,
                 mcp_tools,
                 music_tool,
                 pptx_render_tool,
                 pptx_tool,
+                result_card_tool,
                 skill_tools,
                 sound_effect_tool,
                 sql_tool,
@@ -211,9 +240,18 @@ class ToolRegistry:
         selection_gate: str | None,
     ) -> bool:
         if selection_gate == "intrinsic":
-            # Always-available tool: assemble for every non-NONE spec, but an
-            # explicit zero-tools agent still gets nothing.
+            # Always-available tool: assemble for every non-NONE spec; a
+            # zero-tools agent gets nothing.
             return spec is None or not spec.is_none()
+
+        if selection_gate == "intrinsic_zero_tools":
+            # Same, but also for a zero-tools spec that admits it (see
+            # ``ZERO_TOOLS_ADMITTED_TOOL_NAMES``).
+            return (
+                spec is None
+                or not spec.is_none()
+                or bool(spec.zero_tools_admitted_names())
+            )
 
         if spec is None or declared_cats is None:
             return True
@@ -262,7 +300,8 @@ class ToolRegistry:
         and that creator contributes no tools. Creators rely on this and must
         not catch broadly themselves.
         """
-        # Import tool modules on first call to trigger decorator registration
+        # Import tool modules to trigger decorator registration; a no-op once
+        # startup has preloaded them (see ``preload_tool_modules``).
         cls._import_tool_modules()
 
         spec: ToolSelectionSpec | None = (
@@ -306,43 +345,35 @@ class ToolRegistry:
     def _sort_tools_by_category(cls, tools: list[Tool]) -> list[Tool]:
         """Sort tools by category priority.
 
-        Priority order (most important first):
-        1. BASIC - Basic tools (code execution, calculator)
-        2. WEB_SEARCH - Web search and webpage fetching
-        3. KNOWLEDGE - Knowledge base search
-        4. FILE - File operations
-        5. VISION - Vision understanding
-        6. IMAGE - Image generation
-        7. VIDEO - Video generation
-        8. AUDIO - Speech and sound effect tools
-        9. BROWSER - Browser automation
-        10. PPT - PPT tools
-        11. DATABASE - Database tools (SQL query)
-        12. MCP - MCP tools
-        13. SKILL - Skill documentation access tools
-        14. AGENT - Agent tools (delegation)
-        15. OTHER - Other tools
+        General helpers precede code execution, network tools, domain tools
+        and the internal fallback category.
         """
         from .base import ToolCategory
 
         # Define category priority order
         category_order = {
-            ToolCategory.BASIC: 0,
-            ToolCategory.WEB_SEARCH: 1,
-            ToolCategory.KNOWLEDGE: 2,
-            ToolCategory.FILE: 3,
-            ToolCategory.VISION: 4,
-            ToolCategory.IMAGE: 5,
-            ToolCategory.VIDEO: 6,
-            ToolCategory.AUDIO: 7,
-            ToolCategory.BROWSER: 8,
-            ToolCategory.PPT: 9,
-            ToolCategory.DATABASE: 10,
-            ToolCategory.MCP: 11,
-            ToolCategory.SKILL: 12,
-            ToolCategory.AGENT: 13,
-            ToolCategory.SSH: 14,
-            ToolCategory.OTHER: 15,
+            category: priority
+            for priority, category in enumerate(
+                (
+                    ToolCategory.BASIC,
+                    ToolCategory.CODE_EXECUTION,
+                    ToolCategory.WEB_TOOLS,
+                    ToolCategory.KNOWLEDGE,
+                    ToolCategory.FILE,
+                    ToolCategory.VISION,
+                    ToolCategory.IMAGE,
+                    ToolCategory.VIDEO,
+                    ToolCategory.AUDIO,
+                    ToolCategory.BROWSER,
+                    ToolCategory.PPT,
+                    ToolCategory.DATABASE,
+                    ToolCategory.MCP,
+                    ToolCategory.SKILL,
+                    ToolCategory.AGENT,
+                    ToolCategory.SSH,
+                    ToolCategory.OTHER,
+                )
+            )
         }
 
         def get_tool_priority(tool: Tool) -> int:
@@ -775,6 +806,23 @@ class ToolFactory:
                         )
                     claimed_names.add(name)
 
+        from .sandboxed_tool.sandbox_config import resolve_sandbox_config
+
+        sandbox = config.get_sandbox()
+        needs_sandbox = any(
+            (policy := resolve_sandbox_config(tool)) is not None and policy.enabled
+            for tool in tools
+        )
+        if (
+            get_sandbox_enabled()
+            and sandbox is None
+            and needs_sandbox
+            and apply_user_override_filter
+        ):
+            raise RuntimeError(
+                "Configured sandbox is unavailable; backend execution is disabled."
+            )
+
         # Wrap sandbox-enabled tools if sandbox is available
         sandbox = config.get_sandbox()
         if sandbox is not None:
@@ -832,6 +880,14 @@ class ToolFactory:
 
                     setup_sandbox = resolve_primary_sandbox(sandbox)
                     await create_workspace_in_sandbox(setup_sandbox, workspace)
+            from .agent_tool import AgentTool
+
+            tools = [
+                tool.with_sandbox(sandbox, workspace)
+                if isinstance(tool, AgentTool)
+                else tool
+                for tool in tools
+            ]
             tools = await ToolFactory._wrap_sandbox_tools(tools, sandbox)
 
         # Apply output filtering to all tools
@@ -984,10 +1040,14 @@ class ToolFactory:
                     wrapped_tools.append(wrapped)
                     logger.info(f"Wrapped tool '{tool.name}' with sandbox")
                 except Exception as e:
-                    logger.warning(
-                        f"Failed to wrap tool '{tool.name}' with sandbox: {e}, using original tool"
+                    logger.error(
+                        "Failed to prepare sandboxed tool '%s'",
+                        tool.name,
+                        exc_info=True,
                     )
-                    wrapped_tools.append(tool)
+                    raise RuntimeError(
+                        "Sandboxed tool could not be prepared; backend execution is disabled."
+                    ) from e
             else:
                 wrapped_tools.append(tool)
         return wrapped_tools
@@ -1144,6 +1204,18 @@ class ToolFactory:
                 continue
             refs[server_name] = ConnectorRef("mcp", server_id)
         return refs
+
+    @staticmethod
+    def _mcp_account_identities(
+        configs_by_name: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        """Host-rendered account identity per MCP server name."""
+        return {
+            server_name: config["account_identity"]
+            for server_name, config in configs_by_name.items()
+            if isinstance(config.get("account_identity"), str)
+            and config["account_identity"]
+        }
 
     @classmethod
     def _unavailable_mcp_tools_from_load_failures(
@@ -1364,6 +1436,9 @@ class ToolFactory:
                                     connector_ref=ToolFactory._mcp_connector_refs(
                                         {server_name: configs_by_name[server_name]}
                                     ).get(server_name),
+                                    account_identity=configs_by_name[server_name].get(
+                                        "account_identity"
+                                    ),
                                 )
                             )
                         except ConnectorRuntimeError:
@@ -1392,8 +1467,14 @@ class ToolFactory:
                             connector_refs=ToolFactory._mcp_connector_refs(
                                 configs_by_name
                             ),
+                            account_identities=ToolFactory._mcp_account_identities(
+                                configs_by_name
+                            ),
                             sandbox=sandbox,
                             workspace=workspace,
+                            # An agent build: reuse a recent stdio listing
+                            # instead of spawning the server again (#3926).
+                            discovery_cache=True,
                         )
                         normal_tools.extend(load_result.tools)
                         unavailable_tools.extend(

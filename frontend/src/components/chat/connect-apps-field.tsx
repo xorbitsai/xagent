@@ -42,6 +42,7 @@ export const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   xero: "Xero",
   myob: "MYOB",
   "employment-hero": "Employment Hero",
+  "zoho-desk": "Zoho Desk",
 };
 
 // connectingKeys/connectingKeysRef below hold both of these kinds of key in

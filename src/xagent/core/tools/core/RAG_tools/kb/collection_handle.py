@@ -9,7 +9,6 @@ vector index store.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import importlib
 import inspect
@@ -31,6 +30,8 @@ from datetime import timezone
 from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional, TypeVar, cast
+
+from xagent.core.utils.blocking import run_blocking
 
 from ..storage.file_reference import guard_document_restore
 
@@ -78,7 +79,11 @@ from ..core.schemas import (
     SparseSearchResponse,
     StepType,
 )
-from ..LanceDB.model_tag_utils import embeddings_table_name, to_model_tag
+from ..LanceDB.model_tag_utils import (
+    embeddings_table_candidates,
+    to_model_tag,
+    written_embeddings_table_name,
+)
 from ..LanceDB.schema_manager import (
     _safe_close_table,
     ensure_chunks_table,
@@ -1321,7 +1326,12 @@ class KBCollectionHandle(ABC):
     # --- Collection-level rollback config primitives (#H05 Phase 4) ---
 
     @abstractmethod
-    async def delete_collection_config(self, *, tenant_only: bool = False) -> int:
+    async def delete_collection_config(
+        self,
+        *,
+        tenant_only: bool = False,
+        delete_orphaned_metadata: bool = False,
+    ) -> int:
         """Delete the collection_config row(s) for this collection.
 
         When ``tenant_only`` is ``False`` (default) all tenant rows for this
@@ -1329,6 +1339,9 @@ class KBCollectionHandle(ABC):
         completely empty across all tenants).  When ``tenant_only`` is ``True``
         only the row belonging to the handle's bound user scope is deleted,
         leaving other tenants' rows intact.
+
+        Zero config rows does not prove the collection is empty; pass ``False``
+        unless you counted the documents across all tenants first.
 
         Idempotent – returns the number of rows deleted (0 when no row
         existed, which is not an error).
@@ -2431,21 +2444,21 @@ class LanceDBCollectionHandle(KBCollectionHandle):
             # Chunks already embedded for this model tag are excluded by
             # chunk_id presence in the per-model embeddings table.
             embedded_chunk_ids: set[str] = set()
-            model_tag = to_model_tag(model)
-            embeddings_table_name = f"embeddings_{model_tag}"
-            try:
-                embedding_filters: dict[str, Any] = {
-                    "collection": collection,
-                    "doc_id": doc_id,
-                    "parse_hash": parse_hash,
-                }
-                embedding_count = vector_store.count_rows_or_zero(
-                    table_name=embeddings_table_name,
-                    filters=embedding_filters,
-                    user_id=user_id,
-                    is_admin=is_admin,
-                )
-                if embedding_count > 0:
+            embedding_filters: dict[str, Any] = {
+                "collection": collection,
+                "doc_id": doc_id,
+                "parse_hash": parse_hash,
+            }
+            for embeddings_table_name in embeddings_table_candidates(model):
+                try:
+                    embedding_count = vector_store.count_rows_or_zero(
+                        table_name=embeddings_table_name,
+                        filters=embedding_filters,
+                        user_id=user_id,
+                        is_admin=is_admin,
+                    )
+                    if embedding_count <= 0:
+                        continue
                     for batch in vector_store.iter_batches(
                         table_name=embeddings_table_name,
                         columns=["chunk_id"],
@@ -2457,14 +2470,14 @@ class LanceDBCollectionHandle(KBCollectionHandle):
                             chunk_id = row.get("chunk_id")
                             if chunk_id is not None:
                                 embedded_chunk_ids.add(chunk_id)
-            except Exception as e:  # noqa: BLE001 - missing/absent table = none embedded
-                logger.warning(
-                    "Failed to query existing embeddings for model %s "
-                    "(assuming none exist): %s",
-                    model,
-                    e,
-                )
-                embedded_chunk_ids = set()
+                except Exception as e:  # noqa: BLE001 - keep ids from tables that did read
+                    logger.warning(
+                        "Failed to query existing embeddings for model %s "
+                        "in table %s (skipping it): %s",
+                        model,
+                        embeddings_table_name,
+                        e,
+                    )
 
             # Only the current content is embedded: retire deletes the rest at commit.
             current = _parse_content(self, doc_id, parse_hash, user_id, is_admin)
@@ -2615,15 +2628,22 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         for (stale_parse, config_hash), ids in self.stale_chunks(
             doc_id, parse_hash, user_id=user_id
         ).items():
-            for start in range(0, len(ids), size):
-                self.delete_embedding_records(
-                    doc_id, chunk_ids=ids[start : start + size], is_admin=True
-                )
+            # Vectors first: a failure here leaves the chunk rows a retry reads.
+            self._delete_stale_vectors(doc_id, ids, size)
             self.delete_chunk_records(
                 doc_id, parse_hash=stale_parse, config_hash=config_hash, is_admin=True
             )
+            # Again after the chunk rows: a vector committed after the first
+            # delete would otherwise outlive its chunk.
+            self._delete_stale_vectors(doc_id, ids, size)
             deleted += ids
         return deleted
+
+    def _delete_stale_vectors(self, doc_id: str, ids: list[str], size: int) -> None:
+        for start in range(0, len(ids), size):
+            self.delete_embedding_records(
+                doc_id, chunk_ids=ids[start : start + size], is_admin=True
+            )
 
     def discard_uncommitted_embeddings(
         self, doc_id: str, *, user_id: int | None = None
@@ -2752,10 +2772,7 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         ]
         if model_tag is None:
             return tables
-        candidates = {
-            f"embeddings_{model_tag}",
-            f"embeddings_{to_model_tag(model_tag)}",
-        }
+        candidates = set(embeddings_table_candidates(model_tag))
         return [name for name in tables if name in candidates]
 
     def snapshot_embeddings(
@@ -4565,7 +4582,12 @@ class LanceDBCollectionHandle(KBCollectionHandle):
 
     # --- Collection-level rollback config primitives (#H05 Phase 4) ---
 
-    async def delete_collection_config(self, *, tenant_only: bool = False) -> int:
+    async def delete_collection_config(
+        self,
+        *,
+        tenant_only: bool = False,
+        delete_orphaned_metadata: bool = False,
+    ) -> int:
         """Delete the collection_config row(s) for this collection (idempotent).
 
         When ``tenant_only`` is ``False`` (default) delegates with
@@ -4575,12 +4597,8 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         intact.  Returns the number of config rows deleted (0 when none
         existed).
 
-        ``delete_orphaned_metadata=True`` lets the metadata store drop the
-        collection_metadata record once removing this tenant's config row
-        leaves the collection with zero config rows (a true orphan).  This is
-        scope-safe: it only ever deletes the current tenant's own config row
-        and the shared metadata record when nothing remains — it never touches
-        another tenant's config row.
+        Zero config rows does not prove the collection is empty, so callers pass
+        ``False`` unless they counted the documents across all tenants first.
         """
         if tenant_only:
             user_id = self.context.user_scope.user_id
@@ -4592,7 +4610,7 @@ class LanceDBCollectionHandle(KBCollectionHandle):
             collection_name=self.context.collection,
             user_id=user_id,
             is_admin=is_admin,
-            delete_orphaned_metadata=True,
+            delete_orphaned_metadata=delete_orphaned_metadata,
         )
         return result.get("config_rows", 0)
 
@@ -5725,8 +5743,7 @@ def _recorded_model(name: str, description: dict[str, Any]) -> str:
 def _embeddings_key(client: Any, name: str) -> str:
     """Return the per-document count key of Milvus collection ``name``."""
     model = _recorded_model(name, client.describe_collection(name))
-    # LanceDB tags a model id twice on write, so its tables carry the second pass.
-    return embeddings_table_name(to_model_tag(model))
+    return written_embeddings_table_name(model)
 
 
 def _document_rows(
@@ -6634,15 +6651,23 @@ class MilvusCollectionHandle(KBCollectionHandle):
         finally:
             _safe_close_table(table)
 
-    async def delete_collection_config(self, *, tenant_only: bool = False) -> int:
+    async def delete_collection_config(
+        self,
+        *,
+        tenant_only: bool = False,
+        delete_orphaned_metadata: bool = False,
+    ) -> int:
         """Delete the config rows, then kb_id rows: ``tenant_only`` only the caller's own, once a count shows it has no documents left."""
-        deleted = await self.ledger.delete_collection_config(tenant_only=tenant_only)
+        deleted = await self.ledger.delete_collection_config(
+            tenant_only=tenant_only,
+            delete_orphaned_metadata=delete_orphaned_metadata,
+        )
         scope = self.context.user_scope
         if tenant_only:
-            if await asyncio.to_thread(self._documents_of, scope.user_id):
+            if await run_blocking(self._documents_of, scope.user_id):
                 return deleted
         user_id, is_admin = (scope.user_id, False) if tenant_only else (None, True)
-        await asyncio.to_thread(
+        await run_blocking(
             delete_kb_ids,
             self.context.vector_index_store.get_raw_connection(),
             self.context.collection,

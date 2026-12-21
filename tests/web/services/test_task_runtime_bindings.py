@@ -312,6 +312,7 @@ def test_the_reserved_key_set_has_exactly_the_audited_members() -> None:
             "__xagent_mcp_runtime_authorization_policy_allow_builtin_stdio",
             "selected_file_ids",
             "prompt_context",
+            "response_format",
             "question_cancelled",
             "__xagent_file_operation_access_version",
             # Public-channel identity/quota markers (#1108).
@@ -320,6 +321,7 @@ def test_the_reserved_key_set_has_exactly_the_audited_members() -> None:
             "widget_agent_id",
             "widget_workforce_id",
             "widget_client_ip",
+            "widget_signed_visitor",
             "share_agent_id",
             "share_workforce_id",
             "share_token",

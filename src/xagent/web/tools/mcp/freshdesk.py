@@ -34,6 +34,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import clamp_limit, success_with_capped_dict
 
 logging.basicConfig(level=logging.INFO)
@@ -586,7 +587,7 @@ def _validated_status(value: Any) -> int | None:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_tickets(
     filter_name: str | None = None,
     updated_since: str | None = None,
@@ -654,10 +655,17 @@ def freshdesk_list_tickets(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_get_ticket(ticket_id: int, include: str | None = None) -> str:
     """
     Fetch one ticket by its numeric id, including its description.
+
+    Read the ticket here to report its current status. `status` is a number: 2
+    Open, 3 Pending, 4 Resolved and 5 Closed are the four every helpdesk has;
+    any other number is a status this helpdesk defined itself, and the ticket
+    does not carry its name, so look the name up with
+    freshdesk_list_ticket_fields rather than guessing it. If that lookup
+    fails, give the number and say it is a custom status.
 
     ticket_id: the ticket's numeric id (the number in its Freshdesk URL).
     include: comma-separated side-loads, e.g. "conversations,requester,stats".
@@ -681,10 +689,14 @@ def freshdesk_get_ticket(ticket_id: int, include: str | None = None) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_search_tickets(query: str, page: int = 1) -> str:
     """
     Search tickets with Freshdesk's filter query language.
+
+    To report one ticket's current status, read it with freshdesk_get_ticket
+    rather than quoting a search result. To filter on a status someone names,
+    look its number up with freshdesk_list_ticket_fields.
 
     query: the filter expression WITHOUT the enclosing double quotes this
     tool adds, e.g. status:2 AND priority:4, or
@@ -694,7 +706,19 @@ def freshdesk_search_tickets(query: str, page: int = 1) -> str:
     the expression at 512 characters.
 
     Queryable fields include agent_id, group_id, priority, status, tag,
-    type, created_at, updated_at, due_by and custom fields.
+    type, due_by, fr_due_by, created_at, updated_at and closed_at. You
+    cannot search subject or description text. Ticket updates take a few
+    minutes to appear in search results.
+
+    For custom fields, use the field's key exactly as a ticket's
+    custom_fields or freshdesk_list_ticket_fields gives it, e.g.
+    cf_jira_key:'PROJ-123'. Zero results from a custom-field query do not
+    rule out a match: the query can miss a field that was created recently
+    or moved to Freshdesk's new infrastructure. For a single-line text
+    field, retry with custom_string:'PROJ-123' before reporting no match.
+    It matches the value in any single-line text custom field, so check
+    each result's custom_fields to confirm the intended field has that
+    value.
 
     page: 1-based page number. Freshdesk fixes this endpoint at 30 results
     per page and refuses pages beyond 10, so at most 300 tickets are
@@ -783,7 +807,7 @@ def freshdesk_search_tickets(query: str, page: int = 1) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_create_ticket(
     subject: str,
     description: str,
@@ -884,7 +908,7 @@ def freshdesk_create_ticket(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def freshdesk_update_ticket(
     ticket_id: int,
     status: int | None = None,
@@ -949,7 +973,7 @@ def freshdesk_update_ticket(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_ticket_conversations(
     ticket_id: int,
     page: int = 1,
@@ -957,6 +981,9 @@ def freshdesk_list_ticket_conversations(
 ) -> str:
     """
     List a ticket's conversation entries -- replies and notes -- oldest first.
+
+    The newest entries are on the last page: follow has_more to the end
+    when you need the latest reply or note.
 
     ticket_id: the ticket's numeric id.
     page: 1-based page number.
@@ -977,7 +1004,50 @@ def freshdesk_list_ticket_conversations(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+def freshdesk_list_ticket_fields() -> str:
+    """
+    List the names this helpdesk gives its ticket statuses and its custom
+    ticket fields.
+
+    statuses: every status number the helpdesk has, built-in and
+    helpdesk-defined, as {id, name}. Use it to report a ticket's numeric
+    `status` (from freshdesk_get_ticket, freshdesk_list_tickets or
+    freshdesk_search_tickets) by the name agents see, and to turn a status
+    someone names, such as "In progress", into the number to search for
+    (status:<id> in a freshdesk_search_tickets query).
+
+    custom_fields: each top-level custom ticket field as {name, label,
+    type}; the lower levels of a dependent (nested) field are not listed.
+    `name` is the key a ticket's custom_fields uses and a
+    freshdesk_search_tickets query takes, usually starting with cf_;
+    `label` is the name agents see in Freshdesk. Freshdesk documents one
+    exception: a query by `name` can return nothing for a custom field that
+    was created recently or moved to Freshdesk's new infrastructure. For
+    that case it suggests querying custom_string instead, which matches the
+    value in any single-line text custom field, not only this one.
+    """
+    try:
+        fields = _validated_list(_request("GET", "/ticket_fields"), "/ticket_fields")
+        choices = next(f["choices"] for f in fields if f["type"] == "default_status")
+        statuses = [
+            {"id": int(status_id), "name": choices[status_id][0]}
+            for status_id in sorted(choices, key=int)
+        ]
+        custom_fields = [
+            {"name": f["name"], "label": f["label"], "type": f["type"]}
+            for f in fields
+            if not f["default"]
+        ]
+        return success_with_capped_dict(
+            "ticket_fields", {"statuses": statuses, "custom_fields": custom_fields}
+        )
+    except Exception as exc:
+        logger.error("Error in freshdesk_list_ticket_fields: %s", exc)
+        return _error(str(exc))
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_reply_to_ticket(
     ticket_id: int,
     body: str,
@@ -1016,7 +1086,7 @@ def freshdesk_reply_to_ticket(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_add_note_to_ticket(
     ticket_id: int,
     body: str,
@@ -1059,7 +1129,7 @@ def freshdesk_add_note_to_ticket(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_get_contact(contact_id: int) -> str:
     """
     Fetch one contact by its numeric id.
@@ -1078,7 +1148,7 @@ def freshdesk_get_contact(contact_id: int) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_search_contacts(
     term: str | None = None,
     email: str | None = None,
@@ -1144,7 +1214,7 @@ def freshdesk_search_contacts(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_agents(
     email: str | None = None,
     state: str | None = None,

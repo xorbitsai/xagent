@@ -21,6 +21,16 @@ from xagent.web.models.task import Task, TaskStatus
 from xagent.web.models.task_interaction import TaskInteractionRequest
 from xagent.web.models.user import User
 from xagent.web.models.workforce import Workforce, WorkforceRun
+from xagent.web.services.assistant_history_safety import (
+    INPUT_REVIEW_REJECTED_MESSAGE_TYPE,
+)
+from xagent.web.services.chat_history_service import (
+    load_task_transcript_window,
+    persist_user_message_no_commit,
+)
+from xagent.web.services.execution_result_projection import (
+    project_execution_result_for_channel,
+)
 from xagent.web.services.managed_task_lease import (
     ManagedTaskLease,
     claim_managed_task_lease,
@@ -35,6 +45,7 @@ from xagent.web.services.task_lease_service import (
     TaskLeaseHeartbeatOutcome,
     acquire_task_lease,
 )
+from xagent.web.services.task_settlement_report import SettlementReport
 
 
 @pytest.fixture()
@@ -99,6 +110,56 @@ def test_finalize_managed_result_commits_exact_status_and_transcript(
     )
     assert "completed inline" in stored.content
     assert stored.turn_id == "accepted-turn"
+
+
+@pytest.mark.parametrize("storage_version", [1, 2])
+def test_finalize_managed_review_refusal_excludes_turn_from_model_history(
+    db_session, storage_version
+) -> None:
+    task = _create_task(db_session)
+    task.conversation_storage_version = storage_version
+    task_id, user_id = int(task.id), int(task.user_id)
+    persist_user_message_no_commit(
+        db_session, task_id, user_id, "Keep earlier turn", turn_id="earlier"
+    )
+    persist_user_message_no_commit(
+        db_session, task_id, user_id, "Declined prompt", turn_id="declined"
+    )
+    db_session.commit()
+    lease = acquire_task_lease(db_session, task_id, new_run=True)
+    assert lease is not None
+    result = {
+        "success": True,
+        "completion_outcome": "blocked",
+        "input_review_rejected": True,
+        "output": "Declined",
+    }
+    projection = project_execution_result_for_channel(result)
+
+    assert finalize_managed_task_lease_result(
+        db_session,
+        lease,
+        status=projection.task_status,
+        assistant_content=projection.transcript_content,
+        message_type=projection.message_type,
+        turn_id="declined",
+        execution_result=result,
+    )
+
+    messages = db_session.query(TaskChatMessage).filter_by(task_id=task_id)
+    assert messages.filter_by(turn_id="earlier").one().message_type == "user_message"
+    if storage_version == 1:
+        assert (
+            messages.filter_by(turn_id="declined", role="user").one().message_type
+            == INPUT_REVIEW_REJECTED_MESSAGE_TYPE
+        )
+    notice = messages.filter_by(turn_id="declined", role="assistant").one()
+    assert notice.message_type == INPUT_REVIEW_REJECTED_MESSAGE_TYPE
+    assert notice.content == projection.visible_text == "Declined"
+    assert [
+        message["content"]
+        for message in load_task_transcript_window(db_session, task_id).messages
+    ] == (["Keep earlier turn"] if storage_version == 1 else [])
 
 
 def test_finalize_managed_result_rejects_replacement_owner(db_session) -> None:
@@ -674,6 +735,82 @@ async def test_execution_result_identity_at_finalize_resources(
     )
     assert received == [sentinel]
     assert received[0] is sentinel
+
+
+# ---------------------------------------------------------------------------
+# settle_interruption / report: threaded through the managed finalize layers.
+# ---------------------------------------------------------------------------
+
+
+def _managed_for_settlement(task_id: int) -> ManagedTaskLease:
+    return ManagedTaskLease(
+        lease=TaskLease(task_id=task_id, runner_id="runner-a", run_id="run-a"),
+        stop_event=asyncio.Event(),
+        heartbeat_task=asyncio.create_task(asyncio.sleep(0)),  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.asyncio
+async def test_settlement_options_default_off_at_every_managed_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that passes neither option keeps today's settlement."""
+
+    managed = _managed_for_settlement(206)
+    received: dict[str, dict[str, object]] = {}
+
+    async def stop_heartbeat(*_args, **_kwargs) -> TaskLeaseHeartbeatOutcome:
+        return TaskLeaseHeartbeatOutcome()
+
+    async def capture_isolated(_lease, **kwargs):
+        received["isolated"] = kwargs
+        return True
+
+    monkeypatch.setattr(managed_task_lease, "stop_task_lease_heartbeat", stop_heartbeat)
+    monkeypatch.setattr(
+        managed_task_lease,
+        "finalize_managed_task_lease_result_isolated",
+        capture_isolated,
+    )
+
+    assert await managed.finalize_result(status=TaskStatus.COMPLETED) is True
+    assert received["isolated"]["settle_interruption"] is False
+    assert received["isolated"]["report"] is None
+
+
+@pytest.mark.asyncio
+async def test_settlement_options_reach_the_sync_finalizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    managed = _managed_for_settlement(207)
+    report = SettlementReport()
+    received: dict[str, object] = {}
+
+    async def stop_heartbeat(*_args, **_kwargs) -> TaskLeaseHeartbeatOutcome:
+        return TaskLeaseHeartbeatOutcome()
+
+    def capture_sync(_lease, **kwargs):
+        received.update(kwargs)
+        return True
+
+    monkeypatch.setattr(managed_task_lease, "stop_task_lease_heartbeat", stop_heartbeat)
+    monkeypatch.setattr(
+        managed_task_lease,
+        "finalize_managed_task_lease_result_sync",
+        capture_sync,
+    )
+
+    assert (
+        await managed.finalize_result(
+            status=TaskStatus.FAILED,
+            execution_result={"success": False},
+            settle_interruption=True,
+            report=report,
+        )
+        is True
+    )
+    assert received["settle_interruption"] is True
+    assert received["report"] is report
 
 
 # ---------------------------------------------------------------------------

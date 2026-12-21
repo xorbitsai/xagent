@@ -36,6 +36,7 @@ import {
   Search,
 } from "lucide-react"
 import { getApiUrl, cn } from "@/lib/utils"
+import { formatToolCategory } from "@/lib/tool-category-labels"
 import { apiRequest } from "@/lib/api-wrapper"
 import { ConnectMcpDialog, AppIntegration } from "@/components/mcp/connect-mcp-dialog"
 import { OfficialMcpSettingsDialog } from "@/components/mcp/official-mcp-settings-dialog"
@@ -61,6 +62,7 @@ import {
   parseCustomApiDetail,
   parseMcpServerDetail,
   shouldSelfCloseMcpOauthPopup,
+  MCP_OAUTH_STATE_ALREADY_CONSUMED,
   MCP_OAUTH_SUCCESS_PARAM,
   type CustomApiDetail,
   type McpServerDetail,
@@ -115,6 +117,7 @@ interface ConfigurableToolField {
 }
 
 interface ConfigurableTool {
+  category?: string
   tool_name: string
   display_name?: string
   configured: boolean
@@ -142,8 +145,12 @@ function ToolsPageContent() {
   const searchParams = useSearchParams()
   const [tools, setTools] = useState<Tool[]>([])
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([])
-  const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean }>>({})
-  const [isConnectorStatusLoaded, setIsConnectorStatusLoaded] = useState(false)
+  const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean; can_unshare?: boolean }>>({})
+  // The connector list the status was last read for. Delete waits until that
+  // is the list on screen, so a read for an earlier list never vouches for a
+  // later one, whichever order their answers arrive in.
+  const [statusCheckedList, setStatusCheckedList] = useState<MCPServer[] | null>(null)
+  const isConnectorStatusLoaded = statusCheckedList === mcpServers
   const [configurableTools, setConfigurableTools] = useState<ConfigurableTool[]>([])
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
   const [isLoading, setIsLoading] = useState(false)
@@ -189,8 +196,73 @@ function ToolsPageContent() {
 
   const { t, tDynamic } = useI18n()
   const { user, inTeam } = useAuth()
+  // While no team is known, a status read for an earlier connector list only
+  // keeps the team connectors it found the viewer does not own, so their cards
+  // stay closed; an access token refresh also reports no team until the team
+  // has been read again. The rest of that read is not shown for the new list.
+  const shownConnectorStatus = inTeam || isConnectorStatusLoaded
+    ? connectorStatus
+    : Object.fromEntries(
+        Object.entries(connectorStatus).filter(([, status]) => status?.shared && status.is_owner !== true),
+      )
+  // The settings dialog follows the sharing status the cards show while it is
+  // open: it may have been opened before the status arrived, or the status may
+  // have been read again since. Without an answer for its connector it keeps
+  // the status it was opened with.
+  const editingAppKey = editingOfficialApp && Number.isInteger(editingOfficialApp.server_id)
+    ? `${editingOfficialApp.transport === 'custom_api' ? 'custom_api' : 'mcp'}:${editingOfficialApp.server_id}`
+    : null
+  const editingAppStatus = editingAppKey
+    ? sanitizeConnectorStatusEntry(shownConnectorStatus[editingAppKey])
+    : null
+  const shownEditingApp: AppIntegration | null = editingOfficialApp && editingAppStatus
+    ? {
+        ...editingOfficialApp,
+        shared: editingAppStatus.shared,
+        is_owner: editingAppStatus.is_owner,
+        needs_config: editingAppStatus.needs_config,
+        can_unshare: editingAppStatus.can_unshare,
+      }
+    : editingOfficialApp
   const { getAppIcon, apps: catalogApps } = useMcpApps()
   const isAdmin = Boolean(user?.is_admin)
+
+  const handleOfficialAppDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) connectorEditRequestRef.current += 1
+    setIsOfficialAppDialogOpen(nextOpen)
+  }
+
+  // The key of the connector the open settings dialog last showed as a team
+  // connector the viewer does not own, or null.
+  const shownTeamConnectorKeyRef = useRef<string | null>(null)
+  // When such a connector's status is read again and it is no longer shared,
+  // the status cannot say whether the viewer can still use it: shared: false
+  // with is_owner: false is the answer both for a connector the viewer has no
+  // connection to and for one they connected with their own credentials.
+  // Showing it as Personal would offer Configure, Make team and Delete, which
+  // the backend refuses with 404 when the viewer has no connection of their
+  // own. The dialog closes instead, with the toast the dialog shows when the
+  // sharing had already stopped; the card shows the status as now read.
+  useEffect(() => {
+    if (!isOfficialAppDialogOpen || !shownEditingApp || !editingAppKey) {
+      shownTeamConnectorKeyRef.current = null
+      return
+    }
+    if (
+      shownTeamConnectorKeyRef.current === editingAppKey &&
+      shownEditingApp.shared === false &&
+      shownEditingApp.is_owner === false
+    ) {
+      shownTeamConnectorKeyRef.current = null
+      handleOfficialAppDialogOpenChange(false)
+      toast.success(t('tools.mcp.sharing.stop.alreadyStopped'))
+      return
+    }
+    shownTeamConnectorKeyRef.current =
+      shownEditingApp.shared === true && shownEditingApp.is_owner === false ? editingAppKey : null
+    // Runs when what the dialog shows changes; the handler and t are not inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOfficialAppDialogOpen, editingAppKey, shownEditingApp?.shared, shownEditingApp?.is_owner])
 
   // F8: strip every mcp_oauth redirect param in both effects below, not just
   // the one each effect owns. The two backend redirects are mutually
@@ -208,12 +280,17 @@ function ToolsPageContent() {
   }
 
   useEffect(() => {
+    const oauthErrorCode = searchParams.get("mcp_oauth_error")
     const oauthErrorMessage = searchParams.get("mcp_oauth_error_message")
-    if (!oauthErrorMessage) return
-
-    toast.error(oauthErrorMessage)
+    if (oauthErrorCode === MCP_OAUTH_STATE_ALREADY_CONSUMED) {
+      toast.info(t("tools.oauthLinkAlreadyUsed"))
+    } else if (oauthErrorMessage) {
+      toast.error(oauthErrorMessage)
+    } else {
+      return
+    }
     stripMcpOauthRedirectParams(searchParams)
-  }, [router, searchParams])
+  }, [router, searchParams, t])
 
   useEffect(() => {
     // The MCP OAuth callback redirects the connect popup here after a
@@ -237,6 +314,39 @@ function ToolsPageContent() {
     loadTools()
     loadMCPServers()
   }, [])
+
+  // Reads the sharing status once both the viewer's team and the connector list
+  // are known, and again whenever either is read again. Only the latest read may
+  // set the status. Team ownership status is an overlay-only concept; standalone
+  // has no /api/connectors/status route, so nothing is read without a team.
+  useEffect(() => {
+    if (!inTeam || mcpServers.length === 0) return
+    let isLatest = true
+    const loadConnectorStatus = async () => {
+      try {
+        const refs = mcpServers.map((s) => ({
+          type: s.transport === "custom_api" ? "custom_api" : "mcp",
+          id: s.id,
+        }))
+        const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refs }),
+        })
+        if (!response.ok) return
+        const status = await response.json()
+        if (!isLatest) return
+        setConnectorStatus(status)
+        setStatusCheckedList(mcpServers)
+      } catch (error) {
+        console.error("Failed to load connector status:", error)
+      }
+    }
+    void loadConnectorStatus()
+    return () => {
+      isLatest = false
+    }
+  }, [inTeam, mcpServers])
 
   useEffect(() => {
     if (!user) {
@@ -288,44 +398,12 @@ function ToolsPageContent() {
       const response = await apiRequest(`${getApiUrl()}/api/mcp/servers`)
       if (response.ok) {
         const servers = await response.json()
+        // A new list, or a connector changed since the last read, has to be
+        // checked again before Delete is offered (see statusCheckedList).
         setMcpServers(servers)
-        void loadConnectorStatus(servers)
       }
     } catch (error) {
       console.error("Failed to load MCP servers:", error)
-    }
-  }
-
-  const loadConnectorStatus = async (servers: MCPServer[]) => {
-    // Team ownership status is an overlay-only concept; standalone has no
-    // /api/connectors/status route, so skip the call entirely when not in a team.
-    if (!inTeam) {
-      setConnectorStatus({})
-      setIsConnectorStatusLoaded(true)
-      return
-    }
-    setIsConnectorStatusLoaded(false)
-    try {
-      const refs = servers.map((s) => ({
-        type: s.transport === "custom_api" ? "custom_api" : "mcp",
-        id: s.id,
-      }))
-      if (refs.length === 0) {
-        setConnectorStatus({})
-        setIsConnectorStatusLoaded(true)
-        return
-      }
-      const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refs }),
-      })
-      if (response.ok) {
-        setConnectorStatus(await response.json())
-        setIsConnectorStatusLoaded(true)
-      }
-    } catch (error) {
-      console.error("Failed to load connector status:", error)
     }
   }
 
@@ -597,19 +675,20 @@ function ToolsPageContent() {
       // We need to fetch the icon or use a generic one
       let icon = getAppIcon(server.name) || "";
 
-      // Same key derivation the card uses to read connectorStatus, so the
-      // settings dialog shows the same ownership label as the card it was
-      // opened from. Sanitized so the dialog's badge gate (which requires
+      // Same key derivation the card uses to read shownConnectorStatus, so the
+      // settings dialog opens with the same ownership label as the card it was
+      // opened from; while it is open, shownEditingApp keeps it current and
+      // this copy is only used when the status has no answer for it. Sanitized so the dialog's badge gate (which requires
       // app.shared to be a real boolean) only ever sees a well-formed answer.
       // This branch only runs for isOfficial servers, which are always
       // transport === 'oauth' (see the isOfficial check above), so the key
       // prefix here is always 'mcp'.
       const connType = 'mcp'
-      const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
+      const sharingStatus = sanitizeConnectorStatusEntry(shownConnectorStatus[`${connType}:${server.id}`])
 
       // Create an AppIntegration-like object for the dialog. The sanitized
-      // sharing status is spread FIRST: today it carries exactly the three
-      // sharing keys, but spreading it last would let any extra key a future
+      // sharing status is spread FIRST: it carries only the sanitized
+      // sharing fields, but spreading it last would let any extra key a future
       // sanitizer change lets through silently override the identity fields
       // set below (server_id, is_connected, auth_type).
       setEditingOfficialApp({
@@ -639,6 +718,33 @@ function ToolsPageContent() {
     } else {
       await openMcpServerEditor(server)
     }
+  }
+
+  // A team connector the viewer does not own has no row of their own to edit,
+  // and the detail route answers 404 for it. A team admin who may stop the
+  // sharing gets the settings dialog instead, built from the list entry and the
+  // sharing status alone. It carries no auth_type, so it never offers a
+  // reconnect for a sign-in this viewer does not have.
+  const openTeamConnectorSettings = (server: MCPServer) => {
+    // Supersedes an edit request still in flight for another connector, so its
+    // answer cannot open an editor over this dialog.
+    connectorEditRequestRef.current += 1
+    const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
+    const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
+    if (!sharingStatus || !sharingStatus.shared || sharingStatus.can_unshare !== true) return
+
+    setEditingOfficialApp({
+      ...sharingStatus,
+      id: server.app_id || server.name,
+      server_id: server.id,
+      name: server.name,
+      description: server.description || "",
+      icon: getAppIcon(server.name) || "",
+      transport: server.transport,
+      is_connected: true,
+      is_custom: server.transport !== 'oauth',
+    })
+    setIsOfficialAppDialogOpen(true)
   }
 
   const handleSaveMcpServer = async () => {
@@ -728,7 +834,9 @@ function ToolsPageContent() {
   // keep their existing disconnect paths. In a team, an admin's list also
   // holds team connectors without a personal row; DELETE answers 404 for
   // those, so the button waits for the ownership status and hides it for
-  // team tools the viewer does not own. Other refusals (team admin rules,
+  // team tools the viewer does not own. The wait ends when the status is read
+  // for the current connector list; a later background read that fails does
+  // not take it back. Other refusals (team admin rules,
   // live OAuth connections) come back as the toast below.
   const canDeleteServer = (server: MCPServer) => {
     if (server.can_edit_global !== true) return false
@@ -797,30 +905,7 @@ function ToolsPageContent() {
   }
 
 
-  const getCategoryLabel = (category: string) => {
-    if (!category) return ""
-
-    // Special cases for correct capitalization
-    const categoryDisplayMap: Record<string, string> = {
-      ppt: "PPT",
-      pptx: "PPTX",
-      ai: "AI",
-      api: "API",
-      llm: "LLM",
-      ai2: "AI2",
-    }
-
-    // Check special cases first
-    if (categoryDisplayMap[category]) {
-      const key = `tools.categories.${category}`
-      return tDynamic(key, categoryDisplayMap[category])
-    }
-
-    // Try translation
-    const key = `tools.categories.${category}`
-    const fallback = category.charAt(0).toUpperCase() + category.slice(1).replace(/_/g, ' ')
-    return tDynamic(key, fallback)
-  }
+  const getCategoryLabel = (category: string) => formatToolCategory(category, tDynamic)
 
   const getToolIcon = (name: string, type: string, category?: string) => {
     const lowerName = name.toLowerCase()
@@ -842,25 +927,20 @@ function ToolsPageContent() {
     if (lowerCategory === 'knowledge') return <Book className="h-6 w-6 text-indigo-500" />
     if (lowerCategory === 'audio') return <Mic className="h-6 w-6 text-green-500" />
     if (lowerCategory === 'video') return <Video className="h-6 w-6 text-rose-500" />
-    if (type === 'builtin' || lowerCategory === 'basic') return <Wrench className="h-6 w-6 text-slate-500" />
+    if (type === 'builtin' || (lowerCategory === 'basic_tools' || lowerCategory === 'basic')) return <Wrench className="h-6 w-6 text-slate-500" />
 
     return <Code className="h-6 w-6 text-slate-500" />
   }
 
-  const getBadgeLabel = (tool: Tool) => {
-    // Use display_category if available, otherwise fallback to category
-    if (tool.display_category) return tool.display_category  // Already formatted correctly (PPT not Ppt)
-    if (tool.category) return getCategoryLabel(tool.category)  // Fallback to translation
-    return t('tools.badges.types.tool')
-  }
+  const getBadgeLabel = (tool: Tool) => tool.category
+    ? formatToolCategory(tool.category, tDynamic, tool.display_category)
+    : t('tools.badges.types.tool')
 
-  // Get unique categories
-  const categories = Array.from(new Set(
-    tools
-      .map(t => t.category)
-      .filter(Boolean)
-      .filter(c => c !== 'mcp')
-  )).sort()
+  const getConfigCategory = (tool: ConfigurableTool) => tool.category || 'other'
+  const categories = Array.from(new Set([
+    ...tools.map(tool => tool.category),
+    ...(isAdmin ? configurableTools.map(getConfigCategory) : []),
+  ].filter(category => category && category !== 'mcp'))).sort()
 
   const filteredTools = tools.filter(t => {
     const matchesSearch = t.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -894,6 +974,7 @@ function ToolsPageContent() {
     if (tool.name === 'web_search') {
       const description = tool.description.toLowerCase()
       if (description.includes('tavily')) return 'tavily_web_search'
+      if (description.includes('brave')) return 'brave_web_search'
       return 'web_search'
     }
 
@@ -906,7 +987,7 @@ function ToolsPageContent() {
       .filter((toolName): toolName is string => Boolean(toolName))
   )
 
-  const filteredSearchProviderTools = configurableTools.filter((tool) => {
+  const filteredConfigurationTools = configurableTools.filter((tool) => {
     const searchLower = searchQuery.toLowerCase()
     const matchesSearch =
       !searchLower ||
@@ -914,7 +995,7 @@ function ToolsPageContent() {
       (tool.display_name || tool.tool_name).toLowerCase().includes(searchLower) ||
       Object.values(tool.fields).some((field) => field.label.toLowerCase().includes(searchLower))
 
-    return !runtimeConfigToolNames.has(tool.tool_name) && matchesSearch
+    return !runtimeConfigToolNames.has(tool.tool_name) && matchesSearch && (activeTab === 'all' || getConfigCategory(tool) === activeTab)
   })
 
   const getConfigurableToolDescription = (tool: ConfigurableTool) => {
@@ -924,6 +1005,9 @@ function ToolsPageContent() {
     }
     if (toolName === 'tavily_web_search') {
       return 'Configure Tavily credentials to enable web search without Google setup.'
+    }
+    if (toolName === 'brave_web_search') {
+      return 'Configure Brave Search credentials to enable web search without Google setup.'
     }
     if (toolName === 'web_search') {
       return 'Configure Google Search credentials to enable the web search runtime tool.'
@@ -1032,10 +1116,16 @@ function ToolsPageContent() {
   const MCPServerCard = ({ server }: { server: MCPServer }) => {
     const icon = getToolIcon(server.name, 'mcp', 'mcp')
     const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
-    const status = connectorStatus[`${connType}:${server.id}`]
+    const status = shownConnectorStatus[`${connType}:${server.id}`]
     const isTeam = !!status?.shared
     const isOwner = status?.is_owner === true
     const isNonOwnedTeamTool = isTeam && !isOwner
+    // A team connector the viewer does not own opens only for a team admin the
+    // backend says may stop the sharing. The raw status is checked through the
+    // sanitizer so a malformed entry never opens the dialog.
+    const teamStatus = isNonOwnedTeamTool ? sanitizeConnectorStatusEntry(status) : null
+    const canOpenTeamConnector = teamStatus !== null && teamStatus.shared && teamStatus.can_unshare === true
+    const isClickable = !isNonOwnedTeamTool || canOpenTeamConnector
     const ownershipLabel = !isTeam
       ? t('tools.mcp.sharing.private')
       : isOwner
@@ -1043,8 +1133,14 @@ function ToolsPageContent() {
         : t('tools.mcp.sharing.teamTool')
     return (
       <div
-        className={`flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border bg-card p-5 transition-all hover:border-primary/40 hover:shadow-sm${isNonOwnedTeamTool ? '' : ' cursor-pointer'}`}
-        onClick={isNonOwnedTeamTool ? undefined : () => handleEditMcpServer(server)}
+        className={`flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border bg-card p-5 transition-all hover:border-primary/40 hover:shadow-sm${isClickable ? ' cursor-pointer' : ''}`}
+        onClick={
+          !isClickable
+            ? undefined
+            : isNonOwnedTeamTool
+              ? () => openTeamConnectorSettings(server)
+              : () => handleEditMcpServer(server)
+        }
       >
         <div className="mb-3 flex items-start justify-between">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-muted/50">
@@ -1078,7 +1174,12 @@ function ToolsPageContent() {
         <div className="mb-1 truncate text-[9.5px] font-bold uppercase tracking-[0.07em] text-muted-foreground">
           {server.transport}
         </div>
-        <h3 className="mb-2 truncate text-[14px] font-bold tracking-[-0.02em] text-foreground">{server.name}</h3>
+        <h3 className="mb-2 truncate text-[14px] font-bold tracking-[-0.02em] text-foreground">
+          {/* The keyboard's way into a team connector; its click bubbles to the card. */}
+          {canOpenTeamConnector ? (
+            <button type="button" className="max-w-full cursor-pointer truncate outline-none focus-visible:underline">{server.name}</button>
+          ) : server.name}
+        </h3>
         <p className="flex-1 break-words text-[12px] leading-[1.5] text-muted-foreground line-clamp-3">
           {server.description || t('tools.list.noDescription')}
         </p>
@@ -1092,7 +1193,7 @@ function ToolsPageContent() {
     { id: 'mcp', label: t('tools.tabs.connectors') },
   ]
 
-  const totalCount = filteredTools.length + (activeTab === 'all' || activeTab === 'mcp' ? filteredMcpServers.length : 0) + (isAdmin && (activeTab === 'all' || activeTab === 'basic') ? filteredSearchProviderTools.length : 0)
+  const totalCount = filteredTools.length + (activeTab === 'all' || activeTab === 'mcp' ? filteredMcpServers.length : 0) + (isAdmin ? filteredConfigurationTools.length : 0)
 
   return (
     <div className="flex h-full flex-col overflow-y-auto p-[48px_52px_72px]">
@@ -1241,7 +1342,7 @@ function ToolsPageContent() {
 
       {/* Tools grid */}
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-4">
-        {isAdmin && (activeTab === 'all' || activeTab === 'basic') && filteredSearchProviderTools.map((tool) => (
+        {isAdmin && filteredConfigurationTools.map((tool) => (
           <ConfigurableToolCard key={`config-${tool.tool_name}`} tool={tool} />
         ))}
 
@@ -1254,7 +1355,7 @@ function ToolsPageContent() {
         ))}
 
         {(activeTab !== 'mcp' && filteredTools.length === 0 &&
-          filteredSearchProviderTools.length === 0 &&
+          filteredConfigurationTools.length === 0 &&
           ((activeTab !== 'all' && activeTab !== 'mcp') || (activeTab === 'all' && filteredMcpServers.length === 0)) &&
           (activeTab !== 'mcp' || filteredMcpServers.length === 0)) && (
             <div className="col-span-full flex justify-center">
@@ -1522,12 +1623,9 @@ function ToolsPageContent() {
       />
       <OfficialMcpSettingsDialog
         open={isOfficialAppDialogOpen}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) connectorEditRequestRef.current += 1
-          setIsOfficialAppDialogOpen(nextOpen)
-        }}
-        app={editingOfficialApp}
-        isGloballyConnected={true} // In tools page, official apps are always already connected
+        onOpenChange={handleOfficialAppDialogOpenChange}
+        app={shownEditingApp}
+        isGloballyConnected={true} // Keeps the Connect button away: this page only opens connectors that are listed for the viewer, including team connectors the viewer never signed in to
         onSuccess={loadMCPServers}
       />
     </div>
@@ -1535,9 +1633,12 @@ function ToolsPageContent() {
 }
 
 export default function ToolsPage() {
+  const { user } = useAuth()
+  // Keyed by viewer: another account may sign in from a different tab while
+  // this page stays open, and what was read for one viewer is not the other's.
   return (
     <Suspense fallback={null}>
-      <ToolsPageContent />
+      <ToolsPageContent key={user?.id} />
     </Suspense>
   )
 }

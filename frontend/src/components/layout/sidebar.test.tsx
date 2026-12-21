@@ -8,6 +8,7 @@ import type { NavigationGroup, NavigationItem } from "@/lib/sidebar-navigation"
 import { resolveTranslation, type TranslationKey } from "@/i18n/translations"
 
 import { Sidebar } from "./sidebar"
+import { allowNextUnload, useLeaveGuard } from "@/lib/leave-guard"
 
 const authState = vi.hoisted(() => ({
   logout: vi.fn<() => Promise<boolean>>(),
@@ -213,7 +214,7 @@ describe("Sidebar review regressions", () => {
     expect(await screen.findByRole("switch", { name: "Toggle Morning report" })).toBeChecked()
   })
 
-  it("renders Chinese workspace, picker and routine labels", async () => {
+  it("renders Chinese workspace and start-menu labels", async () => {
     localeState.locale = "zh"
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/api/chat/tasks") ? { tasks: [] } : [])))
     render(<Sidebar />)
@@ -221,9 +222,7 @@ describe("Sidebar review regressions", () => {
     expect(screen.getByRole("heading", { name: "我的团队" })).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "开始新工作" }))
     fireEvent.click(screen.getByRole("button", { name: "添加员工" }))
-    expect(screen.getByRole("dialog", { name: "添加员工" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "创建" })).toBeInTheDocument()
-    expect(screen.getByText("创建自己的员工")).toBeInTheDocument()
+    expect(routerPush).toHaveBeenCalledWith("/templates")
   })
 })
 
@@ -384,7 +383,7 @@ describe("Sidebar workspace menu", () => {
     cleanup()
   })
 
-  it("shows common links above a single collapsible Builder and closes after navigation", () => {
+  it("keeps common links in the account menu and closes it after navigation", () => {
     render(<Sidebar />)
     const trigger = screen.getByRole("button", { name: /alice@example\.com/i })
     expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
@@ -395,16 +394,78 @@ describe("Sidebar workspace menu", () => {
     ])
     expect(menu.getByRole("link", { name: "nav.tools" })).toHaveAttribute("href", "/tools")
     expect(screen.getByRole("button", { name: "nav.toolsAndApps" })).toBeInTheDocument()
-    const builder = menu.getByRole("button", { name: "nav.builder" })
-    expect(menu.getByText("nav.builderDescription")).toHaveClass("truncate")
-    expect(builder).toHaveAttribute("aria-expanded", "false")
-    fireEvent.click(builder)
-    expect(menu.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
-    expect(menu.queryByText("nav.sections.resources")).not.toBeInTheDocument()
-    expect(menu.queryByText("nav.sections.agentDevelopment")).not.toBeInTheDocument()
-    fireEvent.click(menu.getByRole("link", { name: "nav.models" }))
+    // Builder lives in the sidebar itself, not behind the account menu.
+    expect(menu.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    fireEvent.click(menu.getByRole("link", { name: "nav.files" }))
     expect(trigger).toHaveAttribute("aria-expanded", "false")
     expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
+  })
+
+  it("shows a single collapsible Builder in the sidebar footer", () => {
+    render(<Sidebar />)
+    const builder = screen.getByRole("button", { name: "nav.builder" })
+    expect(builder).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByText("nav.builderDescription")).not.toBeInTheDocument()
+    const recurringJobs = screen.getByRole("button", { name: resolveTranslation("en", "workspace.recurringJobs") })
+    expect(recurringJobs.compareDocumentPosition(builder) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(builder)
+    expect(builder).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
+    expect(screen.getByRole("link", { name: "nav.models" })).toHaveAttribute("href", "/models")
+    expect(screen.queryByText("nav.sections.resources")).not.toBeInTheDocument()
+    expect(screen.queryByText("nav.sections.agentDevelopment")).not.toBeInTheDocument()
+    fireEvent.click(builder)
+    expect(screen.queryByRole("link", { name: "nav.teammates" })).not.toBeInTheDocument()
+  })
+
+  it("re-opens Builder for a Builder route after it was collapsed on another page", () => {
+    const { rerender } = render(<Sidebar />)
+    const builder = () => screen.getByRole("button", { name: "nav.builder" })
+    fireEvent.click(builder())
+    fireEvent.click(builder())
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+    rerender(<Sidebar />)
+    // A manual collapse holds while the route stays the same.
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+
+    routeState.pathname = "/workforces"
+    rerender(<Sidebar />)
+    expect(builder()).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("aria-current", "page")
+  })
+
+  it("keeps Builder in the phone home's account menu, which has no footer", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    expect(screen.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.accountMenu") }))
+    const menu = within(screen.getByTestId("workspace-menu"))
+    fireEvent.click(menu.getByRole("button", { name: "nav.builder" }))
+    expect(menu.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
+  })
+
+  it("opens the full sidebar from the collapsed rail's Builder button", () => {
+    routeState.pathname = "/models"
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.closeNavigation") }))
+    expect(screen.queryByRole("link", { name: "nav.models" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "nav.builder" }))
+    expect(screen.getByRole("button", { name: "nav.builder" })).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.models" })).toHaveAttribute("aria-current", "page")
+  })
+
+  it("leaves the Builder rail button off agent builder pages, where the rail cannot expand", () => {
+    routeState.pathname = "/agent/new"
+    render(<Sidebar />)
+    expect(screen.getByRole("button", { name: resolveTranslation("en", "workspace.openNavigation") })).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+  })
+
+  it("sends Add a teammate to the templates page instead of a picker dialog", () => {
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.startNew") }))
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.addTeammate") }))
+    expect(routerPush).toHaveBeenCalledWith("/templates")
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 
   it("opens Settings in a dialog instead of navigating", () => {
@@ -433,11 +494,8 @@ describe("Sidebar workspace menu", () => {
   it("opens Builder and highlights its active child, including nested routes", () => {
     routeState.pathname = "/kb/42"
     render(<Sidebar />)
-    fireEvent.click(screen.getByRole("button", { name: /alice@example\.com/i }))
     expect(screen.getByRole("button", { name: "nav.builder" })).toHaveAttribute("aria-expanded", "true")
     expect(screen.getByRole("link", { name: "nav.knowledge" })).toHaveAttribute("aria-current", "page")
-    fireEvent.keyDown(document, { key: "Escape" })
-    expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
   })
 
   it("preserves nested extension menus instead of flattening them", () => {
@@ -471,20 +529,21 @@ describe("Sidebar workspace menu", () => {
     routeState.pathname = "/billing"
     render(<Sidebar />)
     fireEvent.click(screen.getByRole("button", { name: /alice@example\.com/i }))
-    const menu = within(screen.getByTestId("workspace-menu"))
+    const menuElement = screen.getByTestId("workspace-menu")
+    const menu = within(menuElement)
     expect(menu.getByRole("button", { name: "Team" })).toHaveAttribute("aria-expanded", "true")
     expect(menu.getByRole("link", { name: "Billing" })).toHaveAttribute("aria-current", "page")
-    const builder = menu.getByRole("button", { name: "nav.builder" })
     const team = menu.getByRole("button", { name: "Team" })
     const settings = menu.getByRole("button", { name: "nav.settings" })
-    expect(builder.compareDocumentPosition(team) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(team.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(team.parentElement?.parentElement).toBe(builder.parentElement?.parentElement)
+    expect(menu.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    const builder = screen.getByRole("button", { name: "nav.builder" })
+    expect(menuElement.contains(builder)).toBe(false)
     expect(builder).toHaveAttribute("aria-expanded", "false")
-    expect(menu.queryByRole("button", { name: "Create with AI" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Create with AI" })).not.toBeInTheDocument()
     fireEvent.click(builder)
-    expect(menu.getByRole("link", { name: "AI Slides" })).toHaveAttribute("href", "/create-with-ai/slides")
-    expect(menu.getAllByRole("link", { name: "Billing" })).toHaveLength(1)
+    expect(screen.getByRole("link", { name: "AI Slides" })).toHaveAttribute("href", "/create-with-ai/slides")
+    expect(screen.getAllByRole("link", { name: "Billing" })).toHaveLength(1)
   })
 })
 
@@ -550,6 +609,9 @@ describe("Sidebar teammate conversations", () => {
     createSeededAgentTaskMock.mockReset()
     createSeededAgentTaskMock.mockResolvedValue({ taskId: 303, agentId: 9 })
     routeState.pathname = "/task"
+    routeState.searchParams = new URLSearchParams()
+    authState.logout.mockReset()
+    authState.logout.mockResolvedValue(true)
     navState.groups = []
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -634,6 +696,132 @@ describe("Sidebar teammate conversations", () => {
     const maya = await screen.findByText("Maya")
     const row = maya.closest("a")
     expect(row?.querySelector("img")).toHaveAttribute("src", "/marketplace/avatars/maya.png")
+  })
+
+  it("keeps teammate avatars in the collapsed rail and opens their latest chat", async () => {
+    render(<Sidebar />)
+    await screen.findByText("Maya")
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.closeNavigation") }))
+
+    const rail = screen.getByRole("navigation", { name: resolveTranslation("en", "workspace.yourTeam") })
+    const maya = await within(rail).findByRole("link", { name: "Maya" })
+    expect(maya).toHaveAttribute("title", "Maya — Latest chat")
+    expect(within(rail).getByRole("link", { name: "Custom Bot" })).toBeInTheDocument()
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument()
+
+    fireEvent.click(maya)
+    // The first-conversation lookup resolves server-side (the mock returns task 101 first).
+    await waitFor(() => expect(routerPush).toHaveBeenCalledWith("/task/101"))
+  })
+
+  it("renders the phone home variant as a teammate list with a bottom menu", async () => {
+    render(<Sidebar variant="mobile-home" />)
+
+    const maya = await screen.findByRole("link", { name: /Maya/ })
+    expect(screen.getByRole("link", { name: /Custom Bot/ })).toBeInTheDocument()
+    expect(screen.getByRole("searchbox")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: resolveTranslation("en", "workspace.startNew") })).toBeInTheDocument()
+    // The desktop chrome (Recent toggle, footer links, drawer) is not part of the phone home.
+    expect(screen.queryByRole("button", { name: resolveTranslation("en", "workspace.showRecent") })).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: resolveTranslation("en", "workspace.files") })).not.toBeInTheDocument()
+    expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
+
+    fireEvent.click(maya)
+    await waitFor(() => expect(routerPush).toHaveBeenCalledWith("/task/101"))
+  })
+
+  it("opens the account menu from the phone home's bottom icon, and closes it again", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    await screen.findByRole("link", { name: /Maya/ })
+
+    const trigger = screen.getByRole("button", { name: resolveTranslation("en", "workspace.accountMenu") })
+    expect(trigger).toHaveAttribute("aria-expanded", "false")
+    fireEvent.click(trigger)
+    expect(trigger).toHaveAttribute("aria-expanded", "true")
+    const menu = screen.getByTestId("workspace-menu")
+    expect(within(menu).getByRole("button", { name: "sidebar.user.logoutTitle" })).toBeInTheDocument()
+
+    fireEvent.click(trigger)
+    expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
+  })
+
+  it("keeps the phone home's profile avatar out of the tab order", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    await screen.findByRole("link", { name: /Maya/ })
+
+    // The avatar is identity only; the account menu opens from the bottom icon.
+    expect(screen.queryByRole("button", { name: /alice@example\.com/ })).not.toBeInTheDocument()
+  })
+
+  it("closes the phone home's account menu when the search field is used", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    await screen.findByRole("link", { name: /Maya/ })
+
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.accountMenu") }))
+    expect(screen.getByTestId("workspace-menu")).toBeInTheDocument()
+
+    fireEvent.mouseDown(screen.getByRole("searchbox"))
+    expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
+  })
+
+  it("logs out from the phone home's account menu", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    await screen.findByRole("link", { name: /Maya/ })
+
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.accountMenu") }))
+    fireEvent.click(within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" }))
+
+    await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+    await waitFor(() => expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument())
+  })
+
+  it("filters the phone home list through the server search", async () => {
+    const baseFetch = globalThis.fetch
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost")
+      if (url.searchParams.has("search")) {
+        if (url.pathname === "/api/agents") return Response.json([{ id: 8, name: "Custom Bot", status: "published" }])
+        return Response.json({
+          tasks: [{ task_id: 801, title: "Archived conversation", created_at: "2025-01-01", status: "completed" }],
+          pagination: { has_next: false },
+        })
+      }
+      return baseFetch(input, init)
+    }))
+    render(<Sidebar variant="mobile-home" />)
+    await screen.findByRole("link", { name: /Maya/ })
+
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "refund" } })
+
+    await screen.findByText("Archived conversation")
+    expect(screen.queryByRole("link", { name: /Maya/ })).not.toBeInTheDocument()
+    expect(screen.getByRole("link", { name: /Custom Bot/ })).toBeInTheDocument()
+  })
+
+  it("marks the open teammate's link as the current page in the expanded list", async () => {
+    routeState.pathname = "/task/102"
+    render(<Sidebar />)
+
+    expect(await screen.findByRole("link", { name: /Maya/ })).toHaveAttribute("aria-current", "page")
+    expect(screen.getByRole("link", { name: /Custom Bot/ })).not.toHaveAttribute("aria-current")
+  })
+
+  it("opens a deep-linked settings dialog while the sidebar is collapsed", async () => {
+    routeState.pathname = "/agent"
+    routeState.searchParams = new URLSearchParams({ settings: "computer" })
+    render(<Sidebar />)
+
+    const dialog = await screen.findByRole("dialog", { name: "Settings dialog" })
+    expect(dialog).toHaveAttribute("data-tab", "computer")
+  })
+
+  it("opens Tools and apps from the collapsed rail and links Files", async () => {
+    routeState.pathname = "/agent"
+    render(<Sidebar />)
+
+    fireEvent.click(screen.getByRole("button", { name: "nav.toolsAndApps" }))
+    expect(screen.getByRole("dialog", { name: "Connectors" })).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: resolveTranslation("en", "workspace.files") })).toHaveAttribute("href", "/files")
   })
 
   it("searches the server after a debounce and loads older matching conversations", async () => {
@@ -836,5 +1024,101 @@ describe("Sidebar teammate conversations", () => {
     }))
     expect(routerPush).toHaveBeenCalledWith("/task/303")
     expect((await screen.findByText("Ben — Support Email Specialist")).closest("a")).toHaveAttribute("href", "/task/303")
+  })
+
+  describe("asks before leaving a page that has unsaved edits", () => {
+    const t = (key: Parameters<typeof resolveTranslation>[1]) => resolveTranslation("en", key)
+    function UnsavedPage({ variant }: { variant?: "mobile-home" }) {
+      useLeaveGuard({ hasUnsaved: () => true, message: () => "leave?" })
+      return <Sidebar variant={variant} />
+    }
+    let confirm: ReturnType<typeof vi.spyOn>
+    beforeEach(() => {
+      confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    // A declined confirm leaves the menu open, so only open it when it is closed.
+    const openStartMenu = () => {
+      const trigger = screen.queryByRole("button", { name: t("workspace.startNew") })
+      if (trigger && trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger)
+    }
+    const entries: Array<[string, () => void, string, "mobile-home" | undefined]> = [
+      ["new task button", () => { openStartMenu(); fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.newTask")) })) }, "/task?new=", "mobile-home"],
+      ["manage team button", () => fireEvent.click(screen.getByRole("button", { name: t("workspace.manageTeam") })), "/workforces?view=teammates", undefined],
+      ["add teammate button", () => {
+        openStartMenu()
+        fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.addTeammate")) }))
+      }, "/templates", "mobile-home"],
+      // A link: the document-level interception asks, the handler must not ask again.
+      ["teammate row (a link)", () => fireEvent.click(screen.getByRole("link", { name: /Maya/ })), "/task/101", undefined],
+    ]
+
+    it.each(entries)("%s: declined means no navigation and no request, accepted asks exactly once", async (_name, act, target, variant) => {
+      render(<UnsavedPage variant={variant} />)
+      await screen.findByRole("link", { name: /Maya/ })
+      const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchMock.mockClear()
+
+      act()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(routerPush).not.toHaveBeenCalled()
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/chat/tasks"))).toBe(false)
+
+      confirm.mockClear()
+      confirm.mockReturnValue(true)
+      act()
+      await waitFor(() => expect(routerPush).toHaveBeenCalledWith(expect.stringContaining(target)))
+      expect(confirm).toHaveBeenCalledTimes(1)
+    })
+
+    describe("logout", () => {
+      const openMenuAndLogout = async () => {
+        render(<UnsavedPage variant="mobile-home" />)
+        await screen.findByRole("link", { name: /Maya/ })
+        fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
+        fireEvent.click(within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" }))
+      }
+      const unloadPrevented = () => {
+        const event = new Event("beforeunload", { cancelable: true })
+        window.dispatchEvent(event)
+        return event.defaultPrevented
+      }
+
+      it("declined: the logout request is never made", async () => {
+        await openMenuAndLogout()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(authState.logout).not.toHaveBeenCalled()
+        expect(unloadPrevented()).toBe(true)
+      })
+
+      it("accepted: logs out and the page load that follows gets no second prompt", async () => {
+        confirm.mockReturnValue(true)
+        let promptedDuringUnload: boolean | undefined
+        authState.logout.mockImplementation(async () => {
+          // auth-context ends logout with a full page load
+          promptedDuringUnload = unloadPrevented()
+          return true
+        })
+        await openMenuAndLogout()
+        await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(promptedDuringUnload).toBe(false)
+      })
+
+      it.each([
+        ["returns false", () => Promise.resolve(false)],
+        ["rejects", () => Promise.reject(new Error("network"))],
+      ])("accepted but logout %s: the unload prompt is back", async (_how, impl) => {
+        confirm.mockReturnValue(true)
+        authState.logout.mockImplementation(impl)
+        toast.error.mockClear()
+        await openMenuAndLogout()
+        await waitFor(() => expect(toast.error).toHaveBeenCalledWith("sidebar.user.logoutFailed"))
+        expect(unloadPrevented()).toBe(true)
+      })
+    })
   })
 })

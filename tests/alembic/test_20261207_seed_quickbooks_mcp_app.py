@@ -134,7 +134,7 @@ def test_seed_row_matches_registry():
 
     # The frozen seed advertised writes. Only its display copy has changed.
     assert {**migration.ROW, "description": registry_row["description"]} == registry_row
-    assert "read-only" in registry_row["description"]
+    assert "Create customers and invoices" in registry_row["description"]
     row = PublicMCPApp(**migration.ROW)
     assert _app_to_dict(row)["description"] == registry_row["description"]
     row.description = "Custom company instructions"

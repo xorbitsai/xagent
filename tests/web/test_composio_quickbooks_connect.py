@@ -367,7 +367,10 @@ def test_the_catalog_shows_quickbooks_only_where_composio_is_configured(
 
     assert shown["is_visible_in_connector"] is (unset is None)
     if unset is None:
-        assert "read-only" in shown["connect_guidance"]["before_connect"]
+        assert (
+            "create customers and invoices"
+            in shown["connect_guidance"]["before_connect"]
+        )
 
 
 @pytest.mark.parametrize("state", [{"realmId": REALM}, {"realm_id": "1234****"}, {}])
@@ -400,7 +403,19 @@ def test_new_grants_always_use_the_verified_account(quickbooks, state):
         provider_user_id=grant.provider_user_id,
     )
     assert "QUICKBOOKS_REALM_ID" not in env
+    # The same account from the previous release had no recorded scope.
     assert env["QUICKBOOKS_READ_ONLY"] == "1"
+    assert "QUICKBOOKS_MANAGED_WRITES" not in env
+    assert grant.scope == "com.intuit.quickbooks.accounting"
+    env = _composio_grant_env(
+        app_id="quickbooks",
+        connected_account_id=account,
+        composio_user_id=grant.instance_url,
+        provider_user_id=grant.provider_user_id,
+        grant_scope=grant.scope,
+    )
+    assert env["QUICKBOOKS_MANAGED_WRITES"] == "1"
+    assert "QUICKBOOKS_READ_ONLY" not in env
 
 
 def test_failed_managed_reconnect_preserves_the_working_account(quickbooks):
@@ -434,7 +449,7 @@ def test_only_live_legacy_grants_block_reconnect(quickbooks, deleted):
         assert replacement.access_token == api.created[-1]
         return
     assert response.status_code == 409
-    assert "read-only" in response.body.decode()
+    assert "cannot update" in response.body.decode()
     (grant,) = _grants(db)
     assert (grant.provider_user_id, grant.access_token) == (REALM, first)
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]

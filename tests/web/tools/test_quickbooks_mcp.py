@@ -1,10 +1,7 @@
 """QuickBooks Online tools on a Composio-backed grant (ITDEV-1136).
 
-Every QuickBooks grant is a Composio grant: the subprocess is launched with
-the Composio ids and the realm its connect verified (``QUICKBOOKS_REALM_ID``),
-and sends each call through Composio's Proxy Execute as an absolute URL
-under ``/v3/company/<realm>``. Composio is faked here; no request leaves the
-process.
+Legacy grants use Composio Proxy Execute with a verified realm. Managed
+grants use pinned Composio actions. All provider requests are mocked.
 """
 
 from __future__ import annotations
@@ -649,3 +646,133 @@ def test_managed_report_names_unsupported_filter(composio, monkeypatch):
     assert "class" in result["message"]
     assert "secret" not in result["message"]
     assert not composio.calls
+
+@pytest.fixture
+def managed_writes(composio, monkeypatch):
+    monkeypatch.delenv("QUICKBOOKS_REALM_ID")
+    monkeypatch.setenv("QUICKBOOKS_MANAGED_WRITES", "1")
+    calls = []
+
+    def request(**kwargs):
+        calls.append((kwargs["url"].split("/")[-1], kwargs["json"]))
+        return composio.answers.pop(0)
+
+    monkeypatch.setattr(quickbooks.composio_tools.requests, "request", request)
+    return calls
+
+
+def test_managed_write_tools_keep_policy_names_and_confirmation(managed_writes):
+    tools = {t.name: t for t in quickbooks._server()._tool_manager.list_tools()}
+    writes = {name for name, t in tools.items() if not t.annotations.readOnlyHint}
+    assert writes == {"quickbooks_create_entity", "quickbooks_send_entity"}
+    assert all(tools[name].annotations.idempotentHint is False for name in writes)
+    assert len(tools) == 5
+
+
+@pytest.mark.asyncio
+async def test_managed_writes_use_official_actions_and_bound_identity(
+    managed_writes, composio
+):
+    tools = quickbooks._server()._tool_manager
+    customer = {
+        "display_name": "Acme",
+        "PrimaryEmailAddr": {"Address": "ap@example.com"},
+    }
+    invoice = {
+        "customer_id": "9",
+        "lines": [
+            {
+                "DetailType": "SalesItemLineDetail",
+                "Amount": 40,
+                "SalesItemLineDetail": {"ItemRef": {"value": "3"}},
+            }
+        ],
+        "currency_ref": {"value": "CAD"},
+        "exchange_rate": 1.25,
+        "requestid": "acme-100",
+        "txn_tax_detail": {"TxnTaxCodeRef": {"value": "2"}},
+    }
+    for kind, fields in [("Customer", customer), ("Invoice", invoice)]:
+        composio.answers.append(
+            _Response(
+                200, {"successful": True, "data": json.dumps({kind: {"Id": "9"}})}
+            )
+        )
+        result = await tools.call_tool(
+            "quickbooks_create_entity", {"entity_type": kind, "fields": fields}
+        )
+        assert _parsed(result)["result"]["Id"] == "9"
+    composio.answers.append(
+        _Response(200, {"successful": True, "data": {"Invoice": {"Id": "9"}}})
+    )
+    result = await tools.call_tool(
+        "quickbooks_send_entity",
+        {"entity_type": "Invoice", "entity_id": "9", "send_to": "ap@example.com"},
+    )
+    assert _parsed(result)["status"] == "success"
+    assert [(slug, body["arguments"]) for slug, body in managed_writes] == [
+        ("QUICKBOOKS_CREATE_CUSTOMER", customer),
+        ("QUICKBOOKS_CREATE_INVOICE", invoice),
+        ("QUICKBOOKS_SEND_INVOICE", {"invoice_id": "9", "send_to": "ap@example.com"}),
+    ]
+    for _, body in managed_writes:
+        assert body["connected_account_id"] == ACCOUNT_ID
+        assert body["user_id"] == COMPOSIO_USER
+        assert body["version"] == "20261214_00"
+
+
+def test_invalid_managed_writes_never_dispatch(managed_writes):
+    for result in [
+        quickbooks._managed_create(
+            "Customer", {"display_name": "Acme", "user_id": "other"}
+        ),
+        quickbooks._managed_create("Bill", {}),
+        quickbooks._managed_create("Invoice", {"customer_id": "1", "lines": []}),
+        quickbooks._managed_send("Invoice", "5", "a@example.com,b@example.com"),
+        quickbooks._managed_send("Estimate", "5", "a@example.com"),
+    ]:
+        assert _parsed(result)["status"] == "error"
+    assert not managed_writes
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _Response(503, {}),
+        _Response(200, {"successful": False, "data": {}}),
+        _Response(200, {"successful": True, "data": {"Invoice": {"Id": "7"}}}),
+        _Response(200, {"successful": True, "data": {"Fault": {}}}),
+    ],
+)
+def test_ambiguous_email_result_does_not_retry(managed_writes, composio, reply):
+    composio.answers.append(reply)
+    result = _parsed(quickbooks._managed_send("Invoice", "9", "ap@example.com"))
+    assert result["status"] == "error"
+    assert "Do not retry" in result["message"]
+    assert len(managed_writes) == 1
+
+
+def test_read_only_grant_cannot_dispatch_managed_writes(managed_writes, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    result = quickbooks._managed_create("Customer", {"display_name": "Acme"})
+    assert _parsed(result)["status"] == "error"
+    assert not managed_writes
+
+
+def test_managed_write_keeps_created_id_when_output_is_capped(
+    managed_writes, composio, monkeypatch
+):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "400")
+    composio.answers.append(
+        _Response(
+            200,
+            {
+                "successful": True,
+                "data": {"Customer": {"Id": "42", "Notes": "x" * 2000}},
+            },
+        )
+    )
+    result = quickbooks._managed_create("Customer", {"display_name": "Acme"})
+    assert len(result) <= 400
+    assert _parsed(result)["id"] == "42"
+    assert len(managed_writes) == 1

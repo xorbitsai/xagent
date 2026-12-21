@@ -237,10 +237,13 @@ class ToolCallExecutionContext:
     pattern: ExecutionPattern
     react_step_id: str | None = None
     dag_step_id: str | None = None
+    invocation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_call_id:
             raise ValueError("tool_call_id must not be empty")
+        if self.invocation_id is not None and not self.invocation_id.strip():
+            raise ValueError("invocation_id must not be blank when provided")
 
     def is_complete(self) -> bool:
         """Whether the host has every identity needed for a durable decision."""

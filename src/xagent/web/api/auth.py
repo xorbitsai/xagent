@@ -3717,6 +3717,7 @@ def start_builtin_oauth_for_resource_owner(
     account: str | None = None,
     force_google_consent: bool = False,
     scope_selection: dict[str, Any] | None = None,
+    require_saved_decision: bool = False,
 ) -> Any:
     """Start actor OAuth; the caller owns the surrounding transaction."""
     if not isinstance(app_id, str) or not app_id.strip():
@@ -3753,7 +3754,7 @@ def start_builtin_oauth_for_resource_owner(
     expires_at = datetime.now(timezone.utc) + _ACTOR_OAUTH_FLOW_TTL
     decision = None
     if scope_selection is not None:
-        if via_composio:
+        if via_composio or require_saved_decision:
             raise scope_policy.InvalidSelection
         decision = scope_policy.resolve(app_id, provider, scope_selection)
     if not via_composio and scope_policy.policy_for(app_id, provider) is not None:
@@ -3781,6 +3782,10 @@ def start_builtin_oauth_for_resource_owner(
                 raise scope_policy.InvalidSelection
             if prior:
                 decision = saved_decision(prior[0])
+                if decision is None:  # JSON null passed the SQL IS NOT NULL filter.
+                    raise scope_policy.InvalidSelection
+    if require_saved_decision and decision is None:
+        raise scope_policy.InvalidSelection
     response = _generic_oauth_login(
         provider,
         scope_decision=decision,

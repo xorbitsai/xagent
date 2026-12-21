@@ -221,7 +221,7 @@ class _Flow(NamedTuple):
 
 
 def _start(
-    db: Session, user: User, app_id: str = "outlook", *, selection=None
+    db: Session, user: User, app_id: str = "outlook", *, selection=None, paused=False
 ) -> _Flow:
     provider = APPS[app_id]["provider_name"]
     response = auth_api.start_builtin_oauth_for_resource_owner(
@@ -233,6 +233,7 @@ def _start(
         db=db,
         db_provider=_db_provider(provider),
         scope_selection=selection,
+        require_saved_decision=paused,
     )
     if selection:
         requested = parse_qs(urlparse(response.headers["location"]).query)["scope"][
@@ -1415,3 +1416,39 @@ def test_reconnect_with_no_choices_keeps_prior_limit(oauth_db, token_endpoint, i
     token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
     assert _callback(db, retry).status_code == 200
     assert db.query(UserOAuth).one().scope_decision["selection"] == _READ_MAIL
+
+
+def test_paused_picker_requires_saved_grant(oauth_db, token_endpoint):
+    from xagent.web.connector_scope_policy import InvalidSelection
+
+    db, user = oauth_db
+    with pytest.raises(InvalidSelection):
+        _start(db, user, paused=True)
+    db.rollback()
+    first = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, first).status_code == 200
+    row = db.query(UserOAuth).one()
+    row.access_token = ""
+    row.refresh_token = None
+    db.commit()
+    retry = _start(db, user, paused=True)
+    assert _callback(db, retry).status_code == 200
+    assert db.query(UserOAuth).one().scope_decision["selection"] == _READ_MAIL
+
+
+def test_json_null_is_not_a_legacy_grant(oauth_db, token_endpoint):
+    from sqlalchemy import JSON
+
+    from xagent.web.connector_scope_policy import InvalidSelection
+
+    db, user = oauth_db
+    first = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, first).status_code == 200
+    row = db.query(UserOAuth).one()
+    row.scope_decision = JSON.NULL
+    db.commit()
+    db.expire_all()
+    with pytest.raises(InvalidSelection):
+        _start(db, user)

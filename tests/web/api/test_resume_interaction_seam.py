@@ -401,10 +401,12 @@ async def test_legacy_resume_is_not_refused_when_the_task_marker_is_null(
     the read surface does with the same state: get_pending_interaction_
     question (task_interaction_read.py) also stops at the NULL marker and
     shows the legacy transcript question, so refusing a resume here would
-    be refusing it on account of a row no reader will ever show. The state
-    is unreachable today (nothing in src/ writes the marker to 1), and the
-    change that wires the first writer has to write it -- see the marker's
-    own ownership comment on Task.interaction_protocol_version."""
+    be refusing it on account of a row no reader will ever show. The native
+    publication writes the row and the marker together in one transaction, and
+    each clear back to NULL is conditioned on the run having no active row
+    left; this cell pins what the gate does with the state whatever produces
+    it -- see the marker's own ownership comment on
+    Task.interaction_protocol_version."""
 
     _install_rollout_state(monkeypatch, rollout_state)
     import xagent.web.models.database as database_module

@@ -1478,11 +1478,9 @@ def interaction_handoff(
     session and connection may run -- that function's protocol-marker UPDATE and
     legacy-question relabel, and the rest of the finalizer's own settlement (lease
     release, transcript row, result fact, channel result and completion block) -- and
-    never I/O
-    outside that connection, because every write inside the block,
-    including the reclaim UPDATE, holds SQLite's database-wide writer lock
-    (or, on PostgreSQL, ordinary row locks) for the whole span, not just an
-    instant.
+    never I/O outside that connection, because every write inside the block, including
+    the reclaim UPDATE, holds SQLite's database-wide writer lock (or, on PostgreSQL,
+    ordinary row locks) for the whole span, not just an instant.
 
     This handoff fails closed, on purpose, and does not inherit the
     silent-discard shape a sibling primitive in this package uses.

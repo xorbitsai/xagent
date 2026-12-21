@@ -1123,9 +1123,9 @@ def _counted_selects(bind):
 def test_active_interaction_id_sync_issues_only_the_marker_read_under_a_null_marker(
     db,
 ) -> None:
-    """Under a NULL marker -- today's state for every task in every
-    deployment, since the only writers of this column are this module's own
-    two clears and both write NULL -- this function must return
+    """Under a NULL marker -- the state of every task while the rollout
+    policy keeps native publication off, since the native publication is the
+    only writer of 1 -- this function must return
     ``ActiveInteractionAbsent()`` after issuing exactly the one statement
     that reads the marker itself, and nothing more. A real active row is
     seeded so the assertion is not vacuous: if the marker gate were ever

@@ -54,8 +54,7 @@ lease, against the task row they loaded under their settlement lock
 (``lock_task_lease_for_settlement_no_commit`` and a ``SELECT ... FOR UPDATE`` on
 PostgreSQL). For the managed-lease finalizer it calls this function after that
 finalizer's lease release, against the row the finalizer re-reads in that same
-transaction: the
-release's fenced ``UPDATE`` holds the row's lock until the transaction
+transaction: the release's fenced ``UPDATE`` holds the row's lock until the transaction
 ends, and under the coordinator that owns the lease it leaves the lease
 identity columns in place, so the ownership and attempt guards still
 compare against this lease. No caller passes a row read in another

@@ -236,10 +236,17 @@ def finalize_managed_task_lease_result(
             # (release_task_lease_no_commit), so a requested resume is no
             # longer visible here. A row published after that request is out
             # of reach of the resume's close, which binds the id it read
-            # before its injection. It stays active until the run's next
-            # published question retires it (_reclaim_stale_slot_stmt in
-            # task_interaction_staging.py) or a later message's close reads
-            # and retires it; until then the read surface still shows it.
+            # before its injection, so it stays active and the read surface
+            # keeps showing it. The run's next published question retires it
+            # (_reclaim_stale_slot_stmt in task_interaction_staging.py). A
+            # later message's close retires it only while the task is still
+            # on this run, because that close reads the active row of the
+            # task's current run. If the resumed run rests paused instead,
+            # resuming it is refused while the row is active, and a new
+            # message starts a new run under which the row is not visible to
+            # that close; it then stays active until a later publication
+            # retires it. This must be resolved before native publication is
+            # enabled on any deployment (#4389).
             #
             # No lock read precedes this block: release_task_lease_no_commit's
             # own tasks UPDATE writes only non-key columns and is the first

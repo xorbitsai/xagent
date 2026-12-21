@@ -26,8 +26,7 @@ The call-site gates in ``test_task_interaction_service_create_gate.py``
 separately watch who calls ``create()`` and ``respond()``: ``create()`` is called only
 from ``task_clarification_publication``, whose one function the three finalizers call,
 and ``respond()`` has no production caller. These three guards watch a narrower thing:
-does
-``create()`` reach the staging primitive only the one sanctioned way. The
+does ``create()`` reach the staging primitive only the one sanctioned way. The
 two sets of gates are not redundant: one pins who may enter the seam, the
 other how the seam reaches the primitive.
 """

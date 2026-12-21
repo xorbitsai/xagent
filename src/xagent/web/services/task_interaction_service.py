@@ -1483,8 +1483,7 @@ def _assert_write_point_admissible(
 # every wired caller for a caller-side structural reason: the finalizers on whose behalf
 # publish_native_clarification_no_commit calls this seam hold their task row's own lock
 # for the span of the call -- the two in task_execution.py through their settlement lock
-# read
-# (a SELECT ... FOR UPDATE on PostgreSQL), the managed-lease finalizer
+# read (a SELECT ... FOR UPDATE on PostgreSQL), the managed-lease finalizer
 # through the lock its fenced lease-release UPDATE took earlier in the same
 # transaction; single-writer serialization on SQLite either way (see
 # InteractionHandoff._assert_current_attempt for the same backend-specific

@@ -100,8 +100,8 @@ async def test_cua_driver_client_serializes_calls_on_owned_worker(
 
     monkeypatch.setattr(cua_driver, "stdio_client", fake_stdio)
     monkeypatch.setattr(cua_driver, "ClientSession", fake_session)
-    # Exercise both calls on the owned worker with the normal RPC timeout.
-    client = CuaDriverMCPClient(command="fake-driver")
+    # Keep worker startup and RPCs independent of the developer's driver timeout.
+    client = CuaDriverMCPClient(command="fake-driver", timeout_seconds=30)
     try:
         first, second = await asyncio.gather(
             client.call_tool("one", {"value": 1}),

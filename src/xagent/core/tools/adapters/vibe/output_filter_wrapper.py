@@ -17,7 +17,10 @@ from ...artifact_ref import (
     contains_artifact_content_ref,
     expand_artifact_content_refs,
 )
-from ...artifacts import restore_bounded_text_file_refs
+from ...artifacts import (
+    restore_bounded_text_file_refs,
+    strip_file_ref_local_paths,
+)
 from ...tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SpillRunBudget,
@@ -443,11 +446,19 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         """Strip a forged report key, then spill oversized values.
 
         The CPU-bound half of filtering, kept in one method so the async
-        path has exactly one thing to offload.
+        path has exactly one thing to offload. Structured FileRefs lose their
+        local paths before spilling, because the stored copy expands verbatim
+        into another tool's argument.
         """
 
         stripped = strip_reserved_spill_key(result)
-        spilled = self._spill_oversized_values(stripped)
+        if self._spill_target is None or not isinstance(stripped, dict):
+            return stripped
+        sanitized = strip_file_ref_local_paths(stripped)
+        spilled = self._spill_oversized_values(sanitized)
+        if spilled is sanitized:
+            # Nothing spilled: keep the untouched result, including metadata.
+            return stripped
         return restore_bounded_text_file_refs(stripped, spilled)
 
     def _filter_after_spill(self, spilled: Any) -> Any:

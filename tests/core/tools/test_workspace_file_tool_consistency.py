@@ -568,7 +568,10 @@ class TestReadToolResult:
     def _spill_file(workspace, content, kind="text", tool_name="acme"):
         """Store content the way the spill writer does; return its path."""
         return _write_spill_file(
-            spill_dir_for_workspace(workspace.workspace_dir), tool_name, content, kind
+            spill_dir_for_workspace(workspace.workspace_dir),
+            tool_name,
+            content.encode("utf-8"),
+            kind,
         )
 
     @staticmethod

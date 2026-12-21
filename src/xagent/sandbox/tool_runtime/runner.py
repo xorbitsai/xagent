@@ -84,16 +84,10 @@ def _ranked_text_paths(
     The host would otherwise read and stat every changed file only to drop
     the tail; ranking here bounds the payload and its validation work.
     """
-    eligible: list[Path] = []
-    oversized: list[Path] = []
-    for path, stat in after.items():
-        if before.get(path) == stat:
-            continue
-        if stat[1] <= ARTIFACT_REF_MAX_BYTES:
-            eligible.append(path)
-        else:
-            oversized.append(path)
-    ranked = sorted(eligible) + sorted(oversized)
+    changed = _changed_paths(before, after)
+    eligible = [path for path in changed if after[path][1] <= ARTIFACT_REF_MAX_BYTES]
+    oversized = [path for path in changed if after[path][1] > ARTIFACT_REF_MAX_BYTES]
+    ranked = eligible + oversized
     return ranked[:MAX_SANDBOX_TEXT_FILE_REFS], max(
         0, len(ranked) - MAX_SANDBOX_TEXT_FILE_REFS
     )

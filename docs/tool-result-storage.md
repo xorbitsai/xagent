@@ -95,10 +95,13 @@ Expanded content must be UTF-8 text; binary content and invalid UTF-8 fail
 closed. One reference expands at most 2 MiB and one call at most 4 MiB. For
 larger content, pass the relevant text instead of the whole reference: page a
 spilled result with `read_tool_result`, and read a registered file with
-`read_file`, which accepts its `file_id` and line ranges. A text-only result's
-sanitized observation summarizes up to 8 of its text artifacts as
-`text_artifacts` with an omitted count, rather than repeating the whole
-`text_file_refs` list.
+`read_file`, which accepts its `file_id` and line ranges. Line ranges cannot
+subdivide a single very long line, such as minified JSON, and character
+offsets are refused for non-documents: split or reformat overlong lines
+first, or slice by byte or character offset with a command or script. A
+text-only result's sanitized observation summarizes up to 8 of its text
+artifacts as `text_artifacts` with an omitted count, rather than repeating
+the whole `text_file_refs` list.
 
 ## Settings and limits
 

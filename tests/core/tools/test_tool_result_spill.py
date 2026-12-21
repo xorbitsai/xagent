@@ -560,7 +560,7 @@ def test_read_spilled_result_pages_at_page_chars_without_a_gap(tmp_path):
     two replies; the second starts at offset 8,000, where the first ended,
     and the two pages join to the line."""
     line = _letters(15_000)
-    rel = _write_spill_file(str(tmp_path), "acme", line, "text")
+    rel = _write_spill_file(str(tmp_path), "acme", line.encode("utf-8"), "text")
 
     first = read_spilled_result(tmp_path, rel, start=1, end=1, page_chars=8_000)
     second = read_spilled_result(
@@ -612,7 +612,7 @@ def test_read_spilled_result_reports_selection_and_continuation_for_large_object
     }
     stored = json.dumps(value, ensure_ascii=False)
     selected = json.dumps({"first": value["first"]}, ensure_ascii=False, default=str)
-    rel = _write_spill_file(str(tmp_path), "acme", stored, "object")
+    rel = _write_spill_file(str(tmp_path), "acme", stored.encode("utf-8"), "object")
 
     pages = []
     offset = 0
@@ -650,7 +650,7 @@ def test_read_spilled_result_bad_offset_returns_recoverable_selection_diagnostic
     value = {"first": "x" * 40_000, "second": "y" * 40_000}
     stored = json.dumps(value)
     selected = json.dumps({"first": value["first"]})
-    rel = _write_spill_file(str(tmp_path), "acme", stored, "object")
+    rel = _write_spill_file(str(tmp_path), "acme", stored.encode("utf-8"), "object")
 
     result = read_spilled_result(
         tmp_path, rel, start=1, end=1, offset=55_000, page_chars=12_000
@@ -681,7 +681,7 @@ def test_read_spilled_result_whole_reply_threshold_follows_page_chars(tmp_path):
     but with 8,000-character pages it takes the preview shape, which tells
     the model how long the text is and that more follows."""
     text = _letters(10_000)
-    rel = _write_spill_file(str(tmp_path), "acme", text, "text")
+    rel = _write_spill_file(str(tmp_path), "acme", text.encode("utf-8"), "text")
 
     assert read_spilled_result(tmp_path, rel) == {
         "relative_path": rel,
@@ -712,7 +712,7 @@ def test_read_spilled_result_rejects_a_page_size_outside_its_range(
     # page_chars comes from the engine, never from the model, so a value
     # outside 1..SPILL_READ_MAX_CHARS is a caller bug and raises, even for a
     # path that names a readable stored result.
-    rel = _write_spill_file(str(tmp_path), "acme", "abc", "text")
+    rel = _write_spill_file(str(tmp_path), "acme", "abc".encode("utf-8"), "text")
 
     with pytest.raises(ValueError, match="page_chars"):
         read_spilled_result(tmp_path, rel, page_chars=page_chars)
@@ -722,7 +722,7 @@ def test_read_spilled_result_rejects_a_page_size_outside_its_range(
 def test_read_spilled_result_accepts_both_ends_of_the_page_size_range(
     tmp_path, page_chars
 ):
-    rel = _write_spill_file(str(tmp_path), "acme", "abc", "text")
+    rel = _write_spill_file(str(tmp_path), "acme", "abc".encode("utf-8"), "text")
 
     reply = read_spilled_result(tmp_path, rel, page_chars=page_chars)
 

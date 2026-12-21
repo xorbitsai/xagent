@@ -2067,17 +2067,7 @@ class PatternRuntime:
             step_id=self._step_id_from_payload(tool_call),
             data=data,
         )
-        if self.tracer is None:
-            return
-        payload = {
-            "name": f"tool.{tool_call['name']}",
-            "execution_id": tool_call.get("id"),
-            "metadata": {"arguments": tool_call.get("args", {})},
-        }
-        self.spans.append(payload)
-        start_span = getattr(self.tracer, "start_span", None)
-        if callable(start_span):
-            await self._maybe_await(start_span(**payload))
+        await self._start_tool_span(tool_call)
 
     async def on_pre_dispatch_tool_failure(
         self,
@@ -2154,16 +2144,7 @@ class PatternRuntime:
             first_data=start_data,
             second_data=failed_data,
         )
-        if self.tracer is not None:
-            payload = {
-                "name": f"tool.{tool_call['name']}",
-                "execution_id": tool_call.get("id"),
-                "metadata": {"arguments": tool_call.get("args", {})},
-            }
-            self.spans.append(payload)
-            start_span = getattr(self.tracer, "start_span", None)
-            if callable(start_span):
-                await self._maybe_await(start_span(**payload))
+        await self._start_tool_span(tool_call)
         await self._finish_tool_span(
             tool_call=tool_call,
             status="error",
@@ -2285,8 +2266,6 @@ class PatternRuntime:
                 if key in tool_call
             },
         }
-        if tool_call.get("pre_dispatch") is True:
-            data["pre_dispatch"] = True
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
         if tool_call.get("effective_args_hash"):
@@ -2366,6 +2345,20 @@ class PatternRuntime:
                 "reason": cancellation_reason,
             },
         )
+
+    async def _start_tool_span(self, tool_call: dict[str, Any]) -> None:
+        """Start one tool span with the common tracer bookkeeping."""
+        if self.tracer is None:
+            return
+        payload = {
+            "name": f"tool.{tool_call['name']}",
+            "execution_id": tool_call.get("id"),
+            "metadata": {"arguments": tool_call.get("args", {})},
+        }
+        self.spans.append(payload)
+        start_span = getattr(self.tracer, "start_span", None)
+        if callable(start_span):
+            await self._maybe_await(start_span(**payload))
 
     async def _finish_tool_span(
         self,

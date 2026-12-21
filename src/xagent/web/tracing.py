@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 from ..core.agent.checkpoint import (
@@ -218,28 +219,38 @@ class ExecutionEventTraceAdapter(DatabaseTraceHandler):
     async def handle_event(self, event: CoreTraceEvent) -> None:
         pass
 
-    async def commit_event(self, event: CoreTraceEvent) -> None:
-        required = event.require_persisted
-        event.require_persisted = True
-        # A retryable failure may have committed. Every attempt reruns the
-        # whole transaction for this same event, so its fact identity is
-        # unchanged and a committed first attempt replays instead of
-        # appending again. Backoff runs outside the trace runtime's slot.
+    async def _commit_facts(
+        self,
+        events: tuple[CoreTraceEvent, ...],
+        *,
+        site: str,
+        save: Callable[[CommitState], Awaitable[None]],
+    ) -> None:
+        """Retry, report once, and restore flags for a same-identity write.
+
+        A retryable failure may have committed. Every attempt reruns the
+        whole transaction for the same events, so their fact identities are
+        unchanged and a committed first attempt replays instead of appending
+        again. Backoff runs outside the trace runtime's slot.
+        """
+        required = tuple(event.require_persisted for event in events)
+        for event in events:
+            event.require_persisted = True
         commit_state = CommitState()
 
         async def attempt() -> None:
             commit_state.attempt += 1
-            await self._save_to_database(event, commit_state=commit_state)
+            await save(commit_state)
 
         try:
-            await retry_db_write_async(attempt, site="trace_fact")
+            await retry_db_write_async(attempt, site=site)
         except Exception as exc:
             # Retryable attempts were only warned about; report the write once.
             lease = current_task_lease()
-            data = event.data if isinstance(event.data, dict) else {}
+            data = events[0].data if isinstance(events[0].data, dict) else {}
             attempt_id = data.get("tool_attempt_id")
             report_commit_failure(
-                "trace_fact",
+                site,
                 exc,
                 task_id=self.task_id,
                 run_id=lease.run_id if lease is not None else None,
@@ -250,40 +261,24 @@ class ExecutionEventTraceAdapter(DatabaseTraceHandler):
                 "Conversation event commit failed"
             ) from exc
         finally:
-            event.require_persisted = required
+            for event, was_required in zip(events, required):
+                event.require_persisted = was_required
+
+    async def commit_event(self, event: CoreTraceEvent) -> None:
+        async def save(commit_state: CommitState) -> None:
+            await self._save_to_database(event, commit_state=commit_state)
+
+        await self._commit_facts((event,), site="trace_fact", save=save)
 
     async def commit_pair(self, first: CoreTraceEvent, second: CoreTraceEvent) -> None:
         """Commit both events in one transaction; a retry replays the whole pair."""
-        required = (first.require_persisted, second.require_persisted)
-        first.require_persisted = True
-        second.require_persisted = True
-        commit_state = CommitState()
 
-        async def attempt() -> None:
-            commit_state.attempt += 1
+        async def save(commit_state: CommitState) -> None:
             await self._save_events_to_database(
                 (first, second), commit_state=commit_state
             )
 
-        try:
-            await retry_db_write_async(attempt, site="trace_fact_pair")
-        except Exception as exc:
-            lease = current_task_lease()
-            data = first.data if isinstance(first.data, dict) else {}
-            attempt_id = data.get("tool_attempt_id")
-            report_commit_failure(
-                "trace_fact_pair",
-                exc,
-                task_id=self.task_id,
-                run_id=lease.run_id if lease is not None else None,
-                retried=commit_state.attempt > 1,
-                tool_attempt_id=str(attempt_id) if attempt_id else None,
-            )
-            raise ExecutionEventPersistenceError(
-                "Conversation event commit failed"
-            ) from exc
-        finally:
-            first.require_persisted, second.require_persisted = required
+        await self._commit_facts((first, second), site="trace_fact_pair", save=save)
 
 
 def task_database_handler(

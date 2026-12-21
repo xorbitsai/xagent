@@ -40,6 +40,7 @@ def tracer_for(task_id, scope=None):
     tracer = Tracer()
     tracer.handlers = [adapter]
     tracer.event_writer = adapter.commit_event
+    tracer.event_pair_writer = adapter.commit_pair
     return tracer
 
 
@@ -509,15 +510,28 @@ async def test_pair_commit_failure_leaves_no_half_committed(
 
     real_commit = Session.commit
     armed = {"once": True}
+    fired: list[bool] = []
 
     def failing_commit(self) -> None:
-        pending = [
-            obj
-            for obj in self.identity_map.values()
-            if isinstance(obj, TaskExecutionEvent)
-        ]
-        if armed["once"] and any(obj.kind == "tool_execution_start" for obj in pending):
+        # The refused COMMIT must be the pair's, with both facts staged in
+        # this still-uncommitted transaction.
+        staged = set(
+            self.scalars(
+                sa.select(TaskExecutionEvent.kind).where(
+                    TaskExecutionEvent.task_id == tid
+                )
+            )
+        )
+        if (
+            armed["once"]
+            and {
+                "tool_execution_start",
+                "tool_execution_failed",
+            }
+            <= staged
+        ):
             armed["once"] = False
+            fired.append(True)
             raise RuntimeError("commit refused")
         return real_commit(self)
 
@@ -526,6 +540,7 @@ async def test_pair_commit_failure_leaves_no_half_committed(
         await pattern._execute_tool_safely(
             call, tools, runtime, context=ExecutionContext()
         )
+    assert fired == [True]
     with factory() as db:
         assert [
             row for row in facts(db, tid) if row.kind.startswith("tool_execution")

@@ -53,7 +53,11 @@ from xagent.web.services.task_lease_service import (
     acquire_task_lease,
     bind_task_lease_context,
 )
-from xagent.web.services.trace_handlers import CommitState, DatabaseTraceHandler
+from xagent.web.services.trace_handlers import (
+    CommitState,
+    DatabaseTraceHandler,
+    ToolAttemptAlreadyStartedError,
+)
 from xagent.web.tracing import ExecutionEventTraceAdapter, create_task_tracer
 
 canonical = canonical_fixture
@@ -333,6 +337,75 @@ def tool_end(task_id: int, attempt: str) -> TraceEvent:
     )
 
 
+def pre_dispatch_pair(task_id: int, attempt: str) -> tuple[TraceEvent, TraceEvent]:
+    start = tool_start(task_id, attempt)
+    start.data = {**start.data, "pre_dispatch": True}
+    failed = TraceEvent(
+        TraceEventType(TraceScope.ACTION, TraceAction.ERROR, TraceCategory.TOOL),
+        task_id=str(task_id),
+        step_id="tool-step",
+        data={
+            **start.data,
+            "error_type": "agent_tool_error",
+            "error": "boom",
+            "error_message": "boom",
+        },
+    )
+    return start, failed
+
+
+def holds_staged_pair(task_id: int) -> Callable[[Session], bool]:
+    """Match a commit whose transaction staged both halves of the pair."""
+
+    def matches(db: Session) -> bool:
+        kinds = set(
+            db.scalars(
+                sa.select(TaskExecutionEvent.kind).where(
+                    TaskExecutionEvent.task_id == task_id
+                )
+            )
+        )
+        return {"tool_execution_start", "tool_execution_failed"} <= kinds
+
+    return matches
+
+
+@pytest.mark.asyncio
+async def test_lost_pair_ack_replays_the_committed_pair(canonical, monkeypatch):
+    factory, task_id = canonical
+    adapter = ExecutionEventTraceAdapter(task_id)
+    start, failed = pre_dispatch_pair(task_id, "attempt1")
+    raised = fail_commits(monkeypatch, holds_staged_pair(task_id), committed=True)
+    # The pair is durable, so the retry must replay it instead of failing the
+    # turn with a start-guard conflict.
+    await adapter.commit_pair(start, failed)
+    assert len(raised) == 1
+    with factory() as db:
+        rows = tool_facts(db, task_id)
+        assert [row.kind for row in rows] == [
+            "tool_execution_start",
+            "tool_execution_failed",
+        ]
+        assert len({row.tool_attempt_id for row in rows}) == 1
+
+
+@pytest.mark.asyncio
+async def test_pair_guard_still_refuses_an_unrelated_terminal_fact(canonical):
+    factory, task_id = canonical
+    adapter = ExecutionEventTraceAdapter(task_id)
+    await adapter.commit_event(tool_start(task_id, "attempt1"))
+    await adapter.commit_event(tool_end(task_id, "attempt1"))
+    start, failed = pre_dispatch_pair(task_id, "attempt1")
+    with pytest.raises(ExecutionEventPersistenceError) as caught:
+        await adapter.commit_pair(start, failed)
+    assert isinstance(caught.value.__cause__, ToolAttemptAlreadyStartedError)
+    with factory() as db:
+        assert [row.kind for row in tool_facts(db, task_id)] == [
+            "tool_execution_start",
+            "tool_execution_end",
+        ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claim", ["none", "other", "own-with-end"])
 async def test_start_guard_accepts_only_this_calls_own_start(
@@ -525,6 +598,39 @@ async def test_v1_task_writes_are_not_retried(canonical, monkeypatch, attempts):
         )
     assert len(raised) == 1
     assert len(attempts) == 1
+    with factory() as db:
+        assert db.query(StoredTraceEvent).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_v1_pair_write_failure_leaves_no_rows(canonical, monkeypatch):
+    from xagent.web.services.task_event_trace_handler import get_event_type_mapping
+
+    factory, task_id = canonical
+    with factory() as db:
+        db.get(Task, task_id).conversation_storage_version = 1
+        db.commit()
+    tracer = create_task_tracer(task_id)
+    assert tracer.event_pair_writer is None
+    start, failed = pre_dispatch_pair(task_id, "attempt1")
+
+    original = DatabaseTraceHandler._save_trace_event
+
+    def fail_second(self, db, event, **kwargs):
+        original(self, db, event, **kwargs)
+        if get_event_type_mapping(event) == "tool_execution_failed":
+            raise RuntimeError("second write refused")
+
+    monkeypatch.setattr(DatabaseTraceHandler, "_save_trace_event", fail_second)
+    await tracer.trace_event_pair(
+        start.event_type,
+        failed.event_type,
+        task_id=str(task_id),
+        step_id="tool-step",
+        first_data=start.data,
+        second_data=failed.data,
+    )
+    # Both V1 rows share one transaction: the first must not survive alone.
     with factory() as db:
         assert db.query(StoredTraceEvent).count() == 0
 

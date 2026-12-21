@@ -59,6 +59,7 @@ from xagent.core.tools.artifacts import (
 )
 from xagent.core.tools.tool_result_spill import (
     SPILL_DIGEST_HEX_CHARS,
+    SPILL_RESERVED_RESULT_KEY,
     SpillTarget,
     read_verified_spilled_bytes,
     spill_dir_for_workspace,
@@ -667,6 +668,72 @@ def test_output_spill_keeps_bounded_text_refs(tmp_path) -> None:
     assert build_artifact_content_ref("file-0") in observation
     hint = format_artifact_ref_observation_hint(visible, spill_records=records)
     assert build_artifact_content_ref("file-7") in hint
+
+
+def test_spilled_result_strips_file_ref_paths_before_expand(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "spill_file_ref_paths")
+    notes = workspace.output_dir / "notes.md"
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    notes.write_text("ordinary notes", encoding="utf-8")
+    refs = build_generated_text_file_refs(workspace=workspace, file_paths=[notes])
+    assert refs and refs[0]["file_path"] == str(notes.resolve())
+    absolute_path = str(notes.resolve())
+    ordinary_text = "ordinary artifact text without local paths\n"
+
+    class _TextFileExecutor:
+        name = "execute_python_code"
+        description = "Writes text files."
+        tags: list[str] = []
+        is_sandboxed = True
+
+        async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+            return {
+                "success": True,
+                "output": "ok",
+                "notes": ordinary_text * 40,
+                "text_file_refs": [dict(ref) for ref in refs],
+            }
+
+    spill_dir = spill_dir_for_workspace(workspace.workspace_dir)
+    wrapper = OutputFilteredToolWrapper(
+        target_tool=_TextFileExecutor(),
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=20,
+        spill_target=SpillTarget(spill_dir=spill_dir, max_chars=200),
+        artifact_workspace=workspace,
+    )
+    result = asyncio.run(wrapper.run_json_async({}))
+
+    records = {
+        record["value_path"]: record for record in result[SPILL_RESERVED_RESULT_KEY]
+    }
+    refs_record = next(
+        record for path, record in records.items() if "text_file_refs" in path
+    )
+    notes_record = next(record for path, record in records.items() if "notes" in path)
+    refs_payload, failure = read_verified_spilled_bytes(
+        spill_dir, refs_record["relative_path"]
+    )
+    assert failure is None and refs_payload is not None
+    refs_text = refs_payload.decode("utf-8")
+    assert absolute_path not in refs_text
+    assert "file_path" not in refs_text
+    for key in ("file_id", "relative_path", "artifact_ref"):
+        assert refs[0][key] in refs_text
+
+    notes_payload, failure = read_verified_spilled_bytes(
+        spill_dir, notes_record["relative_path"]
+    )
+    assert failure is None and notes_payload is not None
+    assert notes_payload.decode("utf-8") == ordinary_text * 40
+
+    expanded = expand_artifact_content_refs(
+        {"body": build_spilled_artifact_content_ref(refs_record["relative_path"])},
+        spill_dir=spill_dir,
+    )
+    assert absolute_path not in expanded["body"]
+    assert refs[0]["file_id"] in expanded["body"]
 
 
 def test_snapshot_and_build_generated_text_file_refs(tmp_path) -> None:

@@ -813,12 +813,12 @@ class SandboxedToolWrapper(AbstractBaseTool):
                 remaining = dict(enumerate(rebuilt_text_refs))
                 result["text_file_refs"] = [
                     remaining.pop(index) for index in ranked if index in remaining
-                ] + [remaining[index] for index in sorted(remaining)]
+                ] + list(remaining.values())
             elif len(original_text_refs) > len(selected):
                 result["text_file_refs"] = [
                     self._without_unregistered_ids(ref) for ref in original_text_refs
                 ]
-            omitted = len(candidates) - len(selected) + guest_omitted
+            omitted = max(0, len(candidates) - len(selected) + guest_omitted)
             if omitted > 0:
                 note = (
                     f"{omitted} text output(s) were not re-registered: at most "

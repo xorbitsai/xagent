@@ -386,6 +386,29 @@ def _safe_tool_result_items(value: dict[str, Any]) -> Iterable[tuple[str, Any]]:
     return ((key, item) for key, item in value.items() if key not in LOCAL_PATH_KEYS)
 
 
+def strip_file_ref_local_paths(value: Any) -> Any:
+    """Copy structured FileRefs without their local filesystem paths.
+
+    Spilled content expands into another tool's string argument, so host path
+    metadata must not survive there. Strings are copied verbatim: ordinary
+    artifact text is output, not FileRef metadata to rewrite.
+    """
+    if isinstance(value, list):
+        return [strip_file_ref_local_paths(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(strip_file_ref_local_paths(item) for item in value)
+    if not isinstance(value, dict):
+        return value
+    structured = is_file_ref_like(value) or (
+        "filename" in value and any(key in value for key in LOCAL_PATH_KEYS)
+    )
+    return {
+        key: strip_file_ref_local_paths(item)
+        for key, item in value.items()
+        if not (structured and key in LOCAL_PATH_KEYS)
+    }
+
+
 def is_file_ref_like(value: dict[str, Any]) -> bool:
     return (
         "file_id" in value

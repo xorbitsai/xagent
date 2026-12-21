@@ -1522,6 +1522,57 @@ class Tracer:
         )
         return event.id
 
+    async def _deliver_to_handler(
+        self,
+        handler: TraceHandler,
+        deliver: Callable[[], Awaitable[None]],
+        limit: float | None,
+    ) -> tuple[Exception | None, bool]:
+        """Run one handler delivery under the bounded-handler policy.
+
+        Returns the failure, if any, and whether it was a timeout. A durable
+        store is never limited: it reports its own write.
+        """
+        handler_name = type(handler).__name__
+        deadline: asyncio.Timeout | None = None
+        try:
+            with observe_duration(
+                "xagent.trace.handler.duration",
+                attributes={"handler": handler_name},
+            ):
+                if limit is None or getattr(handler, "is_durable_trace_store", False):
+                    await deliver()
+                else:
+                    async with asyncio.timeout(limit) as deadline:
+                        await deliver()
+            return None, False
+        except Exception as e:
+            increment_counter(
+                "xagent.trace.handler.errors",
+                attributes={"handler": handler_name},
+            )
+            return e, deadline is not None and deadline.expired()
+
+    def _report_handler_failure(
+        self,
+        index: int,
+        handler: TraceHandler,
+        event: TraceEvent,
+        error: Exception,
+        timed_out: bool,
+        limit: float | None,
+    ) -> None:
+        if timed_out:
+            logger.warning(
+                "Trace handler %s (%s) was cancelled after %ss with event %s",
+                index,
+                type(handler).__name__,
+                limit,
+                event.event_type.value,
+            )
+        else:
+            logger.warning(f"Trace handler {index} failed: {error}")
+
     async def _notify_handlers(
         self, event: TraceEvent, *, require_persisted: bool
     ) -> None:
@@ -1536,40 +1587,18 @@ class Tracer:
         # successors out of this iteration.
         with observe_duration("xagent.trace.dispatch.duration"):
             for i, handler in enumerate(list(self.handlers)):
-                handler_name = type(handler).__name__
-                deadline: asyncio.Timeout | None = None
-                try:
-                    logger.debug("Calling handler %s: %s", i, handler_name)
-                    with observe_duration(
-                        "xagent.trace.handler.duration",
-                        attributes={"handler": handler_name},
-                    ):
-                        if limit is None or getattr(
-                            handler, "is_durable_trace_store", False
-                        ):
-                            await handler.handle_event(event)
-                        else:
-                            async with asyncio.timeout(limit) as deadline:
-                                await handler.handle_event(event)
+                logger.debug("Calling handler %s: %s", i, type(handler).__name__)
+                error, timed_out = await self._deliver_to_handler(
+                    handler, lambda: handler.handle_event(event), limit
+                )
+                if error is None:
                     logger.debug("Handler %s completed successfully", i)
-                except Exception as e:
-                    increment_counter(
-                        "xagent.trace.handler.errors",
-                        attributes={"handler": handler_name},
+                elif require_persisted:
+                    handler_errors.append(error)
+                else:
+                    self._report_handler_failure(
+                        i, handler, event, error, timed_out, limit
                     )
-                    if require_persisted:
-                        handler_errors.append(e)
-                    elif deadline is not None and deadline.expired():
-                        logger.warning(
-                            "Trace handler %s (%s) was cancelled after %ss "
-                            "with event %s",
-                            i,
-                            handler_name,
-                            limit,
-                            event.event_type.value,
-                        )
-                    else:
-                        logger.warning(f"Trace handler {i} failed: {e}")
 
         if require_persisted:
             if handler_errors:
@@ -1583,6 +1612,37 @@ class Tracer:
                 raise RuntimeError(
                     "No trace handlers are configured for required trace persistence."
                 )
+
+    async def _notify_handlers_pair(
+        self, first: TraceEvent, second: TraceEvent
+    ) -> None:
+        """Notify handlers of one pair, best-effort.
+
+        A handler exposing ``handle_event_pair`` gets both events in one call,
+        so a durable V1 store can commit them in one transaction; every other
+        handler sees them in order.
+        """
+        limit = trace_handler_timeout.get()
+        with observe_duration("xagent.trace.dispatch.duration"):
+            for i, handler in enumerate(list(self.handlers)):
+                pair_handler = getattr(handler, "handle_event_pair", None)
+                if callable(pair_handler):
+                    error, timed_out = await self._deliver_to_handler(
+                        handler, lambda: pair_handler(first, second), limit
+                    )
+                    if error is not None:
+                        self._report_handler_failure(
+                            i, handler, first, error, timed_out, limit
+                        )
+                    continue
+                for event in (first, second):
+                    error, timed_out = await self._deliver_to_handler(
+                        handler, lambda: handler.handle_event(event), limit
+                    )
+                    if error is not None:
+                        self._report_handler_failure(
+                            i, handler, event, error, timed_out, limit
+                        )
 
     async def trace_event_pair(
         self,
@@ -1630,8 +1690,7 @@ class Tracer:
         elif self.event_writer is not None:
             for event in events:
                 await self.event_writer(event)
-        for event in events:
-            await self._notify_handlers(event, require_persisted=False)
+        await self._notify_handlers_pair(events[0], events[1])
         return events[0].id, events[1].id
 
     async def load_committed_tool_outcome(

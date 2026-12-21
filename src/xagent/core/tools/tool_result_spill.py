@@ -1485,7 +1485,9 @@ def _replace_spill_file(directory: Path, filename: str, payload_bytes: bytes) ->
             logger.warning("Could not remove the spill temp file %s", tmp)
 
 
-def _write_spill_file(spill_dir: str, tool_name: str, payload: str, kind: str) -> str:
+def _write_spill_file(
+    spill_dir: str, tool_name: str, payload_bytes: bytes, kind: str
+) -> str:
     """Write payload content-addressed under spill_dir; return its relative path.
 
     An existing target is reused only when it still holds exactly this
@@ -1507,7 +1509,6 @@ def _write_spill_file(spill_dir: str, tool_name: str, payload: str, kind: str) -
     directory -- the caller decides how to fall back; this function does
     not catch.
     """
-    payload_bytes = payload.encode("utf-8")
     filename = _spill_file_name(tool_name, payload_bytes, kind)
     directory = Path(spill_dir)
     if directory.is_symlink():
@@ -1574,7 +1575,8 @@ def _build_spill_record(
                     SPILL_MAX_FILE_BYTES,
                 )
                 return None
-            payload = truncated_bytes.decode("utf-8")
+            payload_bytes = truncated_bytes
+            payload = payload_bytes.decode("utf-8")
             truncated_after_items = len(_spill_text_lines(payload))
         else:
             kept = _spill_fitting_prefix(parsed, SPILL_MAX_FILE_BYTES)
@@ -1592,11 +1594,12 @@ def _build_spill_record(
             payload = json.dumps(
                 parsed, ensure_ascii=False, default=_spill_json_default
             )
+            payload_bytes = payload.encode("utf-8")
             truncated_after_items = kept
     item_count = _spill_item_count(kind, parsed, payload)
     record_fields = _record_fields_for(kind, parsed)
     try:
-        relative_path = _write_spill_file(spill_dir, tool_name, payload, kind)
+        relative_path = _write_spill_file(spill_dir, tool_name, payload_bytes, kind)
     except OSError:
         logger.warning(
             "Failed to write spill file for tool %s; leaving this value to "
@@ -1610,7 +1613,7 @@ def _build_spill_record(
         "kind": kind,
         "item_count": item_count,
         "original_chars": original_chars,
-        "stored_bytes": len(payload.encode("utf-8")),
+        "stored_bytes": len(payload_bytes),
         "value_path": _format_value_path(path),
         "record_fields": record_fields,
         "truncated_after_items": truncated_after_items,

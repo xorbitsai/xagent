@@ -277,6 +277,19 @@ class DatabaseTraceHandler(BaseTraceHandler):
         """Handle system-level events for database storage."""
         await self._save_to_database(event)
 
+    async def handle_event_pair(
+        self, first: CoreTraceEvent, second: CoreTraceEvent
+    ) -> None:
+        """Store both events in one best-effort transaction.
+
+        V1 has no pair writer, so this hook keeps a start and its terminal
+        fact from becoming visible alone. V2 persists the pair through the
+        event writer already, so notifying it here must not write again.
+        """
+        if self.authoritative:
+            return
+        await self._save_events_to_database((first, second))
+
     async def _save_to_database(
         self, event: CoreTraceEvent, *, commit_state: CommitState | None = None
     ) -> None:
@@ -1136,10 +1149,117 @@ class DatabaseTraceHandler(BaseTraceHandler):
         *,
         commit_state: CommitState | None = None,
     ) -> None:
-        for event in events:
-            self._save_trace_event(db, event, commit_state=commit_state, commit=False)
+        for index, event in enumerate(events):
+            self._save_trace_event(
+                db,
+                event,
+                commit_state=commit_state,
+                commit=False,
+                pair_peer=events[1 - index],
+            )
         with observe_duration("xagent.trace.database.commit.duration"):
             db.commit()
+
+    def _committed_pair_retry(
+        self,
+        db: Session,
+        *,
+        attempt: str,
+        first: CoreTraceEvent,
+        second: CoreTraceEvent,
+    ) -> bool:
+        """Whether the DB already holds exactly this pair after a lost COMMIT ack.
+
+        Only both exact fact identities, with no other row for the attempt,
+        make the rerun idempotent; any unrelated or drifted fact stays a
+        conflict. ``append_fact_no_commit`` is the matcher: it returns the
+        existing rows unchanged and raises on payload or identity drift.
+        """
+        from uuid import NAMESPACE_URL, uuid5
+
+        from ..models.task_execution_event import TaskExecutionEvent
+        from .task_event_trace_handler import get_event_type_mapping
+        from .task_execution_event_store import ExecutionEventConflict
+        from .task_execution_event_writer import append_fact_no_commit
+
+        second_data = second.data if isinstance(second.data, dict) else {}
+        if second_data.get("tool_attempt_id") != attempt:
+            return False
+
+        def identity(event: CoreTraceEvent, protocol_id: str) -> tuple[Any, ...]:
+            data = event.data if isinstance(event.data, dict) else {}
+            event_type = get_event_type_mapping(event)
+            settlement = data.get("settlement_delivery") is True
+            fact_type = f"settlement:{event_type}" if settlement else event_type
+            payload = {
+                "data": data,
+                "step_id": event.step_id,
+                "protocol_event_id": protocol_id,
+                "event_type": event_type,
+                "parent_event_id": str(event.parent_id) if event.parent_id else None,
+            }
+            kind = (
+                "recovery_state"
+                if data.get("checkpoint_type") in READABLE_CHECKPOINT_TYPES
+                else event_type
+            )
+            return (
+                f"tool:{attempt}:{fact_type}",
+                kind,
+                payload,
+                data.get("assistant_message_id"),
+                data.get("turn_id"),
+            )
+
+        # The peer's protocol id is minted by its own staging; recompute the
+        # same deterministic identity without touching the peer event.
+        peer_type = get_event_type_mapping(second)
+        peer_fact_type = (
+            f"settlement:{peer_type}"
+            if second_data.get("settlement_delivery") is True
+            else peer_type
+        )
+        peer_id = str(
+            uuid5(
+                NAMESPACE_URL,
+                f"task:{self.task_id}:{self.build_id or 'root'}:{attempt}:{peer_fact_type}",
+            )
+        )
+        identities = (identity(first, str(first.id)), identity(second, peer_id))
+
+        rows = (
+            db.query(TaskExecutionEvent)
+            .filter(
+                TaskExecutionEvent.task_id == self.task_id,
+                TaskExecutionEvent.scope_id == (self.build_id or "root"),
+                TaskExecutionEvent.tool_attempt_id == attempt,
+            )
+            .all()
+        )
+        if len(rows) != 2 or {row.idempotency_key for row in rows} != {
+            key for key, *_ in identities
+        }:
+            return False
+
+        lease = current_task_lease()
+        try:
+            for key, kind, payload, batch, turn_id in identities:
+                append_fact_no_commit(
+                    db,
+                    task_id=self.task_id,
+                    scope_id=self.build_id or "root",
+                    run_id=lease.run_id if lease is not None else None,
+                    turn_id=turn_id,
+                    assistant_message_id=batch,
+                    tool_attempt_id=attempt,
+                    key=key,
+                    kind=kind,
+                    payload=payload,
+                    occurred_at=_convert_float_to_datetime(first.timestamp),
+                )
+        except ExecutionEventConflict:
+            return False
+        return True
 
     def _prepare_async_trace_transaction(
         self, event: CoreTraceEvent, *, commit_state: CommitState | None = None
@@ -1173,11 +1293,13 @@ class DatabaseTraceHandler(BaseTraceHandler):
         prepared: PreparedTracePayload | None = None,
         commit_state: CommitState | None = None,
         commit: bool = True,
+        pair_peer: CoreTraceEvent | None = None,
     ) -> None:
         """Stage one trace event; ``commit=False`` leaves it for the caller.
 
         A pair is staged by two calls under one transaction, so neither half
-        may commit on its own.
+        may commit on its own. ``pair_peer`` marks pair staging so the start
+        guard can recognize this exact pair already committed by a retry.
         """
         from .task_event_trace_handler import get_event_type_mapping
 
@@ -1282,9 +1404,18 @@ class DatabaseTraceHandler(BaseTraceHandler):
                             if commit_state is not None
                             else None
                         )
-                        # The only row this call may find is the start its own
-                        # earlier attempt inserted before losing the commit ack.
-                        if rows - {own_start}:
+                        # The only rows this call may find are the start its own
+                        # earlier attempt inserted, plus -- when staging a pair --
+                        # this exact pair committed before the ack was lost.
+                        if rows - {own_start} and not (
+                            pair_peer is not None
+                            and self._committed_pair_retry(
+                                db,
+                                attempt=str(attempt),
+                                first=event,
+                                second=pair_peer,
+                            )
+                        ):
                             # Until event-based recovery reconciles the attempt,
                             # do not re-execute a possibly completed external
                             # effect.

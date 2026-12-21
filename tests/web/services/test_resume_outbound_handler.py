@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.web.services.interaction_rollout_policy_shared import (
-    install_interaction_rollout_policy,
+    legacy_rollout_policy as legacy_rollout_policy,
 )
 from xagent.core.agent.runtime import PatternRuntime
 from xagent.web.models.chat_message import TaskChatMessage
@@ -33,16 +33,6 @@ from xagent.web.services.task_execution import (
     background_task_manager,
     execute_resume_background,
 )
-
-
-@pytest.fixture(autouse=True)
-def _legacy_rollout_policy(monkeypatch):
-    """Finalizers consult the rollout policy, which only a host process's
-    startup installs."""
-    install_interaction_rollout_policy(
-        monkeypatch, mode="legacy", shared_task_execution=False
-    )
-
 
 FOLLOW_UP_QUESTION = "What is the second value?"
 

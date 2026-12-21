@@ -214,8 +214,11 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         from .mcp_approval_gate import MCPApprovalGateTool
 
         # The gate may sit under a sandbox wrapper inside this output filter.
+        # A seen set bounds the walk even if a wrapper chain is cyclic.
         current: Any = self._target
-        for _ in range(4):
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
             if isinstance(current, MCPApprovalGateTool):
                 raise ArtifactRefError(
                     "xagent-artifact:// references are not supported on "
@@ -223,8 +226,6 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
                     "see exact content"
                 )
             current = getattr(current, "_target", None)
-            if current is None:
-                return
 
     async def save_state_json(self) -> Mapping[str, Any]:
         """Save state (delegates to target tool)."""

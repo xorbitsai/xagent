@@ -1774,16 +1774,17 @@ class TaskWorkspace:
         finally:
             db.close()
 
-    def require_file_operation_authority(self, unavailable_message: str) -> None:
+    def require_file_operation_authority(self, unavailable_message: str) -> bool:
         """Fail closed when this workspace cannot prove task file authority.
 
         Shared by the workspace file tools and artifact-reference reads so a
         share, widget or otherwise unscoped task cannot reach files by any
-        route that skips the persisted task/owner policy check.
+        route that skips the persisted task/owner policy check. Returns
+        whether exact owner/task scope is in force.
         """
 
         try:
-            self.requires_exact_file_operation_scope()
+            return self.requires_exact_file_operation_scope()
         except Exception as exc:
             logger.warning(
                 "File Operation workspace authority validation failed for "
@@ -1799,16 +1800,23 @@ class TaskWorkspace:
     ) -> bytes:
         """Read one exact-authorized registered file, bounded and symlink-free.
 
-        Resolution goes through :meth:`resolve_file_id_detached`, so another
-        task's record never becomes a readable path. Every path component is
-        opened without following a symlink, the size and type come from that
-        one descriptor, and the read is bounded to ``max_bytes + 1`` so a file
-        that changes after the check cannot be read whole.
+        A marked workspace resolves the id under the same exact owner/task
+        rule as File Operation, so a taskless or foreign durable record never
+        becomes a readable path. Every path component is opened without
+        following a symlink, the size and type come from that one descriptor,
+        and the read is bounded to ``max_bytes + 1`` so a file that changes
+        after the check cannot be read whole.
         """
 
-        self.require_file_operation_authority("File reference unavailable")
+        exact_scope = self.require_file_operation_authority(
+            "File reference unavailable"
+        )
         selector = str(file_id).strip()
-        source = self.resolve_file_id_detached(selector)
+        source = (
+            self._resolve_exact_task_file_id(selector)
+            if exact_scope
+            else self.resolve_file_id_detached(selector)
+        )
         if source is None:
             raise FileNotFoundError("File reference unavailable")
         descriptor = self._open_regular_file_nofollow(Path(source), selector)
@@ -1825,6 +1833,48 @@ class TaskWorkspace:
         if len(raw) > max_bytes:
             raise ValueError("File reference exceeds the artifact byte limit")
         return raw
+
+    def _resolve_exact_task_file_id(self, file_id: str) -> Optional[Path]:
+        """Resolve one file id under exact owner/task scope, detached.
+
+        Mirrors :meth:`resolve_file_operation_path`'s file-id branch: the
+        record must belong to this owner and this exact task, and a taskless
+        durable record is refused rather than falling back to the owner-wide
+        legacy lookup. Uses its own session because callers run in workers.
+        """
+
+        from ..web.models.database import release_db_connection_if_clean
+        from ..web.models.uploaded_file import UploadedFile
+        from .storage.manager import create_db_session
+
+        selector = parse_file_id_ref(file_id) or file_id
+        if not selector or self.owner_user_id is None or self.db_task_id is None:
+            return None
+
+        db = create_db_session()
+        try:
+            record = (
+                db.query(UploadedFile).filter(UploadedFile.file_id == selector).first()
+            )
+            if record is None or (
+                int(getattr(record, "user_id", 0) or 0) != self.owner_user_id
+                or int(getattr(record, "task_id", 0) or 0) != self.db_task_id
+            ):
+                return None
+            db.expunge(record)
+            if not release_db_connection_if_clean(db):
+                return None
+            return self._exact_file_operation_record_path(record)
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve exact-scope file id %s: %s",
+                selector,
+                exc,
+                exc_info=True,
+            )
+            return None
+        finally:
+            db.close()
 
     def _file_record_allowed_for_workspace(
         self, record: Any, path: Optional[Path] = None

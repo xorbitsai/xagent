@@ -75,7 +75,8 @@ can still be cut; see Known limitations.
 
 A standard tool argument whose whole value is a reference URI is replaced by
 the referenced UTF-8 text once, inside `OutputFilteredToolWrapper`, before the
-tool runs:
+tool runs. Expansion uses the task's bound workspace; a tool set without one
+refuses the reference:
 
 - `xagent-artifact://file/<file_id>` reads a file registered to this exact
   task. The task's file-operation authority is revalidated first, the record
@@ -87,8 +88,8 @@ tool runs:
 Only whole string values are expanded: prose that merely mentions
 `xagent-artifact://...` stays as written. One tool call expands at most 2 MiB
 of text in total across all references, and the decoded text must be valid
-UTF-8. Approval-gated MCP tools refuse these references, so an approver always
-sees the literal arguments rather than an unexpanded URI.
+UTF-8. Approval-gated MCP tools refuse these references so approval requests
+never hide referenced content behind a URI.
 
 For content above the bound, pass the stored-result path to
 `read_tool_result` (spills) or a registered file to `read_file` with line

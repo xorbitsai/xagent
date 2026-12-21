@@ -163,6 +163,98 @@ def test_cross_task_file_id_is_rejected(tmp_path: Path, monkeypatch) -> None:
         )
 
 
+def _exact_scope_database(monkeypatch, task: object, record: object) -> None:
+    class _Query:
+        def __init__(self, found: object) -> None:
+            self._found = found
+
+        def filter(self, *args: object, **kwargs: object) -> "_Query":
+            return self
+
+        def first(self) -> object:
+            return self._found
+
+    class _Session:
+        def __init__(self) -> None:
+            self.new: list[object] = []
+            self.dirty: list[object] = []
+            self.deleted: list[object] = []
+            self.info: dict[str, object] = {}
+
+        def query(self, model: object) -> _Query:
+            found = task if getattr(model, "__name__", "") == "Task" else record
+            return _Query(found)
+
+        def expunge(self, item: object) -> None:
+            return None
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("xagent.core.storage.manager.create_db_session", _Session)
+
+
+def _marked_workspace_with_record(
+    tmp_path: Path, monkeypatch, *, file_id: str, task_id: int | None
+) -> TaskWorkspace:
+    workspace = _workspace(tmp_path)
+    workspace.owner_user_id = 7
+    workspace.db_task_id = 10
+    workspace.file_operation_access_version = 1
+    path = workspace.temp_dir / f"{file_id}.txt"
+    path.write_bytes(b"payload")
+    record = SimpleNamespace(
+        file_id=file_id,
+        storage_path=str(path),
+        user_id=7,
+        task_id=task_id,
+        storage_key=None,
+        storage_status="available",
+        detached_reason=None,
+    )
+    task = SimpleNamespace(
+        id=10,
+        user_id=7,
+        source="shared_link",
+        agent_config={
+            "auth_mode": "share",
+            "__xagent_file_operation_access_version": 1,
+        },
+    )
+    _exact_scope_database(monkeypatch, task, record)
+    return workspace
+
+
+def test_marked_workspace_rejects_taskless_file(tmp_path: Path, monkeypatch) -> None:
+    workspace = _marked_workspace_with_record(
+        tmp_path, monkeypatch, file_id="taskless-file", task_id=None
+    )
+
+    with pytest.raises(ArtifactRefError):
+        resolve_artifact_refs(
+            {"body": "xagent-artifact://file/taskless-file"},
+            workspace=workspace,
+            spill_root=None,
+        )
+
+
+def test_marked_workspace_accepts_exact_task_file(tmp_path: Path, monkeypatch) -> None:
+    workspace = _marked_workspace_with_record(
+        tmp_path, monkeypatch, file_id="exact-file", task_id=10
+    )
+
+    resolved = resolve_artifact_refs(
+        {"body": "xagent-artifact://file/exact-file"},
+        workspace=workspace,
+        spill_root=None,
+    )
+
+    assert resolved["body"] == "payload"
+
+
 def test_symlink_is_rejected(tmp_path: Path, monkeypatch) -> None:
     workspace = _workspace(tmp_path)
     outside = tmp_path / "outside.txt"
@@ -286,6 +378,22 @@ def test_spill_symlink_entry_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         read_spill_for_artifact_ref(root, "result-abc.json", max_bytes=LIMIT)
+
+
+def test_spill_symlinked_intermediate_directory_is_rejected(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    (outside / "tool-results").mkdir(parents=True)
+    (outside / "tool-results" / "result-abc.json").write_text(
+        "escaped", encoding="utf-8"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "output").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(FileNotFoundError):
+        read_spill_for_artifact_ref(
+            workspace / "output" / "tool-results", "result-abc.json", max_bytes=LIMIT
+        )
 
 
 def test_spill_over_limit_is_rejected(tmp_path: Path) -> None:

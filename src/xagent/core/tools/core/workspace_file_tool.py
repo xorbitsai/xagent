@@ -591,9 +591,13 @@ class WorkspaceFileOperations:
         Unmarked workspaces return immediately without a database query.
         Marked workspaces revalidate their persisted task, owner, and explicit
         database task identity before File Operation performs filesystem effects.
+        A mock workspace without the authority hook is refused, not trusted.
         """
 
-        self.workspace.require_file_operation_authority("File Operation unavailable")
+        authorize = getattr(self.workspace, "require_file_operation_authority", None)
+        if not callable(authorize):
+            raise ValueError("File Operation unavailable")
+        authorize("File Operation unavailable")
 
     def resolve_read_path(self, file_path: str) -> Path:
         """Resolve a read selector, waiting briefly for the file to appear.

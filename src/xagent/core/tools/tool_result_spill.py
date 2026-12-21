@@ -416,22 +416,39 @@ def spill_dir_for_workspace(workspace_dir: str | Path) -> str:
     return str(path / SPILL_WORKSPACE_OUTPUT_DIR_NAME / SPILL_DIR_NAME)
 
 
+def _open_directory_nofollow(path: str | Path) -> int:
+    """Open an absolute directory without following any path component."""
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    absolute = Path(path).absolute()
+    current_fd = os.open(os.path.sep, flags)
+    try:
+        for component in absolute.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+    except OSError:
+        os.close(current_fd)
+        raise
+    return current_fd
+
+
 def read_spill_for_artifact_ref(
     spill_root: str | Path, spill_id: str, *, max_bytes: int
 ) -> bytes:
     """Read one spill file for an ``xagent-artifact://spill/`` reference.
 
     ``spill_id`` is a bare file name in the reserved spill directory: no
-    separator, no traversal. Both the directory and the entry are opened
-    without following a symlink, and the size and regular-file check come from
-    the entry's own descriptor.
+    separator, no traversal. Every component from the filesystem root down to
+    the entry is opened without following a symlink, so an intermediate
+    directory swapped for a link cannot escape the workspace. The size and
+    regular-file check come from the entry's own descriptor.
     """
 
     if not isinstance(spill_id, str) or not _SPILL_FILENAME_RE.fullmatch(spill_id):
         raise ValueError("Spill reference unavailable")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        directory_fd = os.open(Path(spill_root), directory_flags)
+        directory_fd = _open_directory_nofollow(spill_root)
     except OSError as exc:
         raise FileNotFoundError("Spill reference unavailable") from exc
     try:

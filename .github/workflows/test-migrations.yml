@@ -897,6 +897,19 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
+      - name: Test personal connector scopes migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/alembic/test_20261221_connector_scopes.py -m postgresql 2>&1 | tee pg-connector-scopes-migration.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-connector-scopes-migration.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-connector-scopes-migration.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
       - name: Test KB web recrawl schedules migration (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
         shell: bash

@@ -222,6 +222,60 @@ def finalize_managed_task_lease_result(
                 message_type=history_message_type,
                 turn_id=history_turn_id,
             )
+        if execution_result is not None:
+            # Native clarification publication, only for a shared channel
+            # leaf: a known waiting result on a version-one task, settled
+            # under a task coordinator. Without a coordinator the release
+            # above has cleared the lease identity the publication checks
+            # compare against; with one, the release has already checked
+            # that the coordinator owns this lease and kept that identity.
+            #
+            # Unlike the other two finalizers, this one does not skip a wait
+            # that a resume was already requested for: the release above
+            # rewrote control_state from the settled status
+            # (release_task_lease_no_commit), so a requested resume is no
+            # longer visible here. A row published after that request is out
+            # of reach of the resume's close, which binds the id it read
+            # before its injection, so it stays active and the read surface
+            # keeps showing it. The run's next published question retires it
+            # (_reclaim_stale_slot_stmt in task_interaction_staging.py). A
+            # later message's close retires it only while the task is still
+            # on this run, because that close reads the active row of the
+            # task's current run. If the resumed run rests paused instead,
+            # resuming it is refused while the row is active, and a new
+            # message starts a new run under which the row is not visible to
+            # that close; it then stays active until a later publication
+            # retires it. This must be resolved before native publication is
+            # enabled on any deployment (#4389).
+            #
+            # No lock read precedes this block: release_task_lease_no_commit's
+            # own tasks UPDATE writes only non-key columns and is the first
+            # statement this transaction directs at tasks or
+            # task_interaction_requests on this path, so it already satisfies
+            # the ordering and strength obligation a dedicated lock read
+            # would. Adding a key column to that UPDATE's values would raise
+            # its lock to FOR UPDATE and reopen that reasoning.
+            from .task_coordinator_runtime import current_task_coordinator
+
+            if (
+                status == TaskStatus.WAITING_FOR_USER
+                and task.conversation_storage_version != 2
+                and not execution_result.get("injection_outcome_unknown")
+                and current_task_coordinator(lease.task_id) is not None
+            ):
+                from .task_clarification_publication import (
+                    NativeClarificationPublication,
+                    publish_native_clarification_no_commit,
+                )
+
+                if (
+                    publish_native_clarification_no_commit(
+                        db, task=task, lease=lease, result=execution_result
+                    )
+                    is NativeClarificationPublication.DISCARD
+                ):
+                    db.rollback()
+                    return False
         witness = stage_result_fact_no_commit(
             db,
             task,

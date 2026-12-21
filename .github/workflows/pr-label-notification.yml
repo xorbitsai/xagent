@@ -4,7 +4,8 @@ run-name: PR ${{ github.event.number || github.event.pull_request.number || 'unk
 
 on:
   pull_request:
-    types: [opened, edited, reopened, closed]
+    # Best effort: merge conflicts or skip CI directives suppress notifications.
+    types: [opened, edited, reopened, synchronize, closed]
 
 permissions: {}
 

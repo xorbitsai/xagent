@@ -49,7 +49,9 @@ jobs:
           base = event["repository"]
           source = run.get("head_repository")
           branch = run.get("head_branch")
-          hint = re.fullmatch(r"PR ([1-9][0-9]*|unknown)", run["display_title"])
+          display_title = run.get("display_title", "PR unknown")
+          hint = (re.fullmatch(r"PR ([1-9][0-9]*|unknown)", display_title)
+                  if isinstance(display_title, str) else None)
           if (not hint or not source or not branch or not run.get("head_sha")
                   or run["repository"]["id"] != base["id"]):
               print("::notice::Missing source or invalid PR notification, skipping")
@@ -71,10 +73,9 @@ jobs:
               and pr["head"]["sha"] == run["head_sha"]
           ]
           # Merged/fork event payloads can lack a number. Never use a
-          # title alone to select among PRs with identical heads.
-          associated = {pr["number"] for pr in run["pull_requests"]}
-          if (len(matches) != 1 or hint[1] not in ("unknown", str(matches[0]))
-                  or (associated and matches[0] not in associated)):
+          # title alone to select among PRs with identical heads. Ignore
+          # pull_requests associations (null/stale) and skip cross-base ambiguity.
+          if (len(matches) != 1 or hint[1] not in ("unknown", str(matches[0]))):
               print("::notice::Stale or ambiguous PR notification, skipping")
           else:
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:

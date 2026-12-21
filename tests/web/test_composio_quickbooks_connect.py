@@ -61,6 +61,9 @@ class QuickBooksComposio(FakeComposio):
 
     def request(self, *, method, url, headers, json, timeout):  # noqa: A002
         path = url[len(composio_auth.COMPOSIO_API_BASE_URL) :]
+        if method == "POST" and path == "/tools/execute/QUICKBOOKS_GET_COMPANY_INFO":
+            self.calls.append((method, path, json))
+            return _Response(200, {"successful": True, "data": self.company_info})
         if method == "POST" and path == "/tools/execute/proxy":
             if urlsplit(json["endpoint"]).hostname == "quickbooks.api.intuit.com":
                 self.calls.append((method, path, json))
@@ -91,6 +94,7 @@ def composio(monkeypatch) -> QuickBooksComposio:
 
 @pytest.fixture
 def quickbooks_env(composio_env, monkeypatch):
+    monkeypatch.delenv("XAGENT_QUICKBOOKS_MANAGED_READS", raising=False)
     monkeypatch.setenv("COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID", QUICKBOOKS_AUTH_CONFIG_ID)
 
 
@@ -459,3 +463,67 @@ def test_the_catalog_shows_quickbooks_only_where_composio_is_configured(
     shown = _app_to_dict(PublicMCPApp(**app))
 
     assert shown["is_visible_in_connector"] is (unset is None)
+
+
+def test_masked_realm_verifies_the_exact_account_and_survives_flag_rollback(
+    quickbooks, monkeypatch
+):
+    from xagent.web.tools.config import _composio_grant_env
+
+    db, user, api = quickbooks
+    monkeypatch.setenv("XAGENT_QUICKBOOKS_MANAGED_READS", "1")
+    api.quickbooks_state = {"realm_id": "1234****"}
+    assert _connect_actor(db, user, api).status_code == 200
+    (grant,) = _grants(db)
+    account = api.created[-1]
+    assert grant.provider_user_id == grant.access_token == account
+    assert _identity_reads(api) == []
+    assert [
+        body for _, path, body in api.calls if path.endswith("GET_COMPANY_INFO")
+    ] == [
+        {
+            "arguments": {},
+            "connected_account_id": account,
+            "user_id": api.owners[account],
+            "version": "20261214_00",
+        }
+    ]
+
+    monkeypatch.delenv("XAGENT_QUICKBOOKS_MANAGED_READS")
+    env = _composio_grant_env(
+        app_id="quickbooks",
+        connected_account_id=account,
+        composio_user_id=grant.instance_url,
+        provider_user_id=grant.provider_user_id,
+    )
+    assert "QUICKBOOKS_REALM_ID" not in env
+    assert env["QUICKBOOKS_READ_ONLY"] == "1"
+
+
+def test_failed_managed_reconnect_preserves_the_working_account(
+    quickbooks, monkeypatch
+):
+    db, user, api = quickbooks
+    monkeypatch.setenv("XAGENT_QUICKBOOKS_MANAGED_READS", "1")
+    api.quickbooks_state = {}
+    assert _connect_actor(db, user, api).status_code == 200
+    first = api.created[-1]
+    api.company_info = {"CompanyInfo": {}}
+    assert _connect_actor(db, user, api).status_code == 503
+    (grant,) = _grants(db)
+    assert grant.access_token == first
+    assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
+
+
+def test_masked_reconnect_cannot_downgrade_a_realm_grant(quickbooks, monkeypatch):
+    db, user, api = quickbooks
+    monkeypatch.setenv("XAGENT_QUICKBOOKS_MANAGED_READS", "1")
+    assert _connect_actor(db, user, api).status_code == 200
+    first = api.created[-1]
+    api.quickbooks_state = {"realm_id": "1234****"}
+    response = _connect_actor(db, user, api)
+    assert response.status_code == 409
+    assert "read-only" in response.body.decode()
+    (grant,) = _grants(db)
+    assert (grant.provider_user_id, grant.access_token) == (REALM, first)
+    assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]

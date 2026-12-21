@@ -83,6 +83,7 @@ from ...core.utils.public_http_transport import create_public_async_client
 from .. import zoho_desk_oauth
 from ..composio_apps import (
     QUICKBOOKS_APP_ID,
+    QUICKBOOKS_READ_ONLY_ENV,
     QUICKBOOKS_REALM_ID_ENV,
     is_multi_account_app,
 )
@@ -494,9 +495,8 @@ def _composio_grant_env(
     on the account it names. Every other grant passes none and launches
     exactly as before.
 
-    QuickBooks also gets the realm its connect verified (the grant's
-    ``provider_user_id``) as ``QUICKBOOKS_REALM_ID``: every QuickBooks path
-    is under that company, and a grant without it cannot run.
+    QuickBooks grants verified by account ID use managed reads. Numeric
+    company grants retain the existing proxy and write operations.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -536,7 +536,11 @@ def _composio_grant_env(
     if app_id == QUICKBOOKS_APP_ID:
         if not provider_user_id:
             raise _OAuthInstanceUrlRequired(env_key=QUICKBOOKS_REALM_ID_ENV)
-        env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
+        # Readers must keep working when new managed connects are disabled.
+        if provider_user_id == connected_account_id:
+            env[QUICKBOOKS_READ_ONLY_ENV] = "1"
+        else:
+            env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
     return env
 
 

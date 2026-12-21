@@ -13,6 +13,7 @@ working. Keep this module dependency-free:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -148,6 +149,29 @@ _SALESFORCE_HOST_RE = re.compile(
 # Printable ASCII without the space: what a base_url may consist of, checked
 # before urlsplit, which would silently drop tabs and newlines.
 _VISIBLE_ASCII_RE = re.compile(r"[!-~]+")
+
+QUICKBOOKS_TOOL_VERSION = "20261214_00"
+QUICKBOOKS_READ_ONLY_ENV = "QUICKBOOKS_READ_ONLY"
+
+
+def quickbooks_document(data: Any) -> dict[str, Any]:
+    """Composio can return a JSON document or its serialized form."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return {}
+    return data if isinstance(data, dict) and "Fault" not in data else {}
+
+
+def quickbooks_company_verified(document: dict[str, Any]) -> bool:
+    """A company name proves access. It is never used as the grant key."""
+    info = document.get("CompanyInfo", document)
+    return isinstance(info, dict) and any(
+        isinstance(name, str) and name.strip()
+        for name in (info.get("CompanyName"), info.get("LegalName"))
+    )
+
 
 QUICKBOOKS_APP_ID = "quickbooks"
 COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV = "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"

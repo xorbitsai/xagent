@@ -146,6 +146,7 @@ from ..config import COMPOSIO_CALLBACK_URL as COMPOSIO_CALLBACK_URL_ENV
 from ..config import OAUTH_ALIAS_ENTRY_ENABLED as OAUTH_ALIAS_ENTRY_ENABLED_ENV
 from ..config import get_composio_callback_url, get_connector_oauth_callback_uri
 from ..core.utils import public_requests as requests
+from . import composio_apps
 from .auth_sessions import lock_current_session_epoch
 from .composio_apps import _CALLBACK_PATHS as _CALLBACK_PATHS
 from .composio_apps import _GOOGLE_SUBJECT_RE as _GOOGLE_SUBJECT_RE
@@ -754,6 +755,35 @@ def fetch_provider_user_id(
     ``account`` is the connected account ``verify_account`` returned.
     """
     app = COMPOSIO_APPS[app_id]
+    # A managed OAuth connection may mask the company ID. Verify the
+    # account itself before allowing the read-only runtime to use it.
+    if (
+        app_id == composio_apps.QUICKBOOKS_APP_ID
+        and _env("XAGENT_QUICKBOOKS_MANAGED_READS") == "1"
+        and composio_apps.quickbooks_realm_id(account) is None
+    ):
+        status, result = _call(
+            config.api_key,
+            "POST",
+            "/tools/execute/QUICKBOOKS_GET_COMPANY_INFO",
+            body={
+                "connected_account_id": account_id,
+                "user_id": user_id,
+                "arguments": {},
+                "version": composio_apps.QUICKBOOKS_TOOL_VERSION,
+            },
+        )
+        if (
+            status != 200
+            or not isinstance(result, dict)
+            or result.get("successful") is not True
+            or not composio_apps.quickbooks_company_verified(
+                composio_apps.quickbooks_document(result.get("data"))
+            )
+        ):
+            raise ComposioError("identity_missing")
+        return account_id
+
     if isinstance(app.identity_url, str):
         identity_url: str | None = app.identity_url
     else:
@@ -2241,6 +2271,33 @@ def _store_grant(
     ):
         db.rollback()
         raise _reject("session_epoch_changed_after_exchange", False) from None
+    # Re-check under the owner lock. A masked reconnect must never
+    # silently replace an existing write-capable company connection.
+    if (
+        flow.app_id == composio_apps.QUICKBOOKS_APP_ID
+        and provider_user_id == account_id
+    ):
+        from .services.user_oauth import scoped_user_oauth_query
+
+        previous = (
+            scoped_user_oauth_query(
+                db, user_id=flow.user_id, resource_owner_key=flow.owner_key
+            )
+            .filter(UserOAuth.provider == flow.app_id)
+            .first()
+        )
+        if previous and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(
+            str(previous.provider_user_id or "")
+        ):
+            raise _Rejected(
+                "quickbooks_read_only_reconnect",
+                _page(
+                    "QuickBooks connection unchanged",
+                    "The new connection is read-only. Disconnect the existing company first if you want to replace it.",
+                    status_code=409,
+                ),
+                flow.actor_flow,
+            )
     if app_info is not None:
         from .api.auth import _ensure_user_mcp_server
 

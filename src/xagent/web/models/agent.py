@@ -137,6 +137,9 @@ class Agent(Base):  # type: ignore
     # How the model is asked to call tools: "required", "auto", or NULL for no
     # agent-level preference (the platform default, which forces a tool call).
     tool_choice = Column(String(16), nullable=True)
+    # How much the model reasons: "off", "low", "medium", "high", or NULL for no
+    # agent-level preference. low/medium/high need tool_choice "auto".
+    reasoning_effort = Column(String(16), nullable=True)
 
     # Visual
     logo_url = Column(String(500), nullable=True)

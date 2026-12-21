@@ -2311,6 +2311,59 @@ async def test_resume_commits_pre_upgrade_covered_loads_after_compaction() -> No
 
 
 @pytest.mark.asyncio
+async def test_resume_orders_paused_turn_loads_after_setup_recovery() -> None:
+    """A checkpoint-only name loaded in the paused turn is the most recent."""
+    tracer = TracerCheckpointStore()
+    stored = ExecutionContext(execution_id="warm-resume-exec")
+    stored.compact_config.threshold = 1
+    stored.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = {
+        "scope_id": "root",
+        "event_id": "warm-event-1",
+        "sequence": 1,
+    }
+    stored.metadata[LOADED_SKILLS_METADATA_KEY] = ["beta"]
+    for index in range(3):
+        stored.add_user_message(f"earlier message {index}")
+    await tracer.checkpoint(
+        execution_id="warm-resume-exec",
+        context=stored.to_dict(),
+        status="interrupted",
+        pattern="ReActPattern",
+        pattern_state={},
+    )
+
+    llm = FakeLLM([{"content": "summary"}, {"content": "done"}])
+    llm.context_window = 32_000
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(
+            name="warm-resume",
+            pattern="react",
+            llm=llm,
+            tools=[],
+            tracer=tracer,
+            service_id="warm-resume-service",
+            skill_manager=NoSkillManager(),
+            recovered_durable_loaded_skill_names=["alpha"],
+            recovered_loaded_skill_names=["alpha"],
+        )
+    )
+
+    resumed = await adapter.resume("warm-resume-exec", task="continue")
+
+    assert resumed is not None
+    compact_end = next(
+        event for event in tracer.events if event["event_type"] == "action_end_compact"
+    )
+    assert compact_end["data"][COMPACT_LOADED_SKILLS_METADATA_KEY] == [
+        "alpha",
+        "beta",
+    ]
+    assert resumed["agent_result"]["context"].metadata[
+        DURABLE_LOADED_SKILLS_METADATA_KEY
+    ] == ["alpha", "beta"]
+
+
+@pytest.mark.asyncio
 async def test_execution_adapter_posts_user_message_after_restart() -> None:
     tracer = TracerCheckpointStore()
     first_llm = BlockingLLM(

@@ -2773,6 +2773,14 @@ def _read_resumed_task_agent_config_sync(task_id: int, run_id: str) -> tuple[boo
     return True, row[0]
 
 
+def _load_resumed_durable_skill_names_sync(task_id: int) -> list[str]:
+    """Durable loaded skill names from the task's committed history."""
+    from .task_execution_context_service import load_task_loaded_skill_names
+
+    with get_session_local()() as db:
+        return load_task_loaded_skill_names(db, task_id)
+
+
 def _pause_task_info_fields_sync(
     task_id: int, control_state: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -4954,6 +4962,26 @@ async def execute_resume_background(
                     resumed_agent_config[RESPONSE_FORMAT_CONFIG_KEY],
                     task_id=task_id,
                 )
+
+        # A cached service keeps names from an earlier turn, so a resume after
+        # a restart or upgrade reads the committed history instead.
+        try:
+            resumed_durable_skill_names = await run_db_io_cancellation_safe(
+                lambda: _load_resumed_durable_skill_names_sync(task_id)
+            )
+        except Exception:
+            logger.warning(
+                "task_id=%s could not read durable loaded skill names; "
+                "keeping the cached recovery names",
+                task_id,
+                exc_info=True,
+            )
+        else:
+            set_durable_names = getattr(
+                agent_service, "set_recovered_durable_loaded_skill_names", None
+            )
+            if callable(set_durable_names):
+                set_durable_names(resumed_durable_skill_names)
 
         assert lease_heartbeat_task is not None
         with (

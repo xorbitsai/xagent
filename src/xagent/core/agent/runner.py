@@ -2334,10 +2334,10 @@ class AgentRunner:
             context.metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY),
             context.metadata.get(LOADED_SKILLS_METADATA_KEY),
         )
-        # Setup recovery is the fuller, fresher record; checkpoint-only names
-        # are older and go first so the 64-name tail stays recent.
+        # Checkpoint-only names were loaded in the paused turn, so they are
+        # newer than setup recovery and belong at the recent tail.
         context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = merge_loaded_skill_names(
-            recovered_durable, checkpoint_names
+            checkpoint_names, recovered_durable
         )
 
     def _reconcile_memory_retrieval_cache(

@@ -438,6 +438,83 @@ def test_native_summary_keeps_skills_loaded_before_floor(canonical):
     assert rendered_calls == ["call-beta"]
 
 
+def test_native_summary_suffix_reload_moves_skill_to_the_end(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        accept(db, task_id, "old", "earlier")
+        apply(db, task_id, "old")
+        anchor = fact(
+            db,
+            task_id,
+            "tool_execution_end",
+            "call-alpha-base:end",
+            {
+                "data": {
+                    "tool_name": "load_skill",
+                    "tool_call_id": "call-alpha-base",
+                    "success": True,
+                    "result": {"success": True, "skill_name": "alpha"},
+                }
+            },
+            tool_attempt_id="call-alpha-base",
+            assistant_message_id="batch-skill",
+        )
+        fact(
+            db,
+            task_id,
+            "action_end_compact",
+            "summary",
+            {
+                "data": {
+                    "summary": "saved summary",
+                    "loaded_skill_names": ["alpha"],
+                    MODEL_CONTEXT_WATERMARK_METADATA_KEY: {
+                        "scope_id": "root",
+                        "event_id": anchor.event_id,
+                        "sequence": int(anchor.sequence),
+                    },
+                }
+            },
+        )
+        for name in ("beta", "alpha"):
+            pairing = {
+                "tool_attempt_id": f"call-{name}",
+                "assistant_message_id": f"batch-{name}",
+            }
+            fact(
+                db,
+                task_id,
+                "tool_execution_start",
+                f"call-{name}:start",
+                {
+                    "data": {
+                        "tool_name": "load_skill",
+                        "tool_call_id": f"call-{name}",
+                        "tool_params": {"skill_name": name},
+                    }
+                },
+                **pairing,
+            )
+            fact(
+                db,
+                task_id,
+                "tool_execution_end",
+                f"call-{name}:end",
+                {
+                    "data": {
+                        "tool_name": "load_skill",
+                        "tool_call_id": f"call-{name}",
+                        "success": True,
+                        "result": {"success": True, "skill_name": name},
+                    }
+                },
+                **pairing,
+            )
+        purge_legacy(db, task_id)
+        context = load_task_event_context(db, task_id)
+    assert context.loaded_skill_names == ("beta", "alpha")
+
+
 def test_native_summary_without_committed_skills_keeps_covered_ones_lazy(canonical):
     from xagent.web.services import task_event_context_service
 

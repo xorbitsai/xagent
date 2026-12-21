@@ -811,15 +811,22 @@ class UserAwareModelStorage:
             raise AutoModelUnavailableError("Auto model has no configured candidates")
 
         mode = str(config.mode or "routing")
-        # Routing picks among catalog profiles, so it needs the installed
-        # catalog. Sequential candidates carry their target's own modalities,
-        # so only routing needs each profile to describe its bound endpoint.
+        # Routing needs the catalog to pick profiles; a sequential binding with
+        # no target window needs it too, to snapshot the profile's length.
         catalog: Any = None
-        if mode == "routing":
+        needs_catalog = mode == "routing" or any(
+            candidate.target_model is not None
+            and candidate.routing_model_id
+            and candidate.target_model.context_window is None
+            for candidate in config.candidates
+        )
+        if needs_catalog:
             try:
                 catalog = load_router_profile_catalog()
             except AutoModelDependencyError as exc:
-                raise AutoModelUnavailableError(str(exc)) from exc
+                if mode == "routing":
+                    raise AutoModelUnavailableError(str(exc)) from exc
+                logger.warning("Auto profile catalog unavailable: %s", exc)
         targets_by_candidate: dict[str, ChatModelConfig] = {}
         profiles_by_candidate: dict[str, str] = {}
         modalities_by_candidate: dict[str, list[str]] = {}
@@ -848,7 +855,7 @@ class UserAwareModelStorage:
                     candidate.routing_model_id,
                 )
                 continue
-            if catalog is not None:
+            if mode == "routing" and catalog is not None:
                 # The installed catalog need not be the one this binding was
                 # saved against: an xrouter-llm upgrade or downgrade can drop
                 # its profile or change the profile's input modalities, and
@@ -875,9 +882,8 @@ class UserAwareModelStorage:
             )
             targets_by_candidate[candidate_id] = target_cfg
             profiles_by_candidate[candidate_id] = candidate.routing_model_id
-            # The saved target may carry no window (Auto bindings usually do
-            # not), so snapshot the profile's window while the catalog is
-            # loaded; recovery then bounds a cold process without it.
+            # Auto bindings usually save no window, so snapshot the profile's
+            # ``context_length`` now; recovery then bounds a cold process.
             window = target_cfg.context_window
             if not (isinstance(window, int) and window > 0) and catalog is not None:
                 try:

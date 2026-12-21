@@ -59,8 +59,8 @@ def skill_index_entry_line(entry: Any) -> str:
 
 
 def _estimated_index_tokens(text: str) -> int:
-    # Conservative: CJK runs two tokens per character and ASCII three chars
-    # per token, so this never under-counts a real request.
+    # Conservative for typical prose/CJK: ASCII at three characters per token
+    # and other characters at two tokens each.
     ascii_chars = sum(1 for char in text if char.isascii())
     return -(-ascii_chars // 3) + (len(text) - ascii_chars) * 2
 

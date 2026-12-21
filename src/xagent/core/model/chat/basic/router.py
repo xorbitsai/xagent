@@ -813,7 +813,8 @@ class RouterLLM(BaseLLM):
             if window is None:
                 try:
                     downstream = self._resolve_downstream(model_id)
-                except Exception:  # noqa: BLE001 - an unbindable candidate adds no bound
+                except Exception:  # noqa: BLE001 - an unbindable candidate leaves the bound partial
+                    complete = False
                     continue
                 window = getattr(downstream, "context_window", None)
                 if not window and service is not None:

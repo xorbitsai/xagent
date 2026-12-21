@@ -390,7 +390,7 @@ def apply_task_execution_recovery_state(
     )
     if callable(set_durable_names):
         set_durable_names(recovery_state.get("durable_loaded_skill_names") or [])
-    # One owner-scoped manager per turn; the runner clears it after use.
+    # One owner-scoped manager per turn; the next recovery replaces it.
     set_skill_manager = getattr(agent_service, "set_recovered_skill_manager", None)
     if callable(set_skill_manager):
         set_skill_manager(recovery_state.get("skill_manager"))

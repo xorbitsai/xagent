@@ -265,9 +265,8 @@ BAKED_TIKTOKEN_CACHE_DIR = "/root/.cache/deepdoc/tiktoken_cache"
 
 @lru_cache(maxsize=1)
 def _compact_token_encoding() -> Any:
-    # get_encoding may download its merge table on the first cache miss. Keep
-    # that I/O out of module import so an offline deployment can still start,
-    # and cache failure so an offline init is not retried per call.
+    # get_encoding may download its merge table on a cache miss, so keep it out
+    # of import; lru_cache also stops an offline init from retrying per call.
     if not os.environ.get(TIKTOKEN_CACHE_DIR_ENV) and os.path.isdir(
         BAKED_TIKTOKEN_CACHE_DIR
     ):

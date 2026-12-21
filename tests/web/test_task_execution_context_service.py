@@ -1252,6 +1252,139 @@ async def test_auto_recovery_window_snapshot_holds_across_cold_and_warm(
     )
 
 
+def test_sequential_auto_snapshots_profile_window_for_cold_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.model.chat.basic import router as router_module
+    from xagent.core.model.chat.basic.router import RouterLLM
+    from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
+    from xagent.web.models.model import Model
+    from xagent.web.services import model_service
+    from xagent.web.services.llm_utils import UserAwareModelStorage
+
+    db_session = _create_db_session()
+    try:
+        user = User(username="auto-owner", password_hash="hashed", is_admin=False)
+        db_session.add(user)
+        db_session.commit()
+        db_session.refresh(user)
+
+        large = Model(
+            model_id="large-endpoint",
+            category="llm",
+            model_provider="openai",
+            model_name="gpt-4",
+            api_key="large-key",
+            base_url="https://large.example/v1",
+            context_window=128_000,
+            abilities=["chat"],
+        )
+        small = Model(
+            model_id="small-endpoint",
+            category="llm",
+            model_provider="openai",
+            model_name="gpt-4",
+            api_key="small-key",
+            base_url="https://small.example/v1",
+            context_window=None,
+            abilities=["chat"],
+        )
+        router_model = Model(
+            model_id="auto-router",
+            category="llm",
+            model_provider="router",
+            model_name="auto",
+            api_key="auto-key",
+            abilities=["chat"],
+        )
+        db_session.add_all([large, small, router_model])
+        db_session.commit()
+        for model in (large, small, router_model):
+            db_session.refresh(model)
+
+        config = AutoModelConfig(
+            user_id=int(user.id),
+            router_model_id=int(router_model.id),
+            mode="sequential_failover",
+        )
+        db_session.add(config)
+        db_session.commit()
+        db_session.refresh(config)
+        large_candidate = AutoModelCandidate(
+            config_id=int(config.id),
+            target_model_id=int(large.id),
+            routing_model_id="profile/large",
+            position=0,
+        )
+        small_candidate = AutoModelCandidate(
+            config_id=int(config.id),
+            target_model_id=int(small.id),
+            routing_model_id="profile/small",
+            position=1,
+        )
+        db_session.add_all([large_candidate, small_candidate])
+        db_session.commit()
+        db_session.refresh(large_candidate)
+        db_session.refresh(small_candidate)
+
+        class _Profile:
+            context_length = 8_192
+
+        class _Catalog:
+            @staticmethod
+            def get(_profile_id: str) -> _Profile:
+                return _Profile()
+
+        catalog_calls: list[int] = []
+
+        def _load_catalog() -> _Catalog:
+            catalog_calls.append(1)
+            return _Catalog()
+
+        monkeypatch.setattr(
+            "xagent.web.services.auto_model_service.load_router_profile_catalog",
+            _load_catalog,
+        )
+        monkeypatch.setattr(
+            model_service, "_is_model_visible_to_user", lambda *args, **kwargs: True
+        )
+
+        storage = UserAwareModelStorage(db_session)
+        configured, resolver = storage._build_configured_router_resolver(
+            storage.core_storage._db_model_to_config(router_model), router_model
+        )
+        assert configured.router_mode == "sequential_failover"
+        assert catalog_calls == [1]
+        assert configured.router_candidate_context_windows == {
+            f"candidate:{large_candidate.id}": 128_000,
+            f"candidate:{small_candidate.id}": 8_192,
+        }
+
+        router = storage.core_storage.create_llm_instance(
+            configured, downstream_resolver=resolver
+        )
+        assert isinstance(router, RouterLLM)
+
+        monkeypatch.setattr(router_module, "_cached_service", lambda: None)
+        assert router.candidate_context_windows() == (128_000, 8_192)
+        assert (
+            context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
+            == 2_048
+        )
+
+        class _WarmService:
+            profiles = {"profile/small": SimpleNamespace(context_length=65_536)}
+
+        monkeypatch.setattr(router_module, "_cached_service", lambda: _WarmService())
+        assert router.candidate_context_windows() == (128_000, 8_192)
+        assert (
+            context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
+            == 2_048
+        )
+    finally:
+        db_session.close()
+
+
 def test_recovered_guidance_budget_ignores_a_bare_mock_router() -> None:
     from unittest.mock import MagicMock
 

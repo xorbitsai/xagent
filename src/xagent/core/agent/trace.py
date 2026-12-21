@@ -1443,6 +1443,11 @@ class Tracer:
     def __init__(self) -> None:
         self.handlers: List[TraceHandler] = []
         self.event_writer: Callable[[TraceEvent], Awaitable[None]] | None = None
+        # Stores two events in one transaction; recovery reasons about the pair
+        # as a unit, so a lone half must never be observable.
+        self.event_pair_writer: (
+            Callable[[TraceEvent, TraceEvent], Awaitable[None]] | None
+        ) = None
         # No default handlers - let users add their own
 
     @property
@@ -1510,8 +1515,20 @@ class Tracer:
                 event.data = normalize_llm_trace_payload(event.data)
 
         # Notify all handlers
+        await self._notify_handlers(event, require_persisted=require_persisted)
+
         logger.debug(
-            "Notifying %s handlers for event %s", len(self.handlers), event_type.value
+            "trace_event completed for %s, event_id: %s", event_type.value, event.id
+        )
+        return event.id
+
+    async def _notify_handlers(
+        self, event: TraceEvent, *, require_persisted: bool
+    ) -> None:
+        logger.debug(
+            "Notifying %s handlers for event %s",
+            len(self.handlers),
+            event.event_type.value,
         )
         handler_errors: List[Exception] = []
         limit = trace_handler_timeout.get()
@@ -1549,7 +1566,7 @@ class Tracer:
                             i,
                             handler_name,
                             limit,
-                            event_type.value,
+                            event.event_type.value,
                         )
                     else:
                         logger.warning(f"Trace handler {i} failed: {e}")
@@ -1567,10 +1584,55 @@ class Tracer:
                     "No trace handlers are configured for required trace persistence."
                 )
 
-        logger.debug(
-            "trace_event completed for %s, event_id: %s", event_type.value, event.id
+    async def trace_event_pair(
+        self,
+        first_type: TraceEventType,
+        second_type: TraceEventType,
+        *,
+        task_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        first_data: Optional[Dict[str, Any]] = None,
+        second_data: Optional[Dict[str, Any]] = None,
+        parent_id: Optional[str] = None,
+    ) -> tuple[str, str]:
+        """Record two events whose halves must become visible together.
+
+        The pair writer commits both in one transaction when the tracer stores
+        facts; otherwise both are written in order, so the live stream still
+        sees a matched pair.
+        """
+        for event_type in (first_type, second_type):
+            increment_counter(
+                "xagent.trace.events",
+                attributes={"event.type": event_type.value},
+            )
+        if output_guardrail_active():
+            first_data = {**(first_data or {}), "__audit_only__": True}
+            second_data = {**(second_data or {}), "__audit_only__": True}
+        events = (
+            TraceEvent(
+                event_type=first_type,
+                task_id=task_id,
+                step_id=step_id,
+                data=first_data or {},
+                parent_id=parent_id,
+            ),
+            TraceEvent(
+                event_type=second_type,
+                task_id=task_id,
+                step_id=step_id,
+                data=second_data or {},
+                parent_id=parent_id,
+            ),
         )
-        return event.id
+        if self.event_pair_writer is not None:
+            await self.event_pair_writer(events[0], events[1])
+        elif self.event_writer is not None:
+            for event in events:
+                await self.event_writer(event)
+        for event in events:
+            await self._notify_handlers(event, require_persisted=False)
+        return events[0].id, events[1].id
 
     async def load_committed_tool_outcome(
         self, tool_call: dict[str, Any]

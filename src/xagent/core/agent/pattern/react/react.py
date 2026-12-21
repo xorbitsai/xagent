@@ -397,10 +397,6 @@ class _ToolTiming:
         return {**tool_call, "duration_ms": self.duration_ms}
 
 
-class _ProjectedToolError(RuntimeError):
-    """A tool error whose message is bounded for observation, ledger and trace."""
-
-
 @dataclass
 class ToolCallRecord:
     """Serializable ledger entry for a tool call."""
@@ -7526,17 +7522,17 @@ class ReActPattern(AgentPattern):
     ) -> dict[str, Any]:
         """Record a failure before dispatch without claiming the tool ran.
 
-        Only the terminal fact is written, marked ``pre_dispatch``: a start
-        fact would collide with the real one when recovery re-prepares and
-        dispatches this attempt, and recovery reuses the marked terminal.
+        The start and terminal facts commit together, so prior-release readers
+        still see a matched pair and recovery reads the outcome once instead of
+        dispatching into a start it did not write.
         """
         error_result = {
             "success": False,
             "error": error_text,
             "tool_name": tool_call["name"],
         }
-        await runtime.on_tool_error(
-            tool_call={**tool_call, "pre_dispatch": True},
+        await runtime.on_pre_dispatch_tool_failure(
+            tool_call=tool_call,
             error=error if error is not None else ValueError(error_text),
             result=error_result,
         )
@@ -7734,7 +7730,7 @@ class ReActPattern(AgentPattern):
                                 and projected_text != error_text
                             ):
                                 error_text = projected_text
-                                projected = _ProjectedToolError(projected_text)
+                                projected = RuntimeError(projected_text)
                 error_result = {
                     "success": False,
                     "error": error_text,

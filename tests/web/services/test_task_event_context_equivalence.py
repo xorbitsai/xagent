@@ -201,6 +201,7 @@ def call(db, task_id, batch, attempt, kind="tool_execution_start", **kwargs):
         "tool_name": kwargs.pop("tool_name", "search"),
         "tool_call_id": attempt,
         "tool_params": {"q": attempt},
+        **kwargs.pop("extra_data", {}),
     }
     if kind != "tool_execution_start":
         data["result"] = kwargs.pop("result", {"value": attempt})
@@ -989,35 +990,28 @@ def test_skill_selected_exactly_at_the_floor(canonical):
 
 
 @pytest.mark.parametrize("failure_first", [True, False])
-def test_pre_dispatch_failure_straddling_the_floor_keeps_its_batch(
+def test_pre_dispatch_failure_pair_straddling_the_floor_keeps_its_batch(
     canonical, failure_first
 ):
-    """A standalone pre-dispatch failure joins its batch on either side.
+    """A failed preparation joins its batch on either side of the floor.
 
-    The batch id must pull the pre-floor failure when its sibling lands after
-    the floor, and must pull a pre-floor sibling when the failure lands after.
+    Its start and failure commit together, so the batch id has to pull the
+    pair when it lands before the floor and the pre-floor sibling when it
+    lands after.
     """
     factory, task_id = canonical
     with factory() as db:
         say(db, task_id, "covered")
 
         def pre_dispatch_failure(attempt):
-            fact(
+            call(db, task_id, "straddle", attempt, extra_data={"pre_dispatch": True})
+            failed(
                 db,
                 task_id,
-                "tool_execution_failed",
-                f"{attempt}:failed",
-                {
-                    "data": {
-                        "tool_name": "search",
-                        "tool_call_id": attempt,
-                        "tool_params": {"q": attempt},
-                        "pre_dispatch": True,
-                        "result": {"success": False, "error": "not found"},
-                    }
-                },
-                tool_attempt_id=attempt,
-                assistant_message_id="straddle",
+                "straddle",
+                attempt,
+                result={"success": False, "error": "not found"},
+                extra_data={"pre_dispatch": True},
             )
 
         if failure_first:
@@ -1034,53 +1028,42 @@ def test_pre_dispatch_failure_straddling_the_floor_keeps_its_batch(
     assert tool_batches(messages(sweep(factory, task_id))) == [["a", "b"]]
 
 
-def test_standalone_pre_dispatch_failure_matches_the_oracle(canonical):
+def test_pre_dispatch_failure_pair_keeps_the_preamble_once(canonical):
     factory, task_id = canonical
     with factory() as db:
         say(db, task_id, "covered")
         summarize(db, task_id, "s", last_root(db, task_id))
         say(db, task_id, "tail")
-        fact(
+        call(
             db,
             task_id,
-            "tool_execution_failed",
-            "pd:failed",
-            {
-                "data": {
-                    "tool_name": "search",
-                    "tool_call_id": "pd",
-                    "tool_params": {"q": "pd"},
-                    "pre_dispatch": True,
-                    "result": {"success": False, "error": "not found"},
-                }
+            "batch",
+            "pd",
+            extra_data={
+                "pre_dispatch": True,
+                "assistant_content": "Looking that up first.",
             },
-            tool_attempt_id="pd",
-            assistant_message_id="batch",
+        )
+        failed(
+            db,
+            task_id,
+            "batch",
+            "pd",
+            result={"success": False, "error": "not found"},
+            extra_data={"pre_dispatch": True},
         )
         purge_legacy(db, task_id)
     result = messages(sweep(factory, task_id))
+    assert result[-2]["content"] == "Looking that up first."
     assert result[-2]["tool_calls"][0]["id"] == "pd"
     assert result[-1]["raw_result"]["error"] == "not found"
 
 
-def test_unmarked_orphan_failure_is_rejected_by_both_readers(canonical):
+def test_start_without_terminal_is_rejected_by_both_readers(canonical):
     factory, task_id = canonical
     with factory() as db:
-        fact(
-            db,
-            task_id,
-            "tool_execution_failed",
-            "orphan:failed",
-            {
-                "data": {
-                    "tool_name": "search",
-                    "tool_call_id": "orphan",
-                    "tool_params": {"q": "orphan"},
-                    "result": {"success": False, "error": "boom"},
-                }
-            },
-            tool_attempt_id="orphan",
-            assistant_message_id="batch",
-        )
+        call(db, task_id, "batch", "orphan")
         db.commit()
-    assert compare(factory, task_id)[0] == "error"
+    assert (
+        compare(factory, task_id)[1].messages[-1]["raw_result"]["status"] == "unknown"
+    )

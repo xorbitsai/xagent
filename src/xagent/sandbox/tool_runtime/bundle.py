@@ -81,6 +81,10 @@ def build_runtime_archive() -> bytes:
             for target, source in _RUNTIME_FILES.items()
         }
     )
+    from ...core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
+        MAX_SANDBOX_TEXT_FILE_REFS,
+    )
+    from ...core.tools.artifact_ref import ARTIFACT_REF_MAX_BYTES
     from ...core.tools.artifacts import (
         GENERATED_ARTIFACT_EXTENSIONS,
         GENERATED_TEXT_EXCLUDED_DIR_NAMES,
@@ -91,6 +95,8 @@ def build_runtime_archive() -> bytes:
         f"GENERATED_ARTIFACT_EXTENSIONS = frozenset({sorted(GENERATED_ARTIFACT_EXTENSIONS)!r})\n"
         f"GENERATED_TEXT_FILE_EXTENSIONS = frozenset({sorted(GENERATED_TEXT_FILE_EXTENSIONS)!r})\n"
         f"GENERATED_TEXT_EXCLUDED_DIR_NAMES = frozenset({sorted(GENERATED_TEXT_EXCLUDED_DIR_NAMES)!r})\n"
+        f"ARTIFACT_REF_MAX_BYTES = {ARTIFACT_REF_MAX_BYTES!r}\n"
+        f"MAX_SANDBOX_TEXT_FILE_REFS = {MAX_SANDBOX_TEXT_FILE_REFS!r}\n"
     )
     javascript = files["tool_runtime/javascript_executor.py"]
     dependency = "from ..artifacts import GENERATED_ARTIFACT_EXTENSIONS"

@@ -281,21 +281,57 @@ class DatabaseTraceHandler(BaseTraceHandler):
         self, event: CoreTraceEvent, *, commit_state: CommitState | None = None
     ) -> None:
         """Save trace event to database."""
+        await self._persist(
+            event,
+            sync_write=lambda: self._sync_save_to_database(
+                event, commit_state=commit_state
+            ),
+            transaction=lambda db: self._save_trace_event(
+                db, event, commit_state=commit_state
+            ),
+            prepare=lambda: self._prepare_async_trace_transaction(
+                event, commit_state=commit_state
+            ),
+            commit_state=commit_state,
+        )
+
+    async def _save_events_to_database(
+        self,
+        events: tuple[CoreTraceEvent, CoreTraceEvent],
+        *,
+        commit_state: CommitState | None = None,
+    ) -> None:
+        """Save a matched pair in one transaction so neither half can appear alone."""
+        await self._persist(
+            events[0],
+            sync_write=lambda: self._sync_save_events_to_database(
+                events, commit_state=commit_state
+            ),
+            transaction=lambda db: self._stage_events(
+                db, events, commit_state=commit_state
+            ),
+            prepare=None,
+            commit_state=commit_state,
+        )
+
+    async def _persist(
+        self,
+        event: CoreTraceEvent,
+        *,
+        sync_write: Callable[[], None],
+        transaction: Callable[[Session], None],
+        prepare: Callable[[], Callable[[Session], None]] | None,
+        commit_state: CommitState | None,
+    ) -> None:
         storage = "v2" if self.authoritative else "v1"
         try:
             # A cancelled caller must wait for the instrumented worker to
             # release its transaction before task settlement can begin.
             worker = asyncio.create_task(
                 get_trace_database_runtime().run(
-                    lambda: self._sync_save_to_database(
-                        event, commit_state=commit_state
-                    ),
-                    lambda db: self._save_trace_event(
-                        db, event, commit_state=commit_state
-                    ),
-                    prepare=lambda: self._prepare_async_trace_transaction(
-                        event, commit_state=commit_state
-                    ),
+                    sync_write,
+                    transaction,
+                    prepare=prepare,
                 )
             )
             await drain_async_task_cancellation_safe(worker)
@@ -1081,6 +1117,30 @@ class DatabaseTraceHandler(BaseTraceHandler):
         finally:
             db.close()
 
+    def _sync_save_events_to_database(
+        self,
+        events: tuple[CoreTraceEvent, CoreTraceEvent],
+        *,
+        commit_state: CommitState | None = None,
+    ) -> None:
+        db = next(get_db())
+        try:
+            self._stage_events(db, events, commit_state=commit_state)
+        finally:
+            db.close()
+
+    def _stage_events(
+        self,
+        db: Session,
+        events: tuple[CoreTraceEvent, CoreTraceEvent],
+        *,
+        commit_state: CommitState | None = None,
+    ) -> None:
+        for event in events:
+            self._save_trace_event(db, event, commit_state=commit_state, commit=False)
+        with observe_duration("xagent.trace.database.commit.duration"):
+            db.commit()
+
     def _prepare_async_trace_transaction(
         self, event: CoreTraceEvent, *, commit_state: CommitState | None = None
     ) -> Callable[[Session], None]:
@@ -1112,8 +1172,13 @@ class DatabaseTraceHandler(BaseTraceHandler):
         *,
         prepared: PreparedTracePayload | None = None,
         commit_state: CommitState | None = None,
+        commit: bool = True,
     ) -> None:
-        """Save trace event in unified format to database."""
+        """Stage one trace event; ``commit=False`` leaves it for the caller.
+
+        A pair is staged by two calls under one transaction, so neither half
+        may commit on its own.
+        """
         from .task_event_trace_handler import get_event_type_mapping
 
         try:
@@ -1197,7 +1262,8 @@ class DatabaseTraceHandler(BaseTraceHandler):
                             .first()
                             is not None
                         ):
-                            db.commit()
+                            if commit:
+                                db.commit()
                             return
                     elif event_type_str == "tool_execution_start":
                         rows = {
@@ -1282,7 +1348,8 @@ class DatabaseTraceHandler(BaseTraceHandler):
                     .first()
                     is not None
                 ):
-                    db.commit()
+                    if commit:
+                        db.commit()
                     return
             lease = current_task_lease() if self.build_id is None else None
             is_legacy_checkpoint = (
@@ -1313,7 +1380,7 @@ class DatabaseTraceHandler(BaseTraceHandler):
                     data.get("turn_id") if isinstance(data, dict) else None,
                     self.task_id,
                 )
-                if self.authoritative:
+                if self.authoritative and commit:
                     db.commit()
                 return
             if (
@@ -1406,15 +1473,16 @@ class DatabaseTraceHandler(BaseTraceHandler):
                 db, event_type=event_type_str, data=data, finished_at=timestamp
             )
 
-            with observe_duration("xagent.trace.database.commit.duration"):
-                db.commit()
+            if commit:
+                with observe_duration("xagent.trace.database.commit.duration"):
+                    db.commit()
 
-            if (
-                event_type_str == "system_update_general"
-                and isinstance(data, dict)
-                and data.get("checkpoint_type") == CHECKPOINT_TYPE
-            ):
-                self._prune_checkpoint_history(db, data)
+                if (
+                    event_type_str == "system_update_general"
+                    and isinstance(data, dict)
+                    and data.get("checkpoint_type") == CHECKPOINT_TYPE
+                ):
+                    self._prune_checkpoint_history(db, data)
 
             logger.debug(
                 f"Saved trace event {event.id} of type {event_type_str} to database"

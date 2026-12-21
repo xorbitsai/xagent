@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from .artifact_types import (
+    ARTIFACT_REF_MAX_BYTES,
     GENERATED_ARTIFACT_EXTENSIONS,
     GENERATED_TEXT_EXCLUDED_DIR_NAMES,
     GENERATED_TEXT_FILE_EXTENSIONS,
+    MAX_SANDBOX_TEXT_FILE_REFS,
 )
 
 
@@ -71,6 +73,30 @@ def _changed_paths(
     after: dict[Path, tuple[int, int]],
 ) -> list[Path]:
     return sorted(path for path, stat in after.items() if before.get(path) != stat)
+
+
+def _ranked_text_paths(
+    before: dict[Path, tuple[int, int]],
+    after: dict[Path, tuple[int, int]],
+) -> tuple[list[Path], int]:
+    """Emit size-eligible text refs first, up to the host's slot count.
+
+    The host would otherwise read and stat every changed file only to drop
+    the tail; ranking here bounds the payload and its validation work.
+    """
+    eligible: list[Path] = []
+    oversized: list[Path] = []
+    for path, stat in after.items():
+        if before.get(path) == stat:
+            continue
+        if stat[1] <= ARTIFACT_REF_MAX_BYTES:
+            eligible.append(path)
+        else:
+            oversized.append(path)
+    ranked = sorted(eligible) + sorted(oversized)
+    return ranked[:MAX_SANDBOX_TEXT_FILE_REFS], max(
+        0, len(ranked) - MAX_SANDBOX_TEXT_FILE_REFS
+    )
 
 
 async def _mcp(request: dict[str, Any]) -> Any:
@@ -148,13 +174,16 @@ def execute(request: dict[str, Any]) -> Any:
     if result.get("success"):
         artifacts_after, text_after = _snapshot_outputs(working_directory)
         paths = _changed_paths(before, artifacts_after)
-        text_paths = _changed_paths(text_before, text_after)
+        text_paths, text_omitted = _ranked_text_paths(text_before, text_after)
     else:
         paths = []
         text_paths = []
+        text_omitted = 0
     result["generated_files"] = [path.name for path in paths]
     result["file_refs"] = [_file_ref(path) for path in paths]
     result["text_file_refs"] = [_file_ref(path) for path in text_paths]
+    if text_omitted:
+        result["text_file_refs_omitted"] = text_omitted
     result["artifacts"] = []
     return result
 

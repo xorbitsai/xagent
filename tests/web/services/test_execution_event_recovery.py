@@ -413,7 +413,6 @@ async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
     import hashlib
     from pathlib import Path
 
-    from xagent.core.agent.trace import TraceAction, TraceCategory
     from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
         OutputFilteredToolWrapper,
     )
@@ -431,15 +430,10 @@ async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
 
     factory, tid = canonical
     tracer = tracer_for(tid)
-    writer = tracer.event_writer
+    pair_writer = tracer.event_pair_writer
 
-    async def refuse(event):
-        if (
-            event.event_type.action == TraceAction.ERROR
-            and event.event_type.category == TraceCategory.TOOL
-        ):
-            raise ExecutionEventPersistenceError("write refused")
-        await writer(event)
+    async def refuse_pair(first, second):
+        raise ExecutionEventPersistenceError("write refused")
 
     from tests.core.tools.test_artifact_ref import _ArtifactWriteTool, _workspace
 
@@ -467,7 +461,7 @@ async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
     }
     assert contains_artifact_content_ref(call["args"])
 
-    tracer.event_writer = refuse
+    tracer.event_pair_writer = refuse_pair
     runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer))
     with pytest.raises(ExecutionEventPersistenceError):
         await ReActPattern()._execute_tool_safely(
@@ -484,7 +478,7 @@ async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
     spill_dir.mkdir(parents=True, exist_ok=True)
     (spill_dir / f"payload-{digest}.txt").write_bytes(content)
 
-    tracer.event_writer = writer
+    tracer.event_pair_writer = pair_writer
     result = await ReActPattern()._execute_tool_safely(
         call, [wrapper], runtime, context=ExecutionContext()
     )
@@ -502,6 +496,54 @@ async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
 
 
 @pytest.mark.asyncio
+async def test_pair_commit_failure_leaves_no_half_committed(
+    canonical, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import Session
+
+    factory, tid = canonical
+    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer_for(tid)))
+    call = _artifact_failure_call()
+    tools = [_artifact_failure_tools(tmp_path, "pre_dispatch_commit_failure")]
+    pattern = ReActPattern()
+
+    real_commit = Session.commit
+    armed = {"once": True}
+
+    def failing_commit(self) -> None:
+        pending = [
+            obj
+            for obj in self.identity_map.values()
+            if isinstance(obj, TaskExecutionEvent)
+        ]
+        if armed["once"] and any(obj.kind == "tool_execution_start" for obj in pending):
+            armed["once"] = False
+            raise RuntimeError("commit refused")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+    with pytest.raises(ExecutionEventPersistenceError):
+        await pattern._execute_tool_safely(
+            call, tools, runtime, context=ExecutionContext()
+        )
+    with factory() as db:
+        assert [
+            row for row in facts(db, tid) if row.kind.startswith("tool_execution")
+        ] == []
+
+    monkeypatch.setattr(Session, "commit", real_commit)
+    result = await pattern._execute_tool_safely(
+        call, tools, runtime, context=ExecutionContext()
+    )
+
+    assert result["success"] is False
+    with factory() as db:
+        assert [
+            row.kind for row in facts(db, tid) if row.kind.startswith("tool_execution")
+        ] == ["tool_execution_start", "tool_execution_failed"]
+
+
+@pytest.mark.asyncio
 async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
     from xagent.web.services.task_event_context_service import (
         load_task_event_context,
@@ -510,8 +552,10 @@ async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
     factory, tid = canonical
     runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer_for(tid)))
     call = _artifact_failure_call()
+    pattern = ReActPattern()
+    pattern.pending_tool_call_content["call"] = "Here is the preamble."
 
-    result = await ReActPattern()._execute_tool_safely(
+    result = await pattern._execute_tool_safely(
         call,
         [_artifact_failure_tools(tmp_path, "pre_dispatch_committed")],
         runtime,
@@ -524,13 +568,19 @@ async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
             row for row in facts(db, tid) if row.kind.startswith("tool_execution")
         ]
         messages = load_task_event_context(db, tid).messages
-    assert [row.kind for row in tool_facts] == ["tool_execution_failed"]
-    data = tool_facts[0].payload["data"]
-    assert data["pre_dispatch"] is True
-    assert data["tool_params"] == call["args"]
+    assert [row.kind for row in tool_facts] == [
+        "tool_execution_start",
+        "tool_execution_failed",
+    ]
+    start_data = tool_facts[0].payload["data"]
+    assert start_data["pre_dispatch"] is True
+    assert start_data["assistant_content"] == "Here is the preamble."
+    assert start_data["tool_params"] == call["args"]
+    assert tool_facts[1].payload["data"]["pre_dispatch"] is True
     outcome = await runtime.load_committed_tool_outcome(call)
     assert outcome is not None
     assert outcome["result"] == result
+    assert messages[0]["content"] == "Here is the preamble."
     assert messages[0]["tool_calls"][0]["function"]["name"] == "create_artifact_record"
     assert messages[-1]["role"] == "tool"
     assert messages[-1]["raw_result"]["error"] == result["error"]

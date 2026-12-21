@@ -3301,6 +3301,11 @@ class TaskWorkspace:
                 files.add(file_path)
         return files
 
+    def recently_registered_file_ids(self) -> Dict[str, str]:
+        """Snapshot the in-memory path-to-id map once for a batch lookup."""
+        with self._registration_lock:
+            return dict(self._recently_registered_files)
+
     def get_file_id_from_path(self, file_path: str) -> Optional[str]:
         """Get file_id from file path using database or in-memory cache."""
         try:
@@ -3308,16 +3313,20 @@ class TaskWorkspace:
             resolved_str = str(resolved_path)
 
             # Check in-memory cache first (for files just registered)
-            logger.debug(f"get_file_id_from_path: Looking for {resolved_str}")
+            logger.debug("get_file_id_from_path: Looking for %s", resolved_str)
             with self._registration_lock:
                 cache_snapshot = dict(self._recently_registered_files)
-            logger.debug(
-                f"get_file_id_from_path: Cache has {len(cache_snapshot)} entries: {list(cache_snapshot.keys())}"
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "get_file_id_from_path: Cache has %d entries: %s",
+                    len(cache_snapshot),
+                    list(cache_snapshot),
+                )
 
             if resolved_str in cache_snapshot:
                 logger.debug(
-                    f"get_file_id_from_path: Found in cache: {cache_snapshot[resolved_str]}"
+                    "get_file_id_from_path: Found in cache: %s",
+                    cache_snapshot[resolved_str],
                 )
                 return cache_snapshot[resolved_str]
 
@@ -3328,7 +3337,8 @@ class TaskWorkspace:
             # Also try the original path (not resolved)
             if file_path in cache_snapshot:
                 logger.debug(
-                    f"get_file_id_from_path: Found in cache with original path: {cache_snapshot[file_path]}"
+                    "get_file_id_from_path: Found in cache with original path: %s",
+                    cache_snapshot[file_path],
                 )
                 return cache_snapshot[file_path]
 

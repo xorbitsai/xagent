@@ -252,6 +252,39 @@ class ExecutionEventTraceAdapter(DatabaseTraceHandler):
         finally:
             event.require_persisted = required
 
+    async def commit_pair(self, first: CoreTraceEvent, second: CoreTraceEvent) -> None:
+        """Commit both events in one transaction; a retry replays the whole pair."""
+        required = (first.require_persisted, second.require_persisted)
+        first.require_persisted = True
+        second.require_persisted = True
+        commit_state = CommitState()
+
+        async def attempt() -> None:
+            commit_state.attempt += 1
+            await self._save_events_to_database(
+                (first, second), commit_state=commit_state
+            )
+
+        try:
+            await retry_db_write_async(attempt, site="trace_fact_pair")
+        except Exception as exc:
+            lease = current_task_lease()
+            data = first.data if isinstance(first.data, dict) else {}
+            attempt_id = data.get("tool_attempt_id")
+            report_commit_failure(
+                "trace_fact_pair",
+                exc,
+                task_id=self.task_id,
+                run_id=lease.run_id if lease is not None else None,
+                retried=commit_state.attempt > 1,
+                tool_attempt_id=str(attempt_id) if attempt_id else None,
+            )
+            raise ExecutionEventPersistenceError(
+                "Conversation event commit failed"
+            ) from exc
+        finally:
+            first.require_persisted, second.require_persisted = required
+
 
 def task_database_handler(
     task_id: int, build_id: str | None = None
@@ -302,6 +335,7 @@ def create_task_tracer(
 
     if isinstance(database_handler, ExecutionEventTraceAdapter):
         tracer.event_writer = database_handler.commit_event
+        tracer.event_pair_writer = database_handler.commit_pair
     return tracer
 
 

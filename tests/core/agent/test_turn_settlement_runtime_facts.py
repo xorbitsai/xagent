@@ -31,6 +31,22 @@ async def test_on_tool_error_counts_one_tool_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pre_dispatch_failure_counts_neither_call_nor_error() -> None:
+    usage = set_token_usage(TokenUsage())
+    runtime = PatternRuntime()
+    tool_call = {"id": "call-1", "name": "search", "args": {}}
+
+    await runtime.on_pre_dispatch_tool_failure(
+        tool_call=tool_call,
+        error=ValueError("artifact file was not found"),
+        result={"success": False, "error": "artifact file was not found"},
+    )
+
+    assert usage.tool_calls == 0
+    assert usage.tool_errors == 0
+
+
+@pytest.mark.asyncio
 async def test_first_final_answer_delta_time_is_the_first_non_empty_chunk() -> None:
     runtime = PatternRuntime()
     message_id = "final_answer_1"

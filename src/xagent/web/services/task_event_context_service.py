@@ -178,7 +178,6 @@ _TOOL_KINDS = frozenset(
 _START_KINDS = frozenset({"tool_execution_start"})
 _ACCEPTED_KINDS = frozenset({"input_accepted"})
 _OUTCOME_KINDS = _TOOL_KINDS - _START_KINDS
-_FAILED_KINDS = frozenset({"tool_execution_failed"})
 
 
 def _page_root_events(
@@ -399,32 +398,14 @@ def _covered_facts_still_used(
         values=unmatched,
     )
     # Batch membership comes from starts: an outcome's own batch id may not
-    # match its start, which the projection must still reject. A standalone
-    # pre-dispatch failure after the floor joins its batch without a start.
-    suffix_failures = [
-        e
-        for e in suffix
-        if e.kind in _FAILED_KINDS and _data(e).get("pre_dispatch") is True
-    ]
-    batches = {
-        e.assistant_message_id for e in (*suffix_starts, *early, *suffix_failures)
-    }
+    # match its start, which the projection must still reject.
     early += _root_events_matching(
         db,
         task_id,
         through=floor,
         kinds=_START_KINDS,
         column=TaskExecutionEvent.assistant_message_id,
-        values=batches,
-    )
-    # A pre-dispatch failure has no start to pull it in by attempt id.
-    early += _root_events_matching(
-        db,
-        task_id,
-        through=floor,
-        kinds=_FAILED_KINDS,
-        column=TaskExecutionEvent.assistant_message_id,
-        values=batches,
+        values={e.assistant_message_id for e in (*suffix_starts, *early)},
     )
     prior += early
     prior += _root_events_matching(
@@ -703,15 +684,7 @@ def _project(
                 starts[str(event.tool_attempt_id)] = event
                 batches.setdefault(str(event.assistant_message_id), []).append(event)
             else:
-                attempt = str(event.tool_attempt_id)
-                if attempt not in starts and data.get("pre_dispatch") is True:
-                    # A pre-dispatch failure writes no start fact, so it stands
-                    # in for both the declaration and its own observation.
-                    starts[attempt] = event
-                    batches.setdefault(str(event.assistant_message_id), []).append(
-                        event
-                    )
-                outcomes[attempt] = event
+                outcomes[str(event.tool_attempt_id)] = event
         elif event.kind == "execution_settled" and event.sequence > model_floor:
             data = _data(event)
             result = data.get("result")
@@ -757,7 +730,7 @@ def _project(
                 # A resumed interaction's settlement replaces the waiting
                 # outcome; the run that resumed the call commits it.
                 settles = _data(end).get("settlement_delivery") is True
-                if end is not start and (
+                if (
                     end.sequence <= start.sequence
                     or end.assistant_message_id != start.assistant_message_id
                     or (end.run_id != start.run_id and not settles)

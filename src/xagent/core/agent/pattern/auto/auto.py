@@ -347,6 +347,17 @@ class _AutoChildRuntime:
     ) -> None:
         await self.parent.on_tool_error(tool_call=tool_call, error=error, result=result)
 
+    async def on_pre_dispatch_tool_failure(
+        self,
+        *,
+        tool_call: dict[str, Any],
+        error: Exception,
+        result: Any | None = None,
+    ) -> None:
+        await self.parent.on_pre_dispatch_tool_failure(
+            tool_call=tool_call, error=error, result=result
+        )
+
     async def on_tool_cancelled(
         self,
         *,

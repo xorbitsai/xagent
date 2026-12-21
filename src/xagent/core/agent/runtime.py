@@ -2079,6 +2079,97 @@ class PatternRuntime:
         if callable(start_span):
             await self._maybe_await(start_span(**payload))
 
+    async def on_pre_dispatch_tool_failure(
+        self,
+        *,
+        tool_call: dict[str, Any],
+        error: Exception,
+        result: Any | None = None,
+    ) -> None:
+        """Record a call that failed before dispatch as a matched start/failure pair.
+
+        The tool never ran, so neither the call counter nor the error counter
+        moves; the pair commits atomically where facts are stored, so recovery
+        either sees the whole outcome or nothing to reconcile.
+        """
+        start_data = {
+            "tool_name": tool_call.get("name"),
+            "tool_params": tool_call.get("args", {}),
+            "tool_call_id": tool_call.get("id"),
+            **{
+                key: tool_call[key]
+                for key in ("assistant_message_id", "tool_attempt_id")
+                if key in tool_call
+            },
+            "pre_dispatch": True,
+        }
+        if tool_call.get("invocation_id"):
+            start_data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            start_data["effective_args_hash"] = str(tool_call["effective_args_hash"])
+        assistant_content = tool_call.get("assistant_content")
+        if isinstance(assistant_content, str) and assistant_content.strip():
+            start_data["assistant_content"] = assistant_content.strip()
+        turn_id = self._turn_id_from_payload(tool_call)
+        if turn_id:
+            start_data["turn_id"] = turn_id
+
+        failed_data = {
+            "error_type": "agent_tool_error",
+            "error": str(error),
+            "error_message": str(error),
+            "tool_name": tool_call.get("name"),
+            "tool_params": tool_call.get("args", {}),
+            "tool_call_id": tool_call.get("id"),
+            **{
+                key: tool_call[key]
+                for key in (
+                    "assistant_message_id",
+                    "tool_attempt_id",
+                    "duration_ms",
+                )
+                if key in tool_call
+            },
+            "pre_dispatch": True,
+        }
+        if tool_call.get("invocation_id"):
+            failed_data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("effective_args_hash"):
+            failed_data["effective_args_hash"] = str(tool_call["effective_args_hash"])
+        if result is not None:
+            failed_data["result"] = result
+        failure_code = normalize_tool_failure_code(
+            result.get("failure_code") if isinstance(result, dict) else None
+        )
+        if failure_code is not None:
+            failed_data["failure_code"] = failure_code
+        if turn_id:
+            failed_data["turn_id"] = turn_id
+
+        await self._emit_trace_event_pair(
+            TraceEventType(TraceScope.ACTION, TraceAction.START, TraceCategory.TOOL),
+            TraceEventType(TraceScope.ACTION, TraceAction.ERROR, TraceCategory.TOOL),
+            task_id=self._task_id_from_payload(tool_call),
+            step_id=self._step_id_from_payload(tool_call),
+            first_data=start_data,
+            second_data=failed_data,
+        )
+        if self.tracer is not None:
+            payload = {
+                "name": f"tool.{tool_call['name']}",
+                "execution_id": tool_call.get("id"),
+                "metadata": {"arguments": tool_call.get("args", {})},
+            }
+            self.spans.append(payload)
+            start_span = getattr(self.tracer, "start_span", None)
+            if callable(start_span):
+                await self._maybe_await(start_span(**payload))
+        await self._finish_tool_span(
+            tool_call=tool_call,
+            status="error",
+            output={"error": str(error)},
+        )
+
     async def on_tool_end(self, *, tool_call: dict[str, Any], result: Any) -> None:
         turn_id = self._turn_id_from_payload(tool_call)
         if tool_result_waits_for_user(result):
@@ -3080,6 +3171,41 @@ class PatternRuntime:
                     task_id=task_id or self.execution_id,
                     step_id=step_id,
                     data=data or {},
+                )
+            )
+        except ExecutionEventPersistenceError:
+            raise
+        except Exception:
+            # UI trace events are best-effort; checkpoint persistence remains strict.
+            return
+
+    async def _emit_trace_event_pair(
+        self,
+        first_type: Any,
+        second_type: Any,
+        *,
+        task_id: str | None = None,
+        step_id: str | None = None,
+        first_data: dict[str, Any] | None = None,
+        second_data: dict[str, Any] | None = None,
+    ) -> None:
+        if self.tracer is None:
+            return
+        trace_event_pair = getattr(self.tracer, "trace_event_pair", None)
+        if not callable(trace_event_pair):
+            return
+        if self.output_guardrail is not None:
+            first_data = {**(first_data or {}), "__audit_only__": True}
+            second_data = {**(second_data or {}), "__audit_only__": True}
+        try:
+            await self._maybe_await(
+                trace_event_pair(
+                    first_type,
+                    second_type,
+                    task_id=task_id or self.execution_id,
+                    step_id=step_id,
+                    first_data=first_data or {},
+                    second_data=second_data or {},
                 )
             )
         except ExecutionEventPersistenceError:

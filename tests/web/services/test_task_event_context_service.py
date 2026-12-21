@@ -398,9 +398,19 @@ def test_question_and_unknown_tool_outcome(canonical):
     assert messages[-1]["raw_result"]["status"] == "unknown"
 
 
-def test_standalone_pre_dispatch_failure_projects_cleanly(canonical):
+def test_pre_dispatch_failure_pair_projects_its_preamble(canonical):
     factory, task_id = canonical
     with factory() as db:
+        tool(
+            db,
+            task_id,
+            "batch",
+            "attempt",
+            extra_data={
+                "pre_dispatch": True,
+                "assistant_content": "Reading the invoice first.",
+            },
+        )
         tool(
             db,
             task_id,
@@ -412,6 +422,7 @@ def test_standalone_pre_dispatch_failure_projects_cleanly(canonical):
         )
         db.commit()
         messages = load_task_event_context(db, task_id).messages
+    assert messages[0]["content"] == "Reading the invoice first."
     assert messages[0]["tool_calls"][0]["function"]["name"] == "search"
     assert messages[-1]["role"] == "tool"
     assert messages[-1]["raw_result"]["error"] == "Artifact file was not found."

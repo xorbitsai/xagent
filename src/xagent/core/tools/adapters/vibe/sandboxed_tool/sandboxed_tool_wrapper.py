@@ -740,6 +740,9 @@ class SandboxedToolWrapper(AbstractBaseTool):
         ]
         if not original_refs and not original_text_refs:
             return result
+        guest_omitted = result.pop("text_file_refs_omitted", 0)
+        if not isinstance(guest_omitted, int) or isinstance(guest_omitted, bool):
+            guest_omitted = 0
 
         keys, text_keys, candidates, selected = await asyncio.to_thread(
             self._prepare_host_outputs,
@@ -791,7 +794,7 @@ class SandboxedToolWrapper(AbstractBaseTool):
                     for ref in rebuilt_text
                     if (key := self._resolved_ref_key(ref))
                 }
-                result["text_file_refs"] = [
+                rebuilt_text_refs = [
                     rebuilt_text_by_path.get(key)
                     if key is not None and key in rebuilt_text_by_path
                     else (
@@ -803,11 +806,19 @@ class SandboxedToolWrapper(AbstractBaseTool):
                         zip(text_keys, original_text_refs)
                     )
                 ]
+                # Selection already ranks eligible refs first; keep that order
+                # in the rebuilt list so the field-count filter applied later
+                # cannot drop a small deliverable behind oversized refs.
+                ranked = [index for index, _ in selected]
+                remaining = dict(enumerate(rebuilt_text_refs))
+                result["text_file_refs"] = [
+                    remaining.pop(index) for index in ranked if index in remaining
+                ] + [remaining[index] for index in sorted(remaining)]
             elif len(original_text_refs) > len(selected):
                 result["text_file_refs"] = [
                     self._without_unregistered_ids(ref) for ref in original_text_refs
                 ]
-            omitted = len(candidates) - len(selected)
+            omitted = len(candidates) - len(selected) + guest_omitted
             if omitted > 0:
                 note = (
                     f"{omitted} text output(s) were not re-registered: at most "

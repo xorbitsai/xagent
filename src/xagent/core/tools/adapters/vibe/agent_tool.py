@@ -159,6 +159,15 @@ class _DelegatedAgentDatabaseTraceHandler:
         finally:
             event.data = original_data
 
+    async def commit_pair(self, first: Any, second: Any) -> None:
+        original_data = (first.data, second.data)
+        first.data = {**(original_data[0] or {}), **self.metadata}
+        second.data = {**(original_data[1] or {}), **self.metadata}
+        try:
+            await cast(Any, self._handler).commit_pair(first, second)
+        finally:
+            first.data, second.data = original_data
+
     async def load_latest_checkpoint(
         self, execution_id: str
     ) -> Optional[dict[str, Any]]:
@@ -2397,6 +2406,7 @@ class AgentTool(AbstractBaseTool):
 
         if parent_db_task_id is not None and handlers[0]._handler.authoritative:
             tracer.event_writer = handlers[0].commit_event
+            tracer.event_pair_writer = handlers[0].commit_pair
         return tracer
 
     def _resolve_delegated_output_path(self, workspace: Any, raw_path: str) -> Path:

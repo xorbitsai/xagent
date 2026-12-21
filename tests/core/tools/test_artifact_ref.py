@@ -899,6 +899,58 @@ def test_sandbox_cap_registers_size_eligible_text_refs_first(
         assert ref["artifact_ref"] == build_artifact_content_ref(ref["file_id"])
 
 
+def test_sandbox_reports_text_refs_the_guest_already_dropped(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "sandbox_guest_omitted")
+    notes = workspace.output_dir / "notes.md"
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    notes.write_text("sandbox notes", encoding="utf-8")
+    result: dict[str, Any] = {
+        "success": True,
+        "file_refs": [],
+        "text_file_refs": [_guest_text_ref(workspace, notes, "notes.md")],
+        "text_file_refs_omitted": 5,
+        "artifacts": [],
+    }
+
+    updated = asyncio.run(_sandbox_wrapper(workspace)._register_sandbox_outputs(result))
+
+    assert "text_file_refs_omitted" not in updated
+    assert "5 text output(s) were not re-registered" in updated["registration_note"]
+
+
+def test_sandbox_eligible_text_refs_survive_the_field_cap(tmp_path) -> None:
+    from xagent.core.tools.adapters.vibe.output_filter import OutputValueFilter
+
+    workspace = _workspace(tmp_path, "sandbox_text_field_cap")
+    workspace.output_dir.mkdir(parents=True, exist_ok=True)
+    big = workspace.output_dir / "big.md"
+    with big.open("wb") as handle:
+        handle.truncate(ARTIFACT_REF_MAX_BYTES + 1)
+    small = _write_file(workspace, "small.md", "small")
+    guest_refs = [
+        _guest_text_ref(workspace, big, "big.md"),
+        _guest_text_ref(workspace, small, "small.md"),
+    ]
+    result: dict[str, Any] = {
+        "success": True,
+        "file_refs": [],
+        "text_file_refs": guest_refs,
+        "artifacts": [],
+    }
+
+    updated = asyncio.run(_sandbox_wrapper(workspace)._register_sandbox_outputs(result))
+
+    assert [ref["filename"] for ref in updated["text_file_refs"]] == [
+        "small.md",
+        "big.md",
+    ]
+    small_id = updated["text_file_refs"][0]["file_id"]
+    visible = OutputValueFilter(
+        max_chars=1_000_000, max_fields=1, max_recursion=10
+    ).filter(updated["text_file_refs"], "execute_python_code")
+    assert visible[0]["file_id"] == small_id
+
+
 def test_run_json_async_preserves_registration_note(tmp_path, monkeypatch) -> None:
     from xagent.core.tools.adapters.vibe.sandboxed_tool import (
         sandboxed_tool_wrapper as wrapper_module,

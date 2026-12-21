@@ -422,6 +422,16 @@ class TraceCheckpointStore:
             result = await result
         return result
 
+    async def trace_event_pair(self, *args: Any, **kwargs: Any) -> Any:
+        """Forward a matched pair; the wrapped tracer decides how to commit it."""
+        trace_event_pair = getattr(self.tracer, "trace_event_pair", None)
+        if not callable(trace_event_pair):
+            return None
+        result = trace_event_pair(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
     async def save(self, payload: dict[str, Any]) -> str | None:
         execution_id = self._execution_id(payload)
         event_payload = self._event_payload(payload, execution_id=execution_id)

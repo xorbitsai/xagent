@@ -542,10 +542,15 @@ def build_generated_text_file_refs(
     """Build refs for generated text files, reusing ids already registered.
 
     ``file_ids`` is keyed by resolved path; a caller that has just registered
-    the files passes the returned ids so no per-path lookup repeats.
+    the files passes the returned ids so no per-path lookup repeats. Without
+    it, one snapshot of the workspace's in-memory ids serves the whole batch.
     """
 
-    known_ids = file_ids or {}
+    if file_ids is None:
+        snapshot = getattr(workspace, "recently_registered_file_ids", None)
+        known_ids = snapshot() if callable(snapshot) else {}
+    else:
+        known_ids = file_ids
     text_file_refs: list[dict[str, Any]] = []
     for file_path in sorted({Path(path).resolve() for path in file_paths}):
         if not file_path.exists() or not file_path.is_file():

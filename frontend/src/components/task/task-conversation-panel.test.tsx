@@ -1372,6 +1372,240 @@ describe("TaskConversationPanel", () => {
     expect(chatInputProps.current?.currentInteractionRequestId).toBeUndefined()
   })
 
+  it("keeps the current connector occurrence active when only task state carries it", () => {
+    const prompt = "Connect DeepWiki to continue."
+    const connector = (interactionId: string) => ({
+      type: "connect_connector",
+      field: "connect_connector",
+      label: prompt,
+      interaction_id: interactionId,
+      connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+    })
+    appState.messages = [
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 1000,
+        isResult: true,
+        interactions: [connector("interaction-a")],
+        interactionRequestId: "request-1",
+      },
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 2000 },
+    ]
+    appState.traceEvents = [{
+      event_id: "resumed-trace",
+      event_type: "react_task_start",
+      timestamp: 3000,
+      data: {},
+    }]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [connector("interaction-b")],
+      waitingRequestId: "request-1",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const active = rendered.filter((message) => message.getAttribute("data-active") === "true")
+    expect(active).toHaveLength(1)
+    expect(JSON.parse(active[0].getAttribute("data-interactions") || "[]")).toMatchObject([
+      { interaction_id: "interaction-b" },
+    ])
+    // The retired occurrence stays in history but cannot be acted on.
+    const retired = rendered.find(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    expect(retired).toHaveAttribute("data-active", "false")
+  })
+
+  it("does not repeat the active connector card after a new user turn with no trace yet", () => {
+    const prompt = "Connect DeepWiki to continue."
+    const connector = (interactionId: string) => ({
+      type: "connect_connector",
+      field: "connect_connector",
+      label: prompt,
+      interaction_id: interactionId,
+      connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+    })
+    appState.messages = [
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 1000,
+        isResult: true,
+        interactions: [connector("interaction-a")],
+        interactionRequestId: "request-1",
+      },
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 2000 },
+    ]
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [connector("interaction-a")],
+      waitingRequestId: "request-1",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const cards = screen.getAllByTestId("chat-message").filter(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    expect(cards).toHaveLength(1)
+    expect(cards[0]).toHaveAttribute("data-active", "true")
+  })
+
+  it("keeps the earlier trace before the connector card and the resumed trace after it", () => {
+    const prompt = "Connect DeepWiki to continue."
+    appState.messages = [
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 1000 },
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "before-card", event_type: "react_task_start", timestamp: 1500, data: {} },
+      { event_id: "after-card", event_type: "tool_execution_start", timestamp: 3000, data: { tool_name: "web_search" } },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const cardIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    const traceIndexes = rendered.flatMap((message, index) =>
+      message.getAttribute("data-trace-count") === "1" ? [index] : [],
+    )
+    expect(cardIndex).toBeGreaterThan(-1)
+    expect(traceIndexes).toHaveLength(2)
+    expect(traceIndexes[0]).toBeLessThan(cardIndex)
+    expect(cardIndex).toBeLessThan(traceIndexes[1])
+    expect(rendered[traceIndexes[0]]).toHaveAttribute("data-show-empty-status", "false")
+  })
+
+  it("does not split a connector trace group for a late end alone", () => {
+    const prompt = "Connect DeepWiki to continue."
+    appState.messages = [
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 1000 },
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "before-card", event_type: "react_task_start", timestamp: 1500, data: {} },
+      { event_id: "late-end", event_type: "react_task_end", timestamp: 3000, data: {} },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const cardIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    const traceIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-trace-count") === "2",
+    )
+    expect(cardIndex).toBeGreaterThan(-1)
+    expect(traceIndex).toBeGreaterThan(-1)
+    expect(traceIndex).toBeLessThan(cardIndex)
+  })
+
+  it.each(["running", "paused", "failed", "completed"])(
+    "does not reactivate an old connector card while the task is %s",
+    (status) => {
+      const prompt = "Connect DeepWiki to continue."
+      appState.messages = [{
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      }]
+      appState.traceEvents = []
+      appState.currentTask = {
+        id: "42",
+        title: "DeepWiki",
+        description: "DeepWiki",
+        status,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        waitingInteractions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-b",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      }
+
+      render(<TaskConversationPanel mode="embedded-preview" />)
+
+      expect(screen.getAllByTestId("chat-message").every(
+        (message) => message.getAttribute("data-active") === "false",
+      )).toBe(true)
+    },
+  )
+
   it("shows history loading before waiting-for-user content while history is loading", () => {
     appState.messages = []
     appState.traceEvents = []

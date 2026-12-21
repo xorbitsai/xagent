@@ -25,11 +25,13 @@ function claimProbeReplay(interactionId: string): boolean {
 
 /** Probe card above the connect card; the unit the clarification form renders. */
 export function ConnectorInteraction({
-  connector, active,
+  connector, active, onConnected,
 }: {
   connector: ConnectorInfo
   /** The message carrying this card is the one the task is waiting on. */
   active: boolean
+  /** The host reported this connector connected. */
+  onConnected?: () => void
 }) {
   // Outside the app context (no task state) a card is never pending.
   let waitingTask: { status?: string; waitingInteractions?: Array<{ type: string; interaction_id?: string }> } | null | undefined
@@ -60,7 +62,7 @@ export function ConnectorInteraction({
   return (
     <div>
       {connector.probe && <ConnectorProbeCard connector={connector} animate={animate} />}
-      <ConnectorConnectCard connector={connector} pending={pending} />
+      <ConnectorConnectCard connector={connector} pending={pending} onConnected={onConnected} />
     </div>
   )
 }

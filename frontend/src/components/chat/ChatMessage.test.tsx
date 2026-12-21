@@ -191,6 +191,84 @@ describe("ChatMessage Session file capability", () => {
     expect(container.querySelector(".border-t.pt-4") !== null).toBe(separator)
   })
 
+  it("drops a stale custom MCP connect instruction once its card reports connected", () => {
+    const instruction = "Connect Acme"
+    const interactions = [{
+      type: "connect_connector",
+      field: "connect_connector",
+      label: instruction,
+      interaction_id: "mcp-1",
+      connector: { route: "custom_mcp", name: "Acme", fields: [] },
+    }]
+    const { rerender } = render(
+      <ChatMessage
+        role="assistant"
+        content={instruction}
+        interactions={interactions}
+        interactionsActive={false}
+      />,
+    )
+    expect(screen.getByText(instruction)).toBeInTheDocument()
+
+    const props = clarificationFormMock.mock.calls.at(-1)?.[0] as {
+      onConnectorConnected?: (interactionId: string) => void
+    }
+    act(() => props.onConnectorConnected?.("mcp-1"))
+
+    // The card still renders so its live success summary stays; only the
+    // instruction above it is stale.
+    expect(screen.queryByText(instruction)).not.toBeInTheDocument()
+    expect(clarificationFormMock.mock.calls.at(-1)?.[0]).toMatchObject({
+      interactions,
+      active: false,
+    })
+
+    // Unrelated text above the same card and a failed turn keep their content.
+    rerender(<ChatMessage role="assistant" content="Acme is ready." interactions={interactions} />)
+    expect(screen.getByText("Acme is ready.")).toBeInTheDocument()
+    rerender(
+      <ChatMessage
+        role="assistant"
+        content={instruction}
+        interactions={interactions}
+        processStatus="failed"
+      />,
+    )
+    expect(screen.getByText(instruction)).toBeInTheDocument()
+  })
+
+  it("keeps the instruction of a non-custom connector and of mixed content", () => {
+    const instruction = "Connect the app below."
+    const catalogConnector = {
+      type: "connect_connector",
+      field: "connect_connector",
+      label: "Connect Cosmos",
+      interaction_id: "cosmos-1",
+      connector: { route: "mcp", name: "Cosmos", fields: [{ key: "key", label: "Key" }] },
+    }
+    const mixed = [
+      catalogConnector,
+      { type: "text_input", field: "city", label: "City" },
+    ] as never
+    const { rerender } = render(
+      <ChatMessage role="assistant" content={instruction} interactions={[catalogConnector] as never} />,
+    )
+    const catalogProps = clarificationFormMock.mock.calls.at(-1)?.[0] as {
+      onConnectorConnected?: (interactionId: string) => void
+    }
+    act(() => catalogProps.onConnectorConnected?.("cosmos-1"))
+    expect(screen.getByText(instruction)).toBeInTheDocument()
+
+    rerender(
+      <ChatMessage role="assistant" content={instruction} interactions={mixed} />,
+    )
+    const mixedProps = clarificationFormMock.mock.calls.at(-1)?.[0] as {
+      onConnectorConnected?: (interactionId: string) => void
+    }
+    act(() => mixedProps.onConnectorConnected?.("cosmos-1"))
+    expect(screen.getByText(instruction)).toBeInTheDocument()
+  })
+
   it("passes the resolved file capability to clarification interactions", () => {
     appContextMock.filesDisabled = true
 

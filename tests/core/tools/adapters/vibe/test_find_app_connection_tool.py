@@ -109,6 +109,25 @@ def test_connect_connector_is_not_model_facing() -> None:
     assert "connect_connector" not in INTERACTION_TYPE_ALIASES
 
 
+def test_guidance_refuses_chat_secrets_and_describes_the_connected_outcome() -> None:
+    description = _tool(FakeResolver()).description.lower()
+
+    # The card, not the chat, is the input surface.
+    assert (
+        "never ask the user to paste a url, key or secret into the chat" in description
+    )
+    assert "never use chat text to prefill or save the card" in description
+    # Consent stays explicit, and an already-connected app is reported as such.
+    assert "with the user's consent" in description
+    assert "if the app is already connected, report that" in description
+    # After success the model reports the status, not a guessed UI state.
+    assert "after a card succeeds, report the app as connected" in description
+    assert "do not infer whether a card is visible, absent or stale" in description
+    # Do not point at a UI whose presence the model cannot know.
+    assert "fresh card" in description
+    assert "cannot verify is visible" in description
+
+
 @pytest.mark.asyncio
 async def test_already_connected_succeeds_without_waiting() -> None:
     resolver = FakeResolver(ConnectorResolution("connected", result={"server": "db"}))

@@ -594,6 +594,27 @@ describe("ConnectorConnectCard custom MCP", () => {
     expect(document.body.innerHTML).not.toContain(SECRET_TOKEN)
   })
 
+  it("reports a connected card to its parent, including from a restore", async () => {
+    api.testCustomMcpServer.mockResolvedValue(ok)
+    api.saveCustomMcpServer.mockResolvedValue(result({ secretMasked: null, tools: [{ name: "list_items", label: "list_items" }] }))
+    const onConnected = vi.fn()
+    render(<ConnectorConnectCard connector={customMcpConnector} pending onConnected={onConnected} />)
+    typeUrl()
+    await testNow()
+    fireEvent.click(screen.getByLabelText(/get_item/))
+    fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
+    await waitFor(() => expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "connected"))
+    expect(onConnected).toHaveBeenCalledTimes(1)
+
+    // A reload restores the same connected state and must report it again so
+    // the message can drop its stale instruction on history replay.
+    cleanup()
+    api.getConnectorState.mockResolvedValue(result())
+    const restore = vi.fn()
+    render(<ConnectorConnectCard connector={customMcpConnector} pending={false} onConnected={restore} />)
+    await waitFor(() => expect(restore).toHaveBeenCalledTimes(1))
+  })
+
   it("sends a custom header as a name and a masked value", async () => {
     api.testCustomMcpServer.mockResolvedValue(ok)
     renderCard()

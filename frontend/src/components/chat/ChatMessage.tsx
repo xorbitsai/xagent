@@ -559,6 +559,52 @@ export function ChatMessage({
   const hasSilencedInterruption =
     resolvedProcessStatus === "interrupted" && !showInterruptedStatus;
 
+  // Connector cards report when the host confirms the app connected. The
+  // instruction the model wrote above a custom MCP card is stale at that
+  // point, so drop only that text and keep the card (which then shows the
+  // live success summary) plus every other message.
+  const [connectedConnectorIds, setConnectedConnectorIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const markConnectorConnected = useCallback((interactionId: string) => {
+    setConnectedConnectorIds((previous) =>
+      previous.has(interactionId)
+        ? previous
+        : new Set(previous).add(interactionId),
+    );
+  }, []);
+  const connectorInteractions = (interactions ?? []).filter(
+    (interaction) => interaction?.type === "connect_connector",
+  );
+  const customMcpConnectorLabels = connectorInteractions.flatMap((interaction) => {
+    const connector = interaction.connector;
+    return !!connector
+      && typeof connector === "object"
+      && (connector as { route?: unknown }).route === "custom_mcp"
+      && typeof interaction.label === "string"
+      ? [interaction.label.trim()]
+      : [];
+  });
+  const onlyConnectorInteractions =
+    connectorInteractions.length > 0
+    && connectorInteractions.length === (interactions?.length ?? 0);
+  const contentMatchesCustomMcpLabel =
+    typeof content === "string"
+    && content.trim() !== ""
+    && customMcpConnectorLabels.includes(content.trim());
+  const hideStaleConnectorInstruction =
+    !isUser
+    && !resultCard
+    && resolvedProcessStatus !== "failed"
+    && onlyConnectorInteractions
+    && customMcpConnectorLabels.length === connectorInteractions.length
+    && contentMatchesCustomMcpLabel
+    && connectorInteractions.every((interaction) =>
+      typeof interaction.interaction_id === "string"
+      && connectedConnectorIds.has(interaction.interaction_id),
+    );
+  const visibleContent = hideStaleConnectorInstruction ? null : content;
+
   // A trace-only turn carries no answer text and no status line of its own, so
   // its bubble would render as a bare avatar. Drop it whether the trace above
   // was rendered (internal pages) or suppressed (embedded chat) — keying this
@@ -569,8 +615,9 @@ export function ChatMessage({
   const isProcessOnlyMessage =
     hasTraceEvents &&
     !isUser &&
-    !content &&
+    !visibleContent &&
     !resultCard &&
+    !hideStaleConnectorInstruction &&
     (
       hasSilencedInterruption ||
       (
@@ -607,9 +654,11 @@ export function ChatMessage({
   // The copy button must not hand out what the bubble refuses to show: on a
   // failed turn, copy exactly the (possibly redacted) text that is displayed.
   const isAssistantFailure = !isUser && resolvedProcessStatus === "failed";
-  const copyableContent = isAssistantFailure
-    ? failedMessageText
-    : typeof content === "string" ? content : rawContent;
+  const copyableContent = hideStaleConnectorInstruction
+    ? ""
+    : isAssistantFailure
+      ? failedMessageText
+      : typeof content === "string" ? content : rawContent;
   const displayCopyableContent = filesDisabled && copyableContent
     ? serializeFilesDisabledPresentation(copyableContent)
     : copyableContent;
@@ -694,16 +743,16 @@ export function ChatMessage({
                 <div className="py-3 text-sm leading-relaxed text-red-500 break-words [overflow-wrap:anywhere]">
                   {displayCopyableContent}
                 </div>
-              ) : content ? (
-                typeof content === "string" ? (
+              ) : visibleContent ? (
+                typeof visibleContent === "string" ? (
                   isUser ? (
                     <ExpandableMessage
-                      content={content}
+                      content={visibleContent}
                       filesDisabled={filesDisabled}
                     />
                   ) : (
                     <MarkdownRenderer
-                      content={content}
+                      content={visibleContent}
                       className="prose-sm pt-2 leading-relaxed break-words [overflow-wrap:anywhere]"
                       filesDisabled={filesDisabled}
                       onAgentClick={handleAgentClick}
@@ -711,12 +760,12 @@ export function ChatMessage({
                     />
                   )
                 ) : (
-                  <div className="text-sm leading-relaxed break-words [overflow-wrap:anywhere]">{content}</div>
+                  <div className="text-sm leading-relaxed break-words [overflow-wrap:anywhere]">{visibleContent}</div>
                 )
               ) : (
                 // A past paused/waiting turn has showEmptyStatus=false, but with
                 // the trace hidden its status line is all that marks the turn.
-                !isUser && !resultCard && resolvedProcessStatus !== "interrupted" && (showEmptyStatus || (!showProcessView && isStoppedWithoutAnswer)) && (
+                !isUser && !resultCard && !hideStaleConnectorInstruction && resolvedProcessStatus !== "interrupted" && (showEmptyStatus || (!showProcessView && isStoppedWithoutAnswer)) && (
                   <GeneratingIndicator latestTitle={statusTitle} taskStatus={resolvedProcessStatus} connectionNotice={connectionNotice} agent={agent} />
                 )
               )}
@@ -758,6 +807,7 @@ export function ChatMessage({
                     requestId={interactionRequestId}
                     active={interactionsActive}
                     filesDisabled={filesDisabled}
+                    onConnectorConnected={markConnectorConnected}
                     onSend={onSendInteraction}
                   />
                 </div>

@@ -1,20 +1,27 @@
+import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from xagent.core.agent import PatternRuntime
+from xagent.core.agent.trace import Tracer
+from xagent.core.agent.turn_stop import TurnStopSignal, active_turn_stop_signal
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task, TaskStatus, TraceEvent
 from xagent.web.models.user import User
 from xagent.web.services import task_execution_context_service as context_service
+from xagent.web.services import trace_handlers
 from xagent.web.services.task_execution_context_service import (
     load_task_execution_context_messages,
     load_task_execution_recovery_state,
     summarize_execution_failure_event,
     summarize_tool_event,
 )
+from xagent.web.services.trace_database import TraceDatabaseRuntime
 
 
 def _create_db_session():
@@ -82,6 +89,219 @@ def test_load_task_execution_context_messages_summarizes_list_files_results():
         assert "bar.pdf" in messages[0]["content"]
     finally:
         db_session.close()
+
+
+CONTEXT_HEADER = (
+    "=== Previous Execution Context ===\n"
+    "Prior execution context for this task. Reuse when relevant; rerun only if needed.\n"
+)
+
+
+def _usable(name: str) -> dict[str, Any]:
+    return {"tool_name": name, "success": True, "result": f"{name} output"}
+
+
+def _usable_line(name: str) -> str:
+    return f"- Tool {name} previously returned: {name} output"
+
+
+def _paused(name: str) -> dict[str, Any]:
+    return {
+        "tool_name": name,
+        "tool_params": {"record_id": name},
+        "success": False,
+        "interrupted": True,
+        "interrupt_reason": "paused by user",
+    }
+
+
+def _stopped(name: str, **params: Any) -> dict[str, Any]:
+    return {**_paused(name), "tool_params": params, "outcome_unknown": True}
+
+
+def _stopped_line(name: str, params: str = "") -> str:
+    return (
+        f"- Tool {name} was stopped while it was running; whether it took effect "
+        f"is unknown{params}. Check before running it again."
+    )
+
+
+def _load_context(ends: list[Any]) -> str | None:
+    """Store ``ends`` as tool end events, oldest first, and load the context."""
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for index, data in enumerate(ends):
+            db_session.add(
+                TraceEvent(
+                    task_id=int(task.id),
+                    event_id=f"end-{index}",
+                    event_type="tool_execution_end",
+                    timestamp=started + timedelta(seconds=index),
+                    data=data,
+                )
+            )
+        db_session.commit()
+        messages = load_task_execution_context_messages(db_session, int(task.id))
+    finally:
+        db_session.close()
+    if not messages:
+        return None
+    [message] = messages
+    assert message["role"] == "system"
+    return message["content"]
+
+
+def test_context_of_eight_usable_results():
+    """The latest eight results are kept, and a repeated one uses a place."""
+    ends = [_usable(name) for name in ("too-old", "older")]
+    ends += [
+        {
+            "tool_name": "read_sheet",
+            "tool_params": {"spreadsheet_id": "sheet-1", "note": "x"},
+            "success": True,
+            "result": {"rows": [1, 2]},
+        },
+        _usable("search"),
+        _usable("search"),
+        {"tool_name": "save", "tool_params": {"path": "a.txt"}, "result": ""},
+        _usable("d"),
+        _usable("e"),
+        _usable("search"),
+        _usable("f"),
+    ]
+
+    assert _load_context(ends) == (
+        "=== Previous Execution Context ===\n"
+        "Prior execution context for this task. "
+        "Reuse when relevant; rerun only if needed.\n"
+        '- Tool read_sheet previously returned: {"rows": [1, 2]} '
+        '(tool_params: {"spreadsheet_id": "sheet-1"})\n'
+        "- Tool save previously returned no output "
+        '(tool_params: {"path": "a.txt"})\n'
+        "- Tool d previously returned: d output\n"
+        "- Tool e previously returned: e output\n"
+        "- Tool search previously returned: search output\n"
+        "- Tool f previously returned: f output"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ends", "lines"),
+    [
+        pytest.param(
+            [_usable(f"ok-{i}") for i in range(8)]
+            + [_stopped("book"), _paused("p-1"), _stopped("send"), _paused("p-2")]
+            + [{"tool_name": "silent", "success": True, "result": ""}],
+            [_usable_line(f"ok-{i}") for i in range(8)]
+            + [_stopped_line("book"), _stopped_line("send")],
+            id="calls_without_a_usable_result_displace_none",
+        ),
+        pytest.param(
+            [_stopped("book")] + [_usable(f"ok-{i}") for i in range(7)],
+            [_stopped_line("book")] + [_usable_line(f"ok-{i}") for i in range(7)],
+            id="stopped_call_stays_through_seven_later_results",
+        ),
+        pytest.param(
+            [_stopped("book")] + [_usable(f"ok-{i}") for i in range(8)],
+            [_usable_line(f"ok-{i}") for i in range(8)],
+            id="stopped_call_is_gone_after_eight_later_results",
+        ),
+        pytest.param(
+            [_usable("ok")] + [_stopped(f"book-{i}") for i in range(10)],
+            [_usable_line("ok")] + [_stopped_line(f"book-{i}") for i in range(2, 10)],
+            id="latest_eight_stopped_calls_are_kept",
+        ),
+        pytest.param(
+            [_stopped("book", id=1), _usable("ok")]
+            + [_stopped("book", id=1), _stopped("book", id=2)],
+            [
+                _usable_line("ok"),
+                _stopped_line("book", ' (tool_params: {"id": 1})'),
+                _stopped_line("book", ' (tool_params: {"id": 2})'),
+            ],
+            id="same_stopped_call_is_listed_once_at_its_latest",
+        ),
+        pytest.param(
+            [_usable("ok")] + [_paused("p")] * 31,
+            [_usable_line("ok")],
+            id="result_at_the_edge_of_the_window",
+        ),
+        pytest.param(
+            [_usable("ok")] + [_paused("p")] * 32,
+            None,
+            id="result_beyond_the_window",
+        ),
+        pytest.param(
+            [_usable("ok"), {**_paused("read"), "outcome_unknown": False}]
+            + ["text", ["outcome_unknown"], 7]
+            + [{"outcome_unknown": True}],
+            [_usable_line("ok")],
+            id="events_that_say_nothing_usable",
+        ),
+    ],
+)
+def test_context_lines_of_mixed_tool_ends(ends: list[Any], lines: list[str] | None):
+    assert _load_context(ends) == (
+        None if lines is None else CONTEXT_HEADER + "\n".join(lines)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_call_cut_by_a_stop_is_read_back_from_the_trace_store(
+    tmp_path, monkeypatch
+):
+    """The runtime writes the event, the default store saves it, the loader reads it."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'trace.db'}")
+    Base.metadata.create_all(bind=engine)
+    session_factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(trace_handlers, "get_db", lambda: iter([session_factory()]))
+    store = TraceDatabaseRuntime(None, use_async=False, limit=1)
+    monkeypatch.setattr(trace_handlers, "get_trace_database_runtime", lambda: store)
+    with session_factory() as db_session:
+        task_id = int(_create_task(db_session).id)
+
+    tracer = Tracer()
+    tracer.add_handler(trace_handlers.DatabaseTraceHandler(task_id))
+    runtime = PatternRuntime(execution_id=str(task_id), tracer=tracer)
+    signal = TurnStopSignal()
+    running = asyncio.Event()
+
+    async def book() -> None:
+        running.set()
+        await asyncio.Event().wait()
+
+    async def call() -> None:
+        active_turn_stop_signal.set(signal)
+        await runtime.run_tool_call(
+            book,
+            tool_call={
+                "name": "book",
+                "id": "call-1",
+                "invocation_id": "invocation-1",
+                "args": {
+                    "customer_id": "C-7",
+                    "api_key": "plain-credential",
+                    "lookup_key": "sk-live-not-a-real-key",
+                    "note": "call me back",
+                },
+            },
+        )
+
+    run = asyncio.create_task(call())
+    await asyncio.wait_for(running.wait(), timeout=10)
+    signal.request()
+    run.cancel()
+    await asyncio.wait([run], timeout=10)
+    assert run.cancelled()
+
+    with session_factory() as db_session:
+        [message] = load_task_execution_context_messages(db_session, task_id)
+    engine.dispose()
+    assert message["content"] == CONTEXT_HEADER + _stopped_line(
+        "book", ' (tool_params: {"customer_id": "C-7"})'
+    )
 
 
 def test_summarize_tool_event_uses_generic_fallback_for_unknown_tools():

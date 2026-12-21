@@ -990,7 +990,7 @@ def _mention_target(user: dict[str, Any]) -> dict[str, str] | None:
     profile = user.get("profile") or {}
     return {
         "id": uid,
-        "name": user.get("real_name") or profile.get("real_name") or "",
+        "name": profile.get("real_name") or user.get("real_name") or "",
         "display_name": profile.get("display_name") or "",
         "mention": f"<@{uid}>",
     }
@@ -1018,11 +1018,11 @@ def _lookup_by_name(query: str, deadline: float) -> str:
                     "Multiple Slack members match. Do not send. Ask for the exact email."
                 )
             match = target
-        cursor = page.get("response_metadata", {}).get("next_cursor", "")
+        cursor = page.get("response_metadata", {}).get("next_cursor")
+        if cursor is None or cursor == "":
+            return _success(**match) if match else _error(_MEMBER_NOT_FOUND)
         if not isinstance(cursor, str):
             raise ValueError("Invalid Slack cursor")
-        if not cursor:
-            return _success(**match) if match else _error(_MEMBER_NOT_FOUND)
         params = {"limit": 200, "cursor": cursor}
     return _error(_LOOKUP_INCOMPLETE)
 
@@ -1037,8 +1037,9 @@ _LOOKUP_INCOMPLETE = "Slack member lookup incomplete. Do not send. Ask for the e
 def slack_lookup_user(query: str) -> str:
     """Find one Slack member for an explicitly requested @mention.
     query: exact display name, full real name (case insensitive), or email.
-    Use only the returned mention in slack_post_message. On any error stop
-    before posting. Never guess a user ID or pick between namesakes.
+    Skip lookup if the intended member ID is already verified in this workspace.
+    Otherwise use the returned mention in slack_post_message. On any error
+    stop before posting. Never guess a user ID or pick between namesakes.
     """
     # A channel grant does not authorize reading the workspace directory.
     if _runtime_policy_installed():
@@ -1089,8 +1090,10 @@ def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
     slack_list_direct_messages' "user" field), or a channel name (e.g.
     "#incidents" or "incidents" — a bare name is normalized to "#incidents").
     text: the message body (plain text or Slack mrkdwn). Only when explicitly
-    asked to tag someone, call slack_lookup_user first and insert its exact
-    mention (<@USERID>), not plain @name. If lookup fails do not post.
+    asked to tag someone, use <@USERID>. Reuse an ID verified for that
+    person in the same workspace (e.g. mentions[].id from Slack history).
+    Otherwise call slack_lookup_user and insert its exact mention. Never guess
+    an ID, choose between namesakes, or post if the lookup fails.
     Do not turn quoted names or email addresses into mentions. Slack only
     notifies people already in the channel.
     thread_ts: optional parent message "ts" (from slack_get_channel_history,

@@ -4517,6 +4517,28 @@ def test_lookup_email_and_post_mention(monkeypatch):
     }
 
 
+def test_lookup_profile_full_name_takes_precedence(monkeypatch):
+    # users.list may use the display name as the top-level real_name.
+    member = dict(
+        _MEMBER,
+        real_name="Chelsea",
+        profile={"real_name": "Chelsea Smith", "display_name": "Chelsea"},
+    )
+    result, _ = _lookup(monkeypatch, "Chelsea Smith", _page(member))
+    assert result["name"] == "Chelsea Smith"
+    assert result["mention"] == "<@U123ABC>"
+
+
+@pytest.mark.parametrize("metadata", [{"next_cursor": None}, {}, {"next_cursor": ""}])
+def test_lookup_terminal_cursor_keeps_unique_match(monkeypatch, metadata):
+    last = MockResponse({"ok": True, "members": [], "response_metadata": metadata})
+    result, request = _lookup(
+        monkeypatch, "Chelsea", _page(_MEMBER, cursor="more"), last
+    )
+    assert request.call_count == 2
+    assert result["mention"] == "<@U123ABC>"
+
+
 @pytest.mark.parametrize("query", [" cheLSea ", "CHELSEA SMITH"])
 def test_lookup_member_pages_and_deduplicates(monkeypatch, query):
     member = dict(_MEMBER, id="W123ABC")
@@ -4582,6 +4604,8 @@ def test_lookup_duplicate_on_later_page(monkeypatch):
     "last",
     [
         _page(cursor="more"),
+        _page(cursor=False),
+        _page(cursor=0),
         MockResponse({"ok": True}),
         MockResponse(
             {"ok": True, "members": [], "response_metadata": {"next_cursor": 123}}
@@ -4626,7 +4650,11 @@ def test_lookup_blank_does_not_read_directory(monkeypatch):
 async def test_lookup_and_mention_guidance():
     tools = {t.name: t for t in await slack.mcp.list_tools()}
     assert tools["slack_lookup_user"].annotations.readOnlyHint
-    assert "slack_lookup_user" in tools["slack_post_message"].description
+    instructions = tools["slack_post_message"].description
+    assert "slack_lookup_user" in instructions
+    assert "same workspace" in instructions
+    assert "mentions[].id" in instructions
+    assert "never guess" in instructions.lower()
 
 
 @pytest.mark.parametrize("code", ["token_revoked", "invalid_auth", "token_expired"])

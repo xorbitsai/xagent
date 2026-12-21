@@ -608,8 +608,8 @@ def _project(
             if coverage is not None:
                 summary, transcript_floor, model_floor = coverage
 
-    # Recovered loads come only from the active suffix; covered history is
-    # represented by the summary, not re-materialized.
+    # V2 restores loads only from the active suffix after model_floor; the
+    # summary keeps load observations but pre-floor guidance stays lazy.
     loaded_skill_names = loaded_skill_names_from_tool_events(
         (str(event.kind), str(event.tool_attempt_id or event.event_id), _data(event))
         for event in events

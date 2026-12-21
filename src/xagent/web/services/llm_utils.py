@@ -90,6 +90,12 @@ def _web_bedrock_auth_mode(auth_mode: str | None) -> str:
     return "api_key" if normalized == "auto" else normalized
 
 
+def _is_positive_context_window(value: Any) -> bool:
+    """Whether a saved or catalog window is a usable positive token count."""
+
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _create_llm_instance(db_model: Model) -> BaseLLM:
     if db_model.category == "llm":
         config: ModelConfig = ChatModelConfig(
@@ -816,15 +822,30 @@ class UserAwareModelStorage:
             raise AutoModelUnavailableError("Auto model has no configured candidates")
 
         mode = str(config.mode or "routing")
-        # Routing picks among catalog profiles, so it needs the installed
-        # catalog. Sequential candidates carry their target's own modalities,
-        # so only routing needs each profile to describe its bound endpoint.
+        # Routing reads profiles directly; sequential needs the same catalog
+        # only when a saved target leaves its dispatch window unset.
+        needs_catalog = mode == "routing" or any(
+            candidate.target_model is not None
+            and candidate.routing_model_id
+            and not _is_positive_context_window(candidate.target_model.context_window)
+            for candidate in config.candidates
+        )
         catalog: Any = None
-        if mode == "routing":
+        if needs_catalog:
             try:
                 catalog = load_router_profile_catalog()
             except AutoModelDependencyError as exc:
-                raise AutoModelUnavailableError(str(exc)) from exc
+                if mode == "routing":
+                    raise AutoModelUnavailableError(str(exc)) from exc
+                logger.warning(
+                    "Auto profile catalog unavailable for recovery budget: %s", exc
+                )
+            except Exception as exc:  # noqa: BLE001 - recovery budget is best effort
+                if mode == "routing":
+                    raise
+                logger.warning(
+                    "Auto profile catalog unavailable for recovery budget: %s", exc
+                )
         targets_by_candidate: dict[str, ChatModelConfig] = {}
         profiles_by_candidate: dict[str, str] = {}
         modalities_by_candidate: dict[str, list[str]] = {}
@@ -852,13 +873,9 @@ class UserAwareModelStorage:
                     candidate.routing_model_id,
                 )
                 continue
-            if catalog is not None:
-                # The installed catalog need not be the one this binding was
-                # saved against: an xrouter-llm upgrade or downgrade can drop
-                # its profile or change the profile's input modalities, and
-                # the target's abilities can change while the profile is
-                # missing. Saving rejects such a binding; here it only takes
-                # this candidate out of routing so the others stay usable.
+            # Sequential candidates carry their own modalities; a newer catalog
+            # may not know this binding, so routing skips just that candidate.
+            if mode == "routing" and catalog is not None:
                 try:
                     validate_candidate_modalities(
                         catalog,
@@ -904,14 +921,19 @@ class UserAwareModelStorage:
         candidate_windows: list[int] = []
         for candidate_id, candidate_cfg in targets_by_candidate.items():
             window: Any = candidate_cfg.context_window
-            if not (
-                isinstance(window, int) and not isinstance(window, bool) and window > 0
-            ):
+            if not _is_positive_context_window(window):
                 window = None
                 if catalog is not None:
-                    profile = catalog.get(profiles_by_candidate[candidate_id])
+                    try:
+                        profile = catalog.get(profiles_by_candidate[candidate_id])
+                    except Exception:  # noqa: BLE001 - budget is best effort
+                        logger.warning(
+                            "Could not resolve Auto profile window for %r",
+                            profiles_by_candidate[candidate_id],
+                        )
+                        profile = None
                     window = getattr(profile, "context_length", None)
-            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            if _is_positive_context_window(window):
                 candidate_windows.append(window)
         recovery_context_window = min(candidate_windows) if candidate_windows else None
 

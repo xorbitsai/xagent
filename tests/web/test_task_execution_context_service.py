@@ -1,6 +1,7 @@
 import json
+import sys
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -1291,5 +1292,180 @@ async def test_auto_router_recovery_uses_smallest_candidate_window(
 
         assert state["skill_context"] is None
         assert state["loaded_skill_names"] == []
+    finally:
+        db_session.close()
+
+
+def _profile_catalog(profiles: dict[str, SimpleNamespace]) -> SimpleNamespace:
+    return SimpleNamespace(
+        known_model_ids=lambda: tuple(profiles),
+        get=profiles.__getitem__,
+    )
+
+
+def _install_fake_xrouter(
+    monkeypatch: pytest.MonkeyPatch, catalog: SimpleNamespace, seen: list[str]
+) -> None:
+    module = ModuleType("xrouter_llm")
+    module.default_models_dir = lambda: "/default/models"  # type: ignore[attr-defined]
+
+    def _load_benchmark_profiles(models_dir: str) -> SimpleNamespace:
+        seen.append(models_dir)
+        return catalog
+
+    module.load_benchmark_profiles = _load_benchmark_profiles  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "xrouter_llm", module)
+
+
+def _add_auto_owner(db_session, username: str) -> User:
+    owner = User(username=username, password_hash="hashed", is_admin=False)
+    db_session.add(owner)
+    db_session.commit()
+    db_session.refresh(owner)
+    return owner
+
+
+def _add_auto_target(db_session, owner: User, *, model_id: str, window: int | None):
+    target = Model(
+        model_id=model_id,
+        category="llm",
+        model_provider="openai",
+        model_name="gpt-4",
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        abilities=["chat"],
+        context_window=window,
+        is_active=True,
+    )
+    db_session.add(target)
+    db_session.flush()
+    db_session.add(
+        UserModel(
+            user_id=int(owner.id),
+            model_id=int(target.id),
+            is_owner=True,
+            can_edit=True,
+            can_delete=True,
+            is_shared=False,
+        )
+    )
+    db_session.commit()
+    return target
+
+
+def test_router_profile_catalog_honors_custom_models_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    catalog = _profile_catalog({"text-a": SimpleNamespace(input_modalities=("text",))})
+    seen: list[str] = []
+    _install_fake_xrouter(monkeypatch, catalog, seen)
+    monkeypatch.setenv("XAGENT_XROUTER_MODELS_DIR", str(tmp_path))
+
+    assert auto_model_service.load_router_profile_catalog() is catalog
+    assert seen == [str(tmp_path)]
+
+
+@pytest.mark.parametrize("saved_window", [None, 0])
+@pytest.mark.asyncio
+async def test_sequential_auto_profile_window_bounds_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, saved_window: int | None
+) -> None:
+    db_session = _create_db_session()
+    try:
+        owner = _add_auto_owner(db_session, f"profile-owner-{saved_window}")
+        target = _add_auto_target(
+            db_session,
+            owner,
+            model_id=f"profile-only-{saved_window}",
+            window=saved_window,
+        )
+        catalog = _profile_catalog(
+            {"text-a": SimpleNamespace(input_modalities=("text",), context_length=4096)}
+        )
+        seen: list[str] = []
+        _install_fake_xrouter(monkeypatch, catalog, seen)
+        monkeypatch.setenv("XAGENT_XROUTER_MODELS_DIR", str(tmp_path))
+
+        config = AutoModelService(db_session).upsert_config(
+            user_id=int(owner.id),
+            request=AutoModelConfigUpdate(
+                mode="sequential_failover",
+                candidates=[
+                    {"routing_model_id": "text-a", "target_model_id": int(target.id)}
+                ],
+            ),
+        )
+        router_llm = UserAwareModelStorage(db_session).get_llm_by_name_with_access(
+            config.router_model.model_id, int(owner.id)
+        )
+
+        assert set(seen) == {str(tmp_path)}
+        assert router_llm is not None
+        # The window comes from the profile the router reads at dispatch.
+        assert router_llm.context_window is None
+        assert model_context_tokens(router_llm) == 4096
+
+        content = _code_table_content()
+        manager = _SkillManager({"table": {"name": "table", "content": content}})
+        monkeypatch.setattr(
+            context_service, "create_skill_manager", lambda **_: manager
+        )
+        snapshot = context_service.TaskExecutionRecoverySnapshot(
+            loaded_skill_names=("table",),
+            user_id=int(owner.id),
+            allowed_skills=("table",),
+        )
+
+        state = await context_service.materialize_task_execution_recovery_state(
+            snapshot, max_context_tokens=model_context_tokens(router_llm)
+        )
+
+        assert state["skill_context"] is None
+        assert state["loaded_skill_names"] == []
+    finally:
+        db_session.close()
+
+
+@pytest.mark.asyncio
+async def test_sequential_auto_survives_unreadable_profile_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session = _create_db_session()
+    try:
+        owner = _add_auto_owner(db_session, "missing-catalog-owner")
+        target = _add_auto_target(
+            db_session, owner, model_id="missing-catalog", window=None
+        )
+        catalog = _profile_catalog(
+            {"text-a": SimpleNamespace(input_modalities=("text",))}
+        )
+        monkeypatch.setattr(
+            auto_model_service, "load_router_profile_catalog", lambda: catalog
+        )
+        config = AutoModelService(db_session).upsert_config(
+            user_id=int(owner.id),
+            request=AutoModelConfigUpdate(
+                mode="sequential_failover",
+                candidates=[
+                    {"routing_model_id": "text-a", "target_model_id": int(target.id)}
+                ],
+            ),
+        )
+
+        def _raise_missing_catalog() -> None:
+            raise FileNotFoundError("catalog missing")
+
+        monkeypatch.setattr(
+            auto_model_service,
+            "load_router_profile_catalog",
+            _raise_missing_catalog,
+        )
+        router_llm = UserAwareModelStorage(db_session).get_llm_by_name_with_access(
+            config.router_model.model_id, int(owner.id)
+        )
+
+        assert router_llm is not None
+        assert router_llm.context_window is None
+        assert getattr(router_llm, "recovery_context_window", None) is None
     finally:
         db_session.close()

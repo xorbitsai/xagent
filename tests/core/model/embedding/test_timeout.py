@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -13,6 +13,7 @@ import requests
 from xagent.core.agent import ExecutionContext
 from xagent.core.agent.context import enrichment
 from xagent.core.agent.context.execution import TURN_CONTEXT_METADATA_KEY
+from xagent.core.memory.core import MemoryNote
 from xagent.core.memory.lancedb import LanceDBMemoryStore
 from xagent.core.model.embedding import (
     DEFAULT_EMBEDDING_TIMEOUT,
@@ -66,7 +67,7 @@ async def test_memory_enrichment_degrades_gracefully_on_embedding_timeout(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A timed-out embedding request degrades to 0 memories without blocking."""
+    """A timed-out embedding request degrades without starting a second full wait."""
     config = EmbeddingModelConfig(
         id=f"test-{provider}",
         model_name="text-embedding-test",
@@ -83,10 +84,15 @@ async def test_memory_enrichment_degrades_gracefully_on_embedding_timeout(
     )
     ctx = ExecutionContext(execution_id="task-timeout")
 
+    fake_now = [0.0]
     seen_timeouts: list[Any] = []
 
     def timed_out_post(*args: Any, **kwargs: Any) -> Any:
-        seen_timeouts.append(kwargs.get("timeout"))
+        timeout = kwargs.get("timeout")
+        seen_timeouts.append(timeout)
+        assert isinstance(timeout, tuple) and len(timeout) == 2
+        # Simulate the first lookup actually consuming its full read timeout.
+        fake_now[0] += timeout[1]
         raise requests.exceptions.ReadTimeout("upstream embedding hung")
 
     with patch("requests.Session.post", side_effect=timed_out_post):
@@ -96,13 +102,129 @@ async def test_memory_enrichment_degrades_gracefully_on_embedding_timeout(
                 query="Hi",
                 category="react_memory",
                 memory_store=store,
+                include_general=True,
             ),
             timeout=2.0,
         )
 
     assert memories == []
-    assert seen_timeouts == [(5.0, 5.0), (5.0, 5.0)]
+    assert seen_timeouts == [(5.0, 5.0)]
+    assert fake_now[0] == 5.0
     assert "RuntimeError; timeout" in caplog.text
+
+
+@pytest.mark.parametrize("provider", ["dashscope", "openai-compatible"])
+async def test_memory_enrichment_general_fallback_reuses_timeout_and_lexical_results(
+    provider: str,
+    tmp_path: Path,
+) -> None:
+    """After a category embedding timeout, general fallback uses text search without re-embedding."""
+    config = EmbeddingModelConfig(
+        id=f"test-{provider}-lexical",
+        model_name="text-embedding-test",
+        model_provider=provider,
+        api_key="test_key",
+        base_url="https://example.com/v1",
+        dimension=4,
+        timeout=5.0,
+    )
+    store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="memories",
+        embedding_model=config,
+    )
+    with patch.object(store, "_get_embedding", return_value=[0.1, 0.2, 0.3, 0.4]):
+        assert store.add(
+            MemoryNote(content="Hi from general memory", category="general")
+        ).success
+
+    ctx = ExecutionContext(execution_id="task-timeout-lexical")
+    fake_now = [0.0]
+    seen_timeouts: list[Any] = []
+
+    def timed_out_post(*args: Any, **kwargs: Any) -> Any:
+        timeout = kwargs.get("timeout")
+        seen_timeouts.append(timeout)
+        assert isinstance(timeout, tuple) and len(timeout) == 2
+        fake_now[0] += timeout[1]
+        raise requests.exceptions.ReadTimeout("upstream embedding hung")
+
+    with patch("requests.Session.post", side_effect=timed_out_post):
+        memories = await asyncio.wait_for(
+            enrichment.enrich_context_with_memory(
+                context=ctx,
+                query="Hi",
+                category="react_memory",
+                memory_store=store,
+                include_general=True,
+            ),
+            timeout=2.0,
+        )
+
+    assert [memory["content"] for memory in memories] == ["Hi from general memory"]
+    assert seen_timeouts == [(5.0, 5.0)]
+    assert fake_now[0] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("provider", "response_body"),
+    [
+        (
+            "dashscope",
+            {"output": {"embeddings": [{"embedding": [0.1, 0.2, 0.3, 0.4]}]}},
+        ),
+        ("openai-compatible", {"data": [{"embedding": [0.1, 0.2, 0.3, 0.4]}]}),
+    ],
+)
+async def test_memory_enrichment_reuses_successful_query_embedding_for_general_lookup(
+    provider: str,
+    response_body: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """When category lookup succeeds with fewer than limit rows, general reuses the vector."""
+    config = EmbeddingModelConfig(
+        id=f"test-{provider}-reuse",
+        model_name="text-embedding-test",
+        model_provider=provider,
+        api_key="test_key",
+        base_url="https://example.com/v1",
+        dimension=4,
+        timeout=5.0,
+    )
+    store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="memories",
+        embedding_model=config,
+    )
+    with patch.object(store, "_get_embedding", return_value=[0.1, 0.2, 0.3, 0.4]):
+        assert store.add(
+            MemoryNote(content="general vector note", category="general")
+        ).success
+
+    ctx = ExecutionContext(execution_id="task-reuse-embedding")
+    seen_timeouts: list[Any] = []
+
+    def ok_post(*args: Any, **kwargs: Any) -> Any:
+        seen_timeouts.append(kwargs.get("timeout"))
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = response_body
+        return response
+
+    with patch("requests.Session.post", side_effect=ok_post):
+        memories = await asyncio.wait_for(
+            enrichment.enrich_context_with_memory(
+                context=ctx,
+                query="unrelated phrasing",
+                category="react_memory",
+                memory_store=store,
+                include_general=True,
+            ),
+            timeout=2.0,
+        )
+
+    assert [memory["content"] for memory in memories] == ["general vector note"]
+    assert seen_timeouts == [(5.0, 5.0)]
 
 
 @pytest.mark.parametrize("provider", ["dashscope", "openai-compatible"])

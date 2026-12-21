@@ -2,7 +2,7 @@ import math
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple, Union
 
-from ..public_requests import model_request_budget
+from ..public_requests import BudgetedTimeout, model_request_budget
 
 DEFAULT_EMBEDDING_CONNECT_TIMEOUT: float = 10.0
 DEFAULT_EMBEDDING_READ_TIMEOUT: float = 30.0
@@ -41,15 +41,15 @@ def normalize_embedding_timeout(
 
 def resolve_embedding_request_timeout(
     timeout: Tuple[float, float],
-) -> Tuple[float, float]:
+) -> BudgetedTimeout:
     """Return the per-request ``(connect, read)`` timeout, bounded by any recall budget."""
     budget = model_request_budget.get()
     if budget is None:
-        return timeout
+        return BudgetedTimeout(timeout[0], timeout[1])
     remaining = budget()
     if remaining <= 0:
         raise TimeoutError("Model request budget exhausted")
-    return (min(timeout[0], remaining), min(timeout[1], remaining))
+    return BudgetedTimeout(min(timeout[0], remaining), min(timeout[1], remaining))
 
 
 class InvalidEmbeddingResponseError(RuntimeError):

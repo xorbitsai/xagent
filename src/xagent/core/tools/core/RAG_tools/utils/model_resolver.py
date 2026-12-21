@@ -34,7 +34,10 @@ from xagent.core.model.chat.basic.adapter import create_base_llm
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.langchain import create_base_chat_model_with_retry
 from xagent.core.model.embedding.adapter import create_embedding_adapter
-from xagent.core.model.embedding.base import BaseEmbedding
+from xagent.core.model.embedding.base import (
+    DEFAULT_EMBEDDING_READ_TIMEOUT,
+    BaseEmbedding,
+)
 from xagent.core.model.model import (
     ChatModelConfig,
     EmbeddingModelConfig,
@@ -469,12 +472,14 @@ def resolve_embedding_from_env(
     # URL must be specific to embedding service, no fallback to generic DASHSCOPE_BASE_URL
     # Priority: parameter > env var
     base = base_url or os.getenv("DASHSCOPE_EMBEDDING_BASE_URL")
-    timeout_val = (
-        (timeout_sec if timeout_sec is not None else None)
-        or os.getenv("DASHSCOPE_EMBEDDING_TIMEOUT")
-        or os.getenv("DASHSCOPE_TIMEOUT")
+    env_timeout = os.getenv("DASHSCOPE_EMBEDDING_TIMEOUT") or os.getenv(
+        "DASHSCOPE_TIMEOUT"
     )
-    timeout = float(timeout_val) if timeout_val else 180.0
+    timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else (float(env_timeout) if env_timeout else DEFAULT_EMBEDDING_READ_TIMEOUT)
+    )
     # Priority: parameter > env var
     dim_val = os.getenv("DASHSCOPE_EMBEDDING_DIMENSION")
     dim = dimension if dimension is not None else (int(dim_val) if dim_val else None)

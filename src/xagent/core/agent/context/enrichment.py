@@ -15,6 +15,7 @@ from ...agent.trace import (
     trace_memory_retrieve_end,
     trace_memory_retrieve_start,
 )
+from ...memory.base import memory_lookup_embedding_cache
 from ...model.chat.token_context import TokenUsage, get_token_usage, set_token_usage
 from ...model.public_requests import model_request_budget
 from ...user_context import current_user_id
@@ -643,32 +644,33 @@ def lookup_relevant_memories(
     if not callable(search):
         return []
 
-    memories = search(
-        query=query,
-        k=limit,
-        filters=filters or None,
-        similarity_threshold=similarity_threshold,
-    )
-    # A full category page already fills ``memories[:limit]``, so the general
-    # lookup below could only contribute rows that get truncated away. Skip it:
-    # it can still expire or fail, and that failure would discard these
-    # complete notes and cache an empty recall for the turn.
-    if (
-        include_general
-        and category != "general"
-        and len(memories) < limit
-        and (remaining is None or remaining())
-    ):
-        # Keep ``k=limit`` while the page is partial: LanceDB post-filters ANN
-        # results, so asking only for the missing rows can return nothing.
-        memories.extend(
-            search(
-                query=query,
-                k=limit,
-                filters={"category": "general"},
-                similarity_threshold=similarity_threshold,
-            )
+    with memory_lookup_embedding_cache():
+        memories = search(
+            query=query,
+            k=limit,
+            filters=filters or None,
+            similarity_threshold=similarity_threshold,
         )
+        # A full category page already fills ``memories[:limit]``, so the general
+        # lookup below could only contribute rows that get truncated away. Skip it:
+        # it can still expire or fail, and that failure would discard these
+        # complete notes and cache an empty recall for the turn.
+        if (
+            include_general
+            and category != "general"
+            and len(memories) < limit
+            and (remaining is None or remaining())
+        ):
+            # Keep ``k=limit`` while the page is partial: LanceDB post-filters ANN
+            # results, so asking only for the missing rows can return nothing.
+            memories.extend(
+                search(
+                    query=query,
+                    k=limit,
+                    filters={"category": "general"},
+                    similarity_threshold=similarity_threshold,
+                )
+            )
     return [_memory_note_to_dict(memory) for memory in memories[:limit]]
 
 

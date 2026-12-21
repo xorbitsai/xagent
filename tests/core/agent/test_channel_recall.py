@@ -29,6 +29,7 @@ from xagent.core.model.chat.token_context import (
     add_media_usage,
     token_context,
 )
+from xagent.core.model.embedding import DashScopeEmbedding, OpenAIEmbedding
 from xagent.core.user_context import current_user_id
 from xagent.core.utils import public_requests as transport
 from xagent.web.user_isolated_memory import UserContext, UserIsolatedMemoryStore
@@ -426,6 +427,88 @@ def test_redirect_hops_recompute_only_a_generated_timeout(
         assert response.status_code == 200
         # A caller-supplied timeout is forwarded unchanged to every hop.
         assert timeouts == [1.0, 1.0]
+
+        timeouts.clear()
+        urls.clear()
+        remaining[0] = 2.0
+        response = session.post("https://example.com/embeddings", timeout=(0.5, 1.0))
+        assert response.status_code == 200
+        # An explicit caller-supplied tuple timeout is also preserved unchanged.
+        assert timeouts == [(0.5, 1.0), (0.5, 1.0)]
+    finally:
+        public_requests.model_request_budget.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("client_cls", "base_url", "body"),
+    [
+        (
+            DashScopeEmbedding,
+            "https://example.com/dashscope/embeddings",
+            b'{"output": {"embeddings": [{"embedding": [0.1, 0.2]}]}}',
+        ),
+        (
+            OpenAIEmbedding,
+            "https://example.com/v1",
+            b'{"data": [{"embedding": [0.1, 0.2]}]}',
+        ),
+    ],
+)
+def test_redirect_hops_recompute_embedding_timeout_from_remaining_budget(
+    client_cls: type[DashScopeEmbedding] | type[OpenAIEmbedding],
+    base_url: str,
+    body: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Embedding clients clamp both timeout components on every redirect hop."""
+    timeouts: list[Any] = []
+    urls: list[str | None] = []
+    remaining = [1.5]
+    next_remaining = [0.2]
+
+    def send(self: Any, request: Any, **kwargs: Any) -> Any:
+        timeouts.append(kwargs.get("timeout"))
+        urls.append(request.url)
+        response = transport.Response()
+        response.request = request
+        response.url = request.url
+        if len(timeouts) == 1:
+            response.status_code = 307
+            response.headers["location"] = f"{request.url}?hop=2"
+            remaining[0] = next_remaining[0]
+        else:
+            response.status_code = 200
+            response._content = body
+        return response
+
+    monkeypatch.setattr(transport._PublicAdapter, "send", send)
+    token = public_requests.model_request_budget.set(lambda: remaining[0])
+    try:
+        client = client_cls(api_key="test-key", base_url=base_url)
+        assert client.encode("Hello") == [0.1, 0.2]
+        assert len(urls) == 2
+        assert urls[1] == f"{urls[0]}?hop=2"
+        assert timeouts == [(1.5, 1.5), (0.2, 0.2)]
+
+        # A configured connect timeout smaller than the remaining budget is not widened.
+        timeouts.clear()
+        urls.clear()
+        remaining[0] = 1.5
+        next_remaining[0] = 0.2
+        tight_connect = client_cls(
+            api_key="test-key", base_url=base_url, timeout=(0.1, 10.0)
+        )
+        assert tight_connect.encode("Hello") == [0.1, 0.2]
+        assert timeouts == [(0.1, 1.5), (0.1, 0.2)]
+
+        # An exhausted budget after hop 1 stops hop 2 before it reaches the adapter.
+        timeouts.clear()
+        urls.clear()
+        remaining[0] = 1.5
+        next_remaining[0] = 0.0
+        with pytest.raises(RuntimeError, match="Model request budget exhausted"):
+            client.encode("Hello")
+        assert timeouts == [(1.5, 1.5)]
     finally:
         public_requests.model_request_budget.reset(token)
 

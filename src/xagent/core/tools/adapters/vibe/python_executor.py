@@ -18,7 +18,6 @@ from ...artifacts import (
     changed_generated_artifact_files,
     snapshot_generated_artifact_files,
 )
-from ...core.python_executor import PythonExecutorCore
 from ...core.python_subprocess import run_python_code_in_subprocess
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 from .function import FunctionTool
@@ -30,10 +29,6 @@ _REJECT_RAW_PYTHON_CONTROLS: ContextVar[bool] = ContextVar(
     "xagent_reject_raw_python_controls", default=False
 )
 _ALLOWED_PYTHON_CONTROLS = frozenset("\t\r\n")
-# Names of the tools that run caller-supplied Python source through this
-# executor. Matching the emitted name keeps the check on the exact tools and
-# keeps wrapper-forwards (the sandbox wrapper forwards ``name``) covered.
-PYTHON_EXECUTOR_TOOL_NAMES = frozenset({"python_executor", "execute_python_code"})
 # A pending ReAct call whose source was rejected before NUL stripping. It is
 # set only by ``_normalize_tool_calls`` on a freshly built call record, never
 # copied from model-supplied arguments, so a model cannot forge it. A plain
@@ -73,54 +68,44 @@ def reject_raw_python_controls() -> Iterator[None]:
         _REJECT_RAW_PYTHON_CONTROLS.reset(token)
 
 
-def _raw_control_character_or_none(code: str) -> str | None:
-    for character in code:
-        if character not in _ALLOWED_PYTHON_CONTROLS and ord(character) < 0x20:
-            return character
-    return None
+def _has_raw_control_character(code: str) -> bool:
+    return any(
+        ord(character) < 0x20 and character not in _ALLOWED_PYTHON_CONTROLS
+        for character in code
+    )
 
 
 def _reject_raw_python_controls_in_code(code: str) -> None:
-    if not _REJECT_RAW_PYTHON_CONTROLS.get():
-        return
-    if _raw_control_character_or_none(code) is not None:
+    if _REJECT_RAW_PYTHON_CONTROLS.get() and _has_raw_control_character(code):
         raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
 
 
-def rejection_marker_for_python_tool_call(
-    tool_name: Any, arguments: Mapping[str, Any]
-) -> dict[str, Any] | None:
-    """Return the internal rejection marker for a Python call, if any.
+def is_python_executor_tool(tool: object) -> bool:
+    if isinstance(tool, (PythonExecutorTool, PythonExecutorFunctionTool)):
+        return True
+    from .sandboxed_tool.sandboxed_tool_wrapper import SandboxedToolWrapper
 
-    Runs on the arguments decoded from the model response and before any NUL
-    stripping, while rejection is enabled by ``reject_raw_python_controls``.
-    Only the exact tools in ``PYTHON_EXECUTOR_TOOL_NAMES`` qualify. The marker
-    carries no source, so the caller can drop the arguments without keeping
-    either the original or a rewritten ``code`` value.
-    """
+    return isinstance(tool, SandboxedToolWrapper) and isinstance(
+        tool._reconstruction_target,
+        (PythonExecutorTool, PythonExecutorFunctionTool),
+    )
+
+
+def has_rejected_python_source(arguments: Mapping[str, object]) -> bool:
     if not _REJECT_RAW_PYTHON_CONTROLS.get():
-        return None
-    if tool_name not in PYTHON_EXECUTOR_TOOL_NAMES:
-        return None
+        return False
     # NUL stripping cleans keys too, so ``co\x00de`` becomes ``code``. Mirror
     # ``_without_nul`` exactly: walk the mapping in order and let the last key
     # that cleans to ``code`` win, so a check cannot diverge from which value
     # the executor would actually receive.
-    code: Any = None
-    code_found = False
+    code: object = None
     for key, value in arguments.items():
         if isinstance(key, str) and key.replace("\x00", "") == "code":
             code = value
-            code_found = True
-    if not code_found:
-        return None
-    if not isinstance(code, str) or _raw_control_character_or_none(code) is None:
-        return None
-    return {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
+    return isinstance(code, str) and _has_raw_control_character(code)
 
 
-def raise_if_python_tool_call_rejected(tool_call: Mapping[str, Any]) -> None:
-    """Raise the source-free rejection error for a marked pending call."""
+def raise_if_python_tool_call_rejected(tool_call: Mapping[str, object]) -> None:
     if tool_call.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is True:
         raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
 
@@ -134,7 +119,7 @@ class PythonExecutorFunctionTool(FunctionTool):
         # FunctionTool validates in the caller's context and only then runs the
         # callable in a fresh one, so checking the Pydantic-parsed field here
         # sees bytes/bytearray coerced to ``str`` before that context is lost.
-        code = getattr(parsed_args, "code", None)
+        code = getattr(parsed_args, "code")
         if isinstance(code, str):
             _reject_raw_python_controls_in_code(code)
 
@@ -241,6 +226,8 @@ class PythonExecutorTool(AbstractBaseTool):
         if in_sandbox_tool_runner():
             # The sandbox wrapper already bounds this runner process; a second
             # interpreter here would only add startup cost.
+            from ...core.python_executor import PythonExecutorCore
+
             return PythonExecutorCore(working_directory).execute_code(
                 code, capture_output
             )

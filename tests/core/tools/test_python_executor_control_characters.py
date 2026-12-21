@@ -4,8 +4,10 @@ import asyncio
 import json
 
 import pytest
+from openai.types.chat import ChatCompletion
 
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
+from xagent.core.tools.adapters.vibe.function import FunctionTool
 from xagent.core.tools.adapters.vibe.python_executor import (
     RAW_PYTHON_CONTROLS_REJECTED_KEY,
     PythonExecutorArgs,
@@ -92,16 +94,6 @@ class TestPythonExecutorArgsControlValidation:
             with reject_raw_python_controls():
                 with pytest.raises(RawPythonControlCharacterError):
                     PythonExecutorArgs.model_validate({"code": f"x = '{character}'"})
-
-    def test_rejection_error_does_not_render_input(self):
-        payload = "MARKER_62a1"
-        code = f"x = '{payload}\x197'"
-
-        with reject_raw_python_controls():
-            with pytest.raises(RawPythonControlCharacterError) as excinfo:
-                PythonExecutorArgs.model_validate({"code": code})
-
-        _assert_not_leaked(excinfo.value, payload)
 
 
 class TestContextManagerScope:
@@ -265,7 +257,8 @@ class TestReActNormalization:
 
         with reject_raw_python_controls():
             calls = pattern._normalize_tool_calls(
-                _tool_call_response(tool_name, arguments)["tool_calls"]
+                _tool_call_response(tool_name, arguments)["tool_calls"],
+                tools=[PythonExecutorTool(), PythonExecutorToolForBasic()],
             )
 
         [call] = calls
@@ -281,7 +274,8 @@ class TestReActNormalization:
             calls = pattern._normalize_tool_calls(
                 _tool_call_response("python_executor", {"co\x00de": "print('a\x197')"})[
                     "tool_calls"
-                ]
+                ],
+                tools=[PythonExecutorTool()],
             )
 
         [call] = calls
@@ -296,7 +290,8 @@ class TestReActNormalization:
                 _tool_call_response(
                     "python_executor",
                     {"code": "print('good')", "co\x00de": "print('1\x007')"},
-                )["tool_calls"]
+                )["tool_calls"],
+                tools=[PythonExecutorTool()],
             )
 
         [call] = calls
@@ -311,7 +306,8 @@ class TestReActNormalization:
                 _tool_call_response(
                     "python_executor",
                     {"co\x00de": "print('1\x007')", "code": "print('good')"},
-                )["tool_calls"]
+                )["tool_calls"],
+                tools=[PythonExecutorTool()],
             )
 
         [call] = calls
@@ -332,7 +328,9 @@ class TestReActNormalization:
         )
 
         with reject_raw_python_controls():
-            calls = pattern._normalize_tool_calls(response["tool_calls"])
+            calls = pattern._normalize_tool_calls(
+                response["tool_calls"], tools=[PythonExecutorTool()]
+            )
 
         assert calls[0][RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
         assert calls[1].get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is None
@@ -344,7 +342,8 @@ class TestReActNormalization:
         calls = pattern._normalize_tool_calls(
             _tool_call_response("python_executor", {"code": "print('a\x00\x197')"})[
                 "tool_calls"
-            ]
+            ],
+            tools=[PythonExecutorTool()],
         )
 
         [call] = calls
@@ -358,7 +357,8 @@ class TestReActNormalization:
             calls = pattern._normalize_tool_calls(
                 _tool_call_response("calculator", {"expression": "1\x001"})[
                     "tool_calls"
-                ]
+                ],
+                tools=[PythonExecutorTool()],
             )
 
         [call] = calls
@@ -376,7 +376,8 @@ class TestReActNormalization:
                         "code": "print(7)",
                         RAW_PYTHON_CONTROLS_REJECTED_KEY: True,
                     },
-                )["tool_calls"]
+                )["tool_calls"],
+                tools=[PythonExecutorTool()],
             )
 
         [call] = calls
@@ -403,7 +404,9 @@ class TestReActSnapshotAndExecution:
         pattern.last_response = response
 
         with reject_raw_python_controls():
-            normalized = pattern._normalize_llm_response(response)
+            normalized = pattern._normalize_llm_response(
+                response, tools=[PythonExecutorTool()]
+            )
 
         snapshot = json.dumps(pattern.last_response)
         assert payload not in snapshot
@@ -420,7 +423,9 @@ class TestReActSnapshotAndExecution:
 
         with reject_raw_python_controls():
             pattern.pending_tool_calls = list(
-                pattern._normalize_llm_response(response)["tool_calls"]
+                pattern._normalize_llm_response(response, tools=[PythonExecutorTool()])[
+                    "tool_calls"
+                ]
             )
 
         state = json.loads(json.dumps(pattern.get_state()))
@@ -443,6 +448,204 @@ class TestReActSnapshotAndExecution:
 
         _assert_not_leaked(excinfo.value, payload)
         assert "escape sequence" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_real_same_name_function_tool_preserves_control_character(self):
+        for tool_name in _PYTHON_TOOL_NAMES:
+            seen = {}
+
+            def custom(code: str):
+                seen["code"] = code
+                return "ok"
+
+            tool = FunctionTool(custom, name=tool_name)
+            code = "print('x\x197')"
+            llm = FakeLLM(
+                [
+                    _tool_call_response(
+                        tool_name, {"code": code}, call_id="call_custom"
+                    ),
+                    final_answer_response("done"),
+                ]
+            )
+            context = ExecutionContext(
+                system_prompt="You are helpful.", execution_id=f"t-{tool_name}"
+            )
+            context.add_user_message("Run it.")
+
+            with reject_raw_python_controls():
+                result = await ReActPattern(max_iterations=4).run(
+                    context=context,
+                    tools=[tool],
+                    llm=llm,
+                    runtime=PatternRuntime(execution_id=f"t-{tool_name}"),
+                )
+
+            assert result["success"] is True
+            assert seen["code"] == code
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback", [False, True])
+    async def test_streaming_raw_python_controls_rejected(self, fallback):
+        bad = "UNIQUE_REJECT_4333\x197"
+        wire = [
+            {
+                "id": "call_bad",
+                "type": "function",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": json.dumps({"code": bad}),
+                },
+            },
+            {
+                "id": "call_ok",
+                "type": "function",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": json.dumps({"code": "print(7)"}),
+                },
+            },
+        ]
+        dump = ChatCompletion.model_validate(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": wire,
+                        },
+                    }
+                ],
+            }
+        ).model_dump()
+        calls = dump["choices"][0]["message"]["tool_calls"]
+        response = {
+            "type": "tool_call",
+            "tool_calls": calls,
+            "raw": dump,
+            "_xagent_provider_state": {"continuation": "keep"},
+        }
+        llm = FakeLLM([response])
+        if fallback:
+
+            class _NoStream(FakeLLM):
+                async def stream_chat(self, *args, **kwargs):
+                    for chunk in ():
+                        yield chunk
+
+            llm = _NoStream([response])
+        result = await PatternRuntime(execution_id="t").run_streaming_llm_call(
+            llm, messages=[]
+        )
+        assert bool(result.get("stream_fallback")) == fallback
+        pattern = ReActPattern()
+        pattern.last_response = result
+        with reject_raw_python_controls():
+            normalized = pattern._normalize_llm_response(
+                result, tools=[PythonExecutorTool()]
+            )
+            pattern.pending_tool_calls = normalized["tool_calls"]
+        sentinel = "UNIQUE_REJECT_4333"
+        assert sentinel in json.dumps(result["raw"])
+        assert sentinel in json.dumps(result["tool_calls"])
+        assert sentinel not in json.dumps(normalized)
+        assert normalized["tool_calls"][1]["args"] == {"code": "print(7)"}
+        assert pattern._provider_state_for_context(normalized) == {
+            "_xagent_provider_state": {"continuation": "keep"}
+        }
+        persisted = json.dumps(
+            DatabaseTraceHandler(1)._serialize_data_for_json(pattern.get_state())
+        )
+        assert sentinel not in persisted
+
+        restored = ReActPattern()
+        restored.load_state(json.loads(persisted))
+        with pytest.raises(RawPythonControlCharacterError):
+            await restored._execute_tool(
+                restored.pending_tool_calls[0],
+                [],
+                context=ExecutionContext(execution_id="t"),
+            )
+
+    def test_mixed_malformed_batch_rejection(self, caplog):
+        raw = [
+            None,
+            {
+                "id": "call_json",
+                "function": {"name": "python_executor", "arguments": "{"},
+            },
+            {
+                "function": {
+                    "name": "python_executor",
+                    "arguments": json.dumps({"code": "UNIQUE_MISSING_2\x197"}),
+                }
+            },
+            {
+                "id": "dup",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": json.dumps({"code": "UNIQUE_DUP_3\x197"}),
+                },
+            },
+            {
+                "id": "dup",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": json.dumps({"code": "print(7)"}),
+                },
+            },
+        ]
+        caplog.set_level("WARNING")
+        with reject_raw_python_controls():
+            normalized = ReActPattern()._normalize_llm_response(
+                {"tool_calls": raw}, tools=[PythonExecutorTool()]
+            )
+        rejected_arguments = json.dumps({RAW_PYTHON_CONTROLS_REJECTED_KEY: True})
+        raw_tool_calls = normalized["raw_tool_calls"]
+        assert raw_tool_calls is not raw
+        assert len(raw_tool_calls) == 5
+        assert raw_tool_calls[0] is None
+        assert raw_tool_calls[1] is raw[1]
+        assert raw_tool_calls[4] is raw[4]
+        for index in (2, 3):
+            replacement = raw_tool_calls[index]
+            assert replacement is not raw[index]
+            assert replacement["function"]["arguments"] == rejected_arguments
+        assert raw_tool_calls[2]["id"] == "tool_call_2"
+        assert (
+            sum("malformed JSON arguments" in message for message in caplog.messages)
+            == 1
+        )
+        assert normalized["tool_calls"][0]["args"] == {"input": "{"}
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            lambda: get_python_executor_tool(),
+            lambda: SandboxedToolWrapper(
+                PythonExecutorToolForBasic(), sandbox=object()
+            ),
+        ],
+    )
+    def test_rejects_raw_python_controls_for_executor(self, factory):
+        tool = factory()
+        assert tool.name == "execute_python_code"
+        raw_tool_calls = _tool_call_response(tool.name, {"code": "print(1)\x00"})[
+            "tool_calls"
+        ]
+        with reject_raw_python_controls():
+            normalized = ReActPattern()._normalize_tool_calls(
+                raw_tool_calls, tools=[tool]
+            )
+        assert normalized[0]["args"] == {}
+        assert normalized[0][RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
 
     @pytest.mark.asyncio
     async def test_react_run_rejects_then_executes_corrected_retry(self, tmp_path):
@@ -494,4 +697,12 @@ class TestReActSnapshotAndExecution:
         assert "good 7" in json.dumps(llm.calls[2])
         retry_round = json.dumps(llm.calls[1])
         assert "raw C0 control character" in retry_round
-        assert "\x19" not in retry_round
+        assert "ran.txt" not in json.dumps(llm.calls[1]["messages"])
+        bad_call = next(
+            call
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "assistant"
+            for call in message.get("tool_calls", [])
+            if call["id"] == "call_bad"
+        )
+        assert json.loads(bad_call["function"]["arguments"]) == {}

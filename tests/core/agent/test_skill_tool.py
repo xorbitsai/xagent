@@ -158,6 +158,39 @@ async def test_load_skill_rejects_unknown_and_disallowed_skills() -> None:
     assert SKILL_CONTEXT_METADATA_KEY not in restricted_context.metadata
 
 
+@pytest.mark.asyncio
+async def test_dag_sibling_steps_do_not_share_newly_loaded_skills() -> None:
+    root = ExecutionContext(system_prompt="Base prompt.", execution_id="dag-root")
+    manager = FakeSkillManager([WRITER_SKILL, CODER_SKILL])
+    root_tool = await build_load_skill_tool(skill_manager=manager, context=root)
+    assert root_tool is not None
+    root.metadata[LOADED_SKILLS_METADATA_KEY] = ["writer"]
+
+    first = root.create_child_context()
+    second = root.create_child_context()
+    first_tool = LoadSkillTool(skill_manager=manager, context=first)
+    second_tool = LoadSkillTool(skill_manager=manager, context=second)
+
+    loaded = await first_tool.execute(skill_name="coder")
+
+    assert loaded["success"] is True
+    assert first.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+    assert second.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+    assert root.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer"]
+
+    second.add_user_message("step")
+    system_content = second.get_messages_for_llm()[0]["content"]
+    assert "- coder: Writes code" in system_content
+    assert "- writer" not in system_content
+
+    result = await second_tool.execute(skill_name="coder")
+
+    assert result["success"] is True
+    assert "already loaded" not in result["message"]
+    assert "Prefer small functions." in second.metadata[SKILL_CONTEXT_METADATA_KEY]
+    assert second.metadata[LOADED_SKILLS_METADATA_KEY] == ["writer", "coder"]
+
+
 def test_skill_index_renders_into_system_context() -> None:
     context = ExecutionContext(system_prompt="Base prompt.")
     context.metadata[SKILL_INDEX_METADATA_KEY] = [

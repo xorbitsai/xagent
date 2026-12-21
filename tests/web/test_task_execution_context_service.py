@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from xagent.web.models.agent import Agent
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task, TaskStatus, TraceEvent
 from xagent.web.models.user import User
@@ -781,6 +782,71 @@ class _SkillManager:
 
     async def get_skill(self, name):
         return self.skills.get(name)
+
+
+@pytest.mark.asyncio
+async def test_v1_recovery_excludes_skill_removed_from_saved_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        saved_agent = Agent(
+            user_id=int(task.user_id), name="Saved agent", skills=["kept"]
+        )
+        db_session.add(saved_agent)
+        db_session.commit()
+        db_session.refresh(saved_agent)
+        task.agent_id = int(saved_agent.id)
+        db_session.commit()
+        assert task.agent_config is None
+
+        for name, call_id in (("alpha", "a"), ("kept", "k")):
+            _add_tool_trace(
+                db_session,
+                task,
+                "tool_execution_start",
+                call_id=call_id,
+                skill=name,
+                event_id=f"start-{call_id}",
+            )
+            _add_tool_trace(
+                db_session,
+                task,
+                "tool_execution_end",
+                call_id=call_id,
+                skill=name,
+                event_id=f"end-{call_id}",
+            )
+        db_session.commit()
+
+        snapshot = context_service.load_task_execution_recovery_snapshot_sync(
+            db_session, int(task.id)
+        )
+
+        assert snapshot.allowed_skills == ("kept",)
+        assert snapshot.loaded_skill_names == ("alpha", "kept")
+
+        manager = _SkillManager(
+            {
+                "alpha": {"name": "alpha", "content": "removed guidance"},
+                "kept": {"name": "kept", "content": "kept guidance"},
+            }
+        )
+        monkeypatch.setattr(
+            context_service, "create_skill_manager", lambda **_: manager
+        )
+
+        state = await context_service.materialize_task_execution_recovery_state(
+            snapshot
+        )
+
+        assert state["loaded_skill_names"] == ["kept"]
+        assert state["skill_context"] is not None
+        assert "## Available Skill: kept" in state["skill_context"]
+        assert "removed guidance" not in state["skill_context"]
+    finally:
+        db_session.close()
 
 
 @pytest.mark.asyncio

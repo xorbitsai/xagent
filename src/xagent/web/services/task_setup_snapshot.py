@@ -671,7 +671,9 @@ def load_task_setup_snapshot_sync(
             conversation_history = tuple(transcript_window.messages)
             conversation_watermark = transcript_window.watermark
             execution_recovery = load_task_execution_recovery_snapshot_sync(
-                session, task_id
+                session,
+                task_id,
+                allowed_skills=allowed_skills_from_agent_config(core.agent_config),
             )
         reconstruction = load_task_reconstruction_snapshot_sync(session, task_id)
 

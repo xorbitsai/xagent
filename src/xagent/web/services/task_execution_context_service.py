@@ -9,7 +9,7 @@ import math
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from ...core.file_ref import build_file_id_ref
 from ...core.utils.security import is_credential_key
 from ...skills.library import SkillScopeContext
 from ...skills.utils import create_skill_manager
+from ..models.agent import Agent
 from ..models.task import Task, TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
 from .client_error_messages import mask_provider_secrets
@@ -57,16 +58,27 @@ class TaskExecutionRecoverySnapshot:
     allowed_skills: Optional[tuple[str, ...]] = None
 
 
+_ALLOWED_SKILLS_UNSET = object()
+
+
 def load_task_execution_recovery_snapshot_sync(
     db: Session,
     task_id: int,
     *,
     max_tool_events: int = 8,
+    allowed_skills: Optional[Sequence[str]] | object = _ALLOWED_SKILLS_UNSET,
 ) -> TaskExecutionRecoverySnapshot:
     """Read the database-backed recovery inputs into detached primitives."""
     from .task_execution_event_writer import uses_execution_events
 
-    user_id, allowed_skills = _task_skill_scope_fields(db, task_id)
+    user_id, task_allowed_skills = _task_skill_scope_fields(db, task_id)
+    if allowed_skills is _ALLOWED_SKILLS_UNSET:
+        resolved_allowed_skills = task_allowed_skills
+    else:
+        skills_override = cast(Optional[Sequence[str]], allowed_skills)
+        resolved_allowed_skills = (
+            tuple(skills_override) if skills_override is not None else None
+        )
     if uses_execution_events(db, task_id):
         from .task_event_context_service import (
             load_task_event_loaded_skill_names,
@@ -77,7 +89,7 @@ def load_task_execution_recovery_snapshot_sync(
             selected_skill_name=load_task_event_skill_name(db, task_id),
             loaded_skill_names=tuple(load_task_event_loaded_skill_names(db, task_id)),
             user_id=user_id,
-            allowed_skills=allowed_skills,
+            allowed_skills=resolved_allowed_skills,
         )
     return TaskExecutionRecoverySnapshot(
         messages=tuple(
@@ -92,7 +104,7 @@ def load_task_execution_recovery_snapshot_sync(
             loaded_skill_names_from_tool_events(_v1_tool_event_facts(db, task_id))
         ),
         user_id=user_id,
-        allowed_skills=allowed_skills,
+        allowed_skills=resolved_allowed_skills,
     )
 
 
@@ -323,13 +335,25 @@ def _tool_trace_identity(row: TraceEvent, data: Dict[str, Any]) -> str:
 def _task_skill_scope_fields(
     db: Session, task_id: int
 ) -> tuple[Optional[int], Optional[tuple[str, ...]]]:
-    row = db.query(Task.user_id, Task.agent_config).filter(Task.id == task_id).first()
+    row = (
+        db.query(Task.user_id, Task.agent_id, Task.agent_config)
+        .filter(Task.id == task_id)
+        .first()
+    )
     if row is None:
         return None, None
-    return (
-        int(row[0]) if row[0] is not None else None,
-        allowed_skills_from_agent_config(row[1]),
+    user_id = int(row[0]) if row[0] is not None else None
+    # The live runtime's allowlist is Agent.skills for agent-backed tasks;
+    # Task.agent_config is only the client create payload.
+    agent = (
+        db.query(Agent.skills).filter(Agent.id == row[1]).first()
+        if row[1] is not None
+        else None
     )
+    if agent is not None:
+        skills = agent[0] if isinstance(agent[0], list) else []
+        return user_id, tuple(str(name) for name in skills if isinstance(name, str))
+    return user_id, allowed_skills_from_agent_config(row[2])
 
 
 def allowed_skills_from_agent_config(agent_config: Any) -> Optional[tuple[str, ...]]:

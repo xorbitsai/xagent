@@ -1156,10 +1156,12 @@ class AutoPattern(AgentPattern):
             return False
         loaded = metadata.get(LOADED_SKILLS_METADATA_KEY)
         loaded_names = set(loaded) if isinstance(loaded, list) else set()
-        if loaded_names:
-            return False
+        # Prior-turn recovered names are not this cycle's load budget; only a
+        # still-lazy indexed skill warrants offering load_skill.
         return any(
-            isinstance(entry, dict) and str(entry.get("name") or "").strip()
+            isinstance(entry, dict)
+            and str(entry.get("name") or "").strip()
+            and str(entry.get("name") or "").strip() not in loaded_names
             for entry in skill_index
         )
 

@@ -96,8 +96,9 @@ class LoadSkillTool:
                 "error": f"Skill '{skill_name}' is not available for this agent.",
             }
 
-        loaded = self.context.metadata.setdefault(LOADED_SKILLS_METADATA_KEY, [])
-        if isinstance(loaded, list) and skill_name in loaded:
+        loaded = self.context.metadata.get(LOADED_SKILLS_METADATA_KEY)
+        loaded_names = loaded if isinstance(loaded, list) else []
+        if skill_name in loaded_names:
             return {
                 "success": True,
                 "skill_name": skill_name,
@@ -131,8 +132,11 @@ class LoadSkillTool:
             "description": skill.get("description"),
             "when_to_use": skill.get("when_to_use"),
         }
-        if isinstance(loaded, list):
-            loaded.append(skill_name)
+        # Rebind, never append: DAG siblings shallow-copy metadata and would
+        # otherwise see a name whose guidance only this context received.
+        self.context.metadata[LOADED_SKILLS_METADATA_KEY] = (
+            normalize_loaded_skill_names([*loaded_names, skill_name])
+        )
         logger.info(
             "Loaded skill %s into execution %s",
             skill_name,

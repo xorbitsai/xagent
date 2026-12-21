@@ -110,7 +110,12 @@ class AgentService:
         # ``tools is not None`` (not ``bool(tools)``) — an explicitly empty
         # list is a legitimate "no tools allowed" result from the caller's
         # build path, distinct from "caller did not build tools yet".
-        self.tools = list(tools) if tools is not None else []
+        if tools is not None:
+            from ..tools.adapters.vibe.factory import ToolFactory
+
+            self.tools = ToolFactory.sync_artifact_ref_permissions(list(tools))
+        else:
+            self.tools = []
         self.llm = llm
         self.fast_llm = fast_llm
         self.vision_llm = vision_llm
@@ -576,7 +581,11 @@ class AgentService:
         self.agent.patterns = self.patterns
 
     def add_tool(self, tool: Tool) -> None:
-        self.tools.append(tool)
+        from ..tools.adapters.vibe.factory import ToolFactory
+
+        # Rebind grants so an added reader or wrapper cannot leave a stale
+        # permission behind; the sync returns fresh wrappers.
+        self.tools = ToolFactory.sync_artifact_ref_permissions([*self.tools, tool])
         self.agent.tools = self.tools
         if self._execution_adapter is not None:
             self._execution_adapter.config.tools = self.tools
@@ -1039,6 +1048,8 @@ class AgentService:
                             for tool in self.tools
                             if hasattr(tool, "name") and tool.name in allowed_set
                         ]
+
+                self.tools = ToolFactory.sync_artifact_ref_permissions(self.tools)
 
                 self.agent.tools = self.tools
                 if self._execution_adapter is not None:

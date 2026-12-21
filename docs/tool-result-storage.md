@@ -71,6 +71,47 @@ does not cut it, and advancing `offset` by the number in the tool description
 continues exactly where the previous reply ended. The other fields of a reply
 can still be cut; see Known limitations.
 
+## Artifact references in tool arguments
+
+For tools in the explicit allowlist (`write_file`, `edit_file`, and
+`github_update_release`), an argument whose whole value is a reference URI is
+replaced by the referenced UTF-8 text once, inside `OutputFilteredToolWrapper`,
+before the tool runs. All other tools receive reference-shaped strings
+verbatim. Expansion uses the task's bound workspace and the tool set's
+effective allowlist: `file/` references require a workspace-bound `read_file`
+that survived tool-set filtering, and `spill/` references require a
+workspace-bound `read_tool_result`. Either reader need not be exposed on the
+current ReAct turn, and each reference kind is refused when its own reader is
+missing:
+
+- `xagent-artifact://file/<file_id>` reads a file registered to this task. The
+  task's file-operation authority is revalidated first, and the file is opened
+  without following any symlink component. For a policy-marked workspace the
+  record must belong to exactly this task, so a sibling task's `file_id` of the
+  same owner is refused; an unmarked workspace keeps the detached legacy
+  lookup, which may admit an eligible same-owner record without a task
+  binding.
+- `xagent-artifact://spill/<spill_id>` reads a stored tool result by its bare
+  file name in `output/tool-results/`, after the same authority check, and its
+  bytes must match the digest in that name exactly as `read_tool_result`
+  requires.
+
+Only whole string values are expanded: prose that merely mentions
+`xagent-artifact://...` stays as written, including text that starts with a
+URI. One tool call expands at most 2 MiB of text in total across all
+references, and the decoded text must be valid UTF-8. Approval-gated MCP tools
+refuse these references when their policy would review the call -- including a
+policy that widens its scope after the reference is expanded -- and
+`non_idempotent` write tools refuse them unconditionally, so neither duplicate-
+write detection nor an approval request sees expanded content in place of the
+arguments the model submitted. Custom API tools (`api_*_call`) are outside the
+allowlist and always receive literal arguments untouched.
+
+For content above the bound, pass the stored-result path to
+`read_tool_result` (spills) or a registered file to `read_file` with line
+ranges. A single overlong line, such as minified JSON, cannot be narrowed by
+line range; split or reformat it first, then read the pieces.
+
 ## Settings and limits
 
 - `XAGENT_TOOL_MAX_OUTPUT_LENGTH` (environment, see `example.env`): the

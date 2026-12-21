@@ -592,16 +592,34 @@ def _delta_reasoning_fields(delta: Any) -> tuple[list[str], list[str], bool]:
     return names, texts, opaque
 
 
+def _choice_shows_generated_output(choice: Any) -> bool:
+    """Non-empty generated ``token_ids`` or populated output-token ``logprobs``."""
+    present, token_ids = field_content(choice, "token_ids")
+    if present and isinstance(token_ids, (list, tuple)) and token_ids:
+        return True
+    present, logprobs = field_content(choice, "logprobs")
+    if not present:
+        return False
+    for name in ("content", "refusal", "tokens"):
+        _, value = field_content(logprobs, name)
+        if value:
+            return True
+    return False
+
+
 def _raw_chunk_shows_upstream_work(raw_chunk: Any) -> bool:
     """Whether a raw SSE chunk proves the upstream has performed work.
 
     Any delta field but ``role`` with a non-empty value counts, including
-    provider extras such as ``thought``, as do finish reason and usage.
+    provider extras such as ``thought``, as do finish reason, usage, generated
+    ``token_ids`` and populated output-token ``logprobs``.
     """
     if getattr(raw_chunk, "usage", None):
         return True
     for choice in getattr(raw_chunk, "choices", None) or ():
         if getattr(choice, "finish_reason", None):
+            return True
+        if _choice_shows_generated_output(choice):
             return True
         delta = getattr(choice, "delta", None)
         if delta is None:
@@ -1994,9 +2012,8 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
-            # A statusless gateway frame may still hold a pending reservation.
-            # Replay only on affirmative safety evidence; keep the frame for
-            # checkpoint recovery either way.
+            # A statusless gateway frame may hold a pending reservation: replay
+            # only on affirmative safety evidence, but keep it for recovery.
             transient_frame = is_transient_stream_error_frame(e)
             retryable = self._stream_retryable(
                 e,

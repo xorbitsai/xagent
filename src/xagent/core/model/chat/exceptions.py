@@ -195,7 +195,8 @@ class ModelProviderError(RuntimeError):
 class ModelProviderRetryableError(ModelProviderError, LLMRetryableError):
     """Same fields and text as :class:`ModelProviderError`, retryable by class.
 
-    Raised only where the adapter already raised ``LLMRetryableError`` (stream
-    timeouts, rate limits and connection failures), so
-    ``isinstance(x, LLMRetryableError)`` is unchanged for those failures.
+    Raised where the adapter already raised ``LLMRetryableError`` (stream
+    timeouts, rate limits and connection failures) and for statusless
+    transient gateway SSE frames whose replay safety was affirmatively
+    established.
     """

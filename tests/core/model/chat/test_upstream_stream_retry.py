@@ -260,13 +260,25 @@ def test_shared_stream_frame_status_contract(
     assert xinference_stream_frame_status(_api_error_from_frame(frame)) == status
 
 
-def _sse_chunk(delta: dict[str, Any], *, finish_reason: str | None = None) -> str:
+def _sse_chunk(
+    delta: dict[str, Any],
+    *,
+    finish_reason: str | None = None,
+    **choice_extra: Any,
+) -> str:
     payload = {
         "id": "c1",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "gpt-4o-mini",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        "choices": [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+                **choice_extra,
+            }
+        ],
     }
     return f"data: {json.dumps(payload)}\n\n"
 
@@ -283,6 +295,9 @@ _SUCCESS_BODY = (
 _REASONING_THEN_FAILURE = _sse_chunk(
     {"role": "assistant", "reasoning_content": "thinking..."}
 ) + _sse_error(_gateway_frame("upstream_error"))
+_TOKEN_IDS_THEN_FAILURE = _sse_chunk({}, token_ids=[101, 202]) + _sse_error(
+    _gateway_frame("upstream_error")
+)
 
 
 def _install_transport(
@@ -457,6 +472,26 @@ async def test_an_affirmed_header_does_not_override_observed_upstream_work(
 
 
 @pytest.mark.asyncio
+async def test_an_affirmed_header_does_not_override_generated_token_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _install_sse_transport(
+        monkeypatch,
+        [_TOKEN_IDS_THEN_FAILURE, _SUCCESS_BODY],
+        headers={"x-should-retry": "true"},
+    )
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is True
+    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.asyncio
 async def test_gateway_frame_after_hidden_upstream_work_is_not_replayed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -524,7 +559,9 @@ async def test_gateway_frame_reporting_unknown_usage_is_not_replayed(
 async def test_live_stream_retry_veto_prevents_replay_without_masking_the_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    failure_body = _sse_error(_gateway_frame("upstream_error"))
+    failure_body = _sse_error(
+        _gateway_frame("upstream_error", financial_state="released")
+    )
     requests = _install_sse_transport(
         monkeypatch,
         [failure_body, _SUCCESS_BODY],

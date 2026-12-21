@@ -1955,3 +1955,73 @@ def test_gated_interaction_source_public_shape() -> None:
     assert (found.task_source, found.host_interaction_id) == ("a:b", "host-1")
     assert gated_interaction_source("host-1") is None
     assert _gated_interaction_source is gated_interaction_source
+
+
+@pytest.mark.asyncio
+async def test_dispatch_policy_applies_without_approval_and_resets() -> None:
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 17})
+    seen = []
+
+    def deny(ref, app_id, hint):
+        seen.append((ref.connector_id, app_id, hint))
+        return "Blocked by your admin"
+
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(deny)
+    try:
+        assert (await tool.run_json_async({}))["error"] == "Blocked by your admin"
+        assert tool.run_json_sync({})["status"] == "denied"
+        assert seen == [(17, None, MCPWriteHint.UNDECLARED)] * 2
+        assert not target.calls
+    finally:
+        policy.reset(token)
+    assert (await tool.run_json_async({}))["success"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_policy_stdio_identity_and_failure() -> None:
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], catalog_app_id="billing")
+    seen = []
+
+    def unavailable(ref, app_id, hint):
+        seen.append((ref, app_id))
+        raise RuntimeError("private detail")
+
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(unavailable)
+    try:
+        result = await tool.run_json_async({})
+        assert result["status"] == "denied"
+        assert "private detail" not in result["error"]
+        assert seen == [(None, "billing")]
+        assert not target.calls
+    finally:
+        policy.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_policy_rechecked_on_approval_replay(registrations: list[Any]) -> None:
+    async def resume(
+        *, executor: MCPApprovalReplayExecutor, **_: Any
+    ) -> ToolInteractionSettlement:
+        result = await executor({"text": "approved"})
+        assert result["status"] == "denied"
+        return ToolInteractionSettlement.failed(result=result)
+
+    _register(registrations, lambda _: None, resume)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(lambda *_: "Blocked by your admin")
+    try:
+        with bind_tool_call_execution_context(_context()):
+            settlement = await tool.resume_user_interaction(
+                interaction_id=_gated_interaction_id("slack", "interaction-1"),
+                response="approve",
+            )
+        assert settlement is not None and settlement.status == "failed"
+        assert not target.calls
+    finally:
+        policy.reset(token)

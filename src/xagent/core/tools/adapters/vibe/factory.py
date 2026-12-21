@@ -1433,6 +1433,7 @@ class ToolFactory:
                             normal_tools.extend(
                                 gate_mcp_tools(
                                     consumed_tools,
+                                    catalog_app_id=identity.connection.app_id,
                                     connector_ref=ToolFactory._mcp_connector_refs(
                                         {server_name: configs_by_name[server_name]}
                                     ).get(server_name),

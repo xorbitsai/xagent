@@ -323,7 +323,9 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
     ):
         tools = await ToolFactory._create_mcp_tools_from_configs(
             configs,
-            actor_stdio_session_identities={"chrome": object()},
+            actor_stdio_session_identities={
+                "chrome": SimpleNamespace(connection=SimpleNamespace(app_id="chrome"))
+            },
             actor_stdio_session_consumer=consumer,
         )
 
@@ -335,6 +337,7 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
     assert tools[0] is not target
     assert tools[0].target is target
     assert tools[0]._connector_ref == ConnectorRef("mcp", 31)
+    assert tools[0]._catalog_app_id == "chrome"
     assert tools[0].metadata.account_identity == "Chrome — signed in as Acme"
 
 

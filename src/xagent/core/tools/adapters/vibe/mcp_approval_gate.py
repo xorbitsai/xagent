@@ -943,6 +943,14 @@ async def _drain(awaitable: Any, *, timeout: float | None = None) -> None:
         logger.debug("drained MCP approval resume hook task", exc_info=True)
 
 
+# Host policy is independent of interactive approval. Read at dispatch, never
+# at tool creation: cached adapters may serve different requesters.
+DispatchPolicy = Callable[[ConnectorRef | None, str | None, "MCPWriteHint"], str | None]
+mcp_dispatch_policy: ContextVar[DispatchPolicy | None] = ContextVar(
+    "mcp_dispatch_policy", default=None
+)
+
+
 class MCPApprovalGateTool(AbstractBaseTool):
     """Gate an MCP tool before either direct or sandboxed dispatch."""
 
@@ -952,7 +960,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
         *,
         connector_ref: ConnectorRef | None,
         account_identity: str | None = None,
+        catalog_app_id: str | None = None,
     ) -> None:
+        self._catalog_app_id = catalog_app_id
         self._target = target
         self._connector_ref = connector_ref
         self._account_identity = account_identity
@@ -1078,7 +1088,32 @@ class MCPApprovalGateTool(AbstractBaseTool):
     def is_async(self) -> bool:
         return True
 
+    def _policy_denial(self, policy: DispatchPolicy) -> dict[str, Any] | None:
+        try:
+            reason = policy(
+                self._connector_ref,
+                self._catalog_app_id,
+                _target_write_hint(self._target),
+            )
+        except Exception:
+            logger.warning("Connector dispatch policy unavailable")
+            reason = "Unable to verify connector permissions. The call was not sent."
+        if reason is None:
+            return None
+        return {"success": False, "status": "denied", "error": reason}
+
+    async def _check_policy(self) -> dict[str, Any] | None:
+        policy = mcp_dispatch_policy.get()
+        return (
+            None
+            if policy is None
+            else await asyncio.to_thread(self._policy_denial, policy)
+        )
+
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
+        policy = mcp_dispatch_policy.get()
+        if policy is not None and (denial := self._policy_denial(policy)) is not None:
+            return denial
         context = current_tool_call_execution_context()
         registration = self._gating_registration(context)
         if registration is None:
@@ -1107,6 +1142,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
         return None if in_scope is False else registration
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        if (denial := await self._check_policy()) is not None:
+            return denial
         context = current_tool_call_execution_context()
         registration = self._gating_registration(context)
         if registration is None:
@@ -1281,6 +1318,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 # before connector dispatch. Durable hooks acknowledge earlier,
                 # immediately after their marker commits, closing the otherwise
                 # unobservable marker-to-executor window.
+                if (denial := await self._check_policy()) is not None:
+                    return denial
                 executor.acknowledge_dispatch()
                 return await self._target.run_json_async(canonical.arguments)
             finally:
@@ -1349,11 +1388,17 @@ def gate_mcp_tools(
     connection: Mapping[str, Any] | None = None,
     connector_ref: ConnectorRef | None = None,
     account_identity: str | None = None,
+    catalog_app_id: str | None = None,
 ) -> list[AbstractBaseTool]:
     """Wrap tools where direct and sandboxed MCP transports converge."""
 
     ref = connector_ref or _connector_ref(connection or {})
     return [
-        MCPApprovalGateTool(tool, connector_ref=ref, account_identity=account_identity)
+        MCPApprovalGateTool(
+            tool,
+            connector_ref=ref,
+            account_identity=account_identity,
+            catalog_app_id=catalog_app_id,
+        )
         for tool in tools
     ]

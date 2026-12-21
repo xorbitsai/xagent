@@ -2048,3 +2048,275 @@ async def test_revoked_while_waiting_for_allow(registrations: list[Any]) -> None
         assert result["error"] == reason
     finally:
         policy.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", ["allow", "revoked", "missing", "error"])
+async def test_governed_replay_requires_original_requester_on_new_worker(
+    registrations: list[Any], restore: str
+) -> None:
+    policy = approval_gate_module.mcp_dispatch_policy
+    owners = {}
+    roles = {"original": "admin", "approver": "admin"}
+
+    async def gate(call):
+        owners["host:1"] = ("original", call.execution_context.task_id)
+        return GateDecision.require_approval("host:1")
+
+    def for_user(user):
+        return lambda *_: None if roles[user] == "admin" else "Access revoked"
+
+    _register(registrations, gate, _unused_resume)
+    (tool,) = gate_mcp_tools([_Target()], connection={"id": 41})
+    token = policy.set(for_user("original"))
+    try:
+        with bind_tool_call_execution_context(_context()):
+            paused = await tool.run_json_async({"text": "approved"})
+    finally:
+        policy.reset(token)
+    saved_id = json.loads(json.dumps(paused))["interaction_id"]
+    assert gated_interaction_source(saved_id) == ("slack", "host:1")
+    unregister_mcp_approval_gate(registrations.pop())
+    target = _Target()
+    (rebuilt,) = gate_mcp_tools([target], connection={"id": 41})
+    roles["original"] = "member" if restore == "revoked" else "admin"
+
+    def resolve(interaction_id, context):
+        user, task_id = owners[interaction_id]
+        assert task_id == context.task_id
+        if restore == "error":
+            raise RuntimeError("untrusted private detail")
+        return for_user(user)
+
+    async def resume(*, executor, **kwargs):
+        assert kwargs["interaction_id"] == "host:1"
+        executor.acknowledge_dispatch()
+        result = await executor({"text": "approved"})
+        return ToolInteractionSettlement.succeeded(result)
+
+    options = {} if restore == "missing" else {"resolve_replay_policy": resolve}
+    _register(registrations, gate, resume, **options)
+    token = policy.set(None if restore == "missing" else for_user("approver"))
+    try:
+        with bind_tool_call_execution_context(_context()):
+            settlement = await rebuilt.resume_user_interaction(
+                interaction_id=saved_id, response="approve"
+            )
+    finally:
+        policy.reset(token)
+    if restore == "allow":
+        assert target.calls == [{"text": "approved"}]
+        assert settlement.status == "succeeded"
+    else:
+        assert target.calls == []
+        assert settlement.status == "failed"
+        assert "private detail" not in str(settlement)
+        if restore == "revoked":
+            assert settlement.error == "Access revoked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["legacy", "explicit"])
+async def test_durable_policy_refusal_is_definitely_not_sent(registrations, wrap):
+    seen = []
+
+    async def resume(*, executor, **_):
+        executor.acknowledge_dispatch()
+        seen.append(executor)
+        result = await executor({"text": "approved"})
+        if wrap == "explicit":
+            return executor.pre_dispatch_denial
+        return ToolInteractionSettlement.succeeded(result)
+
+    _register(registrations, lambda _: None, resume)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(lambda *_: "Blocked by your admin")
+    try:
+        with bind_tool_call_execution_context(_context()):
+            settlement = await tool.resume_user_interaction(
+                interaction_id=_gated_interaction_id("slack", "host"),
+                response="approve",
+            )
+    finally:
+        policy.reset(token)
+    assert not target.calls
+    assert seen[0].dispatch_acknowledged
+    assert settlement.status == "failed"
+    assert settlement.error == "Blocked by your admin"
+    assert settlement == seen[0].pre_dispatch_denial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["allow", "timeout"])
+async def test_policy_has_a_separate_budget_after_marker(registrations, outcome):
+    entered = ThreadEvent()
+    release = ThreadEvent()
+
+    def check(*_):
+        entered.set()
+        release.wait(3)
+        return None
+
+    async def resume(*, executor, **_):
+        executor.acknowledge_dispatch()
+        result = await executor({"text": "approved"})
+        return ToolInteractionSettlement.succeeded(result)
+
+    _register(
+        registrations,
+        lambda _: None,
+        resume,
+        timeout_seconds=0.2 if outcome == "timeout" else 2,
+        dispatch_observe_seconds=0.05,
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(check)
+    try:
+        with bind_tool_call_execution_context(_context()):
+            task = asyncio.create_task(
+                tool.resume_user_interaction(
+                    interaction_id=_gated_interaction_id("slack", "host"),
+                    response="approve",
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 1)
+            if outcome == "allow":
+                await asyncio.sleep(0.12)
+                release.set()
+            settlement = await asyncio.wait_for(task, timeout=2)
+    finally:
+        release.set()
+        policy.reset(token)
+    if outcome == "allow":
+        assert settlement.status == "succeeded"
+        assert target.calls == [{"text": "approved"}]
+    else:
+        assert settlement.status == "failed"
+        assert "timed out" in settlement.error
+        await asyncio.sleep(0)
+        assert not target.calls
+
+
+@pytest.mark.asyncio
+async def test_replay_freezes_nested_arguments_before_policy_wait(registrations):
+    arguments = {"image": {"id": "approved"}}
+    entered = ThreadEvent()
+    release = ThreadEvent()
+
+    def check(*_):
+        entered.set()
+        release.wait(3)
+
+    async def resume(*, executor, **_):
+        executor.acknowledge_dispatch()
+        return ToolInteractionSettlement.succeeded(await executor(arguments))
+
+    _register(registrations, lambda _: None, resume)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(check)
+    try:
+        with bind_tool_call_execution_context(_context()):
+            task = asyncio.create_task(
+                tool.resume_user_interaction(
+                    interaction_id=_gated_interaction_id("slack", "host"),
+                    response="approve",
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 1)
+            arguments["image"]["id"] = "changed"
+            release.set()
+            settlement = await task
+    finally:
+        release.set()
+        policy.reset(token)
+    assert settlement.status == "succeeded"
+    assert target.calls == [{"image": {"id": "approved"}}]
+
+
+@pytest.mark.asyncio
+async def test_known_denial_does_not_wait_forever_for_host_cleanup(registrations):
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def resume(*, executor, **_):
+        executor.acknowledge_dispatch()
+        await executor({"text": "approved"})
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            cleaned.set()
+            raise
+
+    _register(registrations, lambda _: None, resume, timeout_seconds=0.1)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(lambda *_: "Access revoked")
+    try:
+        with bind_tool_call_execution_context(_context()):
+            task = asyncio.create_task(
+                tool.resume_user_interaction(
+                    interaction_id=_gated_interaction_id("slack", "host"),
+                    response="approve",
+                )
+            )
+            done, _ = await asyncio.wait({task}, timeout=0.6)
+    finally:
+        release.set()
+        policy.reset(token)
+    result = await task
+    assert task in done
+    assert result.status == "failed" and result.error == "Access revoked"
+    assert target.calls == []
+    await asyncio.wait_for(cleaned.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_host_stalled_before_authorization_is_bounded(registrations):
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def resume(*, executor, **_):
+        executor.acknowledge_dispatch()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            cleaned.set()
+            raise
+
+    _register(
+        registrations,
+        lambda _: None,
+        resume,
+        timeout_seconds=0.05,
+        dispatch_observe_seconds=0.05,
+    )
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    policy = approval_gate_module.mcp_dispatch_policy
+    token = policy.set(lambda *_: None)
+    try:
+        with bind_tool_call_execution_context(_context()):
+            task = asyncio.create_task(
+                tool.resume_user_interaction(
+                    interaction_id=_gated_interaction_id("slack", "host"),
+                    response="approve",
+                )
+            )
+            done, _ = await asyncio.wait({task}, timeout=0.6)
+    finally:
+        release.set()
+        policy.reset(token)
+    result = await task
+    assert task in done
+    assert result.status == "dispatch_unknown"
+    assert target.calls == []
+    await asyncio.wait_for(cleaned.wait(), timeout=1)

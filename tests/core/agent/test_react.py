@@ -56,6 +56,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     _gated_interaction_source,
     current_tool_call_execution_context,
     gate_mcp_tools,
+    mcp_dispatch_policy,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
@@ -9845,7 +9846,10 @@ async def _never_called_gate(*_: Any, **__: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> None:
+@pytest.mark.parametrize("governed", [False, True])
+async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
+    governed: bool,
+) -> None:
     """The PR's core scenario, end to end, across a full runtime rebuild.
 
     gated call -> require_approval -> real checkpoint -> rebuild every
@@ -9873,6 +9877,7 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
     registration = register_mcp_approval_gate(
         task_source="slack", gate=gate, resume=resume, timeout_seconds=30
     )
+    binding = mcp_dispatch_policy.set((lambda *_: None) if governed else None)
     try:
         first_context = ExecutionContext(
             execution_id="gated-rebuild-task",
@@ -9915,6 +9920,9 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             if checkpoint["label"] == "waiting_for_user"
         )
 
+        # No request-local binding or resolver survives in this worker.
+        mcp_dispatch_policy.reset(binding)
+        binding = mcp_dispatch_policy.set(None)
         # Rebuild every runtime-owned object from the durable checkpoint.
         restored_context = ExecutionContext.from_dict(checkpoint["context"])
         restored_context.add_user_message("approve")
@@ -9951,12 +9959,17 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             runtime=PatternRuntime(execution_id="gated-rebuild-task"),
         )
     finally:
+        mcp_dispatch_policy.reset(binding)
         unregister_mcp_approval_gate(registration)
 
     assert resumed["success"] is True
-    # The approved write ran exactly once, on the rebuilt runtime.
-    assert target.calls == [{"expression": "2+2"}]
     settled = restored_pattern._record_for_tool_call_id("gated-call-1")
+    if governed:
+        assert target.calls == []
+        assert settled.settlement_status == "failed"
+        assert restored_pattern.pending_tool_interaction_responses == []
+        return
+    assert target.calls == [{"expression": "2+2"}]
     assert settled.status == "completed"
     assert settled.settlement_status == "succeeded"
     assert restored_pattern.pending_tool_interaction_responses == []

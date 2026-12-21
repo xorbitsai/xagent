@@ -6,12 +6,21 @@ at their common host-side boundary.
 
 Scoping contract
 ----------------
-**An unregistered or absent ``task_source`` is not gated.** A call whose source
-has no registration dispatches to the wrapped tool exactly as it did before the
-wrapper existed, and :attr:`MCPApprovalGateTool.metadata` reports the wrapped
-tool's own metadata. Fail-closed behavior applies only to a call whose source
-*is* registered: such a call must present a complete execution identity and a
-connector ref, or it is refused before dispatch.
+Dispatch policy and interactive approval are independent. A host can set
+``mcp_dispatch_policy`` for one request and reset its token in a finally block.
+With no binding, ordinary calls perform no extra permission check. A bound
+callback runs even if the task source has no approval registration or the
+approval predicate excludes this call. It receives the trusted connector
+reference, personal catalog app ID (either may be absent), and write hint.
+Return None to allow or a user-facing string to deny. Exceptions deny without
+exposing exception text. Synchronous calls run it inline, async calls on a
+worker thread. The callback must only check permission, never dispatch: a
+worker may finish after the caller has timed out.
+
+**An unregistered or absent task source skips interactive approval.**
+Registered calls in scope require a complete execution identity and connector
+ref. A paused call that required dispatch policy also requires a host resolver
+on replay, even on a new worker with no request-local binding.
 
 Hosts that need gating must therefore bind ``task_source`` at their own entry
 point. A host that registers a gate for ``"slack"`` but forgets to bind
@@ -21,7 +30,7 @@ loader boundary shared by every execution entry point in the process, so a
 global fail-closed rule would take every other host's MCP traffic - read-only
 calls included - down with it the moment any one tenant registered a gate.
 
-The one place the wrapper still fails closed without a matching registration is
+The wrapper also fails closed without a matching approval registration in
 :meth:`MCPApprovalGateTool.resume_user_interaction` for an interaction that
 *this wrapper itself* gated at pause time. That fact is carried durably in the
 issued interaction id (see :func:`_gated_interaction_id`), so an approval that
@@ -31,9 +40,15 @@ legacy path untouched.
 
 Host contract
 -------------
-Two obligations the gate cannot enforce for the host. Both are load-bearing;
-neither is checked at runtime, so a host that ignores them gets silent
-incorrectness rather than an error.
+The host owns the durable ledger and requester identity. In particular, a
+host that pauses governed calls must register ``resolve_replay_policy``.
+It receives the host interaction ID and execution context on a worker thread.
+Use the trusted ledger to verify the original request and return a synchronous
+policy for that requester, never the person approving the call. Returning
+None or raising refuses dispatch. After awaiting the executor check
+``executor.pre_dispatch_denial`` and persist that failure, if present, before
+interpreting any connector response. This is a definite no-send outcome even
+if the durable marker was already acknowledged.
 
 1. **Persist and acknowledge a dispatch marker before awaiting the executor.**
    The resume hook receives a callable :class:`MCPApprovalReplayExecutor` under
@@ -392,6 +407,53 @@ class MCPApprovalReplayContext:
     execution_context: ToolCallExecutionContext
 
 
+# Host policy is independent of interactive approval. Read at dispatch, never
+# at tool creation: cached adapters may serve different requesters.
+DispatchPolicy = Callable[[ConnectorRef | None, str | None, "MCPWriteHint"], str | None]
+ReplayPolicyResolver = Callable[[str, ToolCallExecutionContext], DispatchPolicy | None]
+mcp_dispatch_policy: ContextVar[DispatchPolicy | None] = ContextVar(
+    "mcp_dispatch_policy", default=None
+)
+
+
+def _policy_failure(
+    message: str = "Unable to verify connector permissions. The call was not sent.",
+) -> dict[str, Any]:
+    return {"success": False, "status": "denied", "error": message}
+
+
+@dataclass
+class _ReplayAuthorization:
+    """A single bounded lookup. The worker has no capability to send the call."""
+
+    check: Callable[[], dict[str, Any] | None]
+    timeout: float
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    denial: ToolInteractionSettlement | None = None
+
+    async def evaluate(self) -> dict[str, Any] | None:
+        self.started.set()
+        try:
+            try:
+                refused = await asyncio.wait_for(
+                    asyncio.to_thread(self.check), timeout=self.timeout
+                )
+            except TimeoutError:
+                refused = _policy_failure(
+                    "Connector permission check timed out. The call was not sent."
+                )
+            except Exception:
+                refused = _policy_failure()
+            if refused is not None:
+                self.denial = ToolInteractionSettlement.failed(
+                    result=refused, error=refused["error"]
+                )
+            return refused
+        finally:
+            self.finished.set()
+
+
 class MCPApprovalReplayExecutor:
     """One-shot replay callable with an explicit durable-dispatch boundary.
 
@@ -413,7 +475,10 @@ class MCPApprovalReplayExecutor:
         *,
         execute: Callable[[Mapping[str, Any]], Any],
         loop: asyncio.AbstractEventLoop,
+        authorization: _ReplayAuthorization | None = None,
     ) -> None:
+        self._authorization = authorization
+        self._used = False
         self._execute = execute
         self._loop = loop
         self._dispatch_acknowledged = ThreadEvent()
@@ -448,10 +513,16 @@ class MCPApprovalReplayExecutor:
             return
         await self._dispatch_notification.wait()
 
+    @property
+    def pre_dispatch_denial(self) -> ToolInteractionSettlement | None:
+        """Definite policy refusal, independent of the durable dispatch marker."""
+        return self._authorization.denial if self._authorization else None
+
     async def __call__(self, arguments: Mapping[str, Any]) -> Any:
         with self._lifecycle_lock:
-            if not self._active:
+            if not self._active or self._used:
                 raise RuntimeError("approval replay executor is no longer available")
+            self._used = True
         return await _ensure_awaitable(self._execute(arguments))
 
     def _deactivate(self) -> None:
@@ -467,6 +538,7 @@ class _RegisteredHooks:
     timeout_seconds: float
     dispatch_observe_seconds: float
     applies_to: ScopeHook | None = None
+    resolve_replay_policy: ReplayPolicyResolver | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -487,12 +559,18 @@ def register_mcp_approval_gate(
     timeout_seconds: float = 10.0,
     dispatch_observe_seconds: float | None = None,
     applies_to: ScopeHook | None = None,
+    resolve_replay_policy: ReplayPolicyResolver | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
 
+    ``resolve_replay_policy(interaction_id, execution_context)`` restores a
+    required policy from the original request (see Host contract). The
+    resolver and permission lookup share a separate ``timeout_seconds`` budget
+    at executor entry, before observing the potentially sent connector call.
+
     ``applies_to(context, tool_name, connector_ref)`` is an optional
-    synchronous scope predicate, evaluated on a call's first dispatch before
-    any other check. Exactly ``False`` passes the call through untouched, as
+    synchronous scope predicate for interactive approval, evaluated after
+    dispatch policy. Exactly ``False`` skips interactive approval, as
     if the source were unregistered; anything else, including an exception,
     keeps it in scope. Resume is never scoped: a paused interaction is already
     in scope.
@@ -517,6 +595,11 @@ def register_mcp_approval_gate(
         raise ValueError("task_source must be a non-empty trimmed string")
     if not callable(gate) or not callable(resume):
         raise TypeError("gate and resume hooks must be callable")
+    if resolve_replay_policy is not None and (
+        not callable(resolve_replay_policy)
+        or inspect.iscoroutinefunction(resolve_replay_policy)
+    ):
+        raise TypeError("resolve_replay_policy must be a synchronous callable")
     if applies_to is not None and (
         not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
     ):
@@ -545,6 +628,7 @@ def register_mcp_approval_gate(
             timeout_seconds=float(timeout_seconds),
             dispatch_observe_seconds=resolved_observe_seconds,
             applies_to=applies_to,
+            resolve_replay_policy=resolve_replay_policy,
         )
     return handle
 
@@ -598,9 +682,13 @@ def _has_registrations() -> bool:
 # this call was gated for rides along inside the id itself.
 _GATED_INTERACTION_PREFIX = "xgate"
 _GATED_INTERACTION_SEPARATOR = ":"
+# Version the gate-owned length field, leaving arbitrary host IDs untouched.
+_POLICY_TAG = "p"
 
 
-def _gated_interaction_id(task_source: str, host_interaction_id: str) -> str:
+def _gated_interaction_id(
+    task_source: str, host_interaction_id: str, *, requires_policy: bool = False
+) -> str:
     """Stamp the gating source onto a host-issued interaction id.
 
     The source is length-prefixed rather than merely delimited: a registered
@@ -612,7 +700,7 @@ def _gated_interaction_id(task_source: str, host_interaction_id: str) -> str:
     return _GATED_INTERACTION_SEPARATOR.join(
         (
             _GATED_INTERACTION_PREFIX,
-            str(len(task_source)),
+            (_POLICY_TAG if requires_policy else "") + str(len(task_source)),
             task_source + host_interaction_id,
         )
     )
@@ -641,6 +729,7 @@ def gated_interaction_source(interaction_id: str) -> GatedInteractionSource | No
     if len(parts) != 3 or parts[0] != _GATED_INTERACTION_PREFIX:
         return None
     _, raw_length, payload = parts
+    raw_length = raw_length.removeprefix(_POLICY_TAG)
     # ``isdecimal`` rather than ``isdigit``: the latter accepts superscripts
     # and other numeric-but-not-decimal code points ("²".isdigit() is True)
     # that int() then rejects with ValueError.
@@ -770,7 +859,15 @@ async def _call_resume_hook(
     returned = _ensure_awaitable(hook(**kwargs))
 
     hook_task = asyncio.ensure_future(returned)
-    dispatch_wait = asyncio.create_task(executor.wait_for_dispatch_acknowledgement())
+    # A durable marker can precede authorization. For a governed replay, wait
+    # for executor entry instead. Only the host preparation uses this first
+    # deadline; the worker check has its own bound and cannot dispatch.
+    authorization = executor._authorization
+    dispatch_wait = asyncio.create_task(
+        authorization.started.wait()
+        if authorization is not None
+        else executor.wait_for_dispatch_acknowledgement()
+    )
     # Set once the observation budget has already been spent waiting on this
     # same dispatched call, so the cleanup path does not spend it again.
     observed = False
@@ -788,7 +885,20 @@ async def _call_resume_hook(
         )
         if hook_task in done:
             return hook_task.result()
-        if dispatch_wait in done or executor.dispatch_acknowledged:
+        if authorization is not None:
+            if not authorization.started.is_set():
+                raise TimeoutError(
+                    "MCP approval resume hook timed out before authorization"
+                )
+            await authorization.finished.wait()
+            if executor.pre_dispatch_denial is not None:
+                # Give the host time to record a known refusal. A failed
+                # settlement wrapper cannot turn it into an uncertain write.
+                done, _ = await asyncio.wait({hook_task}, timeout=timeout_seconds)
+                if hook_task in done:
+                    return hook_task.result()
+                return executor.pre_dispatch_denial
+        if executor.dispatch_acknowledged:
             # The host has durably surrendered retry authority. Connector
             # latency is no longer approval-policy latency and must not be
             # cancelled by the short gate deadline: cancellation cannot prove
@@ -843,7 +953,16 @@ async def _call_resume_hook(
         # running under an active CancelledError and would otherwise be
         # interrupted immediately.
         if not hook_task.done():
-            if not executor.dispatch_acknowledged:
+            if executor.pre_dispatch_denial is not None or (
+                authorization is not None
+                and not authorization.finished.is_set()
+                and executor.dispatch_acknowledged
+            ):
+                # No connector call to shield. Revoke the capability before
+                # cancelling: a hook may continue work in its cleanup block.
+                executor._deactivate()
+                _cancel_and_drain_hook(hook_task)
+            elif not executor.dispatch_acknowledged:
                 hook_task.cancel()
                 await _drain(hook_task)
             elif not observed:
@@ -906,6 +1025,12 @@ def _terminate_unobserved(
         dispatch_observe_seconds,
     )
 
+    _cancel_and_drain_hook(hook_task)
+
+
+def _cancel_and_drain_hook(hook_task: "asyncio.Future[Any]") -> None:
+    """Stop a host hook without blocking the caller on its cancellation cleanup."""
+
     def _retrieve(task: "asyncio.Future[Any]") -> None:
         if task.cancelled():
             return
@@ -920,7 +1045,7 @@ def _terminate_unobserved(
     hook_task.add_done_callback(_retrieve)
     hook_task.cancel()
     cleanup = asyncio.ensure_future(
-        _drain(hook_task, timeout=_DISPATCH_CLEANUP_SECONDS)
+        _drain(asyncio.shield(hook_task), timeout=_DISPATCH_CLEANUP_SECONDS)
     )
     _ORPHANED_DISPATCH_CLEANUPS.add(cleanup)
     cleanup.add_done_callback(_ORPHANED_DISPATCH_CLEANUPS.discard)
@@ -941,14 +1066,6 @@ async def _drain(awaitable: Any, *, timeout: float | None = None) -> None:
             await asyncio.wait_for(awaitable, timeout=timeout)
     except (Exception, asyncio.CancelledError):
         logger.debug("drained MCP approval resume hook task", exc_info=True)
-
-
-# Host policy is independent of interactive approval. Read at dispatch, never
-# at tool creation: cached adapters may serve different requesters.
-DispatchPolicy = Callable[[ConnectorRef | None, str | None, "MCPWriteHint"], str | None]
-mcp_dispatch_policy: ContextVar[DispatchPolicy | None] = ContextVar(
-    "mcp_dispatch_policy", default=None
-)
 
 
 class MCPApprovalGateTool(AbstractBaseTool):
@@ -1097,10 +1214,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
             )
         except Exception:
             logger.warning("Connector dispatch policy unavailable")
-            reason = "Unable to verify connector permissions. The call was not sent."
+            return _policy_failure()
         if reason is None:
             return None
-        return {"success": False, "status": "denied", "error": reason}
+        return (
+            _policy_failure(reason)
+            if isinstance(reason, str) and reason
+            else _policy_failure()
+        )
 
     async def _check_policy(self) -> dict[str, Any] | None:
         policy = mcp_dispatch_policy.get()
@@ -1213,7 +1334,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # Stamped with the gating source so a resume that arrives without a
             # matching binding is refused instead of replayed unauthorized.
             "interaction_id": _gated_interaction_id(
-                registration.handle.task_source, decision.interaction_id or ""
+                registration.handle.task_source,
+                decision.interaction_id or "",
+                requires_policy=mcp_dispatch_policy.get() is not None,
             ),
             "message": decision.message or f"Approve running {self.name}?",
             "message_type": "confirmation",
@@ -1297,13 +1420,30 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
         connector_ref = self._connector_ref
-        used = False
+        requires_policy = interaction_id.startswith(
+            f"{_GATED_INTERACTION_PREFIX}:{_POLICY_TAG}"
+        )
+        ambient = mcp_dispatch_policy.get()
+
+        def check_policy() -> dict[str, Any] | None:
+            # Never substitute the approver's ambient authority for the
+            # original requester's policy on a rebuilt worker.
+            if requires_policy:
+                resolver = registration.resolve_replay_policy
+                policy = resolver(host_interaction_id, context) if resolver else None
+            else:
+                policy = ambient
+            if policy is None:
+                return _policy_failure()
+            return self._policy_denial(policy)
+
+        authorization = (
+            _ReplayAuthorization(check_policy, registration.timeout_seconds)
+            if requires_policy or ambient is not None
+            else None
+        )
 
         async def execute(arguments: Mapping[str, Any]) -> Any:
-            nonlocal used
-            if used:
-                raise RuntimeError("approval replay executor is no longer available")
-            used = True
             canonical = GatedCall.from_arguments(
                 connector_ref=connector_ref,
                 tool_name=self.name,
@@ -1317,12 +1457,16 @@ class MCPApprovalGateTool(AbstractBaseTool):
             )
             token = _CURRENT_REPLAY_CONTEXT.set(replay)
             try:
+                # Freeze the approved payload above before yielding to the
+                # worker. The host may still hold mutable nested arguments.
+                if authorization is not None:
+                    denial = await authorization.evaluate()
+                    if denial is not None:
+                        return denial
                 # Legacy hooks enter the same conservative boundary immediately
                 # before connector dispatch. Durable hooks acknowledge earlier,
                 # immediately after their marker commits, closing the otherwise
                 # unobservable marker-to-executor window.
-                if (denial := await self._check_policy()) is not None:
-                    return denial
                 executor.acknowledge_dispatch()
                 return await self._target.run_json_async(canonical.arguments)
             finally:
@@ -1331,6 +1475,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         executor = MCPApprovalReplayExecutor(
             execute=execute,
             loop=asyncio.get_running_loop(),
+            authorization=authorization,
         )
 
         try:
@@ -1346,12 +1491,16 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 execution_context=context,
                 executor=executor,
             )
+            if executor.pre_dispatch_denial is not None:
+                return executor.pre_dispatch_denial
             if not isinstance(result, ToolInteractionSettlement):
                 raise TypeError(
                     "MCP approval resume hook must return ToolInteractionSettlement"
                 )
             return result
         except Exception:
+            if executor.pre_dispatch_denial is not None:
+                return executor.pre_dispatch_denial
             logger.warning(
                 "MCP approval resume failed closed for tool=%s task_id=%s "
                 "tool_call_id=%s interaction_id=%s",

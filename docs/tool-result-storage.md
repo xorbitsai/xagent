@@ -75,18 +75,20 @@ can still be cut; see Known limitations.
 
 A standard tool argument whose whole value is a reference URI is replaced by
 the referenced UTF-8 text once, inside `OutputFilteredToolWrapper`, before the
-tool runs. Expansion uses the task's bound workspace; the tool set must retain
-a workspace-bound `read_tool_result` for that binding to exist, though the tool
-need not be exposed on the current ReAct turn. A tool set without one refuses
-both reference kinds:
+tool runs. Expansion uses the task's bound workspace and the tool set's
+effective allowlist: `file/` references require a workspace-bound `read_file`
+that survived tool-set filtering, and `spill/` references require a
+workspace-bound `read_tool_result`. Either reader need not be exposed on the
+current ReAct turn, and each reference kind is refused when its own reader is
+missing:
 
-- `xagent-artifact://file/<file_id>` reads a file registered to this exact
-  task. The task's file-operation authority is revalidated first, the record
-  must belong to this task (a sibling task's `file_id` is refused), and the
-  file is opened without following any symlink component. Exact owner/task
-  matching applies to policy-marked workspaces; an unmarked workspace keeps
-  the detached legacy lookup, which may admit an eligible same-owner record
-  without a task binding.
+- `xagent-artifact://file/<file_id>` reads a file registered to this task. The
+  task's file-operation authority is revalidated first, and the file is opened
+  without following any symlink component. For a policy-marked workspace the
+  record must belong to exactly this task, so a sibling task's `file_id` of the
+  same owner is refused; an unmarked workspace keeps the detached legacy
+  lookup, which may admit an eligible same-owner record without a task
+  binding.
 - `xagent-artifact://spill/<spill_id>` reads a stored tool result by its bare
   file name in `output/tool-results/`, after the same authority check, and its
   bytes must match the digest in that name exactly as `read_tool_result`
@@ -96,7 +98,8 @@ Only whole string values are expanded: prose that merely mentions
 `xagent-artifact://...` stays as written, including text that starts with a
 URI. One tool call expands at most 2 MiB of text in total across all
 references, and the decoded text must be valid UTF-8. Approval-gated MCP tools
-refuse these references when their policy would review the call, and
+refuse these references when their policy would review the call -- including a
+policy that widens its scope after the reference is expanded -- and
 `non_idempotent` write tools refuse them unconditionally, so neither duplicate-
 write detection nor an approval request sees expanded content in place of the
 arguments the model submitted.

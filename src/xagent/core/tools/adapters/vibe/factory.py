@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["ToolFactory", "ToolRegistry", "register_tool"]
 
+# Artifact `file/` references are authorized by this workspace-bound reader.
+_ARTIFACT_FILE_TOOL_NAME = "read_file"
+
 
 def _extension_tool_origin(
     origins: Mapping[str, str] | None,
@@ -911,7 +914,21 @@ class ToolFactory:
         max_fields = config.get_max_field_count()
         max_recursion = config.get_max_recursion_depth()
         spill_target = ToolFactory._resolve_spill_target(tools, max_chars)
-        artifact_workspace = ToolFactory._resolve_artifact_workspace(tools)
+        artifact_file_workspace = ToolFactory._resolve_artifact_workspace(
+            tools, _ARTIFACT_FILE_TOOL_NAME
+        )
+        artifact_spill_workspace = ToolFactory._resolve_artifact_workspace(
+            tools, SPILL_READ_TOOL_NAME
+        )
+        artifact_workspace = (
+            artifact_file_workspace
+            if artifact_file_workspace is not None
+            else artifact_spill_workspace
+        )
+        # Each reference kind is authorized only by its own reader: a set that
+        # kept read_tool_result but dropped read_file must not expose file bytes.
+        allow_file_refs = artifact_file_workspace is not None
+        allow_spill_refs = artifact_spill_workspace is not None
         # One budget per tool-set construction, shared by reference with
         # every wrapper built below: the 64-file cap accumulates across every
         # tool result produced while this one set of tools is in use -- not
@@ -924,6 +941,7 @@ class ToolFactory:
         for tool in tools:
             # Only wrap AbstractBaseTool instances
             if isinstance(tool, AbstractBaseTool):
+                is_spill_reader = tool.name == SPILL_READ_TOOL_NAME
                 wrapper = OutputFilteredToolWrapper(
                     target_tool=tool,
                     max_chars=max_chars,
@@ -933,15 +951,12 @@ class ToolFactory:
                     # its oversized-item shape carries content_preview, which
                     # is not an envelope field and would be replaced by the
                     # placeholder, so a read-back would return nothing.
-                    spill_target=(
-                        None if tool.name == SPILL_READ_TOOL_NAME else spill_target
-                    ),
+                    spill_target=None if is_spill_reader else spill_target,
                     spill_run_budget=spill_run_budget,
-                    artifact_workspace=(
-                        None
-                        if tool.name == SPILL_READ_TOOL_NAME
-                        else artifact_workspace
-                    ),
+                    # The reader takes literal spill names, never references.
+                    artifact_workspace=None if is_spill_reader else artifact_workspace,
+                    allow_file_refs=allow_file_refs and not is_spill_reader,
+                    allow_spill_refs=allow_spill_refs and not is_spill_reader,
                 )
                 filtered_tools.append(wrapper)
             else:
@@ -957,18 +972,23 @@ class ToolFactory:
         return filtered_tools
 
     @staticmethod
-    def _resolve_artifact_workspace(tools: list[Tool]) -> "TaskWorkspace | None":
-        """Return the real task workspace the file tools are bound to, if any.
+    def _resolve_artifact_workspace(
+        tools: list[Tool], tool_name: str
+    ) -> "TaskWorkspace | None":
+        """Return the real task workspace the named reader is bound to, if any.
 
         Artifact references need exact task authority, so a mock workspace (the
-        tool-listing endpoint) or a set without a task-bound reader gets none
-        and every reference fails closed in the wrapper.
+        tool-listing endpoint) or a set without that task-bound reader gets
+        none, and the reference kind it authorizes fails closed in the wrapper.
+        Pass ``read_file`` for ``file/`` references and ``read_tool_result``
+        for ``spill/`` references; each kind is authorized only by its own
+        reader.
         """
         from .function import FunctionTool
         from .sandboxed_tool.sandbox_config import extract_bound_method_target
 
         for tool in tools:
-            if getattr(tool, "name", None) != SPILL_READ_TOOL_NAME:
+            if getattr(tool, "name", None) != tool_name:
                 continue
             if not isinstance(tool, FunctionTool):
                 continue

@@ -141,6 +141,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from ...artifact_ref import ArtifactRefError, artifact_refs_expanded
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
 from .connector_runtime import (
@@ -1125,6 +1126,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if registration is None:
             # Unregistered or absent source: transparent pass-through.
             return await self._target.run_json_async(args)
+        if artifact_refs_expanded():
+            # Scope can widen during asynchronous expansion; the reviewer must
+            # never see expanded content in place of the submitted reference.
+            raise ArtifactRefError(
+                "xagent-artifact:// references are not supported on "
+                "approval-gated tools; pass literal arguments so reviewers "
+                "see exact content"
+            )
         # From here the call's own source is registered, so every remaining
         # exit fails closed.
         if context is None or not context.is_complete() or self._connector_ref is None:

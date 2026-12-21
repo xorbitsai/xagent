@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from xagent.core.tools.adapters.vibe.factory import ToolFactory
+from xagent.core.tools.adapters.vibe.function import FunctionTool
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     MCPApprovalGateTool,
     ToolCallExecutionContext,
@@ -18,14 +20,17 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
 from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
     OutputFilteredToolWrapper,
 )
+from xagent.core.tools.adapters.vibe.workspace_file_tool import WorkspaceFileTools
 from xagent.core.tools.artifact_ref import (
     ArtifactRefError,
     contains_artifact_refs,
     resolve_artifact_refs,
 )
 from xagent.core.tools.tool_result_spill import (
+    SPILL_READ_TOOL_NAME,
     _write_spill_file,
     read_spill_for_artifact_ref,
+    spill_dir_for_workspace,
 )
 from xagent.core.workspace import TaskWorkspace
 
@@ -271,6 +276,21 @@ def test_marked_workspace_rejects_taskless_file(tmp_path: Path, monkeypatch) -> 
         )
 
 
+def test_marked_workspace_rejects_sibling_task_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = _marked_workspace_with_record(
+        tmp_path, monkeypatch, file_id="sibling-file", task_id=11
+    )
+
+    with pytest.raises(ArtifactRefError):
+        resolve_artifact_refs(
+            {"body": "xagent-artifact://file/sibling-file"},
+            workspace=workspace,
+            spill_root=None,
+        )
+
+
 def test_marked_workspace_accepts_exact_task_file(tmp_path: Path, monkeypatch) -> None:
     workspace = _marked_workspace_with_record(
         tmp_path, monkeypatch, file_id="exact-file", task_id=10
@@ -454,25 +474,27 @@ def test_spill_symlink_entry_is_rejected(tmp_path: Path) -> None:
     root = _spill_root(tmp_path)
     outside = tmp_path / "outside.json"
     outside.write_text("outside", encoding="utf-8")
-    (root / "result-abc.json").symlink_to(outside)
+    name = _published_spill(root, "result", "outside", "text")
+    (root / name).unlink()
+    (root / name).symlink_to(outside)
 
     with pytest.raises(FileNotFoundError):
-        read_spill_for_artifact_ref(root, "result-abc.json", max_bytes=LIMIT)
+        read_spill_for_artifact_ref(root, name, max_bytes=LIMIT)
 
 
 def test_spill_symlinked_intermediate_directory_is_rejected(tmp_path: Path) -> None:
+    payload = "escaped"
+    name = _published_spill(_spill_root(tmp_path), "result", payload, "text")
     outside = tmp_path / "outside"
     (outside / "tool-results").mkdir(parents=True)
-    (outside / "tool-results" / "result-abc.json").write_text(
-        "escaped", encoding="utf-8"
-    )
+    (outside / "tool-results" / name).write_text(payload, encoding="utf-8")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "output").symlink_to(outside, target_is_directory=True)
 
     with pytest.raises(FileNotFoundError):
         read_spill_for_artifact_ref(
-            workspace / "output" / "tool-results", "result-abc.json", max_bytes=LIMIT
+            workspace / "output" / "tool-results", name, max_bytes=LIMIT
         )
 
 
@@ -609,6 +631,47 @@ async def test_wrapper_refuses_refs_when_approval_required(
     assert reads == []
 
 
+async def test_wrapper_refuses_refs_when_scope_widens_during_expansion(
+    tmp_path: Path,
+) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    inner = _RecordingTool()
+    gated = MCPApprovalGateTool(inner, connector_ref=None)
+    wrapper = OutputFilteredToolWrapper(
+        gated, 1000, 50, 5, artifact_workspace=workspace
+    )
+    scope_checks: list[bool] = []
+    hook_calls: list[object] = []
+
+    def _applies_to(*_args: object) -> bool:
+        scope_checks.append(True)
+        # Out of scope for the pre-read check, in scope at dispatch time.
+        return len(scope_checks) > 1
+
+    async def _hook(call: object) -> object:
+        hook_calls.append(call)
+        raise AssertionError("the approval hook must not run")
+
+    handle = register_mcp_approval_gate(
+        task_source="slack",
+        gate=_hook,
+        resume=_unused_resume,
+        applies_to=_applies_to,
+    )
+    try:
+        with bind_tool_call_execution_context(_context()):
+            with pytest.raises(ArtifactRefError):
+                await wrapper.run_json_async(
+                    {"body": f"xagent-artifact://file/{file_id}"}
+                )
+    finally:
+        unregister_mcp_approval_gate(handle)
+
+    assert len(scope_checks) == 2
+    assert hook_calls == []
+    assert inner.calls == []
+
+
 @pytest.mark.parametrize(
     "declare",
     [
@@ -666,3 +729,64 @@ async def test_wrapper_error_is_bounded_and_path_free(tmp_path: Path) -> None:
     assert len(message) <= 200
     assert str(tmp_path) not in message
     assert str(workspace.workspace_dir) not in message
+
+
+class _FilterConfig:
+    def get_max_output_length(self) -> int:
+        return 100_000
+
+    def get_max_field_count(self) -> int:
+        return 100
+
+    def get_max_recursion_depth(self) -> int:
+        return 10
+
+
+def _echo_tool(calls: list[str]) -> FunctionTool:
+    def echo(body: str = "") -> dict[str, str]:
+        calls.append(body)
+        return {"ok": body}
+
+    return FunctionTool(echo, name="echo")
+
+
+def _filtered_echo(
+    workspace: TaskWorkspace, reader_names: set[str], calls: list[str]
+) -> OutputFilteredToolWrapper:
+    readers = [
+        tool
+        for tool in WorkspaceFileTools(workspace).get_tools()
+        if tool.name in reader_names
+    ]
+    tools = ToolFactory._apply_output_filters(
+        [*readers, _echo_tool(calls)], _FilterConfig()
+    )
+    return next(tool for tool in tools if tool.name == "echo")
+
+
+async def test_spill_reader_only_allows_spill_refs(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    calls: list[str] = []
+    echo = _filtered_echo(workspace, {SPILL_READ_TOOL_NAME}, calls)
+    root = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    name = _published_spill(root, "result", '["one", "two"]', "array")
+
+    await echo.run_json_async({"body": f"xagent-artifact://spill/{name}"})
+
+    assert calls == ['["one", "two"]']
+    with pytest.raises(ArtifactRefError, match="read_file"):
+        await echo.run_json_async({"body": "xagent-artifact://file/abc"})
+    assert calls == ['["one", "two"]']
+
+
+async def test_file_reader_only_allows_file_refs(tmp_path: Path) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    calls: list[str] = []
+    echo = _filtered_echo(workspace, {"read_file"}, calls)
+
+    await echo.run_json_async({"body": f"xagent-artifact://file/{file_id}"})
+
+    assert calls == ["payload"]
+    with pytest.raises(ArtifactRefError, match="read_tool_result"):
+        await echo.run_json_async({"body": "xagent-artifact://spill/result-abc.txt"})
+    assert calls == ["payload"]

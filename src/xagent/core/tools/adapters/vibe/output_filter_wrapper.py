@@ -16,6 +16,7 @@ from ....agent.result import normalize_tool_failure_code, tool_result_succeeded
 from ...artifact_ref import (
     ArtifactRefError,
     contains_artifact_refs,
+    expanded_artifact_ref_context,
     resolve_artifact_refs,
     resolve_artifact_refs_async,
 )
@@ -98,6 +99,8 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         spill_target: SpillTarget | None = None,
         spill_run_budget: SpillRunBudget | None = None,
         artifact_workspace: Optional["TaskWorkspace"] = None,
+        allow_file_refs: bool = True,
+        allow_spill_refs: bool = True,
     ):
         """
         Initialize output filter wrapper.
@@ -115,11 +118,19 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
                 built in the same tool-set construction. None gives this
                 wrapper its own budget, which only matters when a single
                 wrapper spills more than once.
+            artifact_workspace: Task workspace that authorizes reference
+                expansion. None refuses every reference.
+            allow_file_refs: Whether the tool set retained a workspace-bound
+                ``read_file``; drives ``xagent-artifact://file/`` only.
+            allow_spill_refs: Whether the tool set retained a workspace-bound
+                ``read_tool_result``; drives ``xagent-artifact://spill/`` only.
         """
         self._target = target_tool
         self._spill_target = spill_target
         self._spill_run_budget = spill_run_budget or SpillRunBudget()
         self._artifact_workspace = artifact_workspace
+        self._allow_file_refs = allow_file_refs
+        self._allow_spill_refs = allow_spill_refs
 
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
@@ -173,11 +184,20 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
         expanded = await self._expand_artifact_refs_async(args)
-        result = await self._target.run_json_async(expanded)
+        if expanded is args:
+            result = await self._target.run_json_async(args)
+        else:
+            # Approval scope is re-read inside the target; this marks the
+            # dispatch so a gate that becomes in scope still refuses it.
+            with expanded_artifact_ref_context():
+                result = await self._target.run_json_async(expanded)
         return await self._filter_result_async(result)
 
     def _expand_artifact_refs(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Expand exact artifact references before the target sees them."""
+        """Expand exact artifact references before the target sees them.
+
+        Returns ``args`` itself when there is nothing to expand.
+        """
 
         if not contains_artifact_refs(args):
             return args
@@ -186,12 +206,17 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             args,
             workspace=self._artifact_workspace,
             spill_root=self._artifact_spill_root,
+            allow_file_refs=self._allow_file_refs,
+            allow_spill_refs=self._allow_spill_refs,
         )
 
     async def _expand_artifact_refs_async(
         self, args: Mapping[str, Any]
     ) -> Mapping[str, Any]:
-        """Expand references off the event loop; untouched args skip the walk."""
+        """Expand references off the event loop; untouched args skip the walk.
+
+        Returns ``args`` itself when there is nothing to expand.
+        """
 
         if not contains_artifact_refs(args):
             return args
@@ -200,6 +225,8 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             args,
             workspace=self._artifact_workspace,
             spill_root=self._artifact_spill_root,
+            allow_file_refs=self._allow_file_refs,
+            allow_spill_refs=self._allow_spill_refs,
         )
 
     @property

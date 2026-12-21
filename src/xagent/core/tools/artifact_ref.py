@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
 from .tool_result_spill import is_valid_spill_filename, read_spill_for_artifact_ref
 
@@ -32,9 +35,30 @@ _FILE_REF_PATTERN = re.compile(
 
 _UNAVAILABLE = "xagent-artifact reference is unavailable"
 
+_ARTIFACT_REF_EXPANDED: ContextVar[bool] = ContextVar(
+    "xagent_artifact_ref_expanded", default=False
+)
+
 
 class ArtifactRefError(ValueError):
     """An artifact reference could not be expanded safely."""
+
+
+@contextmanager
+def expanded_artifact_ref_context() -> Iterator[None]:
+    """Mark the dispatch whose arguments carry expanded reference content."""
+
+    token = _ARTIFACT_REF_EXPANDED.set(True)
+    try:
+        yield
+    finally:
+        _ARTIFACT_REF_EXPANDED.reset(token)
+
+
+def artifact_refs_expanded() -> bool:
+    """Whether the current dispatch carries expanded reference content."""
+
+    return _ARTIFACT_REF_EXPANDED.get()
 
 
 def is_artifact_ref_candidate(value: Any) -> bool:
@@ -87,23 +111,29 @@ def resolve_artifact_refs(
     *,
     workspace: "TaskWorkspace | None",
     spill_root: Path | None,
+    allow_file_refs: bool = True,
+    allow_spill_refs: bool = True,
     max_bytes: int = ARTIFACT_REF_MAX_BYTES,
 ) -> dict[str, Any]:
     """Replace exact reference values with their referenced text.
 
-    Raises :class:`ArtifactRefError` with a bounded, path-free message for any
-    reference that is malformed, unauthorized, unavailable, oversized, or not
-    valid UTF-8. ``max_bytes`` bounds the total expanded text across the call.
+    ``allow_file_refs`` and ``allow_spill_refs`` carry the tool set's effective
+    reader allowlist: each kind is refused unless its own reader survived
+    filtering. Raises :class:`ArtifactRefError` with a bounded, path-free
+    message for any reference that is malformed, unauthorized, unavailable,
+    oversized, or not valid UTF-8. ``max_bytes`` bounds the total expanded text
+    across the call.
     """
 
+    access = _RefAccess(
+        workspace=workspace,
+        spill_root=spill_root,
+        allow_file_refs=allow_file_refs,
+        allow_spill_refs=allow_spill_refs,
+    )
     budget = [max_bytes]
     return {
-        key: _resolve_value(
-            value,
-            workspace=workspace,
-            spill_root=spill_root,
-            budget=budget,
-        )
+        key: _resolve_value(value, access=access, budget=budget)
         for key, value in args.items()
     }
 
@@ -113,6 +143,8 @@ async def resolve_artifact_refs_async(
     *,
     workspace: "TaskWorkspace | None",
     spill_root: Path | None,
+    allow_file_refs: bool = True,
+    allow_spill_refs: bool = True,
     max_bytes: int = ARTIFACT_REF_MAX_BYTES,
 ) -> dict[str, Any]:
     """Run :func:`resolve_artifact_refs` without blocking the event loop."""
@@ -122,52 +154,38 @@ async def resolve_artifact_refs_async(
         args,
         workspace=workspace,
         spill_root=spill_root,
+        allow_file_refs=allow_file_refs,
+        allow_spill_refs=allow_spill_refs,
         max_bytes=max_bytes,
     )
 
 
-def _resolve_value(
-    value: Any,
-    *,
-    workspace: "TaskWorkspace | None",
-    spill_root: Path | None,
-    budget: list[int],
-) -> Any:
+@dataclass(frozen=True)
+class _RefAccess:
+    workspace: "TaskWorkspace | None"
+    spill_root: Path | None
+    allow_file_refs: bool
+    allow_spill_refs: bool
+
+
+def _resolve_value(value: Any, *, access: _RefAccess, budget: list[int]) -> Any:
     if isinstance(value, str):
-        return _resolve_string(
-            value, workspace=workspace, spill_root=spill_root, budget=budget
-        )
+        return _resolve_string(value, access=access, budget=budget)
     if isinstance(value, Mapping):
         return {
-            key: _resolve_value(
-                item, workspace=workspace, spill_root=spill_root, budget=budget
-            )
+            key: _resolve_value(item, access=access, budget=budget)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [
-            _resolve_value(
-                item, workspace=workspace, spill_root=spill_root, budget=budget
-            )
-            for item in value
-        ]
+        return [_resolve_value(item, access=access, budget=budget) for item in value]
     if isinstance(value, tuple):
         return tuple(
-            _resolve_value(
-                item, workspace=workspace, spill_root=spill_root, budget=budget
-            )
-            for item in value
+            _resolve_value(item, access=access, budget=budget) for item in value
         )
     return value
 
 
-def _resolve_string(
-    value: str,
-    *,
-    workspace: "TaskWorkspace | None",
-    spill_root: Path | None,
-    budget: list[int],
-) -> str:
+def _resolve_string(value: str, *, access: _RefAccess, budget: list[int]) -> str:
     if not is_artifact_ref_candidate(value):
         return value
     parsed = parse_artifact_ref(value)
@@ -175,9 +193,19 @@ def _resolve_string(
         raise ArtifactRefError("Invalid xagent-artifact reference")
     kind, ref_id = parsed
     if kind == "file":
-        raw = _read_file_ref(ref_id, workspace, budget[0])
+        if not access.allow_file_refs:
+            raise ArtifactRefError(
+                "xagent-artifact://file references require a bound read_file "
+                "tool in this tool set"
+            )
+        raw = _read_file_ref(ref_id, access.workspace, budget[0])
     else:
-        raw = _read_spill_ref(ref_id, workspace, spill_root, budget[0])
+        if not access.allow_spill_refs:
+            raise ArtifactRefError(
+                "xagent-artifact://spill references require a bound "
+                "read_tool_result tool in this tool set"
+            )
+        raw = _read_spill_ref(ref_id, access.workspace, access.spill_root, budget[0])
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:

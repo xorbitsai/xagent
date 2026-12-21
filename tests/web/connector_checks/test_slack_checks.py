@@ -197,6 +197,7 @@ def _tool(name: str) -> FakeTool:
 _TOOLS = (
     "slack_join_channel",
     "slack_list_channels",
+    "slack_lookup_user",
     "slack_post_message",
     "slack_get_channel_history",
     "slack_get_thread_replies",
@@ -264,6 +265,7 @@ def test_slack_checks_the_tools_that_carry_its_calls() -> None:
         "slack_add_reaction",
         "slack_join_channel",
         "slack_list_direct_messages",
+        "slack_lookup_user",
         "slack_post_message",
         "slack_remove_reaction",
         "slack_search_messages",
@@ -276,7 +278,11 @@ def test_each_exemption_names_the_issue_that_decides_it() -> None:
 
     for tool in ("slack_join_channel", "slack_add_reaction", "slack_remove_reaction"):
         assert reasons[tool].endswith("decided in #3743"), tool
-    for tool in ("slack_search_messages", "slack_list_direct_messages"):
+    for tool in (
+        "slack_search_messages",
+        "slack_list_direct_messages",
+        "slack_lookup_user",
+    ):
         assert reasons[tool].endswith("decided in #3571"), tool
 
 

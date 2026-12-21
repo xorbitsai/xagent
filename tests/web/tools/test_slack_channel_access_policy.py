@@ -343,7 +343,7 @@ def test_write_tools_are_the_ones_classified_as_writes() -> None:
     assert slack._WRITE_TOOL_NAMES == WRITE_TOOLS
 
 
-def test_the_tools_a_policy_refuses_are_exactly_the_classified_writes(
+def test_policy_refuses_writes_and_workspace_lookup(
     monkeypatch,
 ) -> None:
     # Ties the classification to enforcement: a tool that checks the write
@@ -365,7 +365,7 @@ def test_the_tools_a_policy_refuses_are_exactly_the_classified_writes(
         if "does not allow this operation" in result.get("message", ""):
             refused.add(tool.name)
 
-    assert refused == slack._WRITE_TOOL_NAMES
+    assert refused == slack._WRITE_TOOL_NAMES | {"slack_lookup_user"}
 
 
 def test_a_policy_server_offers_no_write_tools(monkeypatch, _restore_registry) -> None:
@@ -375,7 +375,7 @@ def test_a_policy_server_offers_no_write_tools(monkeypatch, _restore_registry) -
     slack._drop_tools_the_policy_forbids()
 
     after = _tool_names()
-    assert after == before - WRITE_TOOLS
+    assert after == before - WRITE_TOOLS - {"slack_lookup_user"}
     assert {"slack_get_channel_history", "slack_search_messages"} <= after
 
 
@@ -416,7 +416,7 @@ def test_the_server_entry_point_drops_write_tools_before_serving(
     runpy.run_module("xagent.web.tools.mcp.slack", run_name="__main__")
 
     assert len(served) == 1
-    assert served[0].isdisjoint(WRITE_TOOLS)
+    assert served[0].isdisjoint(WRITE_TOOLS | {"slack_lookup_user"})
     assert "slack_get_channel_history" in served[0]
 
 
@@ -458,3 +458,12 @@ def test_policy_read_gets_names_and_permalinks_without_touching_other_channels(
     assert message["text"] == f"moved to <#{DENIED}>"
     for call in request.call_args_list:
         assert (call.kwargs["params"] or {}).get("channel") in (None, ALLOWED)
+
+
+def test_channel_grant_cannot_query_workspace_directory(monkeypatch):
+    _install_policy(monkeypatch)
+    request = Mock()
+    monkeypatch.setattr(slack.requests, "request", request)
+    result = json.loads(slack.slack_lookup_user("Chelsea"))
+    assert "does not allow this operation" in result["message"]
+    request.assert_not_called()

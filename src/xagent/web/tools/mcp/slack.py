@@ -98,7 +98,7 @@ def _runtime_policy_installed() -> bool:
 
 
 def _drop_tools_the_policy_forbids() -> None:
-    """Hide the write tools from a server started under a runtime policy.
+    """Hide writes and workspace directory lookup under a channel policy.
 
     The policy arrives in the environment when the process starts and a
     refreshed policy relaunches it, so this one startup check covers the whole
@@ -109,6 +109,7 @@ def _drop_tools_the_policy_forbids() -> None:
 
     if not _runtime_policy_installed():
         return
+    mcp.remove_tool(slack_lookup_user.__name__)
     for name in sorted(_WRITE_TOOL_NAMES):
         mcp.remove_tool(name)
 
@@ -974,6 +975,111 @@ def slack_list_channels(
         return _error(str(e))
 
 
+def _mention_target(user: dict[str, Any]) -> dict[str, str] | None:
+    """Keep only the fields needed to identify a person, never their email."""
+    uid = user["id"]
+    if (
+        uid == "USLACKBOT"
+        or not re.fullmatch(r"[UW][A-Z0-9]+", uid)
+        or user.get("deleted")
+        or user.get("is_bot")
+        # is_app_user means a human who authorized the app, not a bot.
+        or user.get("is_invited_user")
+    ):
+        return None
+    profile = user.get("profile") or {}
+    return {
+        "id": uid,
+        "name": user.get("real_name") or profile.get("real_name") or "",
+        "display_name": profile.get("display_name") or "",
+        "mention": f"<@{uid}>",
+    }
+
+
+def _lookup_by_name(query: str, deadline: float) -> str:
+    # Another page can always contain a namesake. Never return a partial hit.
+    needle = query.casefold()
+    match = None
+    params: dict[str, Any] = {"limit": 200}
+    for _ in range(MAX_PAGES):
+        page = _request("GET", "users.list", params=params, deadline=deadline)
+        members = page["members"]
+        if not isinstance(members, list):
+            raise ValueError("Invalid Slack member list")
+        for member in members:
+            target = _mention_target(member)
+            if target is None or needle not in (
+                target["name"].strip().casefold(),
+                target["display_name"].strip().casefold(),
+            ):
+                continue
+            if match and match["id"] != target["id"]:
+                return _error(
+                    "Multiple Slack members match. Do not send. Ask for the exact email."
+                )
+            match = target
+        cursor = page.get("response_metadata", {}).get("next_cursor", "")
+        if not isinstance(cursor, str):
+            raise ValueError("Invalid Slack cursor")
+        if not cursor:
+            return _success(**match) if match else _error(_MEMBER_NOT_FOUND)
+        params = {"limit": 200, "cursor": cursor}
+    return _error(_LOOKUP_INCOMPLETE)
+
+
+_MEMBER_NOT_FOUND = (
+    "Slack member not found. Do not send. Ask for the exact name or email."
+)
+_LOOKUP_INCOMPLETE = "Slack member lookup incomplete. Do not send. Ask for the exact email or retry later."
+
+
+@mcp.tool(annotations=READ_ONLY)
+def slack_lookup_user(query: str) -> str:
+    """Find one Slack member for an explicitly requested @mention.
+    query: exact display name, full real name (case insensitive), or email.
+    Use only the returned mention in slack_post_message. On any error stop
+    before posting. Never guess a user ID or pick between namesakes.
+    """
+    # A channel grant does not authorize reading the workspace directory.
+    if _runtime_policy_installed():
+        return _error("Slack channel access policy does not allow this operation")
+    query = query.strip().removeprefix("@").strip()
+    if not query:
+        return _error("Provide a Slack member's name or email.")
+    deadline = time.monotonic() + SEARCH_BUDGET_SECONDS
+    try:
+        if "@" not in query:
+            return _lookup_by_name(query, deadline)
+        result = _request(
+            "GET", "users.lookupByEmail", params={"email": query}, deadline=deadline
+        )
+        target = _mention_target(result["user"])
+        return _success(**target) if target else _error(_MEMBER_NOT_FOUND)
+    except _SlackMissingScopeError as exc:
+        return _error(
+            f"Do not send. {exc} If this persists, ask the administrator to check users:read and users:read.email."
+        )
+    except _SlackRateLimitError as exc:
+        return _error(f"Do not send. {exc}")
+    except _SlackAPIError as exc:
+        if exc.code == "users_not_found":
+            return _error(_MEMBER_NOT_FOUND)
+        if exc.code in {
+            "invalid_auth",
+            "token_revoked",
+            "token_expired",
+            "account_inactive",
+            "not_authed",
+        }:
+            return _error(
+                "Slack authorization failed. Do not send. Ask the user to reconnect Slack."
+            )
+    except Exception:
+        # Transport errors may contain the full request URL, including email.
+        logger.warning("Slack member lookup failed")
+    return _error(_LOOKUP_INCOMPLETE)
+
+
 @_write_tool(ADDITIVE_WRITE)
 def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
     """
@@ -982,7 +1088,11 @@ def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
     "U0123456789", to open/post into a 1:1 DM — see
     slack_list_direct_messages' "user" field), or a channel name (e.g.
     "#incidents" or "incidents" — a bare name is normalized to "#incidents").
-    text: the message body (plain text or Slack mrkdwn).
+    text: the message body (plain text or Slack mrkdwn). Only when explicitly
+    asked to tag someone, call slack_lookup_user first and insert its exact
+    mention (<@USERID>), not plain @name. If lookup fails do not post.
+    Do not turn quoted names or email addresses into mentions. Slack only
+    notifies people already in the channel.
     thread_ts: optional parent message "ts" (from slack_get_channel_history,
     slack_search_messages, or a prior slack_post_message result) to reply
     inside that thread instead of posting to the channel's main timeline.
@@ -1141,8 +1251,8 @@ class _ReadableReferences:
             return None
         except _SlackMissingScopeError as exc:
             # Only this kind of lookup needs the missing scope: a token
-            # without users:read (the standalone connector does not request
-            # it) still gets the channel name and permalinks.
+            # without users:read (e.g. an older grant) still gets the
+            # channel name and permalinks.
             if path == "users.info":
                 self._user_lookups_disabled = True
             logger.info(f"Slack {path} lookup skipped: {exc}")

@@ -19,6 +19,7 @@ from ..config import (
     get_google_restricted_scopes,
     get_zoom_meeting_write_enabled,
 )
+from ..migrations.slack_scope_history import remember_fresh_slack_seed
 
 logger = logging.getLogger(__name__)
 
@@ -2750,6 +2751,8 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         ]
         if provider_rows_to_insert:
             bind.execute(sa.insert(OAUTH_PROVIDERS_TABLE), provider_rows_to_insert)
+            if any(row["provider_name"] == "slack" for row in provider_rows_to_insert):
+                remember_fresh_slack_seed(bind, "oauth_providers")
 
     if "public_mcp_apps" in existing_tables:
         app_columns = {
@@ -2799,3 +2802,5 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         ]
         if app_rows_to_insert:
             bind.execute(sa.insert(PUBLIC_MCP_APPS_TABLE), app_rows_to_insert)
+            if any(row["app_id"] == "slack" for row in app_rows_to_insert):
+                remember_fresh_slack_seed(bind, "public_mcp_apps")

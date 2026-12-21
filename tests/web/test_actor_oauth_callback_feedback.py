@@ -220,7 +220,9 @@ class _Flow(NamedTuple):
     nonce: str
 
 
-def _start(db: Session, user: User, app_id: str = "outlook") -> _Flow:
+def _start(
+    db: Session, user: User, app_id: str = "outlook", *, selection=None
+) -> _Flow:
     provider = APPS[app_id]["provider_name"]
     response = auth_api.start_builtin_oauth_for_resource_owner(
         provider=provider,
@@ -230,7 +232,13 @@ def _start(db: Session, user: User, app_id: str = "outlook") -> _Flow:
         redirect="https://app.example/connectors",
         db=db,
         db_provider=_db_provider(provider),
+        scope_selection=selection,
     )
+    if selection:
+        requested = parse_qs(urlparse(response.headers["location"]).query)["scope"][
+            0
+        ].split()
+        assert set(requested) == {"User.Read", "Mail.Read", "offline_access"}
     db.commit()
     state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
     jar = SimpleCookie()
@@ -1283,3 +1291,65 @@ def test_callbacks_stopped_before_the_token_exchange_log_their_reason(
     for value in (request.query_params.get("state"), *request.cookies.values()):
         if value:
             assert value not in log
+
+
+_READ_MAIL = {
+    "policy_version": "outlook.v1",
+    "choices": {
+        "mail_read": True,
+        "mail_send": False,
+        "calendar": "none",
+        "contacts_read": False,
+    },
+}
+
+
+@pytest.mark.parametrize("actual", ["User.Read", "User.Read Mail.Read Mail.Send", None])
+def test_selection_rejects_missing_or_extra_access(oauth_db, token_endpoint, actual):
+    db, user = oauth_db
+    flow = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = actual
+    assert _callback(db, flow).status_code == 400
+    assert _actor_grants(db) == 0
+
+
+def test_selection_latest_consent_wins(oauth_db, token_endpoint):
+    db, user = oauth_db
+    first = _start(db, user, selection=_READ_MAIL)
+    second = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, second).status_code == 200
+    assert set(token_endpoint.call_args.kwargs["data"]["scope"].split()) == {
+        "User.Read",
+        "offline_access",
+        "Mail.Read",
+    }
+    assert _callback(db, first).status_code == 400
+    row = db.query(UserOAuth).one()
+    assert row.scope_decision["selection"] == _READ_MAIL
+    assert row.scope == "User.Read Mail.Read"
+
+
+def test_legacy_callback_cannot_overwrite_selected_grant(oauth_db, token_endpoint):
+    db, user = oauth_db
+    old = _start(db, user)
+    latest = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, latest).status_code == 200
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read Mail.Send"
+    assert _callback(db, old).status_code == 400
+    assert db.query(UserOAuth).one().scope == "User.Read Mail.Read"
+
+
+def test_disconnect_during_authorization_cancels_pending_grant(
+    oauth_db, token_endpoint
+):
+    from xagent.web.services.actor_scope_requests import cancel_pending
+
+    db, user = oauth_db
+    flow = _start(db, user, selection=_READ_MAIL)
+    cancel_pending(db, user.id, OWNER, "outlook")
+    db.commit()
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, flow).status_code == 400
+    assert _actor_grants(db) == 0

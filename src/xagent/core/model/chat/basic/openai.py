@@ -19,6 +19,7 @@ from typing import (
 import openai
 from openai import AsyncOpenAI
 
+from ....retry.policy import remember_retry_after_hint, retry_after_from_headers
 from ....runtime_performance import run_in_thread_with_telemetry
 from ....utils.security import redact_sensitive_text
 from ...public_http import create_owned_async_sdk_client
@@ -612,10 +613,17 @@ def _raw_chunk_shows_upstream_work(raw_chunk: Any) -> bool:
 
     Any delta field but ``role`` with a non-empty value counts, including
     provider extras such as ``thought``, as do finish reason, usage, generated
-    ``token_ids`` and populated output-token ``logprobs``.
+    ``token_ids`` and populated output-token ``logprobs``. A non-empty
+    top-level ``prompt_token_ids``/``prompt_logprobs`` counts too (vLLM's
+    ``return_token_ids`` preamble); a bare role ack does not, because OpenAI
+    sends it before generation.
     """
     if getattr(raw_chunk, "usage", None):
         return True
+    for field_name in ("prompt_token_ids", "prompt_logprobs"):
+        present, value = field_content(raw_chunk, field_name)
+        if present and isinstance(value, (list, tuple)) and value:
+            return True
     for choice in getattr(raw_chunk, "choices", None) or ():
         if getattr(choice, "finish_reason", None):
             return True
@@ -1700,6 +1708,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
         replay_vetoed = False
         stream_retry_affirmed = False
+        stream_retry_after: float | None = None
 
         try:
             # Create streaming response
@@ -1763,6 +1772,9 @@ class OpenAICompatibleLLM(BaseLLM):
             # header's evidence for the handlers below.
             replay_vetoed = response_header_retry_vetoed(stream)
             stream_retry_affirmed = response_header_allows_retry(stream)
+            stream_retry_after = retry_after_from_headers(
+                getattr(getattr(stream, "response", None), "headers", None)
+            )
 
             # Accumulate tool calls (across multiple chunks)
             accumulated_tool_calls: Dict[str, Dict] = {}
@@ -2025,6 +2037,8 @@ class OpenAICompatibleLLM(BaseLLM):
                     or not (stream_retry_affirmed or stream_frame_confirms_no_charge(e))
                 ),
             )
+            if retryable:
+                remember_retry_after_hint(e, stream_retry_after)
             raise _model_provider_error(
                 "OpenAI API error", e, retryable=retryable
             ) from e

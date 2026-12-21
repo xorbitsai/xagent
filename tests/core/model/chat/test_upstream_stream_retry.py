@@ -44,6 +44,7 @@ from xagent.core.model.chat.exceptions import (
     ModelProviderRetryableError,
 )
 from xagent.core.model.chat.timeout_config import TimeoutConfig
+from xagent.core.retry import wrapper as retry_wrapper_module
 
 _REQUEST = httpx.Request("POST", "https://gateway.example/v1/chat/completions")
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -264,6 +265,7 @@ def _sse_chunk(
     delta: dict[str, Any],
     *,
     finish_reason: str | None = None,
+    top_level: dict[str, Any] | None = None,
     **choice_extra: Any,
 ) -> str:
     payload = {
@@ -280,6 +282,7 @@ def _sse_chunk(
             }
         ],
     }
+    payload.update(top_level or {})
     return f"data: {json.dumps(payload)}\n\n"
 
 
@@ -298,6 +301,17 @@ _REASONING_THEN_FAILURE = _sse_chunk(
 _TOKEN_IDS_THEN_FAILURE = _sse_chunk({}, token_ids=[101, 202]) + _sse_error(
     _gateway_frame("upstream_error")
 )
+_LOGPROBS_THEN_FAILURE = _sse_chunk(
+    {},
+    logprobs={"content": [{"token": "Rec", "logprob": -0.1, "top_logprobs": []}]},
+) + _sse_error(_gateway_frame("upstream_error"))
+_PROMPT_TOKEN_IDS_THEN_FAILURE = _sse_chunk(
+    {"role": "assistant", "content": ""},
+    top_level={"prompt_token_ids": [11, 22, 33]},
+) + _sse_error(_gateway_frame("upstream_error"))
+_ROLE_ONLY_ACK_THEN_FAILURE = _sse_chunk(
+    {"role": "assistant", "content": ""}
+) + _sse_error(_gateway_frame("upstream_error"))
 
 
 def _install_transport(
@@ -348,6 +362,59 @@ def _install_sse_transport(
     return _install_transport(monkeypatch, respond)
 
 
+class _FakeClock:
+    """The retry wrapper's clock, advanced only by its own sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _FakeAsyncio:
+    """Stands in for the wrapper's ``asyncio`` so its retry sleep is simulated."""
+
+    def __init__(self, clock: _FakeClock) -> None:
+        self.clock = clock
+
+    async def sleep(self, seconds: float) -> None:
+        self.clock.sleep(seconds)
+
+
+@pytest.fixture
+def retry_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    clock = _FakeClock()
+    monkeypatch.setattr(retry_wrapper_module, "time", clock)
+    monkeypatch.setattr(retry_wrapper_module, "asyncio", _FakeAsyncio(clock))
+    return clock
+
+
+def _install_timed_sse_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _FakeClock,
+    bodies: list[str],
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[list[str], list[float]]:
+    """Like ``_install_sse_transport``, recording each POST's clock time."""
+    posted_at: list[float] = []
+
+    def respond(_request: httpx.Request, index: int) -> httpx.Response:
+        posted_at.append(clock.now)
+        body = bodies[min(index, len(bodies) - 1)]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", **(headers or {})},
+            content=body.encode(),
+        )
+
+    return _install_transport(monkeypatch, respond), posted_at
+
+
 def _model(max_retries: int = 2) -> BaseLLM:
     return create_base_llm(
         ChatModelConfig(
@@ -358,6 +425,39 @@ def _model(max_retries: int = 2) -> BaseLLM:
             max_retries=max_retries,
         )
     )
+
+
+async def _assert_one_post_and_recovery_signal(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_body: str,
+    *,
+    headers: dict[str, str] | None,
+    max_retries: int,
+    expected_code: str,
+) -> None:
+    """Pin one POST, a vetoed replay, and the guarded recovery classification."""
+    requests = _install_sse_transport(
+        monkeypatch, [failure_body, _SUCCESS_BODY], headers=headers
+    )
+
+    with pytest.raises(ModelProviderError) as caught:
+        async for _ in _model(max_retries=max_retries).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is True
+    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+    guarded = guard_llm_calls(
+        _FrameRaisingLLM(caught.value), call_scope=lambda: contextlib.nullcontext()
+    )
+
+    with pytest.raises(ProviderCallError) as service:
+        await guarded.chat(MESSAGES)
+
+    assert service.value.code == expected_code
+    assert service.value.transient is True
 
 
 @pytest.mark.asyncio
@@ -416,6 +516,50 @@ async def test_affirmatively_safe_gateway_frame_before_any_delta_retries(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_live_retry_after_hint_paces_the_sse_replay(
+    monkeypatch: pytest.MonkeyPatch, retry_clock: _FakeClock
+) -> None:
+    failure_body = _sse_error(_gateway_frame("upstream_rate_limited", status=429))
+    requests, posted_at = _install_timed_sse_transport(
+        monkeypatch,
+        retry_clock,
+        [failure_body, _SUCCESS_BODY],
+        headers={"x-should-retry": "true", "Retry-After": "7"},
+    )
+
+    chunks = [
+        chunk async for chunk in _model(max_retries=3).stream_chat(messages=MESSAGES)
+    ]
+
+    assert len(requests) == 2
+    assert posted_at[1] - posted_at[0] >= 7
+    assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
+        "recovered"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_hint_past_the_deadline_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch, retry_clock: _FakeClock
+) -> None:
+    failure_body = _sse_error(_gateway_frame("upstream_rate_limited", status=429))
+    requests, posted_at = _install_timed_sse_transport(
+        monkeypatch,
+        retry_clock,
+        [failure_body, _SUCCESS_BODY],
+        headers={"x-should-retry": "true", "Retry-After": "7"},
+    )
+    monkeypatch.setenv("XAGENT_LLM_RETRY_DEADLINE_SECONDS", "3")
+
+    with pytest.raises(ModelProviderError):
+        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert posted_at == [0.0]
+
+
 @pytest.mark.parametrize(
     ("frame", "expected_code"),
     [
@@ -429,26 +573,13 @@ async def test_an_unmarked_gateway_frame_is_not_replayed(
     frame: dict[str, Any],
     expected_code: str,
 ) -> None:
-    requests = _install_sse_transport(monkeypatch, [_sse_error(frame), _SUCCESS_BODY])
-
-    with pytest.raises(ModelProviderError) as caught:
-        async for _ in _model(max_retries=3).stream_chat(messages=MESSAGES):
-            pass
-
-    assert len(requests) == 1
-    assert retry_on(caught.value) is False
-    assert retry_on(caught.value, honor_stream_veto=False) is True
-    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
-
-    guarded = guard_llm_calls(
-        _FrameRaisingLLM(caught.value), call_scope=lambda: contextlib.nullcontext()
+    await _assert_one_post_and_recovery_signal(
+        monkeypatch,
+        _sse_error(frame),
+        headers=None,
+        max_retries=3,
+        expected_code=expected_code,
     )
-
-    with pytest.raises(ProviderCallError) as service:
-        await guarded.chat(MESSAGES)
-
-    assert service.value.code == expected_code
-    assert service.value.transient is True
 
 
 @pytest.mark.asyncio
@@ -471,13 +602,23 @@ async def test_an_affirmed_header_does_not_override_observed_upstream_work(
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
 
 
+@pytest.mark.parametrize(
+    "work_then_failure",
+    [
+        _TOKEN_IDS_THEN_FAILURE,
+        _LOGPROBS_THEN_FAILURE,
+        _PROMPT_TOKEN_IDS_THEN_FAILURE,
+    ],
+    ids=["token-ids", "logprobs", "prompt-token-ids"],
+)
 @pytest.mark.asyncio
-async def test_an_affirmed_header_does_not_override_generated_token_ids(
+async def test_an_affirmed_header_does_not_override_generated_output(
     monkeypatch: pytest.MonkeyPatch,
+    work_then_failure: str,
 ) -> None:
     requests = _install_sse_transport(
         monkeypatch,
-        [_TOKEN_IDS_THEN_FAILURE, _SUCCESS_BODY],
+        [work_then_failure, _SUCCESS_BODY],
         headers={"x-should-retry": "true"},
     )
 
@@ -489,6 +630,26 @@ async def test_an_affirmed_header_does_not_override_generated_token_ids(
     assert retry_on(caught.value) is False
     assert retry_on(caught.value, honor_stream_veto=False) is True
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_a_bare_role_ack_does_not_veto_an_affirmed_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _install_sse_transport(
+        monkeypatch,
+        [_ROLE_ONLY_ACK_THEN_FAILURE, _SUCCESS_BODY],
+        headers={"x-should-retry": "true"},
+    )
+
+    chunks = [
+        chunk async for chunk in _model(max_retries=3).stream_chat(messages=MESSAGES)
+    ]
+
+    assert len(requests) == 2
+    assert "".join(chunk.content for chunk in chunks if chunk.is_token()) == (
+        "recovered"
+    )
 
 
 @pytest.mark.asyncio
@@ -529,30 +690,13 @@ async def test_gateway_frame_reporting_unknown_usage_is_not_replayed(
     frame: dict[str, Any],
     expected_code: str,
 ) -> None:
-    requests = _install_sse_transport(
+    await _assert_one_post_and_recovery_signal(
         monkeypatch,
-        [_sse_error(frame), _SUCCESS_BODY],
+        _sse_error(frame),
         headers={"x-should-retry": "true"},
+        max_retries=2,
+        expected_code=expected_code,
     )
-
-    with pytest.raises(ModelProviderError) as caught:
-        async for _ in _model().stream_chat(messages=MESSAGES):
-            pass
-
-    assert len(requests) == 1
-    assert retry_on(caught.value) is False
-    assert retry_on(caught.value, honor_stream_veto=False) is True
-    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
-
-    guarded = guard_llm_calls(
-        _FrameRaisingLLM(caught.value), call_scope=lambda: contextlib.nullcontext()
-    )
-
-    with pytest.raises(ProviderCallError) as service:
-        await guarded.chat(MESSAGES)
-
-    assert service.value.code == expected_code
-    assert service.value.transient is True
 
 
 @pytest.mark.asyncio

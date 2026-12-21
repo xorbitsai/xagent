@@ -114,8 +114,8 @@ def _as_seconds(raw: str, divisor: float) -> float | None:
     return float(email.utils.mktime_tz(parsed) - time.time())
 
 
-def _parse_retry_after(headers: object) -> float | None:
-    """Read a usable delay out of one response's ``Retry-After`` headers."""
+def retry_after_from_headers(headers: object) -> float | None:
+    """Read the provider's bounded retry hint from one response's headers."""
     getter = getattr(headers, "get", None)
     if not callable(getter):
         return None
@@ -130,13 +130,33 @@ def _parse_retry_after(headers: object) -> float | None:
     return None
 
 
+_RETRY_AFTER_HINT_ATTR = "_xagent_retry_after_seconds"
+
+
+def remember_retry_after_hint(error: BaseException, seconds: float | None) -> None:
+    """Keep a live response's own retry hint on ``error`` for the planner.
+
+    An SSE ``APIError`` carries no response, so the hint read from the live
+    stream headers would otherwise be lost before ``_plan_retry`` sees it.
+    """
+    if seconds is None:
+        return
+    try:
+        setattr(error, _RETRY_AFTER_HINT_ATTR, seconds)
+    except Exception:  # a hint marker must not replace the error
+        pass
+
+
 def retry_after_seconds(error: BaseException) -> float | None:
     """Return the provider's own retry hint for ``error``, when it gave one."""
     for current in _causes(error):
+        hint = getattr(current, _RETRY_AFTER_HINT_ATTR, None)
+        if isinstance(hint, float) and hint > 0:
+            return hint
         response = getattr(current, "response", None)
         if response is None:
             continue
-        hint = _parse_retry_after(getattr(response, "headers", None))
+        hint = retry_after_from_headers(getattr(response, "headers", None))
         if hint is not None:
             return hint
     return None

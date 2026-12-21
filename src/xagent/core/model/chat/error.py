@@ -114,7 +114,6 @@ def xinference_stream_frame_status(exc: BaseException) -> int | None:
 
 _UNKNOWN_USAGE_FLAGS = ("usage_unknown", "unknown_usage")
 _UNKNOWN_USAGE_CODES = frozenset({"usage_unknown", "unknown_usage"})
-_UNKNOWN_FINANCIAL_STATES = frozenset({"usage_unknown"})
 _NO_CHARGE_FINANCIAL_STATES = frozenset({"released", "not_charged"})
 
 
@@ -143,7 +142,7 @@ def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
         if payload.get("usage_status") == "unknown":
             return True
         state = payload.get("financial_state")
-        if isinstance(state, str) and state in _UNKNOWN_FINANCIAL_STATES:
+        if state == "usage_unknown":
             return True
     for field in ("code", "type"):
         value = getattr(error, field, None)
@@ -194,6 +193,15 @@ def is_stream_retry_vetoed(error: BaseException) -> bool:
     return False
 
 
+def _should_retry_header_value(subject: Any) -> str:
+    """``subject``'s trimmed, lowercased ``x-should-retry`` header value."""
+    headers = getattr(getattr(subject, "response", None), "headers", None)
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return ""
+    return str(getter("x-should-retry") or "").strip().lower()
+
+
 def response_header_retry_vetoed(subject: Any) -> bool:
     """Whether ``subject``'s response headers ask us not to replay it.
 
@@ -202,11 +210,7 @@ def response_header_retry_vetoed(subject: Any) -> bool:
     precedence with it. Also reads a live stream, whose SSE ``APIError``
     carries no response of its own.
     """
-    headers = getattr(getattr(subject, "response", None), "headers", None)
-    getter = getattr(headers, "get", None)
-    if not callable(getter):
-        return False
-    return str(getter("x-should-retry") or "").strip().lower() == "false"
+    return _should_retry_header_value(subject) == "false"
 
 
 def response_header_allows_retry(subject: Any) -> bool:
@@ -215,11 +219,7 @@ def response_header_allows_retry(subject: Any) -> bool:
     Only an explicit ``x-should-retry: true`` counts: an absent header says
     nothing about whether replaying would charge a second prepaid request.
     """
-    headers = getattr(getattr(subject, "response", None), "headers", None)
-    getter = getattr(headers, "get", None)
-    if not callable(getter):
-        return False
-    return str(getter("x-should-retry") or "").strip().lower() == "true"
+    return _should_retry_header_value(subject) == "true"
 
 
 def _retry_vetoed(error: BaseException, *, honor_stream_veto: bool = True) -> bool:

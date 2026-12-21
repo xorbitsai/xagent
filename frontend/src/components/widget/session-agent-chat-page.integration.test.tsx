@@ -1774,29 +1774,43 @@ describe("SessionAgentChatPage file attachments", () => {
 
         it("is sent into the turn again after a pause when the turn has not started", async () => {
           const { socket, id } = await sendBNow()
+          vi.useFakeTimers()
           returned(socket, id, "not_started")
+          await act(async () => { await vi.advanceTimersByTimeAsync(999) })
           expect(chatFrames(socket)).toHaveLength(2)
-          await waitFor(() => expect(chatFrames(socket)).toHaveLength(3), { timeout: 3000 })
+          await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+          expect(chatFrames(socket)).toHaveLength(3)
           expect(chatFrames(socket)[2]).toMatchObject({ message: "B", delivery: "send_now", client_message_id: id })
         })
 
-        // Timers and Date.now() read different clocks, so the pause's timer can
-        // fire while Date.now() is still short of the retry time.
+        it("keeps the retry when the clock reaches its deadline during the scan", async () => {
+          const { socket, id } = await sendBNow()
+          vi.useFakeTimers()
+          returned(socket, id, "not_started")
+          await act(async () => { await vi.advanceTimersByTimeAsync(999) })
+          // The scan sees one millisecond left. When it finishes the retry is due.
+          const clock = vi.spyOn(Date, "now").mockReturnValueOnce(Date.now())
+          try {
+            await act(async () => { await vi.advanceTimersByTimeAsync(2) })
+          } finally {
+            clock.mockRestore()
+          }
+          expect(chatFrames(socket)).toHaveLength(3)
+          expect(chatFrames(socket)[2]).toMatchObject({ message: "B", delivery: "send_now", client_message_id: id })
+        })
+
         it("is sent into the turn again when the pause's timer fires before the clock reaches it", async () => {
           const { socket, id } = await sendBNow()
+          vi.useFakeTimers()
           returned(socket, id, "not_started")
-          // Let the acknowledgement settle so the pause's timer is set.
-          await act(async () => {})
-          // The lag is large enough that a timer running late under load still
-          // fires before the lagging clock reaches the retry time, and small
-          // enough that the re-armed retry lands well inside the wait below.
-          const realNow = Date.now.bind(Date)
-          const lagging = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 400)
-          try {
-            await waitFor(() => expect(chatFrames(socket)).toHaveLength(3), { timeout: 3000 })
-          } finally {
-            lagging.mockRestore()
-          }
+          await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+          // Move the wall clock back without changing the timer's due time.
+          // The first wake must re-arm the remaining 400 ms without sending.
+          vi.setSystemTime(Date.now() - 400)
+          await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+          expect(chatFrames(socket)).toHaveLength(2)
+          await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+          expect(chatFrames(socket)).toHaveLength(3)
           expect(chatFrames(socket)[2]).toMatchObject({ message: "B", delivery: "send_now", client_message_id: id })
         })
 

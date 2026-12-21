@@ -191,9 +191,11 @@ class KeepaliveOnlyBody(httpx.AsyncByteStream):
     """
 
     def __init__(self):
+        self.started = False
         self.closed = False
 
     async def __aiter__(self):
+        self.started = True
         while True:
             yield b": keepalive\n\n"
             await asyncio.sleep(0.02)
@@ -203,64 +205,33 @@ class KeepaliveOnlyBody(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
-async def test_keepalive_only_sdk_stream_times_out_and_closes_response(
-    openai_llm_config, mocker
-):
+async def test_keepalive_only_sdk_stream_times_out_and_closes_response(make_llm):
     body = KeepaliveOnlyBody()
-    requests_seen = 0
 
     def handler(request):
-        nonlocal requests_seen
-        requests_seen += 1
-        if requests_seen == 1:
-            # Warm-up, sent through a lenient instance: the first request
-            # through a fresh SDK client has been seen to take longer than
-            # the deadline under test on a loaded runner.
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=b"data: [DONE]\n\n",
-            )
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, stream=body
         )
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    sdk_client = AsyncOpenAI(
+    # Open the real SDK stream before starting the first-token clock. Cold
+    # SDK initialization can take seconds, and opening has its own test above.
+    async with AsyncOpenAI(
         api_key="test-api-key",
         base_url="https://provider.test/v1",
-        http_client=http_client,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         max_retries=0,
-    )
-    mocker.patch(
-        "xagent.core.model.chat.basic.openai.AsyncOpenAI",
-        return_value=sdk_client,
-    )
-    # Both instances get the patched ``sdk_client``, so the warm-up primes the
-    # same client the timed call uses.
-    warm_up_llm = OpenAILLM(
-        **openai_llm_config,
-        timeout_config=TimeoutConfig(
-            first_token_timeout=HANG_GUARD,
-            token_interval_timeout=HANG_GUARD,
-        ),
-    )
-    llm = OpenAILLM(
-        **openai_llm_config,
-        timeout_config=TimeoutConfig(
-            first_token_timeout=FIRST_TOKEN_TIMEOUT,
-            token_interval_timeout=TOKEN_INTERVAL_TIMEOUT,
-        ),
-    )
-    loop = asyncio.get_running_loop()
-    try:
-        await _drain(warm_up_llm, [])
-
-        started = loop.time()
+    ) as sdk_client:
+        async with asyncio.timeout(30):
+            stream = await sdk_client.chat.completions.create(
+                model="test-model",
+                messages=[{"role": "user", "content": "Hi"}],
+                stream=True,
+            )
+        llm = make_llm(stream=stream)
+        received = []
         with pytest.raises(LLMTimeoutError, match="First token timeout"):
-            await _drain(llm, [])
+            await _drain(llm, received)
 
-        assert loop.time() - started < FIRST_TOKEN_TIMEOUT + MARGIN
+        assert body.started
+        assert received == []
         assert body.closed
-    finally:
-        await http_client.aclose()

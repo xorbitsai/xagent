@@ -4,9 +4,8 @@
 always lands in one shard as a whole, so module fixtures still run once and
 tests that rely on running after one another in their file keep doing so.
 
-Files are spread greedily by test count, largest first, which keeps the shards
-close in size without a recorded duration file to maintain. Every shard -- and
-every xdist worker inside one -- derives the same assignment from the same
+Files are spread greedily by estimated cost, largest first. Every shard and
+every xdist worker inside it derives the same assignment from the same
 collection, so the N shards together run each selected test exactly once.
 """
 
@@ -15,6 +14,22 @@ from __future__ import annotations
 from collections import Counter
 
 import pytest
+
+# Rounded median seconds summed per file from --durations=30 across six
+# Web runs (49226914984 through 50311551296). Only persistent outliers
+# over 30s are listed. The truncated reports give a lower bound, so retain
+# the case-count estimate whenever it is higher. All workers use the same
+# committed estimates, never timings from a worker's local pytest cache.
+_WEB_SECONDS = {
+    "tests/web/services/test_dispatch_fair_selection.py": 326,
+    "tests/web/api/test_websocket_client_safe_errors.py": 95,
+    "tests/web/services/test_shared_execution_multiprocess.py": 48,
+    "tests/web/services/test_complete_upload_cleanup.py": 47,
+    "tests/web/services/test_task_execution_boundary.py": 32,
+    "tests/web/services/test_interaction_rollout_guards.py": 32,
+}
+# Roughly 6,000 cases in 9 minutes on four workers.
+_CASE_MS = 350
 
 
 def pytest_addoption(parser):
@@ -38,13 +53,17 @@ def parse_shard(value: str) -> tuple[int, int]:
 
 
 def assign_files(counts: dict[str, int], total: int) -> dict[str, int]:
-    """Map each file to a 0-based shard, balancing the test count per shard."""
+    """Map each file to a 0-based shard, balancing estimated worker time."""
+    costs = {
+        path: max(count * _CASE_MS, _WEB_SECONDS.get(path, 0) * 1000)
+        for path, count in counts.items()
+    }
     loads = [0] * total
     owner: dict[str, int] = {}
-    for path, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+    for path, cost in sorted(costs.items(), key=lambda kv: (-kv[1], kv[0])):
         shard = min(range(total), key=lambda s: (loads[s], s))
         owner[path] = shard
-        loads[shard] += count
+        loads[shard] += cost
     return owner
 
 

@@ -1,8 +1,8 @@
 """QuickBooks Online connector (ITDEV-1136).
 
-A connection with a verified numeric company ID uses the existing proxy.
-When Composio masks that ID, a separately verified managed connection can
-only read company info, queries and reports through fixed Composio actions.
+Existing grants with a verified numeric company ID use the original proxy.
+All new connections use managed Composio actions for company info, queries
+and reports, regardless of whether the account exposes a company ID.
 Both modes keep the same tool names for existing permission policies.
 
 The tools mirror the QuickBooks Online Accounting API rather than wrapping

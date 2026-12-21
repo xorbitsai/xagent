@@ -1047,3 +1047,69 @@ def test_connect_sweep_skips_flow_locked_by_delete(
         states = {row.state for row in db.query(MCPOAuthFlowState).all()}
         assert "delete-locked-stale-flow" in states
         assert len(states) == 2
+
+
+def test_scope_request_allows_foreign_keys_but_serializes_writers(postgresql_engine):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.exc import OperationalError
+
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+    from xagent.web.services.actor_scope_requests import remember
+
+    Base.metadata.create_all(
+        postgresql_engine, tables=[User.__table__, ActorScopeRequest.__table__]
+    )
+    factory = sessionmaker(bind=postgresql_engine)
+    with factory.begin() as db:
+        user = User(username="workspace-account", password_hash="hash")
+        db.add(user)
+        db.flush()
+        uid = user.id
+        db.execute(text("CREATE TABLE link (user_id INTEGER REFERENCES users(id))"))
+
+    with factory.begin() as pending, factory() as other:
+        remember(
+            pending,
+            uid,
+            "actor",
+            "linear",
+            "one",
+            datetime.now(UTC) + timedelta(minutes=5),
+        )
+        # A concurrent connector insert may already hold the workspace lock
+        # that the pending request will take before commit.
+        other.execute(text("SET LOCAL lock_timeout = '1s'"))
+        other.execute(text("INSERT INTO link VALUES (:uid)"), {"uid": uid})
+        other.commit()
+        with pytest.raises(OperationalError) as err:
+            other.query(User.id).filter_by(id=uid).with_for_update(
+                key_share=True, nowait=True
+            ).one()
+        assert err.value.orig.pgcode == "55P03"
+
+
+def test_pending_cleanup_skips_another_owners_inflight_replacement(postgresql_engine):
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+    from xagent.web.services.actor_scope_requests import remember
+
+    Base.metadata.create_all(
+        postgresql_engine, tables=[User.__table__, ActorScopeRequest.__table__]
+    )
+    factory = sessionmaker(bind=postgresql_engine)
+    now = datetime.now(timezone.utc)
+    with factory.begin() as db:
+        a, b = (
+            User(username="a", password_hash="hash"),
+            User(username="b", password_hash="hash"),
+        )
+        db.add_all([a, b])
+        db.flush()
+        first, second = a.id, b.id
+        remember(db, first, "a", "linear", "expired", now - timedelta(minutes=1))
+    with factory.begin() as busy, factory.begin() as other:
+        remember(busy, first, "a", "linear", "one", now + timedelta(minutes=5))
+        other.execute(text("SET LOCAL lock_timeout = '1s'"))
+        remember(other, second, "b", "linear", "two", now + timedelta(minutes=5))
+    with factory() as db:
+        assert {r.nonce for r in db.query(ActorScopeRequest)} == {"one", "two"}

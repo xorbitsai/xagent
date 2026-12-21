@@ -747,6 +747,27 @@ class SandboxedToolWrapper(AbstractBaseTool):
                             str(timeout_seconds),
                             *command,
                         ]
+                    # Lease acquisition and upload can outlast a connection.
+                    # Keep the callable on the host and return a wire MCP error.
+                    if (
+                        request.get("kind") == "mcp_call"
+                        and self._mcp_target is not None
+                    ):
+                        from ..mcp_adapter import _scope_denial
+
+                        denial = await _scope_denial(
+                            self._mcp_target.connection, request["tool_name"]
+                        )
+                        if denial is not None:
+                            return {
+                                "isError": True,
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": denial["content"][0]["text"],
+                                    }
+                                ],
+                            }
                     started = time.monotonic()
                     result = await sandbox.exec(
                         command[0], *command[1:], env=self._build_execution_env()

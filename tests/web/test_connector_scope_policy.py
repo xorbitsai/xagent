@@ -41,11 +41,28 @@ def test_outlook_matrix():
                 resolve("outlook", "microsoft", selection)
             continue
         d = resolve("outlook", "microsoft", selection)
-        assert ("outlook_get_message" in d.tools) == read
-        assert ("outlook_send_message" in d.tools) == send
-        assert ("outlook_list_events" in d.tools) == (calendar != "none")
-        assert ("outlook_delete_event" in d.tools) == (calendar == "write")
-        assert ("outlook_list_contacts" in d.tools) == contacts
+        expected_scopes = {"User.Read", "offline_access"}
+        expected_tools = {"outlook_get_profile"}
+        if read:
+            expected_scopes.add("Mail.Read")
+            expected_tools.update({"outlook_get_message", "outlook_list_messages"})
+        if send:
+            expected_scopes.add("Mail.Send")
+            expected_tools.add("outlook_send_message")
+        if contacts:
+            expected_scopes.add("Contacts.Read")
+            expected_tools.add("outlook_list_contacts")
+        if calendar != "none":
+            expected_scopes.add(
+                "Calendars.Read" if calendar == "read" else "Calendars.ReadWrite"
+            )
+            expected_tools.add("outlook_list_events")
+        if calendar == "write":
+            expected_tools.update(
+                {"outlook_create_event", "outlook_update_event", "outlook_delete_event"}
+            )
+        assert d.requested == expected_scopes
+        assert d.tools == expected_tools
         assert d.accepts(
             " ".join(
                 "https://graph.microsoft.com/" + s
@@ -167,3 +184,42 @@ async def test_dispatch_denied_before_remote_or_sandbox_call():
         adapter, connection, "outlook_send_message", {}, None
     )
     assert result["is_error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False])
+async def test_revoked_during_setup_never_dispatched(monkeypatch, named):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter as mcp
+
+    connected = True
+
+    async def initialize():
+        nonlocal connected
+        connected = False
+
+    send = AsyncMock(side_effect=AssertionError("revoked tool dispatched"))
+
+    @asynccontextmanager
+    async def session(_):
+        yield SimpleNamespace(initialize=initialize, call_tool=send)
+
+    monkeypatch.setattr(mcp, "create_session", session)
+    connection = {"_personal_scope_guard": lambda _: connected}
+    tool = SimpleNamespace(name="outlook_send_message")
+    adapter = SimpleNamespace(
+        connection=connection, mcp_tool=tool, _sandbox_transport=None
+    )
+    if named:
+        result = await mcp.MCPToolAdapter._execute_named_mcp_call(
+            adapter, connection, tool.name, {}, None
+        )
+    else:
+        result = await mcp.MCPToolAdapter._execute_mcp_call(
+            adapter, connection, {}, None
+        )
+    assert result["is_error"]
+    send.assert_not_awaited()

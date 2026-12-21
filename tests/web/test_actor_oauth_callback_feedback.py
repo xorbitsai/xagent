@@ -1305,11 +1305,16 @@ _READ_MAIL = {
 
 
 @pytest.mark.parametrize("actual", ["User.Read", "User.Read Mail.Read Mail.Send", None])
-def test_selection_rejects_missing_or_extra_access(oauth_db, token_endpoint, actual):
+def test_selection_rejects_missing_or_extra_access(
+    oauth_db, token_endpoint, actual, callback_logs
+):
     db, user = oauth_db
     flow = _start(db, user, selection=_READ_MAIL)
     token_endpoint.return_value._data["scope"] = actual
     assert _callback(db, flow).status_code == 400
+    (log,) = callback_logs()
+    assert "reason=scope_unconfirmed" in log
+    assert flow.state not in log and flow.cookie[1] not in log
     assert _actor_grants(db) == 0
 
 
@@ -1382,3 +1387,31 @@ async def test_selected_grant_limits_tools_and_disconnect_invalidates_cached_ada
     db.query(UserOAuth).delete()
     db.commit()
     assert not result.scope_guard("outlook_get_message")
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_reconnect_with_no_choices_keeps_prior_limit(oauth_db, token_endpoint, invalid):
+    from xagent.web.connector_scope_policy import InvalidSelection
+
+    db, user = oauth_db
+    first = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, first).status_code == 200
+    row = db.query(UserOAuth).one()
+    row.access_token = ""
+    row.refresh_token = None
+    if invalid:
+        row.scope_decision = {"selection": {}}
+    db.commit()
+    if invalid:
+        with pytest.raises(InvalidSelection):
+            _start(db, user)
+        return
+    retry = _start(db, user)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read Mail.Send"
+    assert _callback(db, retry).status_code == 400
+    assert db.query(UserOAuth).one().scope_decision["selection"] == _READ_MAIL
+    retry = _start(db, user)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, retry).status_code == 200
+    assert db.query(UserOAuth).one().scope_decision["selection"] == _READ_MAIL

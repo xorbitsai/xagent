@@ -732,3 +732,49 @@ def test_git_object_store_mounts_cannot_recover_platform_source(
     alias.symlink_to(common_dir, target_is_directory=True)
     with pytest.raises(SandboxRuntimeConflictError):
         _reject_platform_source_mounts([(str(alias), "/repository-metadata", "ro")])
+
+
+@pytest.mark.asyncio
+async def test_mcp_revoked_during_sandbox_upload_never_runs():
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    connected = True
+
+    async def upload(content, *args, **kwargs):
+        nonlocal connected
+        assert "_personal_scope_guard" not in content
+        connected = False
+
+    async def execute(command, *args, **kwargs):
+        assert command == "rm", "sandbox invoked after disconnect"
+
+    sandbox = SimpleNamespace(
+        write_file=AsyncMock(side_effect=upload), exec=AsyncMock(side_effect=execute)
+    )
+
+    @asynccontextmanager
+    async def lease():
+        yield sandbox
+
+    adapter = MCPToolAdapter(
+        MCPTool(name="echo", inputSchema={"type": "object", "properties": {}}),
+        {
+            "transport": "stdio",
+            "command": "npx",
+            "args": [],
+            "_personal_scope_guard": lambda _: connected,
+        },
+    )
+    set_instance_sandbox_config(adapter, SandboxConfig())
+    wrapper = SandboxedToolWrapper(adapter, object())
+    with (
+        patch.object(wrapper, "_lease_sandbox", lease),
+        patch.object(wrapper, "_ensure_dependencies", AsyncMock()),
+    ):
+        result = await wrapper._execute_mcp_in_sandbox(
+            adapter.connection, "echo", {}, {}
+        )
+    assert result["isError"]
+    sandbox.write_file.assert_awaited_once()
+    sandbox.exec.assert_awaited_once()

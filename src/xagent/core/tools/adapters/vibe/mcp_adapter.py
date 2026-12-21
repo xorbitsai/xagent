@@ -4141,6 +4141,9 @@ class MCPToolAdapter(AbstractBaseTool):
         else:
             async with create_session(connection) as session:
                 await session.initialize()
+                denial = await _scope_denial(self.connection, self.mcp_tool.name)
+                if denial is not None:
+                    return denial
                 result = await session.call_tool(
                     self.mcp_tool.name,
                     dict(tool_args),
@@ -4322,6 +4325,9 @@ class MCPToolAdapter(AbstractBaseTool):
             return denial
         async with create_session(connection) as session:
             await session.initialize()
+            denial = await _scope_denial(self.connection, tool_name)
+            if denial is not None:
+                return denial
             result = await session.call_tool(
                 tool_name,
                 dict(tool_args),

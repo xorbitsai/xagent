@@ -25,11 +25,24 @@ def remember(
 ) -> None:
     # Same stable user lock used when the callback stores the grant. The
     # browser nonce is consumed BEFORE provider I/O and cannot fence that race.
-    db.query(User.id).filter(User.id == user_id).with_for_update().one()
+    # NO KEY UPDATE still serializes writers, but allows the KEY SHARE
+    # held by connector inserts referencing users.id in this transaction
+    # or another workspace request.
+    db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).one()
     cancel_pending(db, user_id, owner, app_id)
-    db.query(ActorScopeRequest).filter(
-        ActorScopeRequest.expires_at <= datetime.now(UTC)
-    ).delete(synchronize_session=False)
+    # Another workspace may already be replacing its own expired row.
+    # Never wait for it while holding ours. Expiry is enforced by consume
+    # even when cleanup skips a busy row or leaves a backlog.
+    expired = (
+        db.query(ActorScopeRequest.owner_app)
+        .filter(ActorScopeRequest.expires_at <= datetime.now(UTC))
+        .order_by(ActorScopeRequest.owner_app)
+        .limit(64)
+        .with_for_update(skip_locked=True)
+    )
+    db.query(ActorScopeRequest).filter(ActorScopeRequest.owner_app.in_(expired)).delete(
+        synchronize_session=False
+    )
     db.add(
         ActorScopeRequest(
             owner_app=_key(user_id, owner, app_id), nonce=nonce, expires_at=expires_at

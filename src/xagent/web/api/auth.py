@@ -68,9 +68,10 @@ from ...core.runtime_performance import (
 )
 from ...core.utils.api_key import verify_dummy
 from ...core.utils.security import host_matches_suffix
-from .. import browser_idle, zoho_desk_oauth
+from .. import browser_idle
 from .. import connector_scope_policy as scope_policy
 from .. import jwt_codec as jwt
+from .. import zoho_desk_oauth
 from ..auth_config import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     JWT_ALGORITHM,
@@ -3755,6 +3756,31 @@ def start_builtin_oauth_for_resource_owner(
         if via_composio:
             raise scope_policy.InvalidSelection
         decision = scope_policy.resolve(app_id, provider, scope_selection)
+    if not via_composio and scope_policy.policy_for(app_id, provider) is not None:
+        # Fence starts with and without the picker under the same actor lock.
+        # Pre-deployment states lack this marker and must expire before rollout.
+        actor_scope_requests.remember(
+            db, int(user.id), owner_key, app_id, nonce_digest, expires_at
+        )
+        if decision is None:
+            # When the picker is paused, reconnect with the saved ceiling.
+            # Never fall back to catalog defaults for an unverifiable decision.
+            from ..services.personal_scope_guard import saved_decision
+
+            prior = (
+                scoped_user_oauth_query(
+                    db, user_id=int(user.id), resource_owner_key=owner_key
+                )
+                .filter(
+                    UserOAuth.provider == app_id, UserOAuth.scope_decision.is_not(None)
+                )
+                .populate_existing()
+                .all()
+            )
+            if len(prior) > 1:
+                raise scope_policy.InvalidSelection
+            if prior:
+                decision = saved_decision(prior[0])
     response = _generic_oauth_login(
         provider,
         scope_decision=decision,
@@ -3778,12 +3804,6 @@ def start_builtin_oauth_for_resource_owner(
     else:
         callback_url = _resolve_oauth_redirect_uri(provider, db_provider)
     cookie_secure, cookie_path = _oauth_cookie_scope_for(callback_url)
-    # A legacy tab opened just before rollout must not win over a later,
-    # narrower selection. Fence both starts for these two native actor apps.
-    if not via_composio and scope_policy.policy_for(app_id, provider) is not None:
-        actor_scope_requests.remember(
-            db, int(user.id), owner_key, app_id, nonce_digest, expires_at
-        )
     db.add(ActorOAuthFlowState(nonce=nonce_digest, expires_at=expires_at))
     response.set_cookie(
         _actor_oauth_cookie_name(nonce_digest),
@@ -5818,6 +5838,12 @@ def _generic_oauth_callback(
                 raise scope_policy.InvalidSelection
             decision = scope_policy.restore(app_id, provider, payload["scope_decision"])
         except scope_policy.InvalidSelection:
+            _log_oauth_callback_rejection(
+                provider,
+                "scope_policy_changed",
+                app_id=app_id,
+                actor_flow=is_actor_flow,
+            )
             return _oauth_popup_feedback_response(
                 "Permissions changed", "Please connect again to choose permissions."
             )
@@ -6209,6 +6235,9 @@ def _generic_oauth_callback(
             or not isinstance(token_data.get("refresh_token"), str)
             or not token_data["refresh_token"].strip()
         ):
+            _log_oauth_callback_rejection(
+                provider, "scope_unconfirmed", app_id=app_id, actor_flow=is_actor_flow
+            )
             return _oauth_popup_feedback_response(
                 "Permissions could not be verified",
                 "The provider did not confirm the selected permissions and offline access. Check the app's existing permissions before reconnecting.",
@@ -6772,6 +6801,12 @@ def _generic_oauth_callback(
                         db, user_id, resource_owner_key, app_id, actor_flow_nonce
                     ):
                         db.rollback()
+                        _log_oauth_callback_rejection(
+                            provider,
+                            "scope_request_superseded",
+                            app_id=app_id,
+                            actor_flow=is_actor_flow,
+                        )
                         return _oauth_popup_feedback_response(
                             "Sign-in superseded",
                             "Use the most recent sign-in window or reconnect.",

@@ -944,7 +944,7 @@ class ToolFactory:
                 # For non-AbstractBaseTool tools, keep as is
                 filtered_tools.append(tool)
 
-        ToolFactory.sync_artifact_ref_permissions(filtered_tools)
+        filtered_tools = ToolFactory.sync_artifact_ref_permissions(filtered_tools)
 
         if filtered_tools:
             logger.debug(
@@ -955,11 +955,12 @@ class ToolFactory:
         return filtered_tools
 
     @staticmethod
-    def sync_artifact_ref_permissions(tools: list[Tool]) -> None:
-        """Derive reference authority from the tool set that will execute.
+    def sync_artifact_ref_permissions(tools: list[Tool]) -> list[Tool]:
+        """Return copies bound to the authority of the tool set that will execute.
 
-        An SDK allowlist can drop a reader after wrapping, so permissions are
-        recomputed from the surviving readers rather than captured at wrap time.
+        An SDK allowlist can drop a reader after wrapping, and a wrapper may be
+        shared by independently configured sets, so the passed wrappers are
+        never rebound in place.
         """
         unwrapped = [ToolFactory._unwrap_output_filter(tool) for tool in tools]
         file_workspace = ToolFactory._resolve_artifact_workspace(
@@ -969,16 +970,22 @@ class ToolFactory:
             unwrapped, SPILL_READ_TOOL_NAME
         )
         workspace = file_workspace if file_workspace is not None else spill_workspace
+        synced: list[Tool] = []
         for tool in tools:
             if not isinstance(tool, OutputFilteredToolWrapper):
+                synced.append(tool)
                 continue
             # The spill reader takes literal names, never references.
             is_spill_reader = tool.name == SPILL_READ_TOOL_NAME
-            tool.bind_artifact_ref_permissions(
-                workspace=None if is_spill_reader else workspace,
-                allow_file_refs=file_workspace is not None and not is_spill_reader,
-                allow_spill_refs=spill_workspace is not None and not is_spill_reader,
+            synced.append(
+                tool.with_artifact_ref_permissions(
+                    artifact_workspace=None if is_spill_reader else workspace,
+                    allow_file_refs=file_workspace is not None and not is_spill_reader,
+                    allow_spill_refs=spill_workspace is not None
+                    and not is_spill_reader,
+                )
             )
+        return synced
 
     @staticmethod
     def _unwrap_output_filter(tool: Tool) -> Tool:

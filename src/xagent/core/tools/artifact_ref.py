@@ -32,6 +32,9 @@ _SPILL_REF_PREFIX = f"{ARTIFACT_REF_PREFIX}spill/"
 _FILE_REF_PATTERN = re.compile(
     r"xagent-artifact://file/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\Z"
 )
+# Whitespace, non-ASCII prose and punctuation make the value literal text; backslash
+# and non-whitespace control chars stay candidates so they are refused, not forwarded.
+_REF_CANDIDATE_PATTERN = re.compile(r"[A-Za-z0-9._/:%?\-\\\x00-\x08\x0e-\x1f\x7f]*\Z")
 
 _UNAVAILABLE = "xagent-artifact reference is unavailable"
 
@@ -67,14 +70,15 @@ def is_artifact_ref_candidate(value: Any) -> bool:
     The single classifier detection, the guard checks and substitution share.
     A reference is the value's entire text, so a URI that is followed by --
     or embedded in -- prose is literal and must reach the tool byte for byte.
-    A single-token URI that fails to parse is still a candidate; substitution
-    rejects it rather than writing an accidental URI-looking literal.
+    A URI-token-only value that fails to parse is still a candidate;
+    substitution rejects it rather than writing an accidental URI-looking
+    literal.
     """
 
+    if not isinstance(value, str) or not value.startswith(ARTIFACT_REF_PREFIX):
+        return False
     return (
-        isinstance(value, str)
-        and value.startswith(ARTIFACT_REF_PREFIX)
-        and not any(char.isspace() for char in value)
+        _REF_CANDIDATE_PATTERN.fullmatch(value[len(ARTIFACT_REF_PREFIX) :]) is not None
     )
 
 

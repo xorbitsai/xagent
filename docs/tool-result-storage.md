@@ -102,7 +102,8 @@ refuse these references when their policy would review the call -- including a
 policy that widens its scope after the reference is expanded -- and
 `non_idempotent` write tools refuse them unconditionally, so neither duplicate-
 write detection nor an approval request sees expanded content in place of the
-arguments the model submitted.
+arguments the model submitted. Custom API tools refuse them as well: their
+credential interpolation could otherwise rewrite expanded text before sending.
 
 For content above the bound, pass the stored-result path to
 `read_tool_result` (spills) or a registered file to `read_file` with line

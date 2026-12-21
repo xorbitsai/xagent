@@ -5,6 +5,7 @@ Wraps any tool with output length filtering capabilities.
 """
 
 import asyncio
+import copy
 import inspect
 import logging
 from pathlib import Path
@@ -135,17 +136,22 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
 
-    def bind_artifact_ref_permissions(
+    def with_artifact_ref_permissions(
         self,
         *,
-        workspace: Optional["TaskWorkspace"],
+        artifact_workspace: Optional["TaskWorkspace"],
         allow_file_refs: bool,
         allow_spill_refs: bool,
-    ) -> None:
-        """Rebind reference authority to the tool set that will execute."""
-        self._artifact_workspace = workspace
-        self._allow_file_refs = allow_file_refs
-        self._allow_spill_refs = allow_spill_refs
+    ) -> "OutputFilteredToolWrapper":
+        """Return a shallow clone bound to this set's reference authority.
+
+        Never mutates this wrapper: callers may share it across tool sets.
+        """
+        clone = copy.copy(self)
+        clone._artifact_workspace = artifact_workspace
+        clone._allow_file_refs = allow_file_refs
+        clone._allow_spill_refs = allow_spill_refs
+        return clone
 
     @property
     def is_sandboxed(self) -> bool:
@@ -261,6 +267,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         from ....agent.pattern.react.duplicate_write_guard import (
             tool_requires_duplicate_write_guard,
         )
+        from .api_tool_adapter import CustomApiTool
         from .mcp_approval_gate import MCPApprovalGateTool
 
         # The gate may sit under a sandbox wrapper inside this output filter.
@@ -282,6 +289,12 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
                     "xagent-artifact:// references are not supported on "
                     "approval-gated tools; pass literal arguments so reviewers "
                     "see exact content"
+                )
+            if isinstance(current, CustomApiTool):
+                raise ArtifactRefError(
+                    "xagent-artifact:// references are not supported on "
+                    "Custom API tools; pass literal arguments so credential "
+                    "interpolation cannot rewrite expanded content"
                 )
             current = getattr(current, "_target", None)
 

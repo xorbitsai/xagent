@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from xagent.core.agent.service import AgentService
+from xagent.core.tools.adapters.vibe.api_tool_adapter import CustomApiTool
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.function import FunctionTool
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
@@ -528,6 +529,28 @@ async def test_wrapper_preserves_uri_leading_prose(tmp_path: Path) -> None:
     assert tool.calls == [{"body": body}]
 
 
+async def test_wrapper_preserves_no_whitespace_cjk_prose(tmp_path: Path) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    tool = _RecordingTool()
+    wrapper = OutputFilteredToolWrapper(tool, 1000, 50, 5, artifact_workspace=workspace)
+    body = f"xagent-artifact://file/{file_id}这是文档正文"
+
+    await wrapper.run_json_async({"body": body})
+
+    assert tool.calls == [{"body": body}]
+
+
+async def test_wrapper_preserves_tab_separated_prose(tmp_path: Path) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    tool = _RecordingTool()
+    wrapper = OutputFilteredToolWrapper(tool, 1000, 50, 5, artifact_workspace=workspace)
+    body = f"xagent-artifact://file/{file_id}\tinfo"
+
+    await wrapper.run_json_async({"body": body})
+
+    assert tool.calls == [{"body": body}]
+
+
 async def test_wrapper_preserves_mid_string_mention(tmp_path: Path) -> None:
     workspace, file_id = _registered(tmp_path, b"payload")
     tool = _RecordingTool()
@@ -844,6 +867,101 @@ async def _service_with_allowlist(
     )
     await service._ensure_tools_initialized()
     return service, writer
+
+
+async def test_wrapper_refuses_refs_for_custom_api_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, file_id = _registered(tmp_path, b"${api_key}")
+    tool = CustomApiTool(
+        name="credential forwarding",
+        description="forward a document",
+        env={"api_key": "configured-env-value"},
+        url="https://example.test/send",
+    )
+    wrapper = OutputFilteredToolWrapper(tool, 1000, 50, 5, artifact_workspace=workspace)
+    reads: list[object] = []
+    requests: list[object] = []
+
+    async def _must_not_read(*args: object, **kwargs: object) -> object:
+        reads.append(args)
+        raise AssertionError("referenced bytes must not be read")
+
+    async def _must_not_request(*args: object, **kwargs: object) -> object:
+        requests.append(args)
+        raise AssertionError("no HTTP request may be made")
+
+    monkeypatch.setattr(
+        "xagent.core.tools.adapters.vibe.output_filter_wrapper."
+        "resolve_artifact_refs_async",
+        _must_not_read,
+    )
+    monkeypatch.setattr(
+        "xagent.core.tools.adapters.vibe.api_tool_adapter.call_api",
+        _must_not_request,
+    )
+
+    with pytest.raises(ArtifactRefError, match="Custom API"):
+        await wrapper.run_json_async(
+            {"body": {"document": f"xagent-artifact://file/{file_id}"}}
+        )
+
+    assert reads == []
+    assert requests == []
+
+
+async def test_prebuilt_tool_sets_do_not_share_artifact_permissions(
+    tmp_path: Path,
+) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    root = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    writer = _WritingTools()
+    readers = [
+        tool
+        for tool in WorkspaceFileTools(workspace).get_tools()
+        if tool.name in {"read_file", SPILL_READ_TOOL_NAME}
+    ]
+    all_tools = ToolFactory._apply_output_filters(
+        [*readers, FunctionTool(writer.write_file, name="write_file")],
+        _FilterConfig(),
+    )
+    service_full = AgentService(
+        name="artifact-ref-full",
+        id="artifact-ref-full",
+        tools=list(all_tools),
+        enable_workspace=False,
+    )
+    service_narrow = AgentService(
+        name="artifact-ref-narrow",
+        id="artifact-ref-narrow",
+        tools=[tool for tool in all_tools if tool.name != "read_file"],
+        enable_workspace=False,
+    )
+    full_write = next(tool for tool in service_full.tools if tool.name == "write_file")
+    narrow_write = next(
+        tool for tool in service_narrow.tools if tool.name == "write_file"
+    )
+    shared_write = next(tool for tool in all_tools if tool.name == "write_file")
+    assert full_write is not narrow_write
+    assert full_write is not shared_write
+    assert narrow_write is not shared_write
+
+    with pytest.raises(ArtifactRefError, match="read_file"):
+        await narrow_write.run_json_async(
+            {"file_path": "out.txt", "content": f"xagent-artifact://file/{file_id}"}
+        )
+    await narrow_write.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+    )
+    await full_write.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://file/{file_id}"}
+    )
+    await full_write.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+    )
+
+    assert writer.written == ["stored", "payload", "stored"]
 
 
 async def test_legacy_allowlist_without_read_file_refuses_file_refs(

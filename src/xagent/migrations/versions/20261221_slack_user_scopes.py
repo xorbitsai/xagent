@@ -36,6 +36,10 @@ def _update_scopes(*, upgrade: bool) -> None:
             scopes = json.loads(row.raw) if row.raw is not None else None
         except ValueError:
             scopes = row.raw
+        # The admin API persists an explicit clear as JSON null. Only SQL
+        # NULL is uninitialized. A typed JSON read would conflate the two.
+        if row.raw is not None and scopes is None:
+            continue
         if scopes is not None and (
             not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes)
         ):
@@ -49,7 +53,7 @@ def _update_scopes(*, upgrade: bool) -> None:
             # Older revisions could append channels:join last. Keep that order.
             if scopes is not None and set(scopes) != set(PREVIOUS_SCOPES):
                 continue
-            installed = (scopes or PREVIOUS_SCOPES) + ADDED
+            installed = (PREVIOUS_SCOPES if scopes is None else scopes) + ADDED
             updated = installed
         else:
             saved = bind.execute(

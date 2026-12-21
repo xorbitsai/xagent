@@ -1,5 +1,6 @@
 """Both Slack OAuth entry points must request member lookup scopes."""
 
+import json
 from importlib import import_module
 from unittest.mock import patch
 
@@ -34,7 +35,6 @@ def test_slack_registry_requests_user_scopes():
 @pytest.mark.parametrize(
     "custom",
     [
-        None,
         [],
         ["custom:read"],
         ["users:read", "extra"],
@@ -84,11 +84,10 @@ def test_upgrade_and_downgrade(custom):
                 conn.scalar(sa.select(app.c.oauth_scopes))
                 == OLD.CURRENT_SCOPES + REQUIRED
             )
-            expected = OLD.CURRENT_SCOPES if custom is None else custom
-            if set(expected) == set(OLD.CURRENT_SCOPES):
-                assert conn.scalar(read) == expected + REQUIRED
+            if set(custom) == set(OLD.CURRENT_SCOPES):
+                assert conn.scalar(read) == custom + REQUIRED
             else:
-                assert conn.scalar(read) == expected
+                assert conn.scalar(read) == custom
         migration.downgrade()
         assert conn.scalar(sa.select(app.c.oauth_scopes)) == OLD.CURRENT_SCOPES
         assert conn.scalar(read) == custom
@@ -97,6 +96,34 @@ def test_upgrade_and_downgrade(custom):
                 provider.c.provider_name == "other"
             )
         ) == ["extra"]
+
+
+@pytest.mark.parametrize("raw", [None, "null"])
+def test_provider_raw_null_survives_round_trip(raw):
+    """An admin clear is JSON null. Only SQL NULL means uninitialized."""
+    migration = import_module("xagent.migrations.versions.20261221_slack_user_scopes")
+    with (
+        sa.create_engine("sqlite://").begin() as conn,
+        patch.object(migration, "op", Operations(MigrationContext.configure(conn))),
+    ):
+        conn.exec_driver_sql(
+            "CREATE TABLE oauth_providers (provider_name TEXT, default_scopes JSON)"
+        )
+        conn.execute(
+            sa.text("INSERT INTO oauth_providers VALUES ('slack', :raw)"), {"raw": raw}
+        )
+        read = sa.text(
+            "SELECT CAST(default_scopes AS TEXT) FROM oauth_providers WHERE provider_name='slack'"
+        )
+        for _ in range(2):
+            migration.upgrade()
+            stored = conn.execute(read).scalar_one()
+            if raw is None:
+                assert json.loads(stored) == OLD.CURRENT_SCOPES + REQUIRED
+            else:
+                assert stored == "null"
+        migration.downgrade()
+        assert conn.execute(read).scalar_one() == raw
 
 
 def test_malformed_provider_does_not_block_upgrade():

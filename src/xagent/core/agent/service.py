@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, cast
@@ -33,6 +34,7 @@ from .context.execution import (
     TRANSCRIPT_WATERMARK_METADATA_KEY,
 )
 from .context.memory_retrieval import MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY
+from .context.skill_tool import normalize_loaded_skill_names
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
 from .live_input import LiveInputAdmission, LiveInputOffer
 from .structured_output import StructuredOutputFormat, _attach_structured_output
@@ -198,6 +200,7 @@ class AgentService:
         self._conversation_history: list[dict[str, Any]] = []
         self._execution_context_messages: list[dict[str, Any]] = []
         self._recovered_skill_context: str | None = None
+        self._recovered_loaded_skill_names: tuple[str, ...] = ()
         self.allowed_skills = self._get_allowed_skills_from_config(tool_config)
         self.skill_scope_context = self._get_skill_scope_context_from_config(
             tool_config
@@ -656,6 +659,14 @@ class AgentService:
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_skill_context = skill_context
 
+    def set_recovered_loaded_skill_names(self, names: Sequence[str] | None) -> None:
+        """Publish names already materialized so later turns keep them loaded."""
+        self._recovered_loaded_skill_names = tuple(normalize_loaded_skill_names(names))
+        if self._execution_adapter is not None:
+            self._execution_adapter.config.recovered_loaded_skill_names = (
+                self._recovered_loaded_skill_names
+            )
+
     def get_task_info(self) -> dict[str, Any] | None:
         status = self.get_execution_status(self._current_task_id or self.id)
         if not status:
@@ -725,6 +736,9 @@ class AgentService:
             )
             self._execution_adapter.config.recovered_skill_context = (
                 self._recovered_skill_context
+            )
+            self._execution_adapter.config.recovered_loaded_skill_names = (
+                self._recovered_loaded_skill_names
             )
             self._execution_adapter.config.memory_store = (
                 self.memory if self.memory_enabled else None
@@ -806,6 +820,7 @@ class AgentService:
                 conversation_history=self._conversation_history,
                 execution_context_messages=self._execution_context_messages,
                 recovered_skill_context=self._recovered_skill_context,
+                recovered_loaded_skill_names=self._recovered_loaded_skill_names,
                 memory_store=self.memory if self.memory_enabled else None,
                 memory_tools_factory=(
                     self.memory_tools_factory if self.memory_enabled else None

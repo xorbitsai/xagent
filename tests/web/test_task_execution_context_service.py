@@ -10,8 +10,11 @@ from xagent.web.models.task import Task, TaskStatus, TraceEvent
 from xagent.web.models.user import User
 from xagent.web.services import task_execution_context_service as context_service
 from xagent.web.services.task_execution_context_service import (
+    apply_task_execution_recovery_state,
+    load_loaded_skill_guidance_by_names,
     load_task_execution_context_messages,
     load_task_execution_recovery_state,
+    load_task_loaded_skill_names,
     summarize_execution_failure_event,
     summarize_tool_event,
 )
@@ -660,4 +663,256 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
+        "loaded_skill_names": ["translator"],
+    }
+
+
+def _add_tool_trace(
+    db_session,
+    task,
+    event_type,
+    *,
+    call_id,
+    skill=None,
+    success=True,
+    event_id,
+):
+    data = {
+        "tool_name": "load_skill" if skill else "web_search",
+        "tool_call_id": call_id,
+        "tool_params": {"skill_name": skill} if skill else {},
+    }
+    if event_type != "tool_execution_start":
+        data["success"] = success
+        if skill:
+            data["result"] = {"success": success, "skill_name": skill}
+    db_session.add(
+        TraceEvent(
+            task_id=int(task.id),
+            build_id=None,
+            event_id=event_id,
+            event_type=event_type,
+            timestamp=datetime.now(timezone.utc),
+            step_id="step_1",
+            parent_event_id=None,
+            data=data,
+        )
+    )
+
+
+def test_v1_loaded_skill_names_pair_successes_and_keep_last_seen_order():
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        for name, call_id in (("first", "a"), ("second", "b"), ("first", "a-2")):
+            _add_tool_trace(
+                db_session,
+                task,
+                "tool_execution_start",
+                call_id=call_id,
+                skill=name,
+                event_id=f"start-{call_id}",
+            )
+            _add_tool_trace(
+                db_session,
+                task,
+                "tool_execution_end",
+                call_id=call_id,
+                skill=name,
+                event_id=f"end-{call_id}",
+            )
+        _add_tool_trace(
+            db_session,
+            task,
+            "tool_execution_start",
+            call_id="c",
+            skill="failed",
+            event_id="start-c",
+        )
+        _add_tool_trace(
+            db_session,
+            task,
+            "tool_execution_failed",
+            call_id="c",
+            skill="failed",
+            success=False,
+            event_id="failed-c",
+        )
+        _add_tool_trace(
+            db_session,
+            task,
+            "tool_execution_start",
+            call_id="e",
+            skill="unclosed",
+            event_id="start-e",
+        )
+        db_session.commit()
+
+        assert load_task_loaded_skill_names(db_session, int(task.id)) == [
+            "second",
+            "first",
+        ]
+    finally:
+        db_session.close()
+
+
+def test_v1_loaded_skill_names_ignore_orphaned_results():
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        _add_tool_trace(
+            db_session,
+            task,
+            "tool_execution_end",
+            call_id="orphan",
+            skill="orphan",
+            event_id="orphan-end",
+        )
+        db_session.commit()
+
+        assert load_task_loaded_skill_names(db_session, int(task.id)) == []
+    finally:
+        db_session.close()
+
+
+class _SkillManager:
+    def __init__(self, skills):
+        self.skills = skills
+
+    async def get_skill(self, name):
+        return self.skills.get(name)
+
+
+@pytest.mark.asyncio
+async def test_loaded_skill_guidance_fails_closed_without_scope_or_manager():
+    assert await load_loaded_skill_guidance_by_names(["writer"]) == (None, ())
+
+
+@pytest.mark.asyncio
+async def test_loaded_skill_guidance_filters_allowlist_and_dedupes_last_seen():
+    manager = _SkillManager(
+        {
+            "writer": {"name": "writer", "content": "write"},
+            "coder": {"name": "coder", "content": "code"},
+        }
+    )
+
+    guidance, names = await load_loaded_skill_guidance_by_names(
+        ["writer", "coder", "writer"],
+        skill_scope_context=object(),
+        allowed_skills=["writer", "coder"],
+        skill_manager=manager,
+    )
+
+    assert names == ("coder", "writer")
+    assert guidance is not None
+    assert guidance.count("## Available Skill:") == 2
+
+    assert await load_loaded_skill_guidance_by_names(
+        ["writer"],
+        skill_scope_context=object(),
+        allowed_skills=[],
+        skill_manager=manager,
+    ) == (None, ())
+
+
+@pytest.mark.asyncio
+async def test_loaded_skill_guidance_budget_keeps_newest_and_leaves_rest_lazy():
+    manager = _SkillManager(
+        {
+            name: {"name": name, "content": "x" * 100}
+            for name in ("oldest", "middle", "newest")
+        }
+    )
+
+    guidance, names = await load_loaded_skill_guidance_by_names(
+        ["oldest", "middle", "newest"],
+        skill_scope_context=object(),
+        skill_manager=manager,
+        max_chars=130,
+    )
+
+    assert names == ("newest",)
+    assert guidance is not None
+    assert "## Available Skill: newest" in guidance
+    assert "## Available Skill: oldest" not in guidance
+
+
+@pytest.mark.asyncio
+async def test_materialize_loads_recovered_guidance_under_owner_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        selected_skill_name="translator",
+        loaded_skill_names=("writer", "translator", "coder"),
+        user_id=7,
+        allowed_skills=("translator", "writer"),
+    )
+    manager = _SkillManager(
+        {
+            "writer": {"name": "writer", "content": "write"},
+            "translator": {"name": "translator", "content": "translate"},
+            "coder": {"name": "coder", "content": "code"},
+        }
+    )
+
+    async def fake_load_skill_context_by_name(skill_name: str):
+        return f"## Available Skill: {skill_name}\n\ntranslate"
+
+    monkeypatch.setattr(
+        context_service, "_load_skill_context_by_name", fake_load_skill_context_by_name
+    )
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+
+    assert state["loaded_skill_names"] == ["translator", "writer"]
+    assert state["skill_context"] is not None
+    assert state["skill_context"].count("## Available Skill: translator") == 1
+    assert "coder" not in state["loaded_skill_names"]
+
+
+def test_apply_recovery_state_publishes_messages_skills_and_loaded_names():
+    class _Service:
+        def __init__(self):
+            self.calls = {}
+
+        def set_execution_context_messages(self, messages):
+            self.calls["messages"] = messages
+
+        def set_recovered_skill_context(self, skill_context):
+            self.calls["skill_context"] = skill_context
+
+        def set_recovered_loaded_skill_names(self, names):
+            self.calls["loaded_skill_names"] = names
+
+    service = _Service()
+    apply_task_execution_recovery_state(
+        service,
+        {
+            "messages": [{"role": "system", "content": "prior"}],
+            "skill_context": "guidance",
+            "loaded_skill_names": ["writer"],
+        },
+    )
+
+    assert service.calls == {
+        "messages": [{"role": "system", "content": "prior"}],
+        "skill_context": "guidance",
+        "loaded_skill_names": ["writer"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_materialize_fails_closed_for_loaded_guidance_without_scope():
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("writer",),
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+
+    assert state == {
+        "messages": [],
+        "skill_context": None,
+        "loaded_skill_names": [],
     }

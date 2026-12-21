@@ -45,6 +45,7 @@ from ..models.user import User
 from .llm_utils import AgentRuntimeFields
 from .task_execution_context_service import (
     TaskExecutionRecoverySnapshot,
+    allowed_skills_from_agent_config,
     load_task_execution_recovery_snapshot_sync,
 )
 
@@ -657,6 +658,9 @@ def load_task_setup_snapshot_sync(
             event_watermark = event_context.watermark
             execution_recovery = TaskExecutionRecoverySnapshot(
                 selected_skill_name=event_context.selected_skill_name,
+                loaded_skill_names=event_context.loaded_skill_names,
+                user_id=task_fields.user_id,
+                allowed_skills=allowed_skills_from_agent_config(core.agent_config),
             )
         else:
             transcript_window = load_task_transcript_window(

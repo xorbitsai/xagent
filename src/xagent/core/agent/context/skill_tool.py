@@ -26,6 +26,22 @@ LOADED_SKILLS_METADATA_KEY = "loaded_skills"
 INDEX_ENTRY_MAX_CHARS = 200
 
 
+def normalize_loaded_skill_names(names: Any) -> list[str]:
+    """Strip, drop empties, and dedupe keeping the last-seen order."""
+    if names is None:
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in reversed(list(names)):
+        name = str(raw or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        ordered.append(name)
+    ordered.reverse()
+    return ordered
+
+
 def _index_text(value: Any, limit: int = INDEX_ENTRY_MAX_CHARS) -> str:
     """Collapse a skill meta field to a bounded single line for the index.
 

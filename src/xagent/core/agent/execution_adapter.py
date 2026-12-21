@@ -13,6 +13,7 @@ from ..task_runtime import (
 from .agent import Agent
 from .attachments import build_image_context_references
 from .budget import BudgetPolicyProvider
+from .context.skill_tool import LOADED_SKILLS_METADATA_KEY
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
 from .interruption import (
     INTERRUPTION_REASON_KEY,
@@ -64,6 +65,9 @@ class AgentExecutionConfig:
     conversation_history: list[dict[str, Any]] = field(default_factory=list)
     execution_context_messages: list[dict[str, Any]] = field(default_factory=list)
     recovered_skill_context: str | None = None
+    # Skills already materialized for the task; seeded so the index hides them
+    # and the model does not load the same guidance twice.
+    recovered_loaded_skill_names: tuple[str, ...] = ()
     memory_store: Any | None = None
     memory_tools_factory: Any | None = None
     memory_similarity_threshold: float | None = None
@@ -208,6 +212,10 @@ class AgentExecutionAdapter:
         resume_metadata[PREFERRED_INPUT_MODALITIES_METADATA_KEY] = list(
             preferred_modalities
         )
+        if self.config.recovered_loaded_skill_names:
+            resume_metadata[LOADED_SKILLS_METADATA_KEY] = list(
+                self.config.recovered_loaded_skill_names
+            )
         kwargs["metadata"] = resume_metadata
         handle = self.registry.get(execution_id)
         if handle is None:
@@ -316,6 +324,10 @@ class AgentExecutionAdapter:
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
+        if self.config.recovered_loaded_skill_names:
+            metadata[LOADED_SKILLS_METADATA_KEY] = list(
+                self.config.recovered_loaded_skill_names
+            )
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities
         )

@@ -22,6 +22,7 @@ from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
 from xagent.core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
+from xagent.core.agent.context.skill_tool import LOADED_SKILLS_METADATA_KEY
 from xagent.core.agent.execution_adapter import INTERRUPTED_USER_MESSAGE
 from xagent.core.agent.result import COMPLETION_OUTCOMES, NO_OUTPUT_PLACEHOLDER
 from xagent.core.agent.runner import UserMessageInjectionOutcome
@@ -1041,6 +1042,27 @@ async def test_execution_adapter_includes_persisted_execution_context_before_his
         for message in messages
         if message["role"] == "user"
     ][-2:] == ["写到文件", "继续修改文件"]
+
+
+def test_agent_service_seeds_recovered_loaded_skills_into_context() -> None:
+    service = AgentService(
+        name="skills-service",
+        id="skills-service",
+        pattern="react",
+        llm=cast(Any, FakeLLM([])),
+        tools=cast(Any, []),
+        tool_config=None,
+    )
+    service.set_recovered_loaded_skill_names(["writer", "coder", "writer"])
+
+    adapter = service._build_execution_adapter()
+    runner, execution_type = adapter._build_runner()
+    context = ExecutionContext(execution_id="skills-execution")
+    runner._merge_context_metadata(
+        context, adapter._execution_metadata(execution_type=execution_type)
+    )
+
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["coder", "writer"]
 
 
 @pytest.mark.asyncio

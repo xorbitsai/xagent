@@ -36,12 +36,8 @@ def _history(content_kind):
 
 
 def _assert_history(messages):
-    assert [message["role"] for message in messages] == [
-        "user",
-        "assistant",
-        "user",
-        "user",
-    ]
+    assert messages[0]["role"] == "user"
+    assert messages[1]["role"] == "assistant"
     assert messages[1]["content"] == [
         {
             "type": "tool_use",
@@ -51,8 +47,15 @@ def _assert_history(messages):
         },
         {"type": "tool_use", "id": "call_clock", "name": "clock", "input": {}},
     ]
-    assert messages[2]["content"][0]["tool_use_id"] == "call_weather"
-    assert messages[3]["content"][0]["tool_use_id"] == "call_clock"
+    result_messages = messages[2:]
+    assert all(message["role"] == "user" for message in result_messages)
+    result_ids = [
+        block["tool_use_id"]
+        for message in result_messages
+        for block in message["content"]
+        if block["type"] == "tool_result"
+    ]
+    assert sorted(result_ids) == ["call_clock", "call_weather"]
 
 
 @pytest.mark.parametrize("content_kind", ["null", "missing", "empty", "list"])

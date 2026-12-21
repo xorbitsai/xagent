@@ -89,6 +89,7 @@ from .context.memory_retrieval import (
     reconcile_execution_memory_retrieval_cache,
 )
 from .context.skill_tool import (
+    DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY,
     DURABLE_LOADED_SKILLS_METADATA_KEY,
     LOADED_SKILLS_METADATA_KEY,
     RECOVERED_LOADED_SKILLS_METADATA_KEY,
@@ -2300,6 +2301,9 @@ class AgentRunner:
             )
         else:
             context.metadata.pop(PREFERRED_INPUT_MODALITIES_METADATA_KEY, None)
+        # A complete recovery view clears a flag a reused context may carry.
+        if DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY not in current_metadata:
+            context.metadata.pop(DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY, None)
         context.metadata.update(current_metadata)
         request_context = metadata.get("request_context")
         if isinstance(request_context, dict):
@@ -2323,6 +2327,12 @@ class AgentRunner:
         )
         if recovered_names:
             context.metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_names
+        if metadata.get(DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY) is True:
+            # The durable read failed, so the cached names are only a partial
+            # view: keep the checkpoint's own names and let a later read fill in.
+            context.metadata[DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY] = True
+            return
+        context.metadata.pop(DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY, None)
         recovered_durable = normalize_recent_loaded_skill_names(
             metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY)
         )

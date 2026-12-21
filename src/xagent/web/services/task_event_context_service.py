@@ -312,13 +312,17 @@ def _loaded_skill_names_at_horizon(
     if found is not None:
         summary_event, floor, native = found
         if native:
-            baseline = normalize_loaded_skill_names(
-                _data(summary_event).get(COMPACT_LOADED_SKILLS_METADATA_KEY)
-            )
-            suffix = _load_loaded_skill_names_between(
-                db, task_id, after=floor, through=horizon
-            )
-            return _unique_skill_names([*baseline, *suffix])
+            data = _data(summary_event)
+            # An omitted baseline means the writer made no coverage claim, so
+            # the facts it covered are still the only record of those loads.
+            if COMPACT_LOADED_SKILLS_METADATA_KEY in data:
+                baseline = normalize_loaded_skill_names(
+                    data.get(COMPACT_LOADED_SKILLS_METADATA_KEY)
+                )
+                suffix = _load_loaded_skill_names_between(
+                    db, task_id, after=floor, through=horizon
+                )
+                return _unique_skill_names([*baseline, *suffix])
     return _load_loaded_skill_names_between(db, task_id, after=0, through=horizon)
 
 
@@ -701,6 +705,7 @@ def _project(
     skill_name = None
     summary: dict[str, Any] | None = None
     summary_loaded_names: list[str] = []
+    summary_declares_loaded_skills = False
     transcript_floor = model_floor = 0
     for event in events:
         if event.kind == "input_accepted":
@@ -736,11 +741,15 @@ def _project(
             coverage = _summary_coverage(event, anchors)
             if coverage is not None:
                 summary, transcript_floor, model_floor = coverage
+                data = _data(event)
+                summary_declares_loaded_skills = (
+                    COMPACT_LOADED_SKILLS_METADATA_KEY in data
+                )
                 summary_loaded_names = (
                     normalize_loaded_skill_names(
-                        _data(event).get(COMPACT_LOADED_SKILLS_METADATA_KEY)
+                        data.get(COMPACT_LOADED_SKILLS_METADATA_KEY)
                     )
-                    if model_floor
+                    if model_floor and summary_declares_loaded_skills
                     else []
                 )
 
@@ -963,11 +972,14 @@ def _project(
                 f"Tool result has no matching start (task_id={task_id}, event_id={end.event_id})"
             )
 
-    loaded_skill_names = _project_loaded_skill_names(
-        events,
-        floor=model_floor,
-        baseline=summary_loaded_names if model_floor else (),
-    )
+    if model_floor and not summary_declares_loaded_skills:
+        loaded_skill_names = _loaded_skill_names_at_horizon(db, task_id, horizon)
+    else:
+        loaded_skill_names = _project_loaded_skill_names(
+            events,
+            floor=model_floor,
+            baseline=summary_loaded_names if model_floor else (),
+        )
     messages = [
         message
         for _, group in sorted(entries, key=lambda entry: entry[0])

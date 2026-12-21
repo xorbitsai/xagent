@@ -200,6 +200,7 @@ class AgentService:
         self._recovered_skill_context: str | None = None
         self._recovered_loaded_skill_names: list[str] = []
         self._recovered_durable_loaded_skill_names: list[str] = []
+        self._recovered_durable_loaded_skills_incomplete = False
         # Set by this turn's recovery, consumed by the runner, then cleared.
         self._recovered_skill_manager: Any | None = None
         self.allowed_skills = self._get_allowed_skills_from_config(tool_config)
@@ -660,11 +661,13 @@ class AgentService:
         if skill_context is None:
             self._recovered_loaded_skill_names = []
             self._recovered_durable_loaded_skill_names = []
+            self._recovered_durable_loaded_skills_incomplete = False
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_skill_context = skill_context
             if skill_context is None:
                 self._execution_adapter.config.recovered_loaded_skill_names = []
                 self._execution_adapter.config.recovered_durable_loaded_skill_names = []
+                self._execution_adapter.config.recovered_durable_loaded_skills_incomplete = False
 
     def set_recovered_loaded_skill_names(self, names: list[str] | None) -> None:
         from .context.skill_tool import normalize_loaded_skill_names
@@ -681,10 +684,18 @@ class AgentService:
 
         normalized = normalize_loaded_skill_names(names)
         self._recovered_durable_loaded_skill_names = normalized
+        self._recovered_durable_loaded_skills_incomplete = False
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_durable_loaded_skill_names = list(
                 normalized
             )
+            self._execution_adapter.config.recovered_durable_loaded_skills_incomplete = False
+
+    def set_recovered_durable_loaded_skills_incomplete(self) -> None:
+        """Mark the cached durable names as a partial view after a failed read."""
+        self._recovered_durable_loaded_skills_incomplete = True
+        if self._execution_adapter is not None:
+            self._execution_adapter.config.recovered_durable_loaded_skills_incomplete = True
 
     def set_recovered_skill_manager(self, manager: Any | None) -> None:
         self._recovered_skill_manager = manager
@@ -767,6 +778,7 @@ class AgentService:
             self._execution_adapter.config.recovered_durable_loaded_skill_names = list(
                 self._recovered_durable_loaded_skill_names
             )
+            self._execution_adapter.config.recovered_durable_loaded_skills_incomplete = self._recovered_durable_loaded_skills_incomplete
             self._execution_adapter.config.memory_store = (
                 self.memory if self.memory_enabled else None
             )
@@ -853,6 +865,9 @@ class AgentService:
                 recovered_loaded_skill_names=list(self._recovered_loaded_skill_names),
                 recovered_durable_loaded_skill_names=list(
                     self._recovered_durable_loaded_skill_names
+                ),
+                recovered_durable_loaded_skills_incomplete=(
+                    self._recovered_durable_loaded_skills_incomplete
                 ),
                 memory_store=self.memory if self.memory_enabled else None,
                 memory_tools_factory=(

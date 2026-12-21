@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -13,7 +14,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import lru_cache
 from typing import Any, Literal, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -92,11 +92,13 @@ from .memory_tool import (
 )
 from .message import LLMCallRecord, Message
 from .skill_tool import (
+    DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY,
     DURABLE_LOADED_SKILLS_METADATA_KEY,
     LOAD_SKILL_TOOL_NAME,
     LOADED_SKILLS_METADATA_KEY,
     SKILL_INDEX_HEADER,
     SKILL_INDEX_METADATA_KEY,
+    SKILL_INDEX_OVERFLOW_KEY,
     merge_loaded_skill_names,
     skill_index_entry_line,
 )
@@ -264,32 +266,73 @@ BAKED_TIKTOKEN_CACHE_DIR = "/root/.cache/deepdoc/tiktoken_cache"
 # Cached in place of the encoder when init fails. The raised error is built per
 # call so repeated failures cannot accumulate tracebacks that pin prompt locals.
 _TOKEN_ENCODING_UNAVAILABLE = object()
+# A failed init suppresses retries only this long, so a transient offline
+# recovery cannot disable strict compaction until the process restarts.
+_TOKEN_ENCODING_RETRY_COOLDOWN_SECONDS = 60.0
 
 
-@lru_cache(maxsize=1)
-def _compact_token_encoding() -> Any:
-    # get_encoding may download its merge table on a cache miss, so keep it out
-    # of import; lru_cache also stops an offline init from retrying per call.
-    if not os.environ.get(TIKTOKEN_CACHE_DIR_ENV) and os.path.isdir(
-        BAKED_TIKTOKEN_CACHE_DIR
-    ):
-        os.environ[TIKTOKEN_CACHE_DIR_ENV] = BAKED_TIKTOKEN_CACHE_DIR
-    try:
+class _CompactTokenEncodingCache:
+    """Process cache for the tiktoken encoder.
+
+    A successful load is kept forever. A failed init is retried after a
+    cooldown for estimation callers. Strict compaction gets one immediate
+    retry after a failed estimation attempt, so a transient offline recovery
+    cannot disable compaction until restart, but a still-broken encoder is
+    not retried once per message.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._encoding: Any = None
+        self._retry_at = 0.0
+        self._strict_retry_pending = True
+
+    def __call__(self, *, strict: bool = False) -> Any:
+        with self._lock:
+            if self._encoding is not None:
+                return self._encoding
+            now = time.monotonic()
+            if now < self._retry_at and not (strict and self._strict_retry_pending):
+                return _TOKEN_ENCODING_UNAVAILABLE
+            try:
+                self._encoding = self._load()
+            except Exception:  # noqa: BLE001 - offline init is expected here
+                self._retry_at = now + _TOKEN_ENCODING_RETRY_COOLDOWN_SECONDS
+                # A strict attempt already spent the immediate retry.
+                self._strict_retry_pending = not strict
+                logger.warning(
+                    "cl100k_base tokenizer unavailable; using conservative estimates",
+                    exc_info=True,
+                )
+                return _TOKEN_ENCODING_UNAVAILABLE
+            return self._encoding
+
+    @staticmethod
+    def _load() -> Any:
+        # get_encoding may download its merge table on a cache miss, so keep it
+        # out of import and inside this lock.
+        if not os.environ.get(TIKTOKEN_CACHE_DIR_ENV) and os.path.isdir(
+            BAKED_TIKTOKEN_CACHE_DIR
+        ):
+            os.environ[TIKTOKEN_CACHE_DIR_ENV] = BAKED_TIKTOKEN_CACHE_DIR
         return tiktoken.get_encoding("cl100k_base")
-    except Exception:  # noqa: BLE001 - offline init is a permanent condition
-        logger.warning(
-            "cl100k_base tokenizer unavailable; using conservative estimates",
-            exc_info=True,
-        )
-        return _TOKEN_ENCODING_UNAVAILABLE
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._encoding = None
+            self._retry_at = 0.0
+            self._strict_retry_pending = True
 
 
-def _count_compact_request_tokens(content: str) -> int:
+_compact_token_encoding = _CompactTokenEncodingCache()
+
+
+def _count_compact_request_tokens(content: str, *, strict: bool = True) -> int:
     # Encoding very long repetitive strings in one pass can make tiktoken's
     # BPE merge work disproportionately expensive. Independent chunks also
     # form a conservative count because tokens cannot merge across a chunk
     # boundary.
-    encoding = _compact_token_encoding()
+    encoding = _compact_token_encoding(strict=strict)
     if encoding is _TOKEN_ENCODING_UNAVAILABLE:
         raise RuntimeError("cl100k_base tokenizer unavailable")
     return sum(
@@ -305,7 +348,7 @@ def _count_compact_request_tokens(content: str) -> int:
 
 def count_request_tokens(content: str) -> int:
     """Token count for prompt text, with compaction's cl100k_base encoding."""
-    return _count_compact_request_tokens(content)
+    return _count_compact_request_tokens(content, strict=False)
 
 
 # load_skill retrieves guidance, not evidence, and re-running it restores
@@ -1778,6 +1821,11 @@ class ExecutionContext:
             for entry in skill_index:
                 if not isinstance(entry, dict):
                     continue
+                if entry.get(SKILL_INDEX_OVERFLOW_KEY):
+                    line = skill_index_entry_line(entry)
+                    if line:
+                        index_lines.append(line)
+                    continue
                 name = str(entry.get("name") or "").strip()
                 if not name or name in loaded_names:
                     continue
@@ -2527,32 +2575,38 @@ class ExecutionContext:
         if spill_notice:
             next_messages.insert(1, self._spill_index_message(spill_notice))
         self.messages = next_messages
+        compact_metadata: dict[str, Any] = {
+            "removed_count": removed_count,
+            "summary_chars": len(summary),
+            "compact_model": getattr(llm, "model_name", None),
+            "retained_context_ref_count": len(compacted_context_refs),
+            "dropped_context_ref_count": len(dropped_context_refs),
+            "dropped_tool_result_count": sum(dropped_tool_counts.values()),
+            "dropped_tool_results_by_name": dropped_tool_counts,
+            # The summary body itself, so a later turn can replay it
+            # without re-deriving it. This is the whole point of emitting
+            # it: the in-memory context holding it does not survive the
+            # turn, and the checkpoint that does is pruned within it.
+            COMPACT_SUMMARY_METADATA_KEY: summary_content,
+            COMPACT_CONTEXT_REFS_METADATA_KEY: [
+                reference.durable_dict() for reference in compacted_context_refs
+            ],
+        }
+        # A partial durable view must not become the baseline later turns
+        # inherit; omission makes the next read rescan the covered facts.
+        if not self.metadata.get(DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY):
+            compact_metadata[COMPACT_LOADED_SKILLS_METADATA_KEY] = (
+                merge_loaded_skill_names(
+                    self.metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY),
+                    self.metadata.get(LOADED_SKILLS_METADATA_KEY),
+                )[-MAX_COMPACT_LOADED_SKILL_NAMES:]
+            )
         result = CompactResult(
             compacted=True,
             original_count=original_count,
             final_count=len(self.messages),
             strategy="llm_summary",
-            metadata={
-                "removed_count": removed_count,
-                "summary_chars": len(summary),
-                "compact_model": getattr(llm, "model_name", None),
-                "retained_context_ref_count": len(compacted_context_refs),
-                "dropped_context_ref_count": len(dropped_context_refs),
-                "dropped_tool_result_count": sum(dropped_tool_counts.values()),
-                "dropped_tool_results_by_name": dropped_tool_counts,
-                # The summary body itself, so a later turn can replay it
-                # without re-deriving it. This is the whole point of emitting
-                # it: the in-memory context holding it does not survive the
-                # turn, and the checkpoint that does is pruned within it.
-                COMPACT_SUMMARY_METADATA_KEY: summary_content,
-                COMPACT_LOADED_SKILLS_METADATA_KEY: merge_loaded_skill_names(
-                    self.metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY),
-                    self.metadata.get(LOADED_SKILLS_METADATA_KEY),
-                )[-MAX_COMPACT_LOADED_SKILL_NAMES:],
-                COMPACT_CONTEXT_REFS_METADATA_KEY: [
-                    reference.durable_dict() for reference in compacted_context_refs
-                ],
-            },
+            metadata=compact_metadata,
         )
         event_watermark = self.metadata.get(MODEL_CONTEXT_WATERMARK_METADATA_KEY)
         if event_watermark is not None:

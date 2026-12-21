@@ -4976,6 +4976,15 @@ async def execute_resume_background(
                 task_id,
                 exc_info=True,
             )
+            # Cached names may predate a load committed by another worker;
+            # compaction must not publish them as a complete baseline.
+            mark_incomplete = getattr(
+                agent_service,
+                "set_recovered_durable_loaded_skills_incomplete",
+                None,
+            )
+            if callable(mark_incomplete):
+                mark_incomplete()
         else:
             set_durable_names = getattr(
                 agent_service, "set_recovered_durable_loaded_skill_names", None

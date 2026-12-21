@@ -1252,80 +1252,88 @@ async def test_auto_recovery_window_snapshot_holds_across_cold_and_warm(
     )
 
 
+def _seed_sequential_auto_config(
+    db_session: Any,
+    *,
+    username: str,
+    target_windows: dict[str, int | None],
+) -> tuple[User, Any, list[Any]]:
+    """Save a sequential Auto binding over one target model per profile id."""
+    from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
+    from xagent.web.models.model import Model
+
+    user = User(username=username, password_hash="x", is_admin=False)
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+
+    targets = []
+    for routing_model_id, context_window in target_windows.items():
+        target = Model(
+            model_id=f"{routing_model_id.replace('/', '-')}-endpoint",
+            category="llm",
+            model_provider="openai",
+            model_name="gpt-4",
+            api_key=f"{routing_model_id}-key",
+            base_url=f"https://{routing_model_id.replace('/', '-')}.example/v1",
+            context_window=context_window,
+            abilities=["chat"],
+        )
+        targets.append(target)
+    router_model = Model(
+        model_id="auto-router",
+        category="llm",
+        model_provider="router",
+        model_name="auto",
+        api_key="auto-key",
+        abilities=["chat"],
+    )
+    db_session.add_all([*targets, router_model])
+    db_session.commit()
+    for model in (*targets, router_model):
+        db_session.refresh(model)
+
+    config = AutoModelConfig(
+        user_id=int(user.id),
+        router_model_id=int(router_model.id),
+        mode="sequential_failover",
+    )
+    db_session.add(config)
+    db_session.commit()
+    db_session.refresh(config)
+    candidates = []
+    for position, (target, routing_model_id) in enumerate(zip(targets, target_windows)):
+        candidates.append(
+            AutoModelCandidate(
+                config_id=int(config.id),
+                target_model_id=int(target.id),
+                routing_model_id=routing_model_id,
+                position=position,
+            )
+        )
+    db_session.add_all(candidates)
+    db_session.commit()
+    for candidate in candidates:
+        db_session.refresh(candidate)
+    return user, router_model, candidates
+
+
 def test_sequential_auto_snapshots_profile_window_for_cold_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xagent.core.model.chat.basic import router as router_module
     from xagent.core.model.chat.basic.router import RouterLLM
-    from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
-    from xagent.web.models.model import Model
     from xagent.web.services import model_service
     from xagent.web.services.llm_utils import UserAwareModelStorage
 
     db_session = _create_db_session()
     try:
-        user = User(username="auto-owner", password_hash="hashed", is_admin=False)
-        db_session.add(user)
-        db_session.commit()
-        db_session.refresh(user)
-
-        large = Model(
-            model_id="large-endpoint",
-            category="llm",
-            model_provider="openai",
-            model_name="gpt-4",
-            api_key="large-key",
-            base_url="https://large.example/v1",
-            context_window=128_000,
-            abilities=["chat"],
+        _owner, router_model, candidates = _seed_sequential_auto_config(
+            db_session,
+            username="auto-owner",
+            target_windows={"profile/large": 128_000, "profile/small": None},
         )
-        small = Model(
-            model_id="small-endpoint",
-            category="llm",
-            model_provider="openai",
-            model_name="gpt-4",
-            api_key="small-key",
-            base_url="https://small.example/v1",
-            context_window=None,
-            abilities=["chat"],
-        )
-        router_model = Model(
-            model_id="auto-router",
-            category="llm",
-            model_provider="router",
-            model_name="auto",
-            api_key="auto-key",
-            abilities=["chat"],
-        )
-        db_session.add_all([large, small, router_model])
-        db_session.commit()
-        for model in (large, small, router_model):
-            db_session.refresh(model)
-
-        config = AutoModelConfig(
-            user_id=int(user.id),
-            router_model_id=int(router_model.id),
-            mode="sequential_failover",
-        )
-        db_session.add(config)
-        db_session.commit()
-        db_session.refresh(config)
-        large_candidate = AutoModelCandidate(
-            config_id=int(config.id),
-            target_model_id=int(large.id),
-            routing_model_id="profile/large",
-            position=0,
-        )
-        small_candidate = AutoModelCandidate(
-            config_id=int(config.id),
-            target_model_id=int(small.id),
-            routing_model_id="profile/small",
-            position=1,
-        )
-        db_session.add_all([large_candidate, small_candidate])
-        db_session.commit()
-        db_session.refresh(large_candidate)
-        db_session.refresh(small_candidate)
+        large_candidate, small_candidate = candidates
 
         class _Profile:
             context_length = 8_192
@@ -1393,8 +1401,6 @@ def test_configured_router_catalog_uses_the_serving_models_dir(
 
     from xagent.core.model.chat.basic import router as router_module
     from xagent.core.model.chat.basic.router import RouterLLM
-    from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
-    from xagent.web.models.model import Model
     from xagent.web.services import model_service
     from xagent.web.services.llm_utils import UserAwareModelStorage
 
@@ -1424,50 +1430,12 @@ def test_configured_router_catalog_uses_the_serving_models_dir(
 
     db_session = _create_db_session()
     try:
-        user = User(username="custom-registry-owner", password_hash="x", is_admin=False)
-        db_session.add(user)
-        db_session.commit()
-        db_session.refresh(user)
-        small = Model(
-            model_id="small-endpoint",
-            category="llm",
-            model_provider="openai",
-            model_name="gpt-4",
-            api_key="small-key",
-            base_url="https://small.example/v1",
-            context_window=None,
-            abilities=["chat"],
+        _owner, router_model, candidates = _seed_sequential_auto_config(
+            db_session,
+            username="custom-registry-owner",
+            target_windows={"profile/small": None},
         )
-        router_model = Model(
-            model_id="auto-router",
-            category="llm",
-            model_provider="router",
-            model_name="auto",
-            api_key="auto-key",
-            abilities=["chat"],
-        )
-        db_session.add_all([small, router_model])
-        db_session.commit()
-        for model in (small, router_model):
-            db_session.refresh(model)
-
-        config = AutoModelConfig(
-            user_id=int(user.id),
-            router_model_id=int(router_model.id),
-            mode="sequential_failover",
-        )
-        db_session.add(config)
-        db_session.commit()
-        db_session.refresh(config)
-        candidate = AutoModelCandidate(
-            config_id=int(config.id),
-            target_model_id=int(small.id),
-            routing_model_id="profile/small",
-            position=0,
-        )
-        db_session.add(candidate)
-        db_session.commit()
-        db_session.refresh(candidate)
+        (candidate,) = candidates
 
         monkeypatch.setattr(
             model_service, "_is_model_visible_to_user", lambda *args, **kwargs: True
@@ -1511,57 +1479,17 @@ def test_sequential_auto_snapshots_profile_window_for_a_zero_saved_window(
 ) -> None:
     from xagent.core.model.chat.basic import router as router_module
     from xagent.core.model.chat.basic.router import RouterLLM
-    from xagent.web.models.auto_model import AutoModelCandidate, AutoModelConfig
-    from xagent.web.models.model import Model
     from xagent.web.services import model_service
     from xagent.web.services.llm_utils import UserAwareModelStorage
 
     db_session = _create_db_session()
     try:
-        user = User(username="zero-window-owner", password_hash="x", is_admin=False)
-        db_session.add(user)
-        db_session.commit()
-        db_session.refresh(user)
-        small = Model(
-            model_id="zero-window-endpoint",
-            category="llm",
-            model_provider="openai",
-            model_name="gpt-4",
-            api_key="small-key",
-            base_url="https://small.example/v1",
-            context_window=0,
-            abilities=["chat"],
+        _owner, router_model, candidates = _seed_sequential_auto_config(
+            db_session,
+            username="zero-window-owner",
+            target_windows={"profile/small": 0},
         )
-        router_model = Model(
-            model_id="auto-router",
-            category="llm",
-            model_provider="router",
-            model_name="auto",
-            api_key="auto-key",
-            abilities=["chat"],
-        )
-        db_session.add_all([small, router_model])
-        db_session.commit()
-        for model in (small, router_model):
-            db_session.refresh(model)
-
-        config = AutoModelConfig(
-            user_id=int(user.id),
-            router_model_id=int(router_model.id),
-            mode="sequential_failover",
-        )
-        db_session.add(config)
-        db_session.commit()
-        db_session.refresh(config)
-        candidate = AutoModelCandidate(
-            config_id=int(config.id),
-            target_model_id=int(small.id),
-            routing_model_id="profile/small",
-            position=0,
-        )
-        db_session.add(candidate)
-        db_session.commit()
-        db_session.refresh(candidate)
+        (candidate,) = candidates
 
         class _Profile:
             context_length = 8_192
@@ -1603,6 +1531,43 @@ def test_sequential_auto_snapshots_profile_window_for_a_zero_saved_window(
             context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
             == 2_048
         )
+    finally:
+        db_session.close()
+
+
+def test_sequential_auto_survives_a_missing_profile_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.model.chat.basic.router import RouterLLM
+    from xagent.web.services import model_service
+    from xagent.web.services.llm_utils import UserAwareModelStorage
+
+    db_session = _create_db_session()
+    try:
+        user, router_model, _candidates = _seed_sequential_auto_config(
+            db_session,
+            username="missing-catalog-owner",
+            target_windows={"profile/small": None},
+        )
+
+        def _missing_catalog() -> Any:
+            raise FileNotFoundError("profile registry is temporarily absent")
+
+        monkeypatch.setattr(
+            "xagent.web.services.auto_model_service.load_router_profile_catalog",
+            _missing_catalog,
+        )
+        monkeypatch.setattr(
+            model_service, "_is_model_visible_to_user", lambda *args, **kwargs: True
+        )
+
+        llm = UserAwareModelStorage(db_session).get_llm_by_name_with_access(
+            str(router_model.model_id), int(user.id)
+        )
+
+        assert isinstance(llm, RouterLLM)
+        assert llm._mode == "sequential_failover"
+        assert llm._candidate_windows is None
     finally:
         db_session.close()
 
@@ -2228,7 +2193,7 @@ async def test_load_task_execution_recovery_state_respects_task_scope_and_allowl
         db_session.close()
 
 
-def test_loaded_skill_names_skip_already_loaded_results() -> None:
+def test_loaded_skill_names_promote_already_loaded_results() -> None:
     from xagent.web.services.task_execution_context_service import (
         loaded_skill_names_from_tool_events,
     )
@@ -2306,7 +2271,47 @@ def test_loaded_skill_names_skip_already_loaded_results() -> None:
         ),
     ]
 
-    assert loaded_skill_names_from_tool_events(events) == ["alpha", "gamma"]
+    assert loaded_skill_names_from_tool_events(events) == ["alpha", "beta", "gamma"]
+
+
+def test_loaded_skill_names_keep_a_repeat_load_at_the_tail() -> None:
+    from xagent.core.agent.context.skill_tool import merge_loaded_skill_names
+    from xagent.web.services.task_execution_context_service import (
+        loaded_skill_names_from_tool_events,
+    )
+
+    def load(call_id: str, name: str) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (
+                "tool_execution_start",
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": call_id,
+                    "tool_params": {"skill_name": name},
+                },
+            ),
+            (
+                "tool_execution_end",
+                {
+                    "tool_name": "load_skill",
+                    "tool_call_id": call_id,
+                    "success": True,
+                    "result": {"success": True, "skill_name": name},
+                },
+            ),
+        ]
+
+    events = load("first", "alpha")
+    for index in range(64):
+        events += load(f"filler-{index}", f"skill-{index:02d}")
+    events += load("again", "alpha")
+
+    names = loaded_skill_names_from_tool_events(events)
+
+    assert names[-1] == "alpha"
+    assert len(names) == 65
+    # The next native baseline keeps the most recent 64, so the repeat survives.
+    assert "alpha" in merge_loaded_skill_names(names, [])[-64:]
 
 
 def test_legacy_loaded_names_use_transcript_boundary() -> None:

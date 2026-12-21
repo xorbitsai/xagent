@@ -106,13 +106,6 @@ class TaskExecutionRecoverySnapshot:
     allowed_skills: Optional[tuple[str, ...]] = None
 
 
-def _load_skill_result_already_loaded(data: Dict[str, Any]) -> bool:
-    if data.get("already_loaded") is True:
-        return True
-    result = data.get("result")
-    return isinstance(result, dict) and result.get("already_loaded") is True
-
-
 _DURABLE_PAIRING_FIELDS = ("invocation_id", "tool_attempt_id")
 
 
@@ -159,16 +152,18 @@ def loaded_skill_names_from_tool_events(
 
     Starts and outcomes are paired in event order per durable identity, so a
     failed attempt never cancels a later success that reuses the same rolling
-    ``tool_call_id``.
+    ``tool_call_id``. A repeat success, including ``already_loaded``, moves the
+    name to the tail the way the live tool refreshes its durable order.
     """
     open_starts: dict[tuple[str, str], deque[str]] = {}
     names: List[str] = []
-    seen: set[str] = set()
 
     def record(skill_name: str) -> None:
-        if skill_name and skill_name not in seen:
-            seen.add(skill_name)
-            names.append(skill_name)
+        if not skill_name:
+            return
+        if skill_name in names:
+            names.remove(skill_name)
+        names.append(skill_name)
 
     for kind, data in events:
         if str(data.get("tool_name") or "") != LOAD_SKILL_TOOL_NAME:
@@ -192,11 +187,7 @@ def loaded_skill_names_from_tool_events(
             start_name = open_starts[key].popleft()
         if kind == "tool_execution_failed":
             continue
-        if (
-            _load_skill_result_already_loaded(data)
-            or data.get("success") is False
-            or data.get("is_error") is True
-        ):
+        if data.get("success") is False or data.get("is_error") is True:
             continue
         record(_terminal_skill_name(data) or start_name)
     return names

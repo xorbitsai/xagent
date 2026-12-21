@@ -443,3 +443,37 @@ async def test_skill_index_budget_degrades_to_names_on_a_small_window() -> None:
     assert count_request_tokens(system_text) <= 4_096
     for skill in skills:
         assert skill["name"] in system_text
+
+
+@pytest.mark.asyncio
+async def test_skill_index_bounds_the_name_only_tail() -> None:
+    from xagent.core.agent.context.skill_tool import (
+        SKILL_INDEX_HEADER,
+        SKILL_INDEX_OVERFLOW_KEY,
+        skill_index_entry_line,
+    )
+
+    max_chars = 600
+    names = [f"skill-with-a-long-name-{index:03d}" for index in range(40)]
+    skills = [{"name": name, "description": "", "when_to_use": ""} for name in names]
+    context = ExecutionContext()
+
+    tool = await build_load_skill_tool(
+        skill_manager=FakeSkillManager(skills),
+        context=context,
+        max_index_chars=max_chars,
+    )
+    assert tool is not None
+
+    index = context.metadata[SKILL_INDEX_METADATA_KEY]
+    rendered = "\n".join(
+        [SKILL_INDEX_HEADER, *(skill_index_entry_line(entry) for entry in index)]
+    )
+    assert len(rendered) <= max_chars
+    rendered_names = {
+        entry["name"] for entry in index if str(entry.get("name") or "").strip()
+    }
+    assert len(rendered_names) < len(names)
+    assert SKILL_INDEX_OVERFLOW_KEY in index[-1]
+    omitted = len(names) - len(rendered_names)
+    assert str(omitted) in str(index[-1][SKILL_INDEX_OVERFLOW_KEY])

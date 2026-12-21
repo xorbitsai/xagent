@@ -26,6 +26,9 @@ LOADED_SKILLS_METADATA_KEY = "loaded_skills"
 # Durable success history, independent of prompt admission: a body omitted from
 # this turn's prompt budget still counts here so compaction cannot drop it.
 DURABLE_LOADED_SKILLS_METADATA_KEY = "durable_loaded_skill_names"
+# A partial durable view: the recovery read failed, so compaction must not
+# publish these names as the authoritative baseline a later turn inherits.
+DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY = "durable_loaded_skill_names_incomplete"
 # Cross-turn guidance seeded by the execution adapter; request-scoped clearing
 # restores it because no retained tool result carries it.
 RECOVERED_SKILL_CONTEXT_METADATA_KEY = "recovered_skill_context"
@@ -35,6 +38,9 @@ INDEX_ENTRY_MAX_CHARS = 600
 # library with many long skills, and the index rides on every request.
 INDEX_MAX_CHARS = 12_000
 INDEX_WINDOW_TOKEN_SHARE = 0.15
+# Last index entry when the name-only tail cannot fit: it names how many skills
+# the rendered index left out.
+SKILL_INDEX_OVERFLOW_KEY = "overflow"
 SKILL_INDEX_HEADER = (
     "Available skills:\n"
     "Load a skill's full instructions with the load_skill tool "
@@ -47,6 +53,9 @@ def skill_index_entry_line(entry: Any) -> str:
     """One rendered index line; the budget accounts exactly what this emits."""
     if not isinstance(entry, dict):
         return ""
+    overflow = entry.get(SKILL_INDEX_OVERFLOW_KEY)
+    if isinstance(overflow, str) and overflow:
+        return overflow
     name = str(entry.get("name") or "").strip()
     if not name:
         return ""
@@ -282,8 +291,26 @@ async def build_load_skill_tool(
     loaded_names = set(loaded_names_list)
     index: list[dict[str, Any]] = []
     rendered = SKILL_INDEX_HEADER
+    if len(rendered) > max_index_chars:
+        rendered = rendered[:max_index_chars]
+
+    def _fits(candidate: str) -> bool:
+        return len(candidate) <= max_index_chars and (
+            max_index_tokens is None
+            or _estimated_index_tokens(candidate) <= max_index_tokens
+        )
+
+    def _remaining_names(start: int) -> int:
+        return sum(
+            1
+            for rest in skills[start:]
+            if (rest_name := str(rest.get("name") or "").strip())
+            and rest_name not in loaded_names
+        )
+
     degraded = False
-    for skill in skills:
+    omitted = 0
+    for position, skill in enumerate(skills):
         name = str(skill.get("name") or "").strip()
         if not name or name in loaded_names:
             continue
@@ -293,18 +320,27 @@ async def build_load_skill_tool(
             "when_to_use": _index_text(skill.get("when_to_use")),
         }
         line = skill_index_entry_line(entry)
-        candidate = f"{rendered}\n{line}"
-        fits = len(candidate) <= max_index_chars and (
-            max_index_tokens is None
-            or _estimated_index_tokens(candidate) <= max_index_tokens
-        )
-        if degraded or not fits:
+        if degraded or not _fits(f"{rendered}\n{line}"):
             degraded = True
             entry["description"] = ""
             entry["when_to_use"] = ""
             line = skill_index_entry_line(entry)
+            if not _fits(f"{rendered}\n{line}"):
+                omitted = _remaining_names(position)
+                break
         rendered = f"{rendered}\n{line}"
         index.append(entry)
+    # The name-only tail stays within the ceiling: stop and say how many skills
+    # the rendered index left out, shortening the notice to fit tiny budgets.
+    if omitted:
+        for notice in (
+            f"... (+{omitted} more skills omitted)",
+            f"... (+{omitted} more)",
+            f"(+{omitted})",
+        ):
+            if _fits(f"{rendered}\n{notice}"):
+                index.append({SKILL_INDEX_OVERFLOW_KEY: notice})
+                break
     context.metadata[SKILL_INDEX_METADATA_KEY] = index
     return LoadSkillTool(
         skill_manager=skill_manager,

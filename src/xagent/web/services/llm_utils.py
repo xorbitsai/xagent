@@ -837,9 +837,14 @@ class UserAwareModelStorage:
         if needs_catalog:
             try:
                 catalog = load_router_profile_catalog()
-            except AutoModelDependencyError as exc:
+            except Exception as exc:  # noqa: BLE001
                 if mode == "routing":
-                    raise AutoModelUnavailableError(str(exc)) from exc
+                    if isinstance(exc, AutoModelDependencyError):
+                        raise AutoModelUnavailableError(str(exc)) from exc
+                    raise
+                # Sequential dispatch only uses profiles to snapshot an
+                # optional window, so a missing registry must not drop the
+                # saved binding.
                 logger.warning("Auto profile catalog unavailable: %s", exc)
         targets_by_candidate: dict[str, ChatModelConfig] = {}
         profiles_by_candidate: dict[str, str] = {}

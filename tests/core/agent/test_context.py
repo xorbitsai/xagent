@@ -2868,6 +2868,47 @@ def test_compact_request_blocks_when_tokenizer_cannot_load(
     assert context.messages == original_messages
 
 
+def test_compact_request_recovers_after_a_transient_tokenizer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _FakeEncoding:
+        def encode(self, text: str, disallowed_special: Any = ()) -> list[int]:
+            return [0] * max(1, len(text) // 4)
+
+    def fail_once(name: str) -> Any:
+        calls.append(name)
+        if len(calls) == 1:
+            raise OSError("offline")
+        return _FakeEncoding()
+
+    context = ExecutionContext(execution_id="transient-tokenizer")
+    context.compact_config.threshold = 1
+    context.add_user_message("requirement that must survive")
+
+    execution_module._compact_token_encoding.cache_clear()
+    monkeypatch.setattr(execution_module.tiktoken, "get_encoding", fail_once)
+    try:
+        # Recovery keeps its estimate and does not retry inside the cooldown.
+        with pytest.raises(RuntimeError):
+            execution_module.count_request_tokens("recovery estimate")
+        with pytest.raises(RuntimeError):
+            execution_module.count_request_tokens("recovery estimate")
+        assert calls == ["cl100k_base"]
+
+        # Strict compaction retries immediately and caches the encoder.
+        request = context.build_llm_compact_request_if_needed(context_window=32_000)
+        assert request is not None
+        assert "blocked" not in request
+        assert calls == ["cl100k_base", "cl100k_base"]
+
+        assert execution_module.count_request_tokens("after recovery") >= 1
+        assert calls == ["cl100k_base", "cl100k_base"]
+    finally:
+        execution_module._compact_token_encoding.cache_clear()
+
+
 def test_compact_request_blocks_when_tool_calls_overflow_the_window() -> None:
     context = ExecutionContext(execution_id="tool-call-budget")
     context.compact_config.threshold = 24000

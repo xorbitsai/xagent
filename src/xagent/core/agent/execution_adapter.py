@@ -14,6 +14,7 @@ from .agent import Agent
 from .attachments import build_image_context_references
 from .budget import BudgetPolicyProvider
 from .context.skill_tool import (
+    DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY,
     DURABLE_LOADED_SKILLS_METADATA_KEY,
     LOADED_SKILLS_METADATA_KEY,
     RECOVERED_LOADED_SKILLS_METADATA_KEY,
@@ -73,6 +74,9 @@ class AgentExecutionConfig:
     recovered_skill_context: str | None = None
     recovered_loaded_skill_names: list[str] = field(default_factory=list)
     recovered_durable_loaded_skill_names: list[str] = field(default_factory=list)
+    # A fresh durable read failed: the cached names above are partial, so no
+    # new native coverage claim may be published from them.
+    recovered_durable_loaded_skills_incomplete: bool = False
     memory_store: Any | None = None
     memory_tools_factory: Any | None = None
     memory_similarity_threshold: float | None = None
@@ -355,7 +359,9 @@ class AgentExecutionAdapter:
             )
         if recovered_names:
             metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_names
-        if durable_names:
+        if self.config.recovered_durable_loaded_skills_incomplete:
+            metadata[DURABLE_LOADED_SKILLS_INCOMPLETE_METADATA_KEY] = True
+        elif durable_names:
             metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = durable_names
         return metadata
 

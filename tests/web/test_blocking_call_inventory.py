@@ -71,7 +71,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "web/api/chat.py": (8, HTTP),
     "web/api/files.py": (7, HTTP),
     # One of them builds the rename hook's own one-thread pool.
-    "web/api/kb.py": (23, HTTP),
+    "web/api/kb.py": (22, HTTP),
     "web/api/mcp.py": (5, HTTP),
     "web/api/model.py": (2, HTTP),
     "web/api/skill_hub.py": (6, HTTP),

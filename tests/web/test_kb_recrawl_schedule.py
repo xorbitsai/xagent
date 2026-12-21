@@ -449,7 +449,9 @@ def test_scheduled_job_skips_when_row_no_longer_applies(
         storage=3 if case == "other-account" else 1,
     )
     if case == "deleted":
-        kb_recrawl.delete_recrawl_schedule("kb", storage_user_id=None)
+        with SessionLocal() as db:
+            kb_recrawl.delete_recrawl_schedule(db, "kb", storage_user_id=None)
+            db.commit()
     _, outcome, _, crawl = run_job(
         SessionLocal,
         monkeypatch,
@@ -736,6 +738,12 @@ def _update(factory, values):
         db.commit()
 
 
+def _delete_row(factory, storage):
+    with factory() as db:
+        kb_recrawl.delete_recrawl_schedule(db, "kb", storage_user_id=storage)
+        db.commit()
+
+
 OTHER_WRITERS = {
     "same-frequency-resaved-by-another-user": lambda f: (
         kb_recrawl.set_recrawl_frequency("kb", 1, 3, "daily")
@@ -747,9 +755,7 @@ OTHER_WRITERS = {
     "turned-off-and-on-again": _turn_off_and_on,
     "same-account-import-recorded": lambda f: record(f, storage=1, opener=1),
     "other-account-import-took-over": lambda f: record(f, storage=2, opener=2),
-    "row-deleted": lambda f: kb_recrawl.delete_recrawl_schedule(
-        "kb", storage_user_id=1
-    ),
+    "row-deleted": lambda f: _delete_row(f, storage=1),
     # No writer changes these two alone today; set directly so each compared
     # column is pinned on its own.
     "frequency-only": lambda f: _update(f, {Row.frequency: "weekly"}),

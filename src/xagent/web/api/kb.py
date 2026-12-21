@@ -6894,10 +6894,16 @@ async def _drop_recrawl_schedule_if_idle(
 ) -> None:
     """Delete ``collection``'s schedule row unless an import is running (409).
 
-    Check, delete, check again. The first check only reads, so a request
-    refused with 409 keeps the schedule. The second sees a job a scan created
-    before the row went away; once the row is gone no scan can create another,
-    so it sees every import there will be.
+    Check, delete, check again, all in the request's transaction, which the
+    caller's next commit or rollback ends: a request refused here or failing
+    before that commit keeps the row. The first commit can come before the last
+    step: a delete commits when it voids background import targets and when it
+    keeps referenced files; a rename commits when it records its files' new
+    paths, before it moves their directory, and in any case before it renames the
+    stored data. A failure after that commit still loses the row.
+    The second check sees a job a scan committed before the delete. Until
+    the transaction ends the row stays locked, so a scan claiming a round of
+    it waits, and claims nothing once the delete is committed.
 
     A non-administrator deletes only the row recorded for the storage account
     this request resolved. Without a team hook match, a caller who cannot see
@@ -6905,23 +6911,58 @@ async def _drop_recrawl_schedule_if_idle(
     delete of an empty collection, so matching by name alone would delete
     another account's schedule. An administrator's delete or rename acts on
     every account's data, so it deletes the row whatever account it names.
-
-    The row is deleted in its own session and transaction, never the caller's,
-    which may already hold hook writes that a rollback undoes. A caller that
-    has only read gives its connection back first, so the request never holds
-    two connections at once; one that may have written keeps it.
     """
     _reject_if_kb_ingesting(db, collection)
-    # Read before the release: it expires ``user``, and reading it afterwards
-    # would check a connection out again on the event loop.
-    storage_user_id = None if bool(user.is_admin) else int(access.storage_user_id)
-    released = release_db_connection_if_clean(db)
-    await asyncio.to_thread(
-        delete_recrawl_schedule, collection, storage_user_id=storage_user_id
+    # On the request session, like the checks around it, and so on the event
+    # loop: it waits there while another transaction holds the row, for example
+    # another process deleting this collection until that delete ends. On SQLite
+    # it takes the whole database's write lock, and keeps it until the request's
+    # transaction is committed or rolled back.
+    delete_recrawl_schedule(
+        db,
+        collection,
+        storage_user_id=None if bool(user.is_admin) else int(access.storage_user_id),
     )
-    if released:
-        await regain_db_connection(db)
     _reject_if_kb_ingesting(db, collection)
+
+
+async def _delete_collection_exclusively(
+    db: Session, actor: User, collection: str
+) -> CollectionOperationResult:
+    """Delete one collection for the single and the batch route alike.
+
+    Once it holds the name, commits a successful delete and rolls back any
+    other before returning or raising; a refusal before that has only read. The
+    caller enters its admission scope around this call: the scope's exit awaits
+    the lease release, which lets other requests run, and an open write
+    transaction on SQLite holds the whole database.
+    """
+    # Refused here, before the names are taken, so a caller who may not delete
+    # does not make the owner's requests wait. Looked up again once held.
+    _effective_knowledge_base_user(db, actor, collection, action="delete")
+    # Held from before the schedule is dropped until the delete is committed.
+    async with _exclusive_collections(db, collection):
+        user, access = _effective_knowledge_base_user(
+            db, actor, collection, action="delete"
+        )
+        actor_id, actor_is_admin = int(user.id), bool(user.is_admin)
+        require_writable = _delete_requires_global_writable(db, collection, user)
+        if require_writable:
+            await ensure_collection_writable_async(collection)
+            await _drop_recrawl_schedule_if_idle(db, collection, user, access)
+        notify_knowledge_base_deleted(db, access.storage_user_id, collection)
+        result = _perform_kb_collection_delete(
+            collection,
+            actor_id,
+            actor_is_admin,
+            db,
+            require_writable=require_writable,
+        )
+        if result.status in ("success", "partial_success"):
+            db.commit()
+        else:
+            db.rollback()
+    return result
 
 
 @kb_router.delete(
@@ -6958,31 +6999,7 @@ async def delete_collection_api(
             status_code=422,
             detail=f"Invalid collection name: {exc}",
         ) from exc
-    # Refused here, before the names are taken, so a caller who may not delete
-    # does not make the owner's requests wait. Looked up again once held.
-    _effective_knowledge_base_user(db, _user, safe_collection, action="delete")
-    # Held from before the schedule is dropped until the delete is committed.
-    async with _exclusive_collections(db, safe_collection):
-        _user, access = _effective_knowledge_base_user(
-            db, _user, safe_collection, action="delete"
-        )
-        require_writable = _delete_requires_global_writable(db, safe_collection, _user)
-        if require_writable:
-            await ensure_collection_writable_async(safe_collection)
-            await _drop_recrawl_schedule_if_idle(db, safe_collection, _user, access)
-        notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
-        result = _perform_kb_collection_delete(
-            safe_collection,
-            int(_user.id),
-            bool(_user.is_admin),
-            db,
-            require_writable=require_writable,
-        )
-        if result.status in ("success", "partial_success"):
-            db.commit()
-        else:
-            db.rollback()
-    return result
+    return await _delete_collection_exclusively(db, _user, safe_collection)
 
 
 @kb_router.post(
@@ -7022,42 +7039,19 @@ async def batch_delete_collections_api(
         for name in unique_names:
             try:
                 safe_name = sanitize_path_component(str(name), "collection")
-                # Refused before the names are taken; looked up again once held.
-                _effective_knowledge_base_user(db, _user, safe_name, action="delete")
-                async with _exclusive_collections(db, safe_name):
-                    effective_user, access = _effective_knowledge_base_user(
-                        db, _user, safe_name, action="delete"
+                # Its exit awaits the lease release, so it is entered first: the
+                # item's writes are committed or rolled back by then.
+                async with pending_collection_async(safe_name):
+                    result = await _delete_collection_exclusively(db, _user, safe_name)
+                if result.status in ("success", "partial_success"):
+                    deleted.append(name)
+                else:
+                    failed.append(
+                        BatchDeleteFailureItem(
+                            name=name,
+                            error=result.message or "Unknown error",
+                        )
                     )
-                    require_writable = _delete_requires_global_writable(
-                        db, safe_name, effective_user
-                    )
-                    async with pending_collection_async(safe_name):
-                        if require_writable:
-                            await ensure_collection_writable_async(safe_name)
-                            await _drop_recrawl_schedule_if_idle(
-                                db, safe_name, effective_user, access
-                            )
-                        notify_knowledge_base_deleted(
-                            db, access.storage_user_id, safe_name
-                        )
-                        result = _perform_kb_collection_delete(
-                            safe_name,
-                            int(effective_user.id),
-                            bool(effective_user.is_admin),
-                            db,
-                            require_writable=require_writable,
-                        )
-                    if result.status in ("success", "partial_success"):
-                        db.commit()
-                        deleted.append(name)
-                    else:
-                        db.rollback()
-                        failed.append(
-                            BatchDeleteFailureItem(
-                                name=name,
-                                error=result.message or "Unknown error",
-                            )
-                        )
             except HTTPException as e:
                 # SQL-only rollback for this request; no vector/file rollback.
                 db.rollback()
@@ -7980,6 +7974,10 @@ async def _rename_collection(
 ) -> dict:
     """Do the rename while the caller holds both names."""
     warnings: list[str] = []
+    # The actor as this request resolved it, for the storage steps. The request
+    # session is committed before the stored data is renamed, and reading
+    # ``_user`` after that would load the account again.
+    actor_id, actor_is_admin = int(_user.id), bool(_user.is_admin)
 
     # Access control check
     await _ensure_collection_access(safe_old_collection, _user)
@@ -7987,7 +7985,7 @@ async def _rename_collection(
 
     # Validate that target collection doesn't exist or user has access
     visible_for_user = await _list_collections_with_retry(
-        user_id=int(_user.id),
+        user_id=actor_id,
         is_admin=False,
         stage="rename_list_visible_collections",
     )
@@ -8013,8 +8011,8 @@ async def _rename_collection(
 
     mutation_scope = _resolve_collection_mutation_scope(
         collection_name=safe_old_collection,
-        requester_user_id=int(_user.id),
-        is_admin=bool(_user.is_admin),
+        requester_user_id=actor_id,
+        is_admin=actor_is_admin,
         db=db,
     )
 
@@ -8099,14 +8097,22 @@ async def _rename_collection(
             ),
         )
 
+    # Ends the request's transaction, schedule drop included, before the first
+    # await that lets other requests run: an open write transaction on SQLite
+    # holds the whole database, so another request writing on the event loop
+    # would stop the loop for the busy timeout. Nothing below uses the request
+    # session again, so its connection is back in the pool before the hook's
+    # worker takes one of its own.
+    db.commit()
+
     # Step 2: Update collection name in all tables (documents, parses, chunks, embeddings)
     # Use storage abstraction layer which handles all tables including embeddings
     warnings.extend(
         await _get_api_compatibility_facade().rename_collection_data(
             collection_name=safe_old_collection,
             new_name=safe_new_collection,
-            user_id=int(_user.id),
-            is_admin=bool(_user.is_admin),
+            user_id=actor_id,
+            is_admin=actor_is_admin,
         )
     )
 
@@ -8114,8 +8120,8 @@ async def _rename_collection(
         await _get_api_compatibility_facade().rename_collection_metadata(
             old_name=safe_old_collection,
             new_name=safe_new_collection,
-            user_id=int(_user.id),
-            is_admin=bool(_user.is_admin),
+            user_id=actor_id,
+            is_admin=actor_is_admin,
         )
     except Exception as e:
         logger.warning("Failed to rename metadata store keys: %s", e)
@@ -8128,8 +8134,8 @@ async def _rename_collection(
             _get_api_compatibility_facade().rename_collection_status(
                 old_name=safe_old_collection,
                 new_name=safe_new_collection,
-                user_id=int(_user.id),
-                is_admin=bool(_user.is_admin),
+                user_id=actor_id,
+                is_admin=actor_is_admin,
             )
         )
     except Exception as e:
@@ -8198,9 +8204,6 @@ async def _rename_collection(
     if rename_info_message:
         final_message = f"{final_message}{rename_info_message}"
 
-    # Commits anything an earlier step left pending in the request session and
-    # gives its connection back before the worker takes one of its own.
-    db.commit()
     await run_db_io_cancellation_safe(
         functools.partial(
             _notify_rename_and_commit,

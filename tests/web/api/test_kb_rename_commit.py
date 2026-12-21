@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
@@ -29,6 +31,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import xagent.web.api.kb as kb_module
 from tests.web.api.test_kb_reject_during_ingest import _rename_patches, _user
+from xagent.core.tools.core.RAG_tools.management import write_leases
 from xagent.web.api.kb import (
     BatchDeleteCollectionsRequest,
     RecrawlScheduleUpdate,
@@ -306,6 +309,7 @@ class _KnowledgeBases:
         self.hooked: list[tuple[str, str]] = []
         self.first = _BlockingHook()
         self.fail_first = False
+        self.fail_delete = False
         self.deleted: list[str] = []
         # The storage account each storage call acted for.
         self.moved_for: list[int] = []
@@ -358,6 +362,8 @@ class _KnowledgeBases:
 
     def _delete(self, name: str, user_id: int, *_: Any, **__: Any) -> MagicMock:
         self.deleted_for.append(user_id)
+        if self.fail_delete:
+            return MagicMock(status="error", message="storage failed")
         if user_id == OWNER.id and name in self.stored:
             self.stored.remove(name)
             self.deleted.append(name)
@@ -411,6 +417,28 @@ def _schedule(name: str) -> KBWebRecrawlSchedule:
     return KBWebRecrawlSchedule(
         collection=name, storage_user_id=OWNER.id, crawl_config={}, ingestion_config={}
     )
+
+
+async def _wind_down(
+    tasks: list[asyncio.Task[Any]], *releases: threading.Event | asyncio.Event
+) -> None:
+    """Let go of what a test holds stopped and end the tasks it started.
+
+    Runs when a test fails too, so nothing is left waiting on a hook. A task
+    that has not ended within ``GIVE_UP_SECONDS`` is cancelled and logged,
+    never raised: the failure that brought the test here stays the one shown.
+    """
+    for release in releases:
+        release.set()
+    pending = [task for task in tasks if not task.done()]
+    if pending:
+        _, stuck = await asyncio.wait(pending, timeout=GIVE_UP_SECONDS)
+        for task in stuck:
+            logging.getLogger(__name__).warning("cancelling a task left over: %r", task)
+            task.cancel()
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            task.exception()
 
 
 async def _settle() -> None:
@@ -495,32 +523,104 @@ async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
 
 @pytest.mark.asyncio
 async def test_rename_of_other_names_is_not_held_up(kbs: _KnowledgeBases) -> None:
-    """The first rename stops while it holds its names but before its hook: a
-    rename of other names would otherwise queue for the hook's one thread."""
+    """The first rename stops in its storage step, after it dropped its
+    schedule and before its hook: a rename of other names would otherwise queue
+    for the hook's one thread, or, on SQLite, for the whole database's write
+    lock if the first one's transaction were still open."""
     kbs.first.release.set()
     stopped, go_on = asyncio.Event(), asyncio.Event()
-    drop = kb_module._drop_recrawl_schedule_if_idle
+    facade = kb_module._get_api_compatibility_facade()
+    move = facade.rename_collection_data
 
-    async def stop_the_first(db: Session, collection: str, *args: Any) -> None:
-        await drop(db, collection, *args)
-        if collection == "kb":
+    async def stop_the_first(*, collection_name: str, **kwargs: Any) -> list:
+        if collection_name == "kb":
             stopped.set()
             await go_on.wait()
+        return await move(collection_name=collection_name, **kwargs)
 
-    kbs.patch("_drop_recrawl_schedule_if_idle", stop_the_first)
+    facade.rename_collection_data = stop_the_first
     arrivals = _Arrivals(kbs.patch)
-    first = kbs.rename("kb", "kb2")
-    async with asyncio.timeout(GIVE_UP_SECONDS):
-        await stopped.wait()
-    assert await kbs.rename("other", "other2") == DONE
-    assert arrivals.names == []
-    # Ending it must not let go of the names the first one still holds.
-    second = kbs.rename("kb2", "kb3")
-    await arrivals.reached(1)
-    arrivals.assert_held()
-    assert not second.done()
-    go_on.set()
-    assert await first == await second == DONE
+    started: list[asyncio.Task[Any]] = []
+    try:
+        first = kbs.rename("kb", "kb2")
+        started.append(first)
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            await stopped.wait()
+        assert await kbs.rename("other", "other2") == DONE
+        assert arrivals.names == []
+        # Ending it must not let go of the names the first one still holds.
+        second = kbs.rename("kb2", "kb3")
+        started.append(second)
+        await arrivals.reached(1)
+        arrivals.assert_held()
+        assert not second.done()
+        go_on.set()
+        assert await first == await second == DONE
+    finally:
+        await _wind_down(started, go_on)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "partial_success", "error", "raises"])
+async def test_batch_delete_item_ends_its_transaction_before_its_lease_release(
+    kbs: _KnowledgeBases, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """A batch item stops while its admission scope stops the lease heartbeat,
+    after it dropped the schedule: a rename of other names writes meanwhile,
+    which on SQLite would wait for the whole database's write lock if the
+    item's transaction were still open, whether the item succeeded, left files
+    behind, reported an error or raised."""
+    with kbs.factory() as db:
+        db.add(_schedule("kb"))
+        db.commit()
+    kbs.fail_delete = outcome == "error"
+    if outcome == "partial_success":
+        kbs.patch(
+            "_perform_kb_collection_delete",
+            MagicMock(return_value=MagicMock(status=outcome, message="files kept")),
+        )
+    if outcome == "raises":
+        kbs.patch(
+            "_perform_kb_collection_delete",
+            MagicMock(side_effect=HTTPException(500, "storage failed")),
+        )
+    stopped, go_on = threading.Event(), threading.Event()
+    stop = write_leases.LeaseSet.stop
+
+    def stop_the_first(lease_set: write_leases.LeaseSet) -> list[str]:
+        if not stopped.is_set():
+            stopped.set()
+            go_on.wait(GIVE_UP_SECONDS)
+        return stop(lease_set)
+
+    async def delete_kb() -> Any:
+        with kbs.factory() as db:
+            return await batch_delete_collections_api(
+                body=BatchDeleteCollectionsRequest(collection_names=["kb"]),
+                _user=OWNER,
+                db=db,
+            )
+
+    monkeypatch.setattr(write_leases.LeaseSet, "stop", stop_the_first)
+    started: list[asyncio.Task[Any]] = []
+    try:
+        batch = asyncio.create_task(delete_kb())
+        started.append(batch)
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            while not stopped.is_set():
+                await asyncio.sleep(0.01)
+        assert await kbs.rename("other", "other2") == DONE
+        go_on.set()
+        answer = await batch
+    finally:
+        await _wind_down(started, go_on)
+    if outcome in ("success", "partial_success"):
+        assert (answer.deleted, answer.failed) == (["kb"], [])
+        assert kbs.schedules() == []
+    else:
+        assert answer.deleted == []
+        assert [item.error for item in answer.failed] == ["storage failed"]
+        assert kbs.schedules() == ["kb"]
 
 
 @pytest.mark.asyncio
@@ -579,6 +679,33 @@ async def test_cancelled_rename_holds_its_names_until_the_hook_ends(
         await first
     assert await second == DONE
     assert kbs.hooked == [("kb", "kb2"), ("kb2", "kb3")]
+
+
+@pytest.mark.asyncio
+async def test_rename_refused_by_its_directory_step_keeps_the_schedule(
+    kbs: _KnowledgeBases,
+) -> None:
+    """The directory step fails before it commits, as when another process holds
+    the directory: the schedule's removal is rolled back with the request."""
+    with kbs.factory() as db:
+        db.add(_schedule("other"))
+        db.commit()
+    busy = "Another operation is in progress; please try again later."
+    storage = MagicMock(return_value=MagicMock(status="failed", error=busy))
+    kbs.patch("rename_collection_storage", storage)
+    kbs.patch(
+        "_resolve_collection_mutation_scope",
+        MagicMock(
+            return_value=SimpleNamespace(
+                owner_user_ids={OWNER.id}, file_ids_by_owner={}
+            )
+        ),
+    )
+
+    assert await kbs.rename("other", "other2") == (409, busy)
+
+    storage.assert_called_once()
+    assert kbs.schedules() == ["other"]
 
 
 @pytest.mark.asyncio
@@ -822,7 +949,8 @@ async def test_changes_look_up_access_only_after_a_rename(
 async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
     kbs: _KnowledgeBases, batch: bool
 ) -> None:
-    """The schedule row is gone for good, so the delete must not be refused."""
+    """The delete has dropped the schedule row in its transaction, so a rename
+    to its name waits for it and the delete must not be refused."""
     with kbs.factory() as db:
         db.add(_schedule("kb"))
         db.commit()
@@ -839,7 +967,6 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
     delete = kbs.delete("kb", batch=batch)
     async with asyncio.timeout(GIVE_UP_SECONDS):
         await dropped.wait()
-    assert kbs.schedules() == []
     as_target = kbs.rename("other", "kb")
     await arrivals.reached(1)
     assert arrivals.names == [("other", "kb")]
@@ -849,6 +976,7 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
     go_on.set()
     assert await delete == DONE
     assert kbs.deleted == ["kb"]
+    assert kbs.schedules() == []
     assert await as_target == DONE
     assert kbs.stored == {"kb"}
 
@@ -1073,8 +1201,10 @@ async def test_woken_requests_leave_threads_for_the_ones_holding_connections(
 
     kbs.patch("_effective_knowledge_base_user", lookup_with_query)
     arrivals = _Arrivals(kbs.patch)
+    started: list[asyncio.Task[Any]] = []
     try:
         first = await kbs.start_first()
+        started.append(first)
         waiting = [
             asyncio.create_task(
                 kbs.answer(
@@ -1086,12 +1216,14 @@ async def test_woken_requests_leave_threads_for_the_ones_holding_connections(
             )
             for _ in range(6)
         ]
+        started.extend(waiting)
         await arrivals.reached(6)
         kbs.first.release.set()
         answers = await asyncio.gather(*waiting)
         assert [status for status, _ in answers] == [403] * 6
         assert await first == DONE
     finally:
+        await _wind_down(started, kbs.first.release)
         engine.dispose()
         threads.shutdown(wait=False)
 
@@ -1164,7 +1296,7 @@ async def test_stuck_hooks_use_only_their_own_threads_and_one_connection_each(
         async with asyncio.timeout(GIVE_UP_SECONDS):
             answers = await asyncio.gather(*renames.values(), return_exceptions=True)
     finally:
-        release.set()
+        await _wind_down(list(renames.values()), release)
         threads.shutdown(wait=False)
 
     assert {
@@ -1177,14 +1309,15 @@ async def test_stuck_hooks_use_only_their_own_threads_and_one_connection_each(
     ]
 
 
-# Requests on another collection that use a session of their own besides the
-# request session: what each returns once that session has done its work, and
-# how many times it checks a connection out again off the event loop. Only the
-# delete uses its request session afterwards.
+# Requests on another collection: what each returns, and how many times it
+# checks a connection out again off the event loop. The delete drops the
+# schedule in its request session; the GET and PUT use a session of their own
+# and give the request session's connection back first.
 _SECOND_SESSION_REQUESTS: dict[
     str, tuple[Callable[..., Any], dict[str, Any], Any, int]
 ] = {
-    "delete": (delete_collection_api, {}, "success", 1),
+    "delete": (delete_collection_api, {}, "success", 0),
+    "delete-fails": (delete_collection_api, {}, "error", 0),
     "schedule-get": (get_recrawl_schedule_api, {}, "daily", 0),
     "schedule-put": (
         put_recrawl_schedule_api,
@@ -1206,9 +1339,11 @@ async def test_stuck_hooks_leave_a_two_connection_pool_to_other_requests(
     The renames start one after the other; the first stops in its hook and the
     second queues for the hook's thread, holding no connection: hooks that ran
     at once could each hold a connection and leave the request none. The
-    request then needs its second session while its first holds the other
+    request then needs a second session while its first holds the other
     connection, unless it gives that one back first, without reading the
-    loaded caller afterwards, since that would check one out again.
+    loaded caller afterwards, since that would check one out again. A delete
+    drops the schedule in its request session and needs no second one, also
+    when its storage step fails: the row then stays.
     """
     engine = create_engine(
         f"sqlite:///{tmp_path / 'two.db'}",
@@ -1254,6 +1389,7 @@ async def test_stuck_hooks_leave_a_two_connection_pool_to_other_requests(
     kbs.patch("run_db_io_cancellation_safe", record)
     kb_scope.set_knowledge_base_team_hooks(renamed=stuck)
     handler, kwargs, expected, regains = _SECOND_SESSION_REQUESTS[route]
+    kbs.fail_delete = route == "delete-fails"
     renames: list[asyncio.Task[Any]] = []
     try:
         for old in ("kb0", "kb1"):
@@ -1285,14 +1421,92 @@ async def test_stuck_hooks_leave_a_two_connection_pool_to_other_requests(
         assert answer == expected
         assert len(regained) == regains
     finally:
-        release.set()
-        async with asyncio.timeout(GIVE_UP_SECONDS):
-            renamed = await asyncio.gather(*renames, return_exceptions=True)
+        await _wind_down(renames, release)
         engine.dispose()
+    renamed = await asyncio.gather(*renames, return_exceptions=True)
     assert renamed == [DONE, DONE]
     if route == "delete":
         assert kbs.deleted == ["other"]
         assert kbs.schedules() == []
+    if route == "delete-fails":
+        assert kbs.deleted == []
+        assert kbs.schedules() == ["other"]
+
+
+# The routes that drop a schedule. The two deletes share one call of
+# ``_drop_recrawl_schedule_if_idle``; the rename has its own.
+_SCHEDULE_DROPPING_ROUTES = ["delete", "batch", "rename"]
+
+
+def test_every_schedule_dropping_route_is_listed() -> None:
+    """Two calls: the delete the single and the batch route share, and the
+    rename."""
+    source = inspect.getsource(kb_module)
+    calls = [
+        line
+        for line in source.splitlines()
+        if "_drop_recrawl_schedule_if_idle(" in line
+        and not line.lstrip().startswith("async def ")
+    ]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _SCHEDULE_DROPPING_ROUTES)
+async def test_steps_after_the_schedule_drop_use_the_role_read_at_the_start(
+    kbs: _KnowledgeBases, route: str
+) -> None:
+    """The caller becomes an administrator once the schedule is dropped; the
+    storage step still acts as the non-administrator the request started as."""
+    actor = _user_with_id(OWNER.id)
+    drop = kb_module._drop_recrawl_schedule_if_idle
+
+    async def promoted_after_drop(
+        db: Session, collection: str, user: Any, access: Any
+    ) -> None:
+        await drop(db, collection, user, access)
+        user.is_admin = True
+
+    kbs.patch("_drop_recrawl_schedule_if_idle", promoted_after_drop)
+    seen: list[bool] = []
+
+    def delete_spy(
+        name: str, user_id: int, is_admin: bool, *args: Any, **kwargs: Any
+    ) -> MagicMock:
+        seen.append(is_admin)
+        return kbs._delete(name, user_id)
+
+    kbs.patch("_perform_kb_collection_delete", delete_spy)
+    facade = kb_module._get_api_compatibility_facade()
+    move = facade.rename_collection_data
+
+    async def move_spy(**kwargs: Any) -> list:
+        seen.append(kwargs["is_admin"])
+        return await move(**kwargs)
+
+    facade.rename_collection_data = move_spy
+    metadata, status = (
+        facade.rename_collection_metadata,
+        facade.rename_collection_status,
+    )
+
+    async def metadata_spy(**kwargs: Any) -> Any:
+        seen.append(kwargs["is_admin"])
+        return await metadata(**kwargs)
+
+    def status_spy(**kwargs: Any) -> Any:
+        seen.append(kwargs["is_admin"])
+        return status(**kwargs)
+
+    facade.rename_collection_metadata = metadata_spy
+    facade.rename_collection_status = status_spy
+    if route == "rename":
+        request = kbs.rename("other", "other2", user=actor)
+    else:
+        request = kbs.delete("other", batch=route == "batch", user=actor)
+    assert await request == DONE
+    # A rename passes the role to three storage steps, a delete to one.
+    assert seen == [False] * (3 if route == "rename" else 1)
 
 
 @pytest.mark.asyncio

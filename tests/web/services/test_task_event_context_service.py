@@ -1128,3 +1128,62 @@ def test_event_loaded_skill_names_read_only_the_active_suffix(canonical):
         assert load_task_event_loaded_skill_names(db, task_id) == ["fresh"]
         assert load_task_event_context(db, task_id).loaded_skill_names == ("fresh",)
         assert load_task_loaded_skill_names(db, task_id) == ["fresh"]
+
+
+def test_event_loaded_skill_names_match_projection_for_legacy_summary(canonical):
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_loaded_skill_names,
+    )
+    from xagent.web.services.task_execution_context_service import (
+        load_task_loaded_skill_names,
+    )
+
+    factory, task_id = canonical
+    with factory() as db:
+        accept(db, task_id, "old")
+        apply(db, task_id, "old")
+        load_skill(db, task_id, "batch", "covered", skill="covered")
+        load_skill(
+            db,
+            task_id,
+            "batch",
+            "covered",
+            skill="covered",
+            kind="tool_execution_end",
+        )
+        db.commit()
+        prior = load_task_event_context(db, task_id)
+        assert prior.watermark is not None
+        coordinate = {
+            "scope_id": "root",
+            "sequence": prior.watermark["sequence"],
+            "event_id": prior.watermark["event_id"],
+        }
+        fact(
+            db,
+            task_id,
+            "action_end_compact",
+            "summary",
+            {
+                "data": {"summary": "legacy summary"},
+                "transcript_watermark": coordinate,
+            },
+        )
+        load_skill(db, task_id, "batch", "fresh", skill="fresh")
+        load_skill(
+            db,
+            task_id,
+            "batch",
+            "fresh",
+            skill="fresh",
+            kind="tool_execution_end",
+        )
+        db.commit()
+
+        expected = load_task_event_context(db, task_id).loaded_skill_names
+        # A legacy coordinate covers transcript facts only, so covered loads
+        # stay eligible and both readers must agree.
+        assert load_task_event_loaded_skill_names(db, task_id) == list(expected)
+        assert load_task_loaded_skill_names(db, task_id) == list(expected)
+
+    assert expected == ("covered", "fresh")

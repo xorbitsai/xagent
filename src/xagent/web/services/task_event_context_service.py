@@ -171,7 +171,9 @@ def load_task_event_loaded_skill_names(db: Session, task_id: int) -> list[str]:
     if horizon is None:
         return []
     found = _latest_summary_floor(db, task_id, horizon)
-    floor = found[0] if found is not None else 0
+    # Legacy coordinates cover transcript facts only, so the model floor is 0
+    # there -- mirror ``_project``'s ``model_floor`` exactly.
+    floor = (found[0] if found[1] else 0) if found is not None else 0
     events = _root_events(db, task_id, after=floor, through=horizon, kinds=_TOOL_KINDS)
     return loaded_skill_names_from_tool_events(
         (str(event.kind), str(event.tool_attempt_id or event.event_id), _data(event))

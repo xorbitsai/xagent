@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -102,19 +103,26 @@ async def materialize_task_execution_recovery_state(
     allowed_skills: Sequence[str] | None = None,
 ) -> Dict[str, Any]:
     """Finish async skill loading after the DB snapshot has been detached."""
-    selected_name = str(snapshot.selected_skill_name or "").strip() or None
+    # Duck-typed snapshots (test doubles) may implement only some fields.
+    selected_name = (
+        str(getattr(snapshot, "selected_skill_name", None) or "").strip() or None
+    )
     skill_context = None
     if selected_name:
         skill_context = await _load_skill_context_by_name(selected_name)
     scope = skill_scope_context
-    if scope is None and snapshot.user_id is not None:
-        scope = SkillScopeContext(user_id=int(snapshot.user_id))
+    user_id = getattr(snapshot, "user_id", None)
+    if scope is None and user_id is not None:
+        scope = SkillScopeContext(user_id=int(user_id))
+    snapshot_allowed = getattr(snapshot, "allowed_skills", None)
     guidance, loaded_names = await load_loaded_skill_guidance_by_names(
-        [name for name in snapshot.loaded_skill_names if name != selected_name],
+        [
+            name
+            for name in getattr(snapshot, "loaded_skill_names", ()) or ()
+            if name != selected_name
+        ],
         skill_scope_context=scope,
-        allowed_skills=(
-            snapshot.allowed_skills if allowed_skills is None else allowed_skills
-        ),
+        allowed_skills=(snapshot_allowed if allowed_skills is None else allowed_skills),
     )
     if skill_context and selected_name:
         loaded_names = (selected_name, *loaded_names)
@@ -122,7 +130,9 @@ async def materialize_task_execution_recovery_state(
         "\n\n".join(part for part in (skill_context, guidance) if part) or None
     )
     return {
-        "messages": [dict(message) for message in snapshot.messages],
+        "messages": [
+            dict(message) for message in getattr(snapshot, "messages", ()) or ()
+        ],
         "skill_context": skill_context,
         "loaded_skill_names": list(loaded_names),
     }
@@ -135,9 +145,9 @@ def apply_task_execution_recovery_state(
     """Publish a materialized recovery state onto a task-bound service."""
     agent_service.set_execution_context_messages(recovery_state.get("messages", []))
     agent_service.set_recovered_skill_context(recovery_state.get("skill_context"))
-    agent_service.set_recovered_loaded_skill_names(
-        recovery_state.get("loaded_skill_names")
-    )
+    set_loaded_names = getattr(agent_service, "set_recovered_loaded_skill_names", None)
+    if callable(set_loaded_names):
+        set_loaded_names(recovery_state.get("loaded_skill_names"))
 
 
 async def load_task_execution_recovery_state(
@@ -192,19 +202,21 @@ async def load_loaded_skill_guidance_by_names(
         names = [name for name in names if name in allowed]
     if not names or max_chars <= 0:
         return None, ()
+    # Newest first, so under a tight budget the latest skills survive.
+    ordered = list(reversed(names))
     if skill_manager is None:
-        skill_manager = create_skill_manager(context=skill_scope_context)
+        resolved = await asyncio.to_thread(
+            _create_and_resolve_skills_sync, skill_scope_context, ordered
+        )
+    else:
+        resolved = [
+            (name, await _get_skill_or_none(skill_manager, name)) for name in ordered
+        ]
 
     chunks: List[str] = []
     materialized: List[str] = []
     remaining = max_chars
-    # Newest first, so under a tight budget the latest skills survive.
-    for name in reversed(names):
-        try:
-            skill = await skill_manager.get_skill(name)
-        except Exception:
-            logger.warning("Failed to load recovered skill %s", name, exc_info=True)
-            continue
+    for name, skill in resolved:
         if not isinstance(skill, dict):
             continue
         text = _build_skill_context(skill)
@@ -217,6 +229,26 @@ async def load_loaded_skill_guidance_by_names(
     chunks.reverse()
     materialized.reverse()
     return ("\n\n".join(chunks) or None, tuple(materialized))
+
+
+async def _get_skill_or_none(skill_manager: Any, name: str) -> Any:
+    try:
+        return await skill_manager.get_skill(name)
+    except Exception:
+        logger.warning("Failed to load recovered skill %s", name, exc_info=True)
+        return None
+
+
+def _create_and_resolve_skills_sync(
+    skill_scope_context: Any, names: Sequence[str]
+) -> list[tuple[str, Any]]:
+    """Resolve skills on a worker thread: the manager scans skill roots on disk."""
+
+    async def _resolve() -> list[tuple[str, Any]]:
+        manager = create_skill_manager(context=skill_scope_context)
+        return [(name, await _get_skill_or_none(manager, name)) for name in names]
+
+    return asyncio.run(_resolve())
 
 
 def loaded_skill_names_from_tool_events(
@@ -258,12 +290,15 @@ def _tool_loaded_skill_name(data: Dict[str, Any]) -> Optional[str]:
 def _v1_tool_event_facts(
     db: Session, task_id: int
 ) -> List[tuple[str, str, Dict[str, Any]]]:
+    # Every V1 tool event carries ``tool_name`` at the payload's top level;
+    # filter in SQL so the scan stays bounded (portable JSON extraction).
     rows = (
         db.query(TraceEvent)
         .filter(
             TraceEvent.task_id == task_id,
             TraceEvent.build_id.is_(None),
             TraceEvent.event_type.in_(_TOOL_TRACE_EVENT_TYPES),
+            TraceEvent.data["tool_name"].as_string() == LOAD_SKILL_TOOL_NAME,
         )
         .order_by(TraceEvent.timestamp, TraceEvent.id)
         .all()

@@ -141,6 +141,7 @@ from .memory_policy import (
 )
 from .release_hold import release_hold
 from .task_execution_context_service import (
+    apply_task_execution_recovery_state,
     load_task_execution_recovery_state,
     materialize_task_execution_recovery_state,
 )
@@ -2110,13 +2111,9 @@ class AgentServiceManager:
             return
 
         recovery_state = await load_task_execution_recovery_state(db, task_id)
+        apply_task_execution_recovery_state(agent, recovery_state)
         execution_context_messages = recovery_state.get("messages", [])
-        if not execution_context_messages:
-            execution_context_messages = []
-
-        agent.set_execution_context_messages(execution_context_messages)
         skill_context = recovery_state.get("skill_context")
-        agent.set_recovered_skill_context(skill_context)
         logger.info(
             f"Loaded {len(execution_context_messages)} persisted execution context messages for task {task_id}"
         )
@@ -3616,12 +3613,7 @@ class AgentServiceManager:
                     recovery_state = await materialize_task_execution_recovery_state(
                         snapshot.execution_recovery
                     )
-                    agent_service.set_execution_context_messages(
-                        recovery_state.get("messages", [])
-                    )
-                    agent_service.set_recovered_skill_context(
-                        recovery_state.get("skill_context")
-                    )
+                    apply_task_execution_recovery_state(agent_service, recovery_state)
                 elif task_exists and db is not None:
                     self._load_persisted_conversation_history(task_id, db)
                     await self._load_persisted_execution_context(task_id, db)
@@ -5275,12 +5267,7 @@ class AgentServiceManager:
             recovery_state = await materialize_task_execution_recovery_state(
                 snapshot.execution_recovery
             )
-            agent_service.set_execution_context_messages(
-                recovery_state.get("messages", [])
-            )
-            agent_service.set_recovered_skill_context(
-                recovery_state.get("skill_context")
-            )
+            apply_task_execution_recovery_state(agent_service, recovery_state)
             logger.info(
                 "Successfully reconstructed agent for task %s from history",
                 task_id,

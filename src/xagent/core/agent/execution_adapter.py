@@ -212,10 +212,6 @@ class AgentExecutionAdapter:
         resume_metadata[PREFERRED_INPUT_MODALITIES_METADATA_KEY] = list(
             preferred_modalities
         )
-        if self.config.recovered_loaded_skill_names:
-            resume_metadata[LOADED_SKILLS_METADATA_KEY] = list(
-                self.config.recovered_loaded_skill_names
-            )
         kwargs["metadata"] = resume_metadata
         handle = self.registry.get(execution_id)
         if handle is None:
@@ -324,10 +320,10 @@ class AgentExecutionAdapter:
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
-        if self.config.recovered_loaded_skill_names:
-            metadata[LOADED_SKILLS_METADATA_KEY] = list(
-                self.config.recovered_loaded_skill_names
-            )
+            if self.config.recovered_loaded_skill_names:
+                metadata[LOADED_SKILLS_METADATA_KEY] = list(
+                    self.config.recovered_loaded_skill_names
+                )
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities
         )

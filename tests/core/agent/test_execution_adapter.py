@@ -1059,7 +1059,12 @@ def test_agent_service_seeds_recovered_loaded_skills_into_context() -> None:
     runner, execution_type = adapter._build_runner()
     context = ExecutionContext(execution_id="skills-execution")
     runner._merge_context_metadata(
-        context, adapter._execution_metadata(execution_type=execution_type)
+        context,
+        adapter._execution_metadata(
+            execution_type=execution_type,
+            request_context={},
+            include_request_context=True,
+        ),
     )
 
     assert context.metadata[LOADED_SKILLS_METADATA_KEY] == ["coder", "writer"]

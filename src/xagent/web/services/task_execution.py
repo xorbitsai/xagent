@@ -2862,6 +2862,7 @@ async def execute_task_background(
     found and kept); the caller reports the settlement.
     """
     from .task_execution_context_service import (
+        apply_task_execution_recovery_state,
         materialize_task_execution_recovery_state,
     )
     from .task_setup_snapshot import load_task_setup_snapshot_sync
@@ -2991,11 +2992,7 @@ async def execute_task_background(
             recovery_state = await materialize_task_execution_recovery_state(
                 snapshot.execution_recovery
             )
-            execution_context_messages = recovery_state.get("messages", [])
-            agent_service.set_execution_context_messages(execution_context_messages)
-            agent_service.set_recovered_skill_context(
-                recovery_state.get("skill_context")
-            )
+            apply_task_execution_recovery_state(agent_service, recovery_state)
             await run_db_io_cancellation_safe(
                 lambda: _register_uploaded_files_for_agent(
                     agent_service,

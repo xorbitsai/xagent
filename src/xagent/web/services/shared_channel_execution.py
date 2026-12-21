@@ -763,6 +763,7 @@ async def execute_channel_background(
     )
     from .managed_task_lease import finalize_managed_task_lease_result_sync
     from .task_execution_context_service import (
+        apply_task_execution_recovery_state,
         materialize_task_execution_recovery_state,
     )
 
@@ -784,8 +785,7 @@ async def execute_channel_background(
         recovery = await materialize_task_execution_recovery_state(
             snapshot.execution_recovery
         )
-        service.set_execution_context_messages(recovery.get("messages", []))
-        service.set_recovered_skill_context(recovery.get("skill_context"))
+        apply_task_execution_recovery_state(service, recovery)
         from .file_turn import resolve_turn_file_infos
 
         def resolve_files() -> list[dict[str, Any]]:

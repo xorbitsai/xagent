@@ -1,10 +1,11 @@
 """Native clarification publication from the three task finalizers.
 
-Each finalizer that settles a waiting round asks the rollout policy whether
-native publication is allowed and, when it is, resolves the resume anchor
-and the clarification draft, creates the interaction row through
-``create()``, sets ``tasks.interaction_protocol_version`` to 1 and relabels
-the task's transcript question rows -- all in its settlement transaction.
+Each finalizer that settles a waiting round calls
+``publish_native_clarification_no_commit``, which asks the rollout policy whether native
+publication is allowed and, when it is, resolves the resume anchor and the clarification
+draft, creates the interaction row through ``create()``, sets
+``tasks.interaction_protocol_version`` to 1 and relabels the task's transcript question
+rows -- all in the finalizer's settlement transaction.
 
 The three finalizers are driven directly, each in its own worker-owned
 Session the way production calls them:
@@ -486,9 +487,9 @@ def test_single_process_topology_never_publishes(
     """``native`` with the task's source allowed, but no shared task
     execution. ``fresh`` and ``resumed`` are stopped by the gate's topology
     step. ``channel`` runs without a coordinator, as it would in such a
-    process (coordinators exist only under shared task execution), so it is
-    stopped before the gate by its own entry condition, the coordinator that
-    owns the lease; it counts no decision. In a single process the decision
+    process (coordinators exist only under shared task execution), so it is stopped
+    before the gate by its own entry condition, a current task coordinator; it counts no
+    decision. In a single process the decision
     counters therefore count only the two task-execution finalizers."""
     install_interaction_rollout_policy(
         monkeypatch,

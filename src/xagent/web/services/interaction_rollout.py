@@ -573,9 +573,9 @@ def evaluate_native_publication(
 
     Never opens a transaction, writes a row, resolves a resume anchor, or
     takes a lock -- it only answers the yes/no question, never acts on the
-    answer. Its three production callers are the finalizers that settle a
-    waiting run; each acts on the answer itself, and this boundary keeps the
-    gate a yes/no question for all of them.
+    answer. Its one production caller is ``publish_native_clarification_no_commit``,
+    which the three finalizers that settle a waiting run call; that caller acts on the
+    answer, and this boundary keeps the gate a yes/no question.
     """
     policy = _require_policy()
 

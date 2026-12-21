@@ -549,9 +549,9 @@ def supersede_legacy_question_rows(db: Session, *, task_id: int) -> int:
     on SQLite, where SQLAlchemy drops ``with_for_update()`` and only
     single-writer semantics keep the window shut. Its callers supply that
     ordering themselves, and today both kinds call it while their own
-    transaction already holds the task row's write lock: the finalizers that
-    publish a native clarification (``task_execution.py``,
-    ``managed_task_lease.py``) hold it through their settlement lock read or
+    transaction already holds the task row's write lock: the finalizers that publish a
+    native clarification (through ``publish_native_clarification_no_commit``,
+    ``task_clarification_publication.py``) hold it through their settlement lock read or
     their fenced lease-release ``UPDATE``, and the question cancel
     (``task_question_cancel.py``) through its fenced task ``UPDATE``. The
     structured answering path that would race a relabel does not exist yet,

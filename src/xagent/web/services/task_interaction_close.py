@@ -405,9 +405,10 @@ def active_interaction_id_sync(task_id: int) -> ActiveInteractionRead:
     instead of an uncached catalog inspection plus a two-table join.
 
     Under the default rollout mode that gate decides every call. Besides
-    this module's two clears, which write ``NULL``, the only statements in
-    ``src/`` that write the column are the three finalizers' native
-    publication, which writes ``1`` and runs only when the rollout policy
+    this module's two clears, which write ``NULL``, the only statement in ``src/`` that
+    writes the column is the native publication's
+    (``publish_native_clarification_no_commit``, called by the three finalizers that
+    settle a waiting run), which writes ``1`` and runs only when the rollout policy
     allows native publication. So under the default mode the marker is
     NULL for every task and this branch returns ``ActiveInteractionAbsent()``
     before anything below it runs.

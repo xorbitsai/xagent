@@ -1,9 +1,10 @@
 """Call-site gate for the clarification resolver and its payload codec.
 
-``resolve_publishable_clarification`` is called only in the three
-finalizers that settle a waiting run, and ``build_clarification_payload``
-and ``parse_clarification_payload`` are not called outside their own
-module. The gate compares each name's production call sites, as
+``publish_native_clarification_no_commit`` is called only in the three
+finalizers that settle a waiting run, and
+``resolve_publishable_clarification`` only inside it;
+``build_clarification_payload`` and ``parse_clarification_payload`` are not
+called outside their own module. The gate compares each name's production call sites, as
 ``(file name, enclosing function)``, with ``EXPECTED_CALL_SITES`` by
 equality, so another function in the same module calling one of these
 names is red too. It looks at calls only: importing a name without calling
@@ -43,6 +44,9 @@ import xagent
 # Each name's production call sites, as (file name, enclosing function).
 EXPECTED_CALL_SITES: dict[str, set[tuple[str, str | None]]] = {
     "resolve_publishable_clarification": {
+        ("task_clarification_publication.py", "publish_native_clarification_no_commit"),
+    },
+    "publish_native_clarification_no_commit": {
         ("task_execution.py", "_finalize_task_execution_result_isolated"),
         ("task_execution.py", "_finalize_resumed_task"),
         ("managed_task_lease.py", "finalize_managed_task_lease_result"),

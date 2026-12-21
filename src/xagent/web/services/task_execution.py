@@ -2452,120 +2452,31 @@ def _finalize_task_execution_result_isolated(
                     # task, or a wait a resume is already requested for: that
                     # resume keeps this run, and its close would not match a
                     # row published now.
-                    from ..models.task_interaction import (
-                        INTERACTION_PROTOCOL_VERSION,
+                    from .task_clarification_publication import (
+                        NativeClarificationPublication,
+                        publish_native_clarification_no_commit,
                     )
-                    from .chat_history_service import supersede_legacy_question_rows
-                    from .interaction_rollout import (
-                        NativePublicationDecision,
-                        evaluate_native_publication,
-                    )
-                    from .task_clarification_draft import (
-                        FailClosed,
-                        Publishable,
-                        resolve_publishable_clarification,
-                    )
-                    from .task_interaction_anchor import resolve_interaction_anchor
-                    from .task_interaction_service import (
-                        CreateCreated,
-                        CreateInteractionEnvelope,
-                        InteractionOwnerStateError,
-                        InteractionPrincipal,
-                        InteractionPrincipalKind,
-                        SystemWriteContext,
-                        create,
-                    )
-                    from .task_lease_service import utc_now
 
                     if (
-                        evaluate_native_publication(finalize_db, task_updated)
-                        is NativePublicationDecision.ALLOWED
-                    ):
-                        publication_now = utc_now()
-                        anchor = resolve_interaction_anchor(finalize_db, task_updated)
-                        resolution = resolve_publishable_clarification(
-                            result,
+                        publish_native_clarification_no_commit(
+                            finalize_db,
                             task=task_updated,
                             lease=task_lease,
-                            anchor=anchor,
-                            now=publication_now,
+                            result=result,
                         )
-                        if (
-                            isinstance(resolution, FailClosed)
-                            and resolution.discards_settlement
-                        ):
-                            finalize_db.rollback()
-                            logger.warning(
-                                "Discarding the result of task %s run %s: "
-                                "clarification ownership check failed (%s)",
-                                task_id,
-                                task_lease.run_id,
-                                resolution.reason,
-                            )
-                            return _TaskExecutionFinalization(
-                                normalized_outputs=[],
-                                ai_response=ai_response,
-                                chat_response=chat_response,
-                                waiting_for_control=False,
-                                terminal_state_committed=False,
-                                final_task_status=pre_run_status.value,
-                                broadcast_meta={},
-                                late_result=True,
-                            )
-                        if isinstance(resolution, Publishable):
-                            assert anchor is not None  # Publishable implies one
-                            try:
-                                outcome = create(
-                                    finalize_db,
-                                    task_id=task_id,
-                                    principal=InteractionPrincipal(
-                                        kind=InteractionPrincipalKind.SYSTEM,
-                                        user_id=None,
-                                        is_admin=False,
-                                        auth_mode=None,
-                                    ),
-                                    envelope=CreateInteractionEnvelope(
-                                        kind="clarification",
-                                        protocol_version=INTERACTION_PROTOCOL_VERSION,
-                                        request_idempotency_key=(
-                                            resolution.request_idempotency_key
-                                        ),
-                                        values=resolution.request_payload,
-                                    ),
-                                    system_context=SystemWriteContext(
-                                        task=task_updated,
-                                        lease=task_lease,
-                                        anchor=anchor,
-                                        now=publication_now,
-                                        expires_at=resolution.expires_at,
-                                    ),
-                                )
-                            except InteractionOwnerStateError:
-                                logger.exception(
-                                    "Task %s run %s: the pending writes of its "
-                                    "waiting_for_user settlement failed to flush "
-                                    "while publishing its clarification",
-                                    task_id,
-                                    task_lease.run_id,
-                                )
-                                raise
-                            if isinstance(outcome, CreateCreated):
-                                # Ordering the marker UPDATE after the control
-                                # transition is a shape rule, not a correctness
-                                # requirement: both statements live in this
-                                # transaction, so either order commits or rolls
-                                # back together. The rule keeps the marker a
-                                # statement of its own and keeps the three
-                                # finalizers one shape.
-                                finalize_db.execute(
-                                    update(Task)
-                                    .where(Task.id == task_id)
-                                    .values(interaction_protocol_version=1)
-                                    .execution_options(synchronize_session=False)
-                                )
-                                supersede_legacy_question_rows(
-                                    finalize_db, task_id=task_id
-                                )
+                        is NativeClarificationPublication.DISCARD
+                    ):
+                        finalize_db.rollback()
+                        return _TaskExecutionFinalization(
+                            normalized_outputs=[],
+                            ai_response=ai_response,
+                            chat_response=chat_response,
+                            waiting_for_control=False,
+                            terminal_state_committed=False,
+                            final_task_status=pre_run_status.value,
+                            broadcast_meta={},
+                            late_result=True,
+                        )
                 terminal_state_committed = True
                 waiting_for_control = True
                 control_commit_pending = True
@@ -3936,110 +3847,20 @@ def _finalize_resumed_task(
             # already requested for before this transition: that resume
             # keeps this run, and its close would not match a row published
             # now.
-            from ..models.task_interaction import (
-                INTERACTION_PROTOCOL_VERSION,
+            from .task_clarification_publication import (
+                NativeClarificationPublication,
+                publish_native_clarification_no_commit,
             )
-            from .chat_history_service import supersede_legacy_question_rows
-            from .interaction_rollout import (
-                NativePublicationDecision,
-                evaluate_native_publication,
-            )
-            from .task_clarification_draft import (
-                FailClosed,
-                Publishable,
-                resolve_publishable_clarification,
-            )
-            from .task_interaction_anchor import resolve_interaction_anchor
-            from .task_interaction_service import (
-                CreateCreated,
-                CreateInteractionEnvelope,
-                InteractionOwnerStateError,
-                InteractionPrincipal,
-                InteractionPrincipalKind,
-                SystemWriteContext,
-                create,
-            )
-            from .task_lease_service import utc_now
 
             if (
-                evaluate_native_publication(db, task)
-                is NativePublicationDecision.ALLOWED
-            ):
-                publication_now = utc_now()
-                anchor = resolve_interaction_anchor(db, task)
-                resolution = resolve_publishable_clarification(
-                    result,
-                    task=task,
-                    lease=task_lease,
-                    anchor=anchor,
-                    now=publication_now,
+                publish_native_clarification_no_commit(
+                    db, task=task, lease=task_lease, result=result
                 )
-                if (
-                    isinstance(resolution, FailClosed)
-                    and resolution.discards_settlement
-                ):
-                    db.rollback()
-                    logger.warning(
-                        "Discarding the result of task %s run %s: "
-                        "clarification ownership check failed (%s)",
-                        task_id,
-                        task_lease.run_id,
-                        resolution.reason,
-                    )
-                    finalized["late_result"] = True
-                    return finalized
-                if isinstance(resolution, Publishable):
-                    assert anchor is not None  # Publishable implies one
-                    try:
-                        outcome = create(
-                            db,
-                            task_id=task_id,
-                            principal=InteractionPrincipal(
-                                kind=InteractionPrincipalKind.SYSTEM,
-                                user_id=None,
-                                is_admin=False,
-                                auth_mode=None,
-                            ),
-                            envelope=CreateInteractionEnvelope(
-                                kind="clarification",
-                                protocol_version=INTERACTION_PROTOCOL_VERSION,
-                                request_idempotency_key=(
-                                    resolution.request_idempotency_key
-                                ),
-                                values=resolution.request_payload,
-                            ),
-                            system_context=SystemWriteContext(
-                                task=task,
-                                lease=task_lease,
-                                anchor=anchor,
-                                now=publication_now,
-                                expires_at=resolution.expires_at,
-                            ),
-                        )
-                    except InteractionOwnerStateError:
-                        logger.exception(
-                            "Task %s run %s: the pending writes of its "
-                            "waiting_for_user settlement failed to flush "
-                            "while publishing its clarification",
-                            task_id,
-                            task_lease.run_id,
-                        )
-                        raise
-                    if isinstance(outcome, CreateCreated):
-                        # Ordering the marker UPDATE after the control
-                        # transition is a shape rule, not a correctness
-                        # requirement: both statements live in this
-                        # transaction, so either order commits or rolls
-                        # back together. The rule keeps the marker a
-                        # statement of its own and keeps the three
-                        # finalizers one shape.
-                        db.execute(
-                            update(Task)
-                            .where(Task.id == task_id)
-                            .values(interaction_protocol_version=1)
-                            .execution_options(synchronize_session=False)
-                        )
-                        supersede_legacy_question_rows(db, task_id=task_id)
+                is NativeClarificationPublication.DISCARD
+            ):
+                db.rollback()
+                finalized["late_result"] = True
+                return finalized
         lease_released = release_task_lease_no_commit(
             db,
             task_lease,

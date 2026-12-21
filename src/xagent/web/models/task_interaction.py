@@ -109,9 +109,11 @@ class TaskInteractionRequest(Base):  # type: ignore
 
     Rows are written through ``interaction_handoff``
     (``task_interaction_staging.py``), entered only from
-    ``task_interaction_service.create``, which the three finalizers that
-    settle a waiting run call when the rollout policy allows native
-    publication; under the default rollout mode nothing writes here.
+    ``task_interaction_service.create``, which
+    ``publish_native_clarification_no_commit`` (``task_clarification_publication.py``)
+    calls for the three finalizers that settle a waiting run, only when the rollout
+    policy allows native publication; under the default rollout mode nothing writes
+    here.
 
     Active slot: ``UNIQUE(task_id, active_slot)`` caps a task at one
     ``active`` row at a time. ``active_slot`` is ``1`` on that row and SQL

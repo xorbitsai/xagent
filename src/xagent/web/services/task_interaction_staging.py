@@ -61,11 +61,11 @@ Caller obligations, because none of them happen here:
   already committed in this transaction.
 
 One production caller today: ``task_interaction_service.create`` enters
-``interaction_handoff`` and calls ``stage()``. ``create()`` in turn is
-called only by the three finalizers that settle a waiting run
-(``task_execution.py`` and ``managed_task_lease.py``), pinned by
-``tests/web/services/test_task_interaction_service_create_gate.py``; they
-reach it only when the rollout policy allows native publication. The old
+``interaction_handoff`` and calls ``stage()``. ``create()`` in turn is called only by
+``publish_native_clarification_no_commit`` (``task_clarification_publication.py``),
+which the three finalizers that settle a waiting run call, pinned by
+``tests/web/services/test_task_interaction_service_create_gate.py``; it reaches
+``create()`` only when the rollout policy allows native publication. The old
 zero-caller gate on this module's two entry points was replaced by three
 static guards
 (``tests/web/services/test_interaction_handoff_production_surface.py``)
@@ -1472,12 +1472,13 @@ def interaction_handoff(
     anchor assertions that used to be caller obligations are now checked by
     ``handoff.stage()`` itself, on every call. The one obligation that
     remains is structural, not sequential. This context manager's caller is
-    ``create()``, which returns once the ``with`` block exits; the finalizer
-    that called ``create()`` then commits. Between the block and that commit
-    only a bounded number of statements on the same session and connection
-    may run -- the finalizer's protocol-marker UPDATE, the legacy-question
-    relabel, and the rest of its own settlement (lease release, transcript
-    row, result fact, channel result and completion block) -- and never I/O
+    ``create()``, which returns once the ``with`` block exits; the finalizer on whose
+    behalf ``publish_native_clarification_no_commit`` called ``create()`` then commits.
+    Between the block and that commit only a bounded number of statements on the same
+    session and connection may run -- that function's protocol-marker UPDATE and
+    legacy-question relabel, and the rest of the finalizer's own settlement (lease
+    release, transcript row, result fact, channel result and completion block) -- and
+    never I/O
     outside that connection, because every write inside the block,
     including the reclaim UPDATE, holds SQLite's database-wide writer lock
     (or, on PostgreSQL, ordinary row locks) for the whole span, not just an
@@ -1566,8 +1567,9 @@ def interaction_handoff(
     (``INTERACTION_RUN_PARTITION_MISMATCH_DEGRADED``, kept separate from the
     other five's shared ``INTERACTION_HANDOFF_DEGRADED`` so it stays
     individually addressable on ``/health``) and a structured log line
-    naming the task, the lease's run, and the anchor's run partition. The
-    override stands now that the finalizers call this through ``create()``.
+    naming the task, the lease's run, and the anchor's run partition. The override
+    stands now that the finalizers reach this through
+    ``publish_native_clarification_no_commit`` and ``create()``.
     In the write direction the mismatch can only mean the anchor a
     finalizer resolved and the lease's run disagree, and every finalizer
     resolves the anchor while it holds the task row's lock and stages

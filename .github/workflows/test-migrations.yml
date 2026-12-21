@@ -234,6 +234,7 @@ on:
       - 'tests/web/services/test_finalizer_marker_residue_postgresql.py'
       - 'tests/web/services/interaction_rollout_policy_shared.py'
       - 'tests/web/services/test_finalizer_publication.py'
+      - 'src/xagent/web/services/task_clarification_publication.py'
   pull_request:
     branches: [main]
   # An approval starts the migration tests of a pull request that has only had
@@ -588,6 +589,7 @@ jobs:
             tests/web/services/test_finalizer_marker_residue_postgresql.py
             tests/web/services/interaction_rollout_policy_shared.py
             tests/web/services/test_finalizer_publication.py
+            src/xagent/web/services/task_clarification_publication.py
           )
 
           case "$EVENT_NAME" in

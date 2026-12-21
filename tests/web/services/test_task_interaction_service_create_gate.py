@@ -1,10 +1,10 @@
 """Call-site gates for ``task_interaction_service.create`` and ``respond``.
 
 ``respond()`` has zero production callers, and the gate below keeps that
-true until a change wires one. ``create()`` is called only from the two
-modules that hold the finalizers settling a waiting run
-(``task_execution`` and ``managed_task_lease``);
-``test_create_is_called_only_from_the_finalizer_modules`` asserts that set
+true until a change wires one. ``create()`` is called only from
+``task_clarification_publication``, the module whose one function the
+finalizers settling a waiting run call to publish;
+``test_create_is_called_only_from_the_publication_module`` asserts that set
 by equality, so a red result there is fixed by putting the call back, not
 by widening the set.
 
@@ -172,14 +172,14 @@ def test_no_production_module_calls_respond() -> None:
     assert offenders == {}, offenders
 
 
-def test_create_is_called_only_from_the_finalizer_modules() -> None:
+def test_create_is_called_only_from_the_publication_module() -> None:
     callers = {
         path.stem
         for path in _production_modules()
         if "create"
         in _production_uses(path.read_text(encoding="utf-8"), frozenset({"create"}))
     }
-    assert callers == {"task_execution", "managed_task_lease"}
+    assert callers == {"task_clarification_publication"}
 
 
 # --------------------------------------------------------------------------

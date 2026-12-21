@@ -85,13 +85,14 @@ same series and has already merged -- the seam now reads through
 ``task_interaction_close.active_interaction_id_sync``, which imports
 ``_active_native_row_criteria`` from this module; ``websocket.py`` itself
 no longer imports it directly -- but is not part of this
-change. ``create()``'s production callers are the three finalizers that
-settle a waiting run (``task_execution.py`` and ``managed_task_lease.py``),
-each acting as the system principal; no HTTP endpoint or other production
-code calls it. ``respond()`` has no production caller.
-``tests/web/services/test_task_interaction_service_create_gate.py`` pins
-both facts: ``respond()`` has zero production callers, and ``create()`` is
-called from exactly those two modules. The scan gives both boundaries a
+change. ``create()``'s one production caller is
+``publish_native_clarification_no_commit`` (``task_clarification_publication.py``),
+which the three finalizers that settle a waiting run call; it acts as the system
+principal, and no HTTP endpoint or other production code calls ``create()``.
+``respond()`` has no production caller.
+``tests/web/services/test_task_interaction_service_create_gate.py`` pins both facts:
+``respond()`` has zero production callers, and ``create()`` is called from exactly that
+module. The scan gives both boundaries a
 regression guard against import bindings, not an absolute one -- its
 docstring lists what it cannot see (dynamic access, alias/re-export
 chains, filename-stem exclusion, and code outside the scanned package
@@ -1479,9 +1480,10 @@ def _assert_write_point_admissible(
 #
 # The two remaining swallowed types, InteractionAttemptMismatch and
 # InteractionOriginUnknown, are not keys here. Both stay unreachable from
-# every wired caller for a caller-side structural reason: the finalizers
-# that call this seam hold their task row's own lock for the span of the
-# call -- the two in task_execution.py through their settlement lock read
+# every wired caller for a caller-side structural reason: the finalizers on whose behalf
+# publish_native_clarification_no_commit calls this seam hold their task row's own lock
+# for the span of the call -- the two in task_execution.py through their settlement lock
+# read
 # (a SELECT ... FOR UPDATE on PostgreSQL), the managed-lease finalizer
 # through the lock its fenced lease-release UPDATE took earlier in the same
 # transaction; single-writer serialization on SQLite either way (see
@@ -1565,11 +1567,12 @@ def create(
     watched by
     ``tests/web/services/test_interaction_handoff_production_surface.py``
     (see ``test_handoff_is_entered_only_from_the_create_seam`` and its two
-    sibling guards). Its production callers are the three finalizers that
-    settle a waiting run, which call it only when the rollout policy allows
-    native publication and then set the task's protocol marker themselves
-    (``tests/web/services/test_task_interaction_service_create_gate.py``
-    pins that call-site set).
+    sibling guards). Its one production caller is
+    ``publish_native_clarification_no_commit``, which the three finalizers that settle a
+    waiting run call; it calls this only when the rollout policy allows native
+    publication and then sets the task's protocol marker itself
+    (``tests/web/services/test_task_interaction_service_create_gate.py`` pins that
+    caller's module).
 
     Authorization runs first. For a ``user``/``guest`` principal it runs
     against a task this call loads itself, by id, the same way it always
@@ -1777,8 +1780,9 @@ def create(
     ``InteractionAttemptMismatch`` and ``InteractionOriginUnknown`` are the
     two of the staging primitive's six swallowed exceptions this seam does
     not map to a distinct outcome, and stay unreachable from every wired
-    caller for a caller-side structural reason: the finalizers that call
-    this seam hold their task row's own lock for the span of the call (the
+    caller for a caller-side structural reason: the finalizers on whose behalf
+    ``publish_native_clarification_no_commit`` calls this seam hold their task row's own
+    lock for the span of the call (the
     two in ``task_execution.py`` through their settlement lock read, a
     ``SELECT ... FOR UPDATE`` on PostgreSQL; the managed-lease finalizer
     through the lock its fenced lease-release ``UPDATE`` took earlier in the

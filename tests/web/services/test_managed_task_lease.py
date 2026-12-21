@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import logging
 import threading
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,6 +14,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 import xagent.config as config
 import xagent.web.services.interaction_rollout as ir
 import xagent.web.services.managed_task_lease as managed_task_lease
+import xagent.web.services.task_clarification_publication as task_clarification_publication
 from tests.web.services.coordinator_command_shared import owning_coordinator
 from xagent.web.models.agent import Agent
 from xagent.web.models.chat_message import TaskChatMessage
@@ -818,15 +820,26 @@ async def test_settlement_options_reach_the_sync_finalizer(
 # ---------------------------------------------------------------------------
 
 
-def test_execution_result_never_reaches_a_log_or_exception_message() -> None:
+@pytest.mark.parametrize(
+    ("module", "payload_name"),
+    [
+        (managed_task_lease, "execution_result"),
+        (task_clarification_publication, "result"),
+    ],
+)
+def test_execution_result_never_reaches_a_log_or_exception_message(
+    module: Any, payload_name: str
+) -> None:
     """This module must never hand execution_result to a logger call
     or an exception constructor. finalize_managed_task_lease_result_isolated
     hands its call off to a worker thread, so a lambda closure holds this
     mapping across that thread boundary; it may carry large, untruncated
     structures such as file_outputs, so logging it would leak that payload.
+    The publication helper receives the same mapping as ``result`` and is held
+    to the same rule.
     """
 
-    source = inspect.getsource(managed_task_lease)
+    source = inspect.getsource(module)
     tree = ast.parse(source)
     offenders: list[str] = []
     for node in ast.walk(tree):
@@ -845,7 +858,7 @@ def test_execution_result_never_reaches_a_log_or_exception_message() -> None:
             continue
         for value in list(node.args) + [kw.value for kw in node.keywords]:
             for sub in ast.walk(value):
-                if isinstance(sub, ast.Name) and sub.id == "execution_result":
+                if isinstance(sub, ast.Name) and sub.id == payload_name:
                     offenders.append(ast.dump(node))
     assert offenders == []
 
@@ -879,7 +892,7 @@ def test_finalize_core_never_logs_the_execution_result_payload(
 
 
 def test_managed_lease_publication_requires_an_execution_result() -> None:
-    """Any resolve_publishable_clarification call inside
+    """Any publish_native_clarification_no_commit call inside
     finalize_managed_task_lease_result must be dominated by an
     `execution_result is not None` guard.
 
@@ -894,7 +907,7 @@ def test_managed_lease_publication_requires_an_execution_result() -> None:
     One guard shape only is recognized -- an ``if execution_result is not
     None:`` block dominating the call. An early-return ``is None`` guard
     is equally safe at runtime and still turns this red, so the change
-    that wires the resolver has to use the block shape.
+    that wires the publication has to use the block shape.
     """
 
     source = inspect.getsource(finalize_managed_task_lease_result)
@@ -922,11 +935,11 @@ def test_managed_lease_publication_requires_an_execution_result() -> None:
             and (
                 (
                     isinstance(n.func, ast.Name)
-                    and n.func.id == "resolve_publishable_clarification"
+                    and n.func.id == "publish_native_clarification_no_commit"
                 )
                 or (
                     isinstance(n.func, ast.Attribute)
-                    and n.func.attr == "resolve_publishable_clarification"
+                    and n.func.attr == "publish_native_clarification_no_commit"
                 )
             )
         ]

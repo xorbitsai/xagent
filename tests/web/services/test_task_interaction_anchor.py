@@ -894,7 +894,7 @@ def test_ta12_outcome_counter_matrix(tmp_path: Path, outcome: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# resolve_interaction_anchor is used only by the finalizer modules.
+# resolve_interaction_anchor is used only by the publication module.
 # ---------------------------------------------------------------------------
 
 _ANCHOR_GATED_NAME = "resolve_interaction_anchor"
@@ -920,17 +920,17 @@ def _anchor_production_uses(source: str) -> bool:
     return False
 
 
-def test_ta11_resolve_interaction_anchor_is_used_only_by_the_finalizer_modules() -> (
+def test_ta11_resolve_interaction_anchor_is_used_only_by_the_publication_module() -> (
     None
 ):
-    """The three finalizers that settle a waiting run live in two modules,
-    ``task_execution`` and ``managed_task_lease``, and only those two use
-    ``resolve_interaction_anchor``. This is an equality: a red result is
-    fixed by putting the use back, not by widening the set. It judges by
-    module only: the function-level call sites of the publication block are
-    pinned by the call-site guards on ``evaluate_native_publication``
-    (``test_interaction_rollout_guards.py``) and
-    ``resolve_publishable_clarification``
+    """Only ``task_clarification_publication`` uses
+    ``resolve_interaction_anchor``; the three finalizers that settle a waiting
+    run reach it through that module's one function. This is an equality: a
+    red result is fixed by putting the use back, not by widening the set.
+    Function-level call sites are pinned by the call-site guards on
+    ``evaluate_native_publication`` (``test_interaction_rollout_guards.py``),
+    ``resolve_publishable_clarification`` and
+    ``publish_native_clarification_no_commit``
     (``test_clarification_publication_gate.py``), and are not repeated here.
     """
 
@@ -939,4 +939,4 @@ def test_ta11_resolve_interaction_anchor_is_used_only_by_the_finalizer_modules()
         for path in _scan_root(_ANCHOR_MODULE_STEM)
         if _anchor_production_uses(path.read_text(encoding="utf-8"))
     }
-    assert users == {"task_execution", "managed_task_lease"}
+    assert users == {"task_clarification_publication"}

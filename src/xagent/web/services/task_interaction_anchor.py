@@ -228,11 +228,11 @@ hold a lock on the task row they pass in, so the run identity read at
 step 4 cannot change out from under the comparison. A caller that does
 not hold that lock could be comparing against a run identity that has
 already moved on, which would make the "self-consistent, wrong run"
-reading above stale rather than sound. Its callers, the three finalizers
-that settle a waiting run, call it while their transaction holds that
-row's lock: the two in ``task_execution.py`` through their settlement
-lock read, the managed-lease finalizer through its fenced lease-release
-``UPDATE``.
+reading above stale rather than sound. It is called by
+``publish_native_clarification_no_commit``, for the three finalizers that settle a
+waiting run, while their transaction holds that row's lock: the two in
+``task_execution.py`` through their settlement lock read, the managed-lease finalizer
+through its fenced lease-release ``UPDATE``.
 
 ``INTERACTION_RUN_PARTITION_MISMATCH_DEGRADED`` (``ops_signals.py``) is a
 signal owned by ``interaction_handoff``, not by this function: it is
@@ -248,11 +248,11 @@ signal at an expected frequency of zero in normal operation. A nonzero rate
 means the anchor a caller staged did not come from this function, or the
 run identity changed between resolution and staging.
 
-Production callers: the three finalizers that settle a waiting run, in
-``task_execution.py`` and ``managed_task_lease.py``, which reach it only
-when the rollout policy allows native publication. A static test
-(``tests/web/services/test_task_interaction_anchor.py``) asserts that
-exactly those two modules use ``resolve_interaction_anchor``.
+Production caller: ``publish_native_clarification_no_commit``
+(``task_clarification_publication.py``), which the three finalizers that settle a
+waiting run call; it reaches this only when the rollout policy allows native
+publication. A static test (``tests/web/services/test_task_interaction_anchor.py``)
+asserts that only that module uses ``resolve_interaction_anchor``.
 
 Two kinds of pre-existing row are missing the run-partition field and so
 fail the run-partition self-consistency check, though neither one

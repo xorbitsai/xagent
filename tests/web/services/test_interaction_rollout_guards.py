@@ -625,14 +625,12 @@ def _count_calls(symbol: str) -> list[tuple[Path, int]]:
 
 
 _PUBLICATION_GATE_CALL_SITES = [
-    ("managed_task_lease.py", "finalize_managed_task_lease_result"),
-    ("task_execution.py", "_finalize_resumed_task"),
-    ("task_execution.py", "_finalize_task_execution_result_isolated"),
+    ("task_clarification_publication.py", "publish_native_clarification_no_commit"),
 ]
 
 
-def test_tw2a_evaluate_native_publication_is_called_only_by_the_three_finalizers():
-    # A list, not a set: a second call in one finalizer is red too.
+def test_tw2a_evaluate_native_publication_is_called_only_by_the_publication_helper():
+    # A list, not a set: a second call in the publication helper is red too.
     assert (
         sorted(_call_site_functions("evaluate_native_publication"))
         == _PUBLICATION_GATE_CALL_SITES

@@ -35,23 +35,26 @@ first, so that the classification a caller observes always names the first
 thing that actually went wrong -- never a later, coincidentally-true guard
 that happens to fail on the same input for an unrelated reason.
 
-Callers. This function's caller set is exactly the three finalizers that
-settle a task run against its lease: ``_finalize_task_execution_result_isolated``
+Callers. This function's one production caller is
+``publish_native_clarification_no_commit`` (``task_clarification_publication.py``), and
+that function is called by exactly the three finalizers that settle a task run against
+its lease: ``_finalize_task_execution_result_isolated``
 and ``_finalize_resumed_task`` (``task_execution.py``) and
 ``finalize_managed_task_lease_result`` (``managed_task_lease.py``). Nothing
 else holds the combination of task, lease and anchor this function's guards
 depend on. A caller reached from anywhere else -- a builder chat session, a
 nested sub-agent's own turn -- was never going to be a caller in the first
-place, and this module makes no claim about what happens there. Extending
-the caller set to a fourth site is a reason to come back and re-read this
+place, and this module makes no claim about what happens there. Calling either function
+from a fourth site is a reason to come back and re-read this
 module, not to assume its guards still describe the new caller's situation.
 
-Timing is as strict as the caller set. The two ``task_execution.py``
-finalizers call this function before they release the lease, against the
-task row they loaded under their settlement lock
-(``lock_task_lease_for_settlement_no_commit`` and a ``SELECT ... FOR
-UPDATE`` on PostgreSQL). The managed-lease finalizer calls it after its
-lease release, against the row it re-reads in that same transaction: the
+Timing is as strict as the caller set. For the two ``task_execution.py`` finalizers,
+``publish_native_clarification_no_commit`` calls this function before they release the
+lease, against the task row they loaded under their settlement lock
+(``lock_task_lease_for_settlement_no_commit`` and a ``SELECT ... FOR UPDATE`` on
+PostgreSQL). For the managed-lease finalizer it calls this function after that
+finalizer's lease release, against the row the finalizer re-reads in that same
+transaction: the
 release's fenced ``UPDATE`` holds the row's lock until the transaction
 ends, and under the coordinator that owns the lease it leaves the lease
 identity columns in place, so the ownership and attempt guards still

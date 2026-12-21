@@ -536,7 +536,6 @@ def _composio_grant_env(
     if app_id == QUICKBOOKS_APP_ID:
         if not provider_user_id:
             raise _OAuthInstanceUrlRequired(env_key=QUICKBOOKS_REALM_ID_ENV)
-        # Readers must keep working when new managed connects are disabled.
         if provider_user_id == connected_account_id:
             env[QUICKBOOKS_READ_ONLY_ENV] = "1"
         else:

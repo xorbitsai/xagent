@@ -755,13 +755,13 @@ def fetch_provider_user_id(
     ``account`` is the connected account ``verify_account`` returned.
     """
     app = COMPOSIO_APPS[app_id]
+    if isinstance(app.identity_url, str):
+        identity_url: str | None = app.identity_url
+    else:
+        identity_url = app.identity_url(account)
     # A managed OAuth connection may mask the company ID. Verify the
     # account itself before allowing the read-only runtime to use it.
-    if (
-        app_id == composio_apps.QUICKBOOKS_APP_ID
-        and _env("XAGENT_QUICKBOOKS_MANAGED_READS") == "1"
-        and composio_apps.quickbooks_realm_id(account) is None
-    ):
+    if app_id == composio_apps.QUICKBOOKS_APP_ID and identity_url is None:
         status, result = _call(
             config.api_key,
             "POST",
@@ -784,10 +784,6 @@ def fetch_provider_user_id(
             raise ComposioError("identity_missing")
         return account_id
 
-    if isinstance(app.identity_url, str):
-        identity_url: str | None = app.identity_url
-    else:
-        identity_url = app.identity_url(account)
     if identity_url is None:
         # The account's own values are never logged: they come from what the
         # member typed on Composio's page.

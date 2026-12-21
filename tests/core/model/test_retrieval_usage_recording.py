@@ -57,7 +57,7 @@ class _Session:
         self.payloads: list[dict] = []
         self.headers: dict = {}
 
-    def post(self, url: str, json: dict) -> requests.Response:
+    def post(self, url: str, json: dict, timeout: Any = None) -> requests.Response:
         self.payloads.append(json)
         return self.responses.pop(0)
 

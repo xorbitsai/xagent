@@ -1,6 +1,6 @@
 /// <reference types="@testing-library/jest-dom/vitest" />
 import React from "react"
-import { cleanup, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 // Renders the real TraceEventRenderer under ChatMessage, so the held generic
@@ -37,6 +37,62 @@ const AFTER_TOOL = [
     step_id: "react",
     timestamp: 3000,
     data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "probe" } },
+  },
+] as never[]
+
+const EXPANDED_PROGRESS = "Checking the pricing table, comparing the three subscription tiers, and reviewing the customer's current plan before recommending the most cost-effective option."
+
+const PROGRESS = [
+  { event_id: "start", event_type: "react_task_start", step_id: "react", timestamp: 1000, data: {} },
+  {
+    event_id: "progress",
+    event_type: "agent_progress",
+    step_id: "react",
+    timestamp: 2000,
+    data: { message: EXPANDED_PROGRESS },
+  },
+] as never[]
+
+const FORMATTED_PROGRESS = "Reviewing the `pricing` page now before I compare the plans."
+
+const FORMATTED_PROGRESS_EVENTS = [
+  PROGRESS[0],
+  {
+    event_id: "formatted-progress",
+    event_type: "agent_progress",
+    step_id: "react",
+    timestamp: 2000,
+    data: { message: FORMATTED_PROGRESS },
+  },
+] as never[]
+
+const STEP_A_FIRST = "First, checking the pricing page."
+const STEP_B = "Now comparing the plan tiers."
+const STEP_A_LATEST = "Back to the pricing page for a final check."
+
+const RETURNED_TO_EARLIER_STEP_EVENTS = [
+  { event_id: "a-start", event_type: "react_task_start", step_id: "a", timestamp: 1000, data: {} },
+  {
+    event_id: "a-first",
+    event_type: "agent_progress",
+    step_id: "a",
+    timestamp: 2000,
+    data: { message: STEP_A_FIRST },
+  },
+  { event_id: "b-start", event_type: "react_task_start", step_id: "b", timestamp: 3000, data: {} },
+  {
+    event_id: "b-progress",
+    event_type: "agent_progress",
+    step_id: "b",
+    timestamp: 4000,
+    data: { message: STEP_B },
+  },
+  {
+    event_id: "a-latest",
+    event_type: "agent_progress",
+    step_id: "a",
+    timestamp: 5000,
+    data: { message: STEP_A_LATEST },
   },
 ] as never[]
 
@@ -93,5 +149,128 @@ describe("ChatMessage with a held generic step", () => {
     )
 
     expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+  })
+
+  it("shows a progress narration once while its expanded trace already displays it", () => {
+    const { container } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={PROGRESS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+        agent={{ name: "Toby", avatar: "/avatars/toby.png" }}
+      />,
+    )
+
+    expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    )
+    expect(screen.getAllByText(EXPANDED_PROGRESS)).toHaveLength(1)
+    expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    expect(container.querySelector('img[src="/avatars/toby.png"]')).toBeInTheDocument()
+    expect(container.querySelectorAll(".dot")).toHaveLength(3)
+  })
+
+  it("uses the latest narration when it returns to an earlier step", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={RETURNED_TO_EARLIER_STEP_EVENTS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    expect(screen.getAllByText(STEP_A_LATEST)).toHaveLength(1)
+    expect(screen.getByText(STEP_B)).toBeInTheDocument()
+  })
+
+  it("returns the narration to the status while folded and hides it again when reopened", async () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={FORMATTED_PROGRESS_EVENTS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
+    expect(screen.getByText("pricing").tagName).toBe("CODE")
+
+    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
+
+    await waitFor(() => {
+      expect(screen.getByText(FORMATTED_PROGRESS)).toBeInTheDocument()
+    })
+    expect(screen.queryByText("common.thinking")).toBeNull()
+
+    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
+
+    await waitFor(() => {
+      expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    })
+    expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
+  })
+
+  it("replaces the running narration with the reply when the turn completes", async () => {
+    const { rerender } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={FORMATTED_PROGRESS_EVENTS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+    expect(screen.getByText("common.thinking")).toBeInTheDocument()
+
+    rerender(
+      <ChatMessage
+        role="assistant"
+        content="Here is the final recommendation."
+        traceEvents={FORMATTED_PROGRESS_EVENTS}
+        showProcessView
+        processStatus="completed"
+        taskStatus="completed"
+      />,
+    )
+
+    expect(screen.getByText("Here is the final recommendation.")).toBeInTheDocument()
+    expect(screen.queryByText("common.thinking")).toBeNull()
+    await waitFor(() => {
+      expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
+    })
+    expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    )
+  })
+
+  it("keeps one hidden-process activity label without leaking the narration", () => {
+    const { container } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={PROGRESS}
+        showProcessView={false}
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    expect(screen.queryByText(EXPANDED_PROGRESS)).toBeNull()
+    expect(container.querySelectorAll(".dot")).toHaveLength(3)
   })
 })

@@ -415,6 +415,11 @@ export function ChatMessage({
   const router = useRouter();
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
+  const [visibleProgressNarrationCount, setVisibleProgressNarrationCount] = useState(0);
+  const registerVisibleProgressNarration = useCallback(() => {
+    setVisibleProgressNarrationCount((count) => count + 1);
+    return () => setVisibleProgressNarrationCount((count) => Math.max(0, count - 1));
+  }, []);
   // Memoized: the trace is processed both here (to tell whether it draws
   // anything) and in TraceEventRenderer, each keyed on this array.
   const traceEvents = useMemo(
@@ -530,8 +535,10 @@ export function ChatMessage({
   // answer text (an empty final response) could keep showing "Searching
   // the web" indefinitely, since narration has no other way to know the
   // turn is over.
+  const progressNarration =
+    resolvedProcessStatus === "completed" ? "" : latestProgressNarration();
   const latestTitle =
-    (resolvedProcessStatus === "completed" ? "" : latestProgressNarration()) ||
+    progressNarration ||
     getEventTitle(sanitizedTraceEvents.at(-1));
 
   // A turn that stopped without an answer — failed, paused, or waiting for
@@ -630,7 +637,9 @@ export function ChatMessage({
   // the trace: with the trace hidden it would leak the very detail the status
   // line replaces.
   const statusTitle = showProcessView
-    ? latestTitle
+    ? progressNarration && visibleProgressNarrationCount > 0
+      ? t("common.thinking")
+      : latestTitle
     : resolvedProcessStatus === "completed"
       ? t("common.statusDone")
       : t("common.thinking");
@@ -655,6 +664,8 @@ export function ChatMessage({
           holdGenericStep
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}
+          statusProgressNarration={progressNarration}
+          registerVisibleProgressNarration={registerVisibleProgressNarration}
         />
       )}
 

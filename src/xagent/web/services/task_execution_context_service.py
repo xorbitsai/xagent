@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -62,8 +63,18 @@ def _minimum_router_candidate_window(llm: Any) -> int | None:
     getter = getattr(llm, "candidate_context_windows", None)
     if not callable(getter):
         return None
-    windows = getter()
-    return min(windows) if windows else None
+    try:
+        windows = getter()
+    except Exception:  # noqa: BLE001 - an unusable getter yields no budget
+        return None
+    if not isinstance(windows, (tuple, list)) or not windows:
+        return None
+    if any(
+        not isinstance(window, int) or isinstance(window, bool) or window <= 0
+        for window in windows
+    ):
+        return None
+    return cast(int, min(windows))
 
 
 def recovered_guidance_token_budget(agent_service: Any) -> int | None:
@@ -312,13 +323,16 @@ async def materialize_task_execution_recovery_state(
 
     skill_context = None
     loaded_names: List[str] = []
+    skill_manager = None
     try:
         if names:
+            skill_manager = create_skill_manager(context=scope)
             skill_context, loaded_names = await load_loaded_skill_guidance_by_names(
                 names,
                 skill_scope_context=scope,
                 allowed_skills=effective_allowed,
                 max_tokens=max_tokens,
+                skill_manager=skill_manager,
             )
     except Exception:
         logger.warning(
@@ -327,11 +341,14 @@ async def materialize_task_execution_recovery_state(
         )
         skill_context = None
         loaded_names = []
+        skill_manager = None
     return {
         "messages": [dict(message) for message in snapshot.messages],
         "skill_context": skill_context,
         "loaded_skill_names": loaded_names,
         "durable_loaded_skill_names": durable_names,
+        # Handed to this turn's runner so the inventory is not read twice.
+        "skill_manager": skill_manager,
     }
 
 
@@ -373,6 +390,10 @@ def apply_task_execution_recovery_state(
     )
     if callable(set_durable_names):
         set_durable_names(recovery_state.get("durable_loaded_skill_names") or [])
+    # One owner-scoped manager per turn; the runner clears it after use.
+    set_skill_manager = getattr(agent_service, "set_recovered_skill_manager", None)
+    if callable(set_skill_manager):
+        set_skill_manager(recovery_state.get("skill_manager"))
 
 
 async def load_task_execution_recovery_state(
@@ -596,11 +617,11 @@ async def load_loaded_skill_guidance_by_names(
         candidate = "\n\n".join([*parts, part])
         if len(candidate) > max_chars:
             continue
-        if (
-            max_tokens is not None
-            and _recovered_guidance_tokens(candidate) > max_tokens
-        ):
-            continue
+        if max_tokens is not None:
+            # Tokenizer init may do cold network I/O; keep it off the loop.
+            tokens = await asyncio.to_thread(_recovered_guidance_tokens, candidate)
+            if tokens > max_tokens:
+                continue
         parts.append(part)
         loaded_names.append(skill_name)
     return "\n\n".join(parts) or None, loaded_names

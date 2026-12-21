@@ -34,6 +34,7 @@ from ...context.skill_tool import (
     LoadSkillTool,
     build_load_skill_tool,
     normalize_loaded_skill_names,
+    skill_index_token_budget,
 )
 from ...frame import ExecutionFrame, ExecutionSnapshot, ExecutionStatus
 from ...grounding import VALUE_KINDS, evidence_facts, grounding_rule
@@ -586,6 +587,7 @@ class AutoPattern(AgentPattern):
                     skill_manager=skill_manager,
                     context=context,
                     allowed_skills=allowed_skills,
+                    max_index_tokens=skill_index_token_budget(llm),
                 )
                 decision_result = await self._decide(
                     context=context,

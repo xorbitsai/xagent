@@ -396,3 +396,45 @@ async def test_load_skill_rejects_non_dict_skill_payload() -> None:
 
     assert result["success"] is False
     assert SKILL_CONTEXT_METADATA_KEY not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_skill_index_budget_degrades_to_names_on_a_small_window() -> None:
+    from xagent.core.agent.context.execution import count_request_tokens
+    from xagent.core.agent.context.skill_tool import skill_index_token_budget
+
+    class _LLM:
+        context_window = 4_096
+
+    assert skill_index_token_budget(_LLM()) == 614
+
+    skills = [
+        {
+            "name": f"skill-{index:02d}",
+            "description": "处理复杂任务时使用的详细技能说明。" * 5,
+            "when_to_use": "需要处理该领域任务时使用。" * 4,
+            "content": "body",
+        }
+        for index in range(40)
+    ]
+    context = ExecutionContext()
+    tool = await build_load_skill_tool(
+        skill_manager=FakeSkillManager(skills),
+        context=context,
+        max_index_tokens=skill_index_token_budget(_LLM()),
+    )
+    assert tool is not None
+
+    index = context.metadata[SKILL_INDEX_METADATA_KEY]
+    assert [entry["name"] for entry in index] == [skill["name"] for skill in skills]
+    # Detail is admitted in order, then the remainder degrades to names only.
+    assert index[0]["description"]
+    assert index[-1]["description"] == "" and index[-1]["when_to_use"] == ""
+
+    rendered = context.get_messages_for_llm()
+    system_text = "\n".join(
+        str(message["content"]) for message in rendered if message["role"] == "system"
+    )
+    assert count_request_tokens(system_text) <= 4_096
+    for skill in skills:
+        assert skill["name"] in system_text

@@ -659,6 +659,69 @@ def test_load_task_loaded_skill_names_requires_a_successful_end():
         db_session.close()
 
 
+def test_load_task_loaded_skill_names_reads_v2_events():
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        task.conversation_storage_version = 2
+        task.conversation_event_sequence = 4
+        events = [
+            (
+                "tool_execution_start",
+                {
+                    "tool_name": "load_skill",
+                    "tool_attempt_id": "a1",
+                    "tool_params": {"skill_name": "alpha"},
+                },
+            ),
+            (
+                "tool_execution_end",
+                {
+                    "tool_name": "load_skill",
+                    "tool_attempt_id": "a1",
+                    "success": True,
+                    "result": {"success": True, "skill_name": "alpha"},
+                },
+            ),
+            (
+                "tool_execution_start",
+                {
+                    "tool_name": "load_skill",
+                    "tool_attempt_id": "a2",
+                    "tool_params": {"skill_name": "beta"},
+                },
+            ),
+            (
+                "tool_execution_end",
+                {
+                    "tool_name": "load_skill",
+                    "tool_attempt_id": "a2",
+                    "success": False,
+                    "result": {"success": False, "skill_name": "beta"},
+                },
+            ),
+        ]
+        for sequence, (kind, data) in enumerate(events, start=1):
+            db_session.add(
+                TaskExecutionEvent(
+                    event_id=f"v2-names-{sequence}",
+                    task_id=int(task.id),
+                    sequence=sequence,
+                    scope_id="root",
+                    idempotency_key=f"v2-names-{sequence}",
+                    kind=kind,
+                    payload_version=1,
+                    payload={"data": data},
+                    occurred_at=datetime.now(timezone.utc),
+                )
+            )
+        db_session.commit()
+
+        assert load_task_loaded_skill_names(db_session, int(task.id)) == ["alpha"]
+    finally:
+        db_session.close()
+
+
 def test_loaded_skill_names_stop_at_a_task_that_only_inherited():
     db_session = _create_db_session()
     try:
@@ -1148,6 +1211,177 @@ async def test_recovery_budget_reads_the_smallest_auto_candidate_window(
     assert dense_body not in state["skill_context"]
 
 
+@pytest.mark.asyncio
+async def test_auto_recovery_window_snapshot_holds_across_cold_and_warm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.model.chat.basic import router as router_module
+    from xagent.core.model.chat.basic.router import RouterLLM
+
+    class _CandidateLLM:
+        def __init__(self, context_window: int | None) -> None:
+            self.context_window = context_window
+
+    candidates = {"large": _CandidateLLM(128_000), "small": _CandidateLLM(None)}
+
+    class _Profile:
+        context_length = 65_536
+
+    class _Service:
+        profiles = {"small": _Profile()}
+
+    monkeypatch.setattr(router_module, "_cached_service", lambda: None)
+    monkeypatch.setattr(router_module, "_get_service", _Service)
+
+    router = RouterLLM(
+        candidate_models=["large", "small"],
+        downstream_resolver=lambda model_id: candidates[model_id],
+        candidate_context_windows={"small": 8_192},
+        use_environment_fallback=False,
+    )
+    assert (
+        context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
+        == 2_048
+    )
+
+    monkeypatch.setattr(router_module, "_cached_service", _Service)
+    assert router.candidate_context_windows() == (128_000, 8_192)
+    assert (
+        context_service.recovered_guidance_token_budget(SimpleNamespace(llm=router))
+        == 2_048
+    )
+
+
+def test_recovered_guidance_budget_ignores_a_bare_mock_router() -> None:
+    from unittest.mock import MagicMock
+
+    assert (
+        context_service.recovered_guidance_token_budget(
+            SimpleNamespace(llm=MagicMock())
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_recovery_negative_caches_a_failed_tokenizer_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    import tiktoken
+
+    from xagent.core.agent.context import execution as execution_module
+    from xagent.skills.library import SkillScopeContext
+
+    names = {"one": "alpha " * 4_000, "two": "beta " * 4_000}
+    calls: list[str] = []
+    counted_threads: list[int] = []
+    loop_thread = threading.get_ident()
+
+    def failing_get_encoding(name: str):
+        calls.append(name)
+        raise RuntimeError("offline")
+
+    real_count = context_service._recovered_guidance_tokens
+
+    def record_thread(text: str) -> int:
+        counted_threads.append(threading.get_ident())
+        return real_count(text)
+
+    class FakeSkillManager:
+        async def get_skill(self, skill_name: str):
+            return {"name": skill_name, "content": names[skill_name]}
+
+    execution_module._compact_token_encoding.cache_clear()
+    monkeypatch.setattr(tiktoken, "get_encoding", failing_get_encoding)
+    monkeypatch.setattr(context_service, "_recovered_guidance_tokens", record_thread)
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", lambda **kwargs: FakeSkillManager()
+    )
+    try:
+        for _ in range(2):
+            (
+                guidance,
+                loaded,
+            ) = await context_service.load_loaded_skill_guidance_by_names(
+                ["one", "two"],
+                skill_scope_context=SkillScopeContext(user_id=7),
+                max_tokens=64,
+            )
+            assert guidance is None
+            assert loaded == []
+        assert calls == ["cl100k_base"]
+        assert counted_threads and all(
+            thread_id != loop_thread for thread_id in counted_threads
+        )
+    finally:
+        execution_module._compact_token_encoding.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_shares_one_skill_manager_per_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.agent.service import AgentService
+    from xagent.skills.library import SkillScopeContext
+
+    created: list[Any] = []
+
+    class FakeSkillManager:
+        def __init__(self, context: Any) -> None:
+            self.context = context
+            created.append(self)
+
+        async def list_skills(self):
+            return [{"name": "alpha", "description": "Use alpha.", "when_to_use": ""}]
+
+        async def get_skill(self, skill_name: str):
+            return {"name": skill_name, "content": "Use alpha."}
+
+    def fake_create_skill_manager(**kwargs: Any):
+        return FakeSkillManager(kwargs.get("context"))
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", fake_create_skill_manager
+    )
+    monkeypatch.setattr(
+        "xagent.skills.utils.create_skill_manager", fake_create_skill_manager
+    )
+
+    service = AgentService(
+        name="shared-manager",
+        id="shared-manager",
+        pattern="react",
+        llm=_FollowUpLLM(["first answer.", "second answer."]),
+        tools=[],
+        enable_default_tools=False,
+        enable_workspace=False,
+        memory_enabled=False,
+        skills_enabled=True,
+        user_interaction_enabled=False,
+        react_max_iterations=1,
+        system_prompt="Base prompt.",
+    )
+    service.allowed_skills = ["alpha"]
+    service.skill_scope_context = SkillScopeContext(user_id=7)
+
+    for _ in range(2):
+        snapshot = context_service.TaskExecutionRecoverySnapshot(
+            loaded_skill_names=("alpha",),
+            skill_scope_user_id=7,
+        )
+        state = await context_service.materialize_task_execution_recovery_once(
+            service, snapshot
+        )
+        context_service.apply_task_execution_recovery_state(service, state)
+        result = await service.execute_task("Continue", task_id="shared-manager")
+        assert result["success"] is True
+
+    # One manager per turn: recovery's manager feeds that turn's runner.
+    assert len(created) == 2
+
+
 def test_recovery_snapshot_separates_database_read_from_skill_loading() -> None:
     """The worker-side read returns primitives and never awaits skill I/O."""
     db_session = _create_db_session()
@@ -1220,6 +1454,7 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
 
     state = await context_service.materialize_task_execution_recovery_state(snapshot)
 
+    assert isinstance(state.pop("skill_manager"), FakeSkillManager)
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
@@ -1509,6 +1744,7 @@ async def test_materialize_recovery_degrades_on_skill_provider_failure(
             skill_scope_context=SkillScopeContext(user_id=7),
         )
 
+    assert state.pop("skill_manager") is None
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": None,

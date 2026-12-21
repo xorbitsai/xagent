@@ -431,8 +431,9 @@ it receives change:
   of a tool batch with a start or outcome after F. Batch membership comes from
   the start's `assistant_message_id`, found by `tool_attempt_id` when only the
   outcome is after F. The reader also takes the latest root skill selection at
-  or before F. Rows fetched and payload bytes depend on the suffix, not on how
-  much history the summary covers.
+  or before F. Rows fetched and payload bytes depend on the suffix plus the
+  bounded committed skill-name state (the 64 most recent distinct names), not
+  on how much history the summary covers.
 - **Legacy coverage** (`transcript_watermark` only): the same suffix, plus
   every earlier root tool and `execution_settled` fact, and the latest
   pre-floor skill selection. That coordinate covers transcript facts only, so

@@ -2941,3 +2941,44 @@ async def test_auto_child_hooks_emit_one_finished_for_shared_session() -> None:
         await runtime._cache_session._publisher
     assert [item["phase"] for item in events] == ["finished"]
     assert runtime._cache_pattern_count == 0
+
+
+def test_cold_router_candidate_windows_use_snapshot_and_avoid_partial_memo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.core.model.chat.basic import router as router_module
+
+    class _Profile:
+        context_length = 8_192
+
+    class _Service:
+        profiles = {"small": _Profile()}
+
+    class _CandidateLLM:
+        def __init__(self, context_window: int | None) -> None:
+            self.context_window = context_window
+
+    candidates = {"large": _CandidateLLM(128_000), "small": _CandidateLLM(None)}
+    monkeypatch.setattr(router_module, "_cached_service", lambda: None)
+    monkeypatch.setattr(router_module, "_get_service", _Service)
+
+    router = RouterLLM(
+        candidate_models=["large", "small"],
+        downstream_resolver=lambda model_id: candidates[model_id],
+        candidate_context_windows={"small": 8_192},
+        use_environment_fallback=False,
+    )
+    assert router.candidate_context_windows() == (128_000, 8_192)
+    assert router._candidate_windows == (128_000, 8_192)
+
+    cold = RouterLLM(
+        candidate_models=["large", "small"],
+        downstream_resolver=lambda model_id: candidates[model_id],
+        use_environment_fallback=False,
+    )
+    assert cold.candidate_context_windows() == (128_000,)
+    assert cold._candidate_windows is None
+
+    monkeypatch.setattr(router_module, "_cached_service", _Service)
+    assert cold.candidate_context_windows() == (128_000, 8_192)
+    assert cold._candidate_windows == (128_000, 8_192)

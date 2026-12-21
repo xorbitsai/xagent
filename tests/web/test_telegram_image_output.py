@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -296,6 +297,7 @@ async def test_restore_telegram_task_context_loads_transcript_and_recovery_state
 
     class FakeAgentService:
         def __init__(self) -> None:
+            self.llm = SimpleNamespace(context_window=8_192)
             self.execution_metadata = {}
             self._execution_adapter = None
             self.conversation_history = None
@@ -316,9 +318,12 @@ async def test_restore_telegram_task_context_loads_transcript_and_recovery_state
         def set_recovered_skill_context(self, context):
             self.recovered_skill_context = context
 
-    async def fake_load_recovery_state(received_db, received_task_id: int):
+    async def fake_load_recovery_state(
+        received_db, received_task_id: int, *, max_tokens=None
+    ):
         assert received_db is db
         assert received_task_id == 423
+        assert max_tokens == 2_048
         return recovery_state
 
     monkeypatch.setattr(

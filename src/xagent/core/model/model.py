@@ -59,6 +59,10 @@ class ChatModelConfig(ModelConfig):
     # profile may appear more than once while still resolving distinct targets.
     router_candidate_profiles: Optional[Dict[str, str]] = None
     router_candidate_input_modalities: Optional[Dict[str, List[str]]] = None
+    # Runtime-only: each candidate's effective window resolved while the Auto
+    # bindings were snapshotted, so a cold process can bound recovery before
+    # the routing catalog is loaded.
+    router_candidate_context_windows: Optional[Dict[str, int]] = None
     router_fallback_model: Optional[str] = None
     # Runtime-only: set by configured Auto on a candidate whose call can move
     # to the fallback, so the failures that would move it stop retrying after

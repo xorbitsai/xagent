@@ -200,6 +200,8 @@ class AgentService:
         self._recovered_skill_context: str | None = None
         self._recovered_loaded_skill_names: list[str] = []
         self._recovered_durable_loaded_skill_names: list[str] = []
+        # Set by this turn's recovery, consumed by the runner, then cleared.
+        self._recovered_skill_manager: Any | None = None
         self.allowed_skills = self._get_allowed_skills_from_config(tool_config)
         self.skill_scope_context = self._get_skill_scope_context_from_config(
             tool_config
@@ -684,6 +686,11 @@ class AgentService:
                 normalized
             )
 
+    def set_recovered_skill_manager(self, manager: Any | None) -> None:
+        self._recovered_skill_manager = manager
+        if self._execution_adapter is not None:
+            self._execution_adapter.config.skill_manager = manager
+
     def get_task_info(self) -> dict[str, Any] | None:
         status = self.get_execution_status(self._current_task_id or self.id)
         if not status:
@@ -781,6 +788,7 @@ class AgentService:
             self._execution_adapter.config.skill_scope_context = (
                 self.skill_scope_context
             )
+            self._execution_adapter.config.skill_manager = self._recovered_skill_manager
             self._execution_adapter.config.execution_metadata = dict(
                 self.execution_metadata
             )
@@ -793,6 +801,8 @@ class AgentService:
                 self.preferred_input_modalities
             )
 
+        # The runner holds it for this turn only; the next recovery replaces it.
+        self._recovered_skill_manager = None
         return cast(
             dict[str, Any],
             await self._execution_adapter.execute(
@@ -850,6 +860,7 @@ class AgentService:
                 ),
                 memory_similarity_threshold=self.memory_similarity_threshold,
                 skill_scope_context=self.skill_scope_context,
+                skill_manager=self._recovered_skill_manager,
                 allowed_skills=self.allowed_skills,
                 skills_enabled=self.skills_enabled,
                 user_interaction_enabled=self.user_interaction_enabled,

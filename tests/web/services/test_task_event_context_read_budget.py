@@ -104,6 +104,12 @@ def _measure(factory, task_id):
     return loaded, metrics
 
 
+def _committed_skill_names(size: int) -> tuple[str, ...]:
+    """The distinct names production commits: the 64 most recent loads."""
+    count = max(size // 5, 64)
+    return tuple(f"s{i}" for i in range(count - 63, count + 1))
+
+
 def _seed(factory, owner_task_id, size):
     """A V2 task with ``size`` covered 8 KiB messages, 150 older summaries and a small suffix."""
     now = datetime.now(timezone.utc)
@@ -138,11 +144,14 @@ def _seed(factory, owner_task_id, size):
             ],
         )
         # ``load_skill`` facts in the covered prefix: a reader that rescans
-        # them grows with history. The compaction event commits their result.
-        skills = size // 5
+        # them grows with history. The compaction event commits the capped
+        # suffix production writes (MAX_COMPACT_LOADED_SKILL_NAMES); at least
+        # that many loads are seeded so the committed count stays constant.
+        skills = max(size // 5, 64)
+        committed_names = list(_committed_skill_names(size))
         skill_rows = []
         for i in range(1, skills + 1):
-            attempt = f"skill-{i}"
+            attempt = f"s{i}"
             skill_rows.extend(
                 [
                     {
@@ -202,7 +211,11 @@ def _seed(factory, owner_task_id, size):
         call(db, task_id, "cross", "b")
         done(db, task_id, "cross", "a")
         summarize(
-            db, task_id, "s", last_root(db, task_id), loaded_skill_names=["alpha"]
+            db,
+            task_id,
+            "s",
+            last_root(db, task_id),
+            loaded_skill_names=committed_names,
         )
         apply(db, task_id, "late")
         done(db, task_id, "cross", "b")
@@ -223,7 +236,7 @@ def _assert_bounded(factory, owner_task_id, sizes):
         "assistant",
     ]
     assert small["rows"] > 0 and small["bytes"] > 0
-    assert first.loaded_skill_names == ("alpha",)
+    assert first.loaded_skill_names == _committed_skill_names(sizes[0])
     for loaded, metrics in rest:
         assert metrics["rows"] > 0 and metrics["bytes"] > 0
         assert loaded.messages == first.messages

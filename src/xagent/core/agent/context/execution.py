@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+import os
 import re
 import time
 from collections import Counter
@@ -94,8 +95,10 @@ from .skill_tool import (
     DURABLE_LOADED_SKILLS_METADATA_KEY,
     LOAD_SKILL_TOOL_NAME,
     LOADED_SKILLS_METADATA_KEY,
+    SKILL_INDEX_HEADER,
     SKILL_INDEX_METADATA_KEY,
     normalize_loaded_skill_names,
+    skill_index_entry_line,
 )
 
 logger = logging.getLogger(__name__)
@@ -249,13 +252,34 @@ COMPACT_DROPPED_REF_NOTICE_MAX_CHARS = 2048
 # leaves room for the full name list rather than crowding names out of it.
 COMPACT_DROPPED_TOOL_NOTICE_MAX_CHARS = 1152
 COMPACT_DROPPED_TOOL_NAME_MAX_CHARS = 64
+# Committed skill-name state is a bounded suffix, so a compaction payload does
+# not grow with every distinct skill the history ever loaded.
+MAX_COMPACT_LOADED_SKILL_NAMES = 64
+
+
+# The runtime image bakes this encoder into the deepdoc cache but does not
+# export TIKTOKEN_CACHE_DIR, so a cold process would download it.
+TIKTOKEN_CACHE_DIR_ENV = "TIKTOKEN_CACHE_DIR"
+BAKED_TIKTOKEN_CACHE_DIR = "/root/.cache/deepdoc/tiktoken_cache"
 
 
 @lru_cache(maxsize=1)
 def _compact_token_encoding() -> Any:
     # get_encoding may download its merge table on the first cache miss. Keep
-    # that I/O out of module import so an offline deployment can still start.
-    return tiktoken.get_encoding("cl100k_base")
+    # that I/O out of module import so an offline deployment can still start,
+    # and cache failure so an offline init is not retried per call.
+    if not os.environ.get(TIKTOKEN_CACHE_DIR_ENV) and os.path.isdir(
+        BAKED_TIKTOKEN_CACHE_DIR
+    ):
+        os.environ[TIKTOKEN_CACHE_DIR_ENV] = BAKED_TIKTOKEN_CACHE_DIR
+    try:
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception as exc:  # noqa: BLE001 - offline init is a permanent condition
+        logger.warning(
+            "cl100k_base tokenizer unavailable; using conservative estimates",
+            exc_info=True,
+        )
+        return exc
 
 
 def _count_compact_request_tokens(content: str) -> int:
@@ -264,6 +288,8 @@ def _count_compact_request_tokens(content: str) -> int:
     # form a conservative count because tokens cannot merge across a chunk
     # boundary.
     encoding = _compact_token_encoding()
+    if isinstance(encoding, Exception):
+        raise encoding
     return sum(
         len(
             encoding.encode(
@@ -1753,19 +1779,11 @@ class ExecutionContext:
                 name = str(entry.get("name") or "").strip()
                 if not name or name in loaded_names:
                     continue
-                description = str(entry.get("description") or "").strip()
-                when_to_use = str(entry.get("when_to_use") or "").strip()
-                line = f"- {name}: {description}" if description else f"- {name}"
-                if when_to_use:
-                    line += f" When to use: {when_to_use}"
-                index_lines.append(line)
+                line = skill_index_entry_line(entry)
+                if line:
+                    index_lines.append(line)
             if index_lines:
-                parts.append(
-                    "Available skills:\n"
-                    "Load a skill's full instructions with the load_skill tool "
-                    "when it clearly matches the current task. Do not load "
-                    "skills unrelated to the task.\n" + "\n".join(index_lines)
-                )
+                parts.append(f"{SKILL_INDEX_HEADER}\n" + "\n".join(index_lines))
         skill_context = self.metadata.get(SKILL_CONTEXT_METADATA_KEY)
         if skill_context:
             parts.append(
@@ -2532,7 +2550,7 @@ class ExecutionContext:
                     + normalize_loaded_skill_names(
                         self.metadata.get(LOADED_SKILLS_METADATA_KEY)
                     )
-                ),
+                )[-MAX_COMPACT_LOADED_SKILL_NAMES:],
                 COMPACT_CONTEXT_REFS_METADATA_KEY: [
                     reference.durable_dict() for reference in compacted_context_refs
                 ],

@@ -823,6 +823,7 @@ class UserAwareModelStorage:
         targets_by_candidate: dict[str, ChatModelConfig] = {}
         profiles_by_candidate: dict[str, str] = {}
         modalities_by_candidate: dict[str, list[str]] = {}
+        windows_by_candidate: dict[str, int] = {}
         fallback_candidate: str | None = None
         for candidate in config.candidates:
             target = candidate.target_model
@@ -874,6 +875,21 @@ class UserAwareModelStorage:
             )
             targets_by_candidate[candidate_id] = target_cfg
             profiles_by_candidate[candidate_id] = candidate.routing_model_id
+            # The saved target may carry no window (Auto bindings usually do
+            # not), so snapshot the profile's window while the catalog is
+            # loaded; recovery then bounds a cold process without it.
+            window = target_cfg.context_window
+            if not (isinstance(window, int) and window > 0) and catalog is not None:
+                try:
+                    window = getattr(
+                        catalog.get(candidate.routing_model_id),
+                        "context_length",
+                        None,
+                    )
+                except Exception:  # noqa: BLE001 - a missing profile adds no bound
+                    window = None
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+                windows_by_candidate[candidate_id] = window
             modalities_by_candidate[candidate_id] = [
                 "text",
                 *(
@@ -906,6 +922,7 @@ class UserAwareModelStorage:
                 "router_candidate_input_modalities": (
                     modalities_by_candidate if mode == "sequential_failover" else None
                 ),
+                "router_candidate_context_windows": windows_by_candidate or None,
                 "router_fallback_model": fallback_candidate,
             }
         )

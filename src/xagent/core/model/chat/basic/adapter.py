@@ -153,6 +153,7 @@ def create_base_llm(
             candidate_models=model.router_candidate_models,
             candidate_profiles=model.router_candidate_profiles,
             candidate_input_modalities=model.router_candidate_input_modalities,
+            candidate_context_windows=model.router_candidate_context_windows,
             fallback_model=model.router_fallback_model,
             use_environment_fallback=provider != ROUTER_PROVIDER,
         )

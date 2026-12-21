@@ -142,7 +142,7 @@ from ...context.execution import (
     tool_evidence_state,
 )
 from ...context.memory_tool import build_memory_tools, mark_memory_tools
-from ...context.skill_tool import build_load_skill_tool
+from ...context.skill_tool import build_load_skill_tool, skill_index_token_budget
 from ...deferred_tools import (
     AVAILABLE_NAMES_SUFFIX,
     BUILTIN_CATEGORY_MENTION_TERMS,
@@ -1113,6 +1113,7 @@ class ReActPattern(AgentPattern):
                 runtime=runtime,
                 skill_manager=kwargs.get("skill_manager"),
                 allowed_skills=kwargs.get("allowed_skills"),
+                llm=active_llm,
             )
             await self._deliver_pending_tool_interaction_responses(
                 tools=context_tools,
@@ -1158,6 +1159,7 @@ class ReActPattern(AgentPattern):
         runtime: PatternRuntime,
         skill_manager: Any | None,
         allowed_skills: list[str] | None,
+        llm: Any | None,
     ) -> list[Any]:
         """Expose the memory tool set and ``load_skill`` for this run.
 
@@ -1191,6 +1193,7 @@ class ReActPattern(AgentPattern):
             skill_manager=skill_manager,
             context=context,
             allowed_skills=allowed_skills,
+            max_index_tokens=skill_index_token_budget(llm),
         )
         if skill_tool is not None:
             extra_tools.append(skill_tool)

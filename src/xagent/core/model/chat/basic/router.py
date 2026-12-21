@@ -399,6 +399,7 @@ class RouterLLM(BaseLLM):
         candidate_models: Optional[Sequence[str]] = None,
         candidate_profiles: Optional[Mapping[str, str]] = None,
         candidate_input_modalities: Optional[Mapping[str, Sequence[str]]] = None,
+        candidate_context_windows: Optional[Mapping[str, int]] = None,
         fallback_model: Optional[str] = None,
         use_environment_fallback: bool = True,
     ) -> None:
@@ -425,6 +426,13 @@ class RouterLLM(BaseLLM):
         self._candidate_input_modalities = {
             str(candidate): tuple(str(modality) for modality in modalities)
             for candidate, modalities in (candidate_input_modalities or {}).items()
+        }
+        # Snapshot windows let a cold candidate be bounded before the profile
+        # catalog is loaded; a candidate without one stays unbounded.
+        self._candidate_window_snapshot = {
+            str(candidate): window
+            for candidate, window in (candidate_context_windows or {}).items()
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0
         }
         if self._candidate_models == ():
             raise ValueError("A configured Auto model needs at least one candidate")
@@ -789,15 +797,20 @@ class RouterLLM(BaseLLM):
     def candidate_context_windows(self) -> tuple[int, ...]:
         """Positive windows of the configured candidates; ``()`` for legacy Auto.
 
-        A saved candidate's explicit window wins over catalog data, and a
-        candidate that does not build contributes no bound. Only an xrouter
-        service that is already built is consulted, so this never triggers the
-        lazy service build.
+        A snapshotted window wins over the downstream client's own, and only an
+        xrouter service that is already built supplies the rest, so this never
+        triggers the lazy service build. The result is memoized only when every
+        buildable candidate contributed a window: a cold partial minimum is
+        re-read once the service exists instead of being cached as complete.
         """
-        if self._candidate_windows is None:
-            service = _cached_service()
-            windows: list[int] = []
-            for model_id in self._candidate_models or ():
+        if self._candidate_windows is not None:
+            return self._candidate_windows
+        service = _cached_service()
+        windows: list[int] = []
+        complete = True
+        for model_id in self._candidate_models or ():
+            window = self._candidate_window_snapshot.get(model_id)
+            if window is None:
                 try:
                     downstream = self._resolve_downstream(model_id)
                 except Exception:  # noqa: BLE001 - an unbindable candidate adds no bound
@@ -805,13 +818,16 @@ class RouterLLM(BaseLLM):
                 window = getattr(downstream, "context_window", None)
                 if not window and service is not None:
                     window = self._profile_context_window(self._profile_id(model_id))
-                if isinstance(window, int) and window > 0:
-                    windows.append(window)
-            if windows:
-                self._candidate_windows = tuple(windows)
-                return self._candidate_windows
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+                windows.append(window)
+            else:
+                complete = False
+        if not windows:
             return ()
-        return self._candidate_windows
+        bound = tuple(windows)
+        if complete:
+            self._candidate_windows = bound
+        return bound
 
     async def _resolve_route(
         self,

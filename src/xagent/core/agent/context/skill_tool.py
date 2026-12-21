@@ -31,6 +31,63 @@ DURABLE_LOADED_SKILLS_METADATA_KEY = "durable_loaded_skill_names"
 RECOVERED_SKILL_CONTEXT_METADATA_KEY = "recovered_skill_context"
 RECOVERED_LOADED_SKILLS_METADATA_KEY = "recovered_loaded_skill_names"
 INDEX_ENTRY_MAX_CHARS = 600
+# Aggregate ceiling for the whole index: the per-entry cap does not bound a
+# library with many long skills, and the index rides on every request.
+INDEX_MAX_CHARS = 12_000
+INDEX_WINDOW_TOKEN_SHARE = 0.15
+SKILL_INDEX_HEADER = (
+    "Available skills:\n"
+    "Load a skill's full instructions with the load_skill tool "
+    "when it clearly matches the current task. Do not load "
+    "skills unrelated to the task."
+)
+
+
+def skill_index_entry_line(entry: Any) -> str:
+    """One rendered index line; the budget accounts exactly what this emits."""
+    if not isinstance(entry, dict):
+        return ""
+    name = str(entry.get("name") or "").strip()
+    if not name:
+        return ""
+    description = str(entry.get("description") or "").strip()
+    when_to_use = str(entry.get("when_to_use") or "").strip()
+    line = f"- {name}: {description}" if description else f"- {name}"
+    if when_to_use:
+        line += f" When to use: {when_to_use}"
+    return line
+
+
+def _estimated_index_tokens(text: str) -> int:
+    # Conservative: CJK runs two tokens per character and ASCII three chars
+    # per token, so this never under-counts a real request.
+    ascii_chars = sum(1 for char in text if char.isascii())
+    return -(-ascii_chars // 3) + (len(text) - ascii_chars) * 2
+
+
+def skill_index_token_budget(llm: Any) -> int | None:
+    """A conservative index share of the smallest window the model can serve."""
+    windows: list[int] = []
+    window = getattr(llm, "context_window", None)
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        windows.append(window)
+    getter = getattr(llm, "candidate_context_windows", None)
+    if callable(getter):
+        try:
+            candidates = getter()
+        except Exception:  # noqa: BLE001 - no readable candidates means no bound
+            candidates = ()
+        if isinstance(candidates, (tuple, list)):
+            windows.extend(
+                candidate
+                for candidate in candidates
+                if isinstance(candidate, int)
+                and not isinstance(candidate, bool)
+                and candidate > 0
+            )
+    if not windows:
+        return None
+    return max(1, int(min(windows) * INDEX_WINDOW_TOKEN_SHARE))
 
 
 def normalize_loaded_skill_names(value: Any) -> list[str]:
@@ -170,11 +227,15 @@ async def build_load_skill_tool(
     skill_manager: Any | None,
     context: Any,
     allowed_skills: list[str] | None = None,
+    max_index_chars: int = INDEX_MAX_CHARS,
+    max_index_tokens: int | None = None,
 ) -> LoadSkillTool | None:
     """Create a ``load_skill`` tool and stamp the skill index onto the context.
 
     Returns None (and clears nothing) when there is no skill manager or no
-    skills remain after ``allowed_skills`` filtering.
+    skills remain after ``allowed_skills`` filtering. Entries are admitted in
+    order until the aggregate budget runs out; the rest degrade to name-only,
+    so every installed skill stays discoverable.
     """
 
     if skill_manager is None:
@@ -197,15 +258,32 @@ async def build_load_skill_tool(
     if loaded_names_list:
         context.metadata[LOADED_SKILLS_METADATA_KEY] = loaded_names_list
     loaded_names = set(loaded_names_list)
-    context.metadata[SKILL_INDEX_METADATA_KEY] = [
-        {
-            "name": skill.get("name"),
+    index: list[dict[str, Any]] = []
+    rendered = SKILL_INDEX_HEADER
+    degraded = False
+    for skill in skills:
+        name = str(skill.get("name") or "").strip()
+        if not name or name in loaded_names:
+            continue
+        entry = {
+            "name": name,
             "description": _index_text(skill.get("description")),
             "when_to_use": _index_text(skill.get("when_to_use")),
         }
-        for skill in skills
-        if str(skill.get("name") or "").strip() not in loaded_names
-    ]
+        line = skill_index_entry_line(entry)
+        candidate = f"{rendered}\n{line}"
+        fits = len(candidate) <= max_index_chars and (
+            max_index_tokens is None
+            or _estimated_index_tokens(candidate) <= max_index_tokens
+        )
+        if degraded or not fits:
+            degraded = True
+            entry["description"] = ""
+            entry["when_to_use"] = ""
+            line = skill_index_entry_line(entry)
+        rendered = f"{rendered}\n{line}"
+        index.append(entry)
+    context.metadata[SKILL_INDEX_METADATA_KEY] = index
     return LoadSkillTool(
         skill_manager=skill_manager,
         context=context,

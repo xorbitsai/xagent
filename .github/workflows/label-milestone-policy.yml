@@ -63,7 +63,7 @@ jobs:
               "gh", "api", "--method", "GET", "--paginate", "--slurp",
               f"repos/{base['full_name']}/pulls",
               "-f", "state=all", "-f", "per_page=100",
-              "-f", f"head={source['owner']['login']}:{branch}",
+              "-f", f"head={source['full_name'].split('/', 1)[0]}:{branch}",
           ]))
           matches = [
               pr["number"] for page in pages for pr in page

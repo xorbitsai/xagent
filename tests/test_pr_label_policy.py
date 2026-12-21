@@ -57,7 +57,7 @@ def lookup(
     base = {"id": 1, "full_name": "xorbitsai/xagent"}
     run = {
         "repository": base,
-        "head_repository": {"id": 2, "owner": {"login": "fork"}},
+        "head_repository": {"id": 2, "owner": None, "full_name": "fork/xagent"},
         "head_branch": BRANCH,
         "head_sha": "abc",
         "display_title": "PR 42",
@@ -82,7 +82,10 @@ def lookup(
         args = gh.call_args.args[0]
         assert "state=all" in args and "--paginate" in args and "--slurp" in args
         assert "repos/xorbitsai/xagent/pulls" in args
-        assert f"head={run['head_repository']['owner']['login']}:{BRANCH}" in args
+        assert (
+            f"head={'xorbitsai' if run['head_repository']['id'] == 1 else 'fork'}:{BRANCH}"
+            in args
+        )
     return output.read_text()
 
 
@@ -135,7 +138,11 @@ def test_same_repository(tmp_path: Path) -> None:
         lookup(
             tmp_path,
             [[pull(repo=1)]],
-            head_repository={"id": 1, "owner": {"login": "xorbitsai"}},
+            head_repository={
+                "id": 1,
+                "owner": {"login": "xorbitsai"},
+                "full_name": "xorbitsai/xagent",
+            },
             pull_requests=[{"number": 42}],
         )
         == "number=42\n"

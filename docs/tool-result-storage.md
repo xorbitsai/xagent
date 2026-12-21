@@ -71,6 +71,30 @@ does not cut it, and advancing `offset` by the number in the tool description
 continues exactly where the previous reply ended. The other fields of a reply
 can still be cut; see Known limitations.
 
+## Artifact references in tool arguments
+
+A standard tool argument whose whole value is a reference URI is replaced by
+the referenced UTF-8 text once, inside `OutputFilteredToolWrapper`, before the
+tool runs:
+
+- `xagent-artifact://file/<file_id>` reads a file registered to this exact
+  task. The task's file-operation authority is revalidated first, the record
+  must belong to this task (a sibling task's `file_id` is refused), and the
+  file is opened without following any symlink component.
+- `xagent-artifact://spill/<spill_id>` reads a stored tool result by its bare
+  file name in `output/tool-results/`, after the same authority check.
+
+Only whole string values are expanded: prose that merely mentions
+`xagent-artifact://...` stays as written. One tool call expands at most 2 MiB
+of text in total across all references, and the decoded text must be valid
+UTF-8. Approval-gated MCP tools refuse these references, so an approver always
+sees the literal arguments rather than an unexpanded URI.
+
+For content above the bound, pass the stored-result path to
+`read_tool_result` (spills) or a registered file to `read_file` with line
+ranges. A single overlong line, such as minified JSON, cannot be narrowed by
+line range; split or reformat it first, then read the pieces.
+
 ## Settings and limits
 
 - `XAGENT_TOOL_MAX_OUTPUT_LENGTH` (environment, see `example.env`): the

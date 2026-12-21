@@ -1774,6 +1774,58 @@ class TaskWorkspace:
         finally:
             db.close()
 
+    def require_file_operation_authority(self, unavailable_message: str) -> None:
+        """Fail closed when this workspace cannot prove task file authority.
+
+        Shared by the workspace file tools and artifact-reference reads so a
+        share, widget or otherwise unscoped task cannot reach files by any
+        route that skips the persisted task/owner policy check.
+        """
+
+        try:
+            self.requires_exact_file_operation_scope()
+        except Exception as exc:
+            logger.warning(
+                "File Operation workspace authority validation failed for "
+                "workspace %s and task %s",
+                self.id,
+                self.db_task_id,
+                exc_info=True,
+            )
+            raise ValueError(unavailable_message) from exc
+
+    def open_authorized_file_for_artifact_read(
+        self, file_id: str, *, max_bytes: int
+    ) -> bytes:
+        """Read one exact-authorized registered file, bounded and symlink-free.
+
+        Resolution goes through :meth:`resolve_file_id_detached`, so another
+        task's record never becomes a readable path. Every path component is
+        opened without following a symlink, the size and type come from that
+        one descriptor, and the read is bounded to ``max_bytes + 1`` so a file
+        that changes after the check cannot be read whole.
+        """
+
+        self.require_file_operation_authority("File reference unavailable")
+        selector = str(file_id).strip()
+        source = self.resolve_file_id_detached(selector)
+        if source is None:
+            raise FileNotFoundError("File reference unavailable")
+        descriptor = self._open_regular_file_nofollow(Path(source), selector)
+        try:
+            size = os.fstat(descriptor).st_size
+            if size > max_bytes:
+                raise ValueError("File reference exceeds the artifact byte limit")
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1
+                raw = handle.read(max_bytes + 1)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if len(raw) > max_bytes:
+            raise ValueError("File reference exceeds the artifact byte limit")
+        return raw
+
     def _file_record_allowed_for_workspace(
         self, record: Any, path: Optional[Path] = None
     ) -> bool:

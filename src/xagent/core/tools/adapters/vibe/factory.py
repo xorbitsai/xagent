@@ -911,6 +911,7 @@ class ToolFactory:
         max_fields = config.get_max_field_count()
         max_recursion = config.get_max_recursion_depth()
         spill_target = ToolFactory._resolve_spill_target(tools, max_chars)
+        artifact_workspace = ToolFactory._resolve_artifact_workspace(tools)
         # One budget per tool-set construction, shared by reference with
         # every wrapper built below: the 64-file cap accumulates across every
         # tool result produced while this one set of tools is in use -- not
@@ -936,6 +937,11 @@ class ToolFactory:
                         None if tool.name == SPILL_READ_TOOL_NAME else spill_target
                     ),
                     spill_run_budget=spill_run_budget,
+                    artifact_workspace=(
+                        None
+                        if tool.name == SPILL_READ_TOOL_NAME
+                        else artifact_workspace
+                    ),
                 )
                 filtered_tools.append(wrapper)
             else:
@@ -949,6 +955,30 @@ class ToolFactory:
             )
 
         return filtered_tools
+
+    @staticmethod
+    def _resolve_artifact_workspace(tools: list[Tool]) -> "TaskWorkspace | None":
+        """Return the real task workspace the file tools are bound to, if any.
+
+        Artifact references need exact task authority, so a mock workspace (the
+        tool-listing endpoint) or a set without a task-bound reader gets none
+        and every reference fails closed in the wrapper.
+        """
+        from .function import FunctionTool
+        from .sandboxed_tool.sandbox_config import extract_bound_method_target
+
+        for tool in tools:
+            if getattr(tool, "name", None) != SPILL_READ_TOOL_NAME:
+                continue
+            if not isinstance(tool, FunctionTool):
+                continue
+            target = extract_bound_method_target(tool)
+            if target is None:
+                continue
+            workspace = getattr(target[0], "workspace", None)
+            if isinstance(workspace, TaskWorkspace):
+                return workspace
+        return None
 
     @staticmethod
     def _resolve_spill_target(

@@ -7,11 +7,18 @@ Wraps any tool with output length filtering capabilities.
 import asyncio
 import inspect
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Type
 
 from pydantic import BaseModel
 
 from ....agent.result import normalize_tool_failure_code, tool_result_succeeded
+from ...artifact_ref import (
+    ArtifactRefError,
+    contains_artifact_refs,
+    resolve_artifact_refs,
+    resolve_artifact_refs_async,
+)
 from ...tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SpillRunBudget,
@@ -28,6 +35,7 @@ from .base import AbstractBaseTool
 from .output_filter import OutputValueFilter
 
 if TYPE_CHECKING:
+    from ....workspace import TaskWorkspace
     from .base import ToolCategory
 
 logger = logging.getLogger(__name__)
@@ -89,6 +97,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         max_recursion: int,
         spill_target: SpillTarget | None = None,
         spill_run_budget: SpillRunBudget | None = None,
+        artifact_workspace: Optional["TaskWorkspace"] = None,
     ):
         """
         Initialize output filter wrapper.
@@ -110,6 +119,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         self._target = target_tool
         self._spill_target = spill_target
         self._spill_run_budget = spill_run_budget or SpillRunBudget()
+        self._artifact_workspace = artifact_workspace
 
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
@@ -157,13 +167,64 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         """Execute tool synchronously with output filtering."""
-        result = self._target.run_json_sync(args)
+        result = self._target.run_json_sync(self._expand_artifact_refs(args))
         return self._filter_result(result)
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
-        result = await self._target.run_json_async(args)
+        expanded = await self._expand_artifact_refs_async(args)
+        result = await self._target.run_json_async(expanded)
         return await self._filter_result_async(result)
+
+    def _expand_artifact_refs(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Expand exact artifact references before the target sees them."""
+
+        if not contains_artifact_refs(args):
+            return args
+        self._refuse_artifact_refs_on_approval_gate()
+        return resolve_artifact_refs(
+            args,
+            workspace=self._artifact_workspace,
+            spill_root=self._artifact_spill_root,
+        )
+
+    async def _expand_artifact_refs_async(
+        self, args: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        """Expand references off the event loop; untouched args skip the walk."""
+
+        if not contains_artifact_refs(args):
+            return args
+        self._refuse_artifact_refs_on_approval_gate()
+        return await resolve_artifact_refs_async(
+            args,
+            workspace=self._artifact_workspace,
+            spill_root=self._artifact_spill_root,
+        )
+
+    @property
+    def _artifact_spill_root(self) -> Path | None:
+        if self._spill_target is None:
+            return None
+        return Path(self._spill_target.spill_dir)
+
+    def _refuse_artifact_refs_on_approval_gate(self) -> None:
+        """Never let an approver see an unexpanded reference URI."""
+
+        from .mcp_approval_gate import MCPApprovalGateTool
+
+        # The gate may sit under a sandbox wrapper inside this output filter.
+        current: Any = self._target
+        for _ in range(4):
+            if isinstance(current, MCPApprovalGateTool):
+                raise ArtifactRefError(
+                    "xagent-artifact:// references are not supported on "
+                    "approval-gated tools; pass literal arguments so reviewers "
+                    "see exact content"
+                )
+            current = getattr(current, "_target", None)
+            if current is None:
+                return
 
     async def save_state_json(self) -> Mapping[str, Any]:
         """Save state (delegates to target tool)."""

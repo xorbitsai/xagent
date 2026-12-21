@@ -416,6 +416,54 @@ def spill_dir_for_workspace(workspace_dir: str | Path) -> str:
     return str(path / SPILL_WORKSPACE_OUTPUT_DIR_NAME / SPILL_DIR_NAME)
 
 
+def read_spill_for_artifact_ref(
+    spill_root: str | Path, spill_id: str, *, max_bytes: int
+) -> bytes:
+    """Read one spill file for an ``xagent-artifact://spill/`` reference.
+
+    ``spill_id`` is a bare file name in the reserved spill directory: no
+    separator, no traversal. Both the directory and the entry are opened
+    without following a symlink, and the size and regular-file check come from
+    the entry's own descriptor.
+    """
+
+    if not isinstance(spill_id, str) or not _SPILL_FILENAME_RE.fullmatch(spill_id):
+        raise ValueError("Spill reference unavailable")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        directory_fd = os.open(Path(spill_root), directory_flags)
+    except OSError as exc:
+        raise FileNotFoundError("Spill reference unavailable") from exc
+    try:
+        try:
+            descriptor = os.open(
+                spill_id,
+                os.O_RDONLY
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise FileNotFoundError("Spill reference unavailable") from exc
+    finally:
+        os.close(directory_fd)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise FileNotFoundError("Spill reference unavailable")
+        if metadata.st_size > max_bytes:
+            raise ValueError("Spill reference exceeds the artifact byte limit")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read(max_bytes + 1)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(raw) > max_bytes:
+        raise ValueError("Spill reference exceeds the artifact byte limit")
+    return raw
+
+
 def _spill_json_default(value: Any) -> str:
     """Render one value json.dumps cannot encode, the way the filter does.
 

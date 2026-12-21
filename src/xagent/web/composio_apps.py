@@ -140,6 +140,8 @@ _SALESFORCE_HOST_RE = re.compile(
 _VISIBLE_ASCII_RE = re.compile(r"[!-~]+")
 
 QUICKBOOKS_TOOL_VERSION = "20261214_00"
+# One grant per owner. Keep the account ID only in the encrypted token.
+QUICKBOOKS_MANAGED_ID = "quickbooks-managed"
 QUICKBOOKS_READ_ONLY_ENV = "QUICKBOOKS_READ_ONLY"
 
 

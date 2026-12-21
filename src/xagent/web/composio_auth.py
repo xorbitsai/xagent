@@ -12,7 +12,7 @@ own way; Composio's Instagram toolkit uses Instagram Login, so its identity
 comes from ``graph.instagram.com``, Gmail and Drive read Google's OIDC
 ``sub``, Salesforce reads the userinfo on the org's own host, taken from
 the connected account, and QuickBooks verifies company access with a
-managed tool and stores the connected account ID.
+managed tool and stores the account ID only in the encrypted token.
 
 The browser makes three trips, all to one shared callback URL whatever the
 app's provider (``shared_callback_url``: ``XAGENT_COMPOSIO_CALLBACK_URL``, or
@@ -776,7 +776,7 @@ def fetch_provider_user_id(
             )
         ):
             raise ComposioError("identity_missing")
-        return account_id
+        return composio_apps.QUICKBOOKS_MANAGED_ID
 
     identity_url = (
         app.identity_url(account) if callable(app.identity_url) else app.identity_url
@@ -2266,22 +2266,17 @@ def _store_grant(
     if flow.app_id == composio_apps.QUICKBOOKS_APP_ID:
         from .services.user_oauth import scoped_user_oauth_query
 
+        # Check presence in SQL. A nonempty ciphertext can look like an
+        # empty token in Python when the current key cannot decrypt it.
         previous = (
             scoped_user_oauth_query(
                 db, user_id=flow.user_id, resource_owner_key=flow.owner_key
             )
-            .filter(UserOAuth.provider == flow.app_id)
-            .first()
+            .filter(UserOAuth.provider == flow.app_id, UserOAuth.access_token != "")
+            .with_entities(UserOAuth.provider_user_id)
+            .scalar()
         )
-        # Reconciliation clears the token of a confirmed-deleted account
-        # but leaves its numeric ID in place. It has no access to preserve.
-        if (
-            previous
-            and previous.access_token
-            and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(
-                str(previous.provider_user_id or "")
-            )
-        ):
+        if previous and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(str(previous)):
             raise _Rejected(
                 "quickbooks_read_only_reconnect",
                 _page(

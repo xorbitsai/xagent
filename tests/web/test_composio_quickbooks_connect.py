@@ -4,7 +4,7 @@ QuickBooks has no native Intuit client and no backend switch: both Toby
 (actor) and web connects always go through Composio's ``quickbooks``
 toolkit, without any ``oauth_providers`` row, and the catalog offers it only
 where its Composio auth config is set. Every new grant uses the connected
-account ID for managed reads, even if the account exposes a realm.
+account ID only in the encrypted token, even if the account exposes a realm.
 Composio is faked here. No request leaves the process.
 """
 
@@ -225,7 +225,7 @@ def test_an_actor_connect_stores_the_verified_account(quickbooks):
     (grant,) = _grants(db)
     assert (grant.provider, grant.provider_user_id, grant.token_type) == (
         "quickbooks",
-        composio.created[-1],
+        "quickbooks-managed",
         "composio",
     )
     assert grant.access_token == composio.created[-1]
@@ -287,7 +287,7 @@ def test_a_web_connect_goes_through_composio(quickbooks):
     assert grant.resource_owner_key is None
     assert (grant.provider, grant.provider_user_id) == (
         "quickbooks",
-        composio.created[-1],
+        "quickbooks-managed",
     )
     assert _flow_cookies(browser) == []
 
@@ -379,7 +379,8 @@ def test_new_grants_always_use_the_verified_account(quickbooks, state):
     assert _connect_actor(db, user, api).status_code == 200
     (grant,) = _grants(db)
     account = api.created[-1]
-    assert grant.provider_user_id == grant.access_token == account
+    assert grant.provider_user_id == "quickbooks-managed"
+    assert grant.access_token == account
     assert _identity_reads(api) == []
     assert [
         body for _, path, body in api.calls if path.endswith("GET_COMPANY_INFO")
@@ -429,12 +430,36 @@ def test_only_live_legacy_grants_block_reconnect(quickbooks, deleted):
     if deleted:
         assert response.status_code == 200
         (replacement,) = _grants(db)
-        assert (
-            replacement.provider_user_id == replacement.access_token == api.created[-1]
-        )
+        assert replacement.provider_user_id == "quickbooks-managed"
+        assert replacement.access_token == api.created[-1]
         return
     assert response.status_code == 409
     assert "read-only" in response.body.decode()
     (grant,) = _grants(db)
     assert (grant.provider_user_id, grant.access_token) == (REALM, first)
+    assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
+
+
+def test_wrong_encryption_key_cannot_replace_a_legacy_grant(quickbooks, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from xagent.core.utils import encryption
+    from xagent.web.models.user_oauth import is_undecryptable_oauth_token
+
+    db, user, api = quickbooks
+    assert _connect_actor(db, user, api).status_code == 200
+    first = api.created[-1]
+    (legacy,) = _grants(db)
+    legacy.provider_user_id = REALM
+    db.commit()
+    with monkeypatch.context() as other:
+        wrong_cipher = Fernet(Fernet.generate_key())
+        other.setattr(encryption, "get_cipher", lambda: wrong_cipher)
+        db.expire_all()
+        assert is_undecryptable_oauth_token(legacy.access_token)
+        response = _connect_actor(db, user, api)
+    db.expire_all()
+    (preserved,) = _grants(db)
+    assert (preserved.provider_user_id, preserved.access_token) == (REALM, first)
+    assert response.status_code == 409
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]

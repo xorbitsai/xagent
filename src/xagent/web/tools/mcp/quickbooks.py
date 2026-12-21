@@ -126,6 +126,9 @@ def _managed_read(action: str, **arguments: Any) -> dict[str, Any]:
             ) from exc
         raise QuickBooksError("QuickBooks is unavailable. Try again later.") from exc
     data = quickbooks_document(result.data)
+    if not result.successful and result.error and result.error.strip():
+        # execute_tool already redacts credentials and caps provider errors.
+        raise QuickBooksError(result.error.strip())
     if not result.successful or not data:
         raise QuickBooksError("QuickBooks could not complete the read.")
     return data
@@ -414,6 +417,7 @@ def quickbooks_get_report(
     {"start_date": "2026-01-01", "end_date": "2026-03-31",
     "accounting_method": "Accrual", "summarize_column_by": "Month"} or
     {"date_macro": "Last Fiscal Year"}, or {"customer": "<customer id>"}.
+    Use {"department": "12,34"} to select departments.
     Pass either start_date and end_date or a date_macro (Today, This Month,
     Last Month, This Fiscal Quarter, This Fiscal Year-to-date, Last Fiscal
     Year, ...) so the period is the one asked for.
@@ -425,7 +429,9 @@ def quickbooks_get_report(
                 f"report_name must be a QuickBooks report name such as "
                 f"ProfitAndLoss, got {report_name!r}"
             )
-        query = {str(name): str(value) for name, value in (params or {}).items()}
+        query: dict[str, Any] = {
+            str(name): str(value) for name, value in (params or {}).items()
+        }
         if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
             # Do not forward arbitrary auth, company or action overrides.
             if query.keys() - {
@@ -442,8 +448,14 @@ def quickbooks_get_report(
                 "group_by",
                 "cleared",
                 "columns",
+                "department",
             }:
                 raise QuickBooksError("Unsupported QuickBooks report parameter.")
+            if "department" in query:
+                ids = [item.strip() for item in query.pop("department").split(",")]
+                if not all(ids):
+                    raise QuickBooksError("Provide comma-separated department IDs.")
+                query["department_ids"] = ids
             return _report_result(
                 _managed_read("GET_REPORTS", report_name=report_name, **query)
             )

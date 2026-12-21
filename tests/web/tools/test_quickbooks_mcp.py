@@ -590,3 +590,40 @@ def test_only_transient_failures_suggest_retry(monkeypatch, status):
     result = _parsed(quickbooks.quickbooks_get_company_info())
     assert result["status"] == "error"
     assert ("Try again later" in result["message"]) == (status == 503)
+
+
+def test_managed_report_translates_department_filter(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    calls = []
+
+    def request(**kwargs):
+        calls.append(kwargs["json"]["arguments"])
+        return _Response(200, {"successful": True, "data": {"Rows": {"Row": []}}})
+
+    monkeypatch.setattr(quickbooks.composio_tools.requests, "request", request)
+    report = quickbooks.quickbooks_get_report
+    assert (
+        _parsed(report("DepartmentSales", {"department": "12,34"}))["status"]
+        == "success"
+    )
+    for invalid in (
+        {"department": "12,,34"},
+        {"department_ids": "12"},
+        {"user_id": "other"},
+    ):
+        assert _parsed(report("DepartmentSales", invalid))["status"] == "error"
+    assert calls == [{"report_name": "DepartmentSales", "department_ids": ["12", "34"]}]
+
+
+def test_managed_read_retains_redacted_action_error(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+
+    def request(**kwargs):
+        return _Response(
+            200, {"successful": False, "error": f"Invalid filter on {ACCOUNT_ID}"}
+        )
+
+    monkeypatch.setattr(quickbooks.composio_tools.requests, "request", request)
+    result = _parsed(quickbooks.quickbooks_query("SELECT * FROM Invoice"))
+    assert "Invalid filter" in result["message"]
+    assert ACCOUNT_ID not in result["message"]

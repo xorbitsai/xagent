@@ -165,6 +165,23 @@ describe("WorkforceWidgetDialog", () => {
     ).toBeInTheDocument()
   })
 
+  it("keeps the enabled widget dialog within the viewport with scrolling", async () => {
+    render(
+      <WorkforceWidgetDialog
+        workforce={WORKFORCE}
+        open
+        onClose={vi.fn()}
+      />,
+    )
+
+    await screen.findByText("workforces.widget.snippet_title")
+    expect(screen.getByRole("dialog")).toHaveClass(
+      "max-w-xl",
+      "max-h-[90vh]",
+      "overflow-y-auto",
+    )
+  })
+
   it("reports clipboard failures", async () => {
     copyToClipboardMock.mockResolvedValue(false)
 

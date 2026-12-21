@@ -6,8 +6,8 @@ after the application rollout and expiry of pre-rollout authorization flows.
 """
 
 import sqlalchemy as sa
-from sqlalchemy.engine import Inspector
 from alembic import op
+from sqlalchemy.engine import Inspector
 
 revision = "20261221_connector_scopes"
 down_revision = "20261217_tool_call_durations"

@@ -226,13 +226,8 @@ class ExecutionEventTraceAdapter(DatabaseTraceHandler):
         site: str,
         save: Callable[[CommitState], Awaitable[None]],
     ) -> None:
-        """Retry, report once, and restore flags for a same-identity write.
-
-        A retryable failure may have committed. Every attempt reruns the
-        whole transaction for the same events, so their fact identities are
-        unchanged and a committed first attempt replays instead of appending
-        again. Backoff runs outside the trace runtime's slot.
-        """
+        """Rerun the identical write on a retryable failure so a committed
+        attempt replays; backoff runs outside the trace runtime slot."""
         required = tuple(event.require_persisted for event in events)
         for event in events:
             event.require_persisted = True

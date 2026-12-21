@@ -1170,10 +1170,7 @@ class DatabaseTraceHandler(BaseTraceHandler):
     ) -> bool:
         """Whether the DB already holds exactly this pair after a lost COMMIT ack.
 
-        Only both exact fact identities, with no other row for the attempt,
-        make the rerun idempotent; any unrelated or drifted fact stays a
-        conflict. ``append_fact_no_commit`` is the matcher: it returns the
-        existing rows unchanged and raises on payload or identity drift.
+        Only two exact fact identities make the rerun idempotent; any drift stays a conflict.
         """
         from uuid import NAMESPACE_URL, uuid5
 
@@ -1187,17 +1184,15 @@ class DatabaseTraceHandler(BaseTraceHandler):
             return False
 
         def identity(event: CoreTraceEvent, protocol_id: str) -> tuple[Any, ...]:
-            data = event.data if isinstance(event.data, dict) else {}
             event_type = get_event_type_mapping(event)
+            data = self._canonical_event_data(event, event_type)
+            if not isinstance(data, dict):
+                data = {}
             settlement = data.get("settlement_delivery") is True
             fact_type = f"settlement:{event_type}" if settlement else event_type
-            payload = {
-                "data": data,
-                "step_id": event.step_id,
-                "protocol_event_id": protocol_id,
-                "event_type": event_type,
-                "parent_event_id": str(event.parent_id) if event.parent_id else None,
-            }
+            payload = self._fact_payload(
+                event, event_type=event_type, data=data, protocol_event_id=protocol_id
+            )
             kind = (
                 "recovery_state"
                 if data.get("checkpoint_type") in READABLE_CHECKPOINT_TYPES
@@ -1273,10 +1268,7 @@ class DatabaseTraceHandler(BaseTraceHandler):
             )
 
         event_type = get_event_type_mapping(event)
-        with observe_duration("xagent.trace.database.serialization.duration"):
-            data = self._serialize_data_for_json(event.data or {})
-        if event_type in _REDACTED_TOOL_EVENT_TYPES:
-            data = redact_runtime_sensitive_payload(data)
+        data = self._canonical_event_data(event, event_type)
         prepared = prepare_trace_payload(
             task_id=self.task_id,
             event_type=event_type,
@@ -1284,6 +1276,29 @@ class DatabaseTraceHandler(BaseTraceHandler):
             checkpoint_lease=current_task_lease() if self.build_id is None else None,
         )
         return lambda db: self._save_trace_event(db, event, prepared=prepared)
+
+    def _canonical_event_data(self, event: CoreTraceEvent, event_type: str) -> Any:
+        """The data exactly as fact payloads store it: serialized, then redacted."""
+        if self.authoritative:
+            data = event.data or {}
+        else:
+            with observe_duration("xagent.trace.database.serialization.duration"):
+                data = self._serialize_data_for_json(event.data or {})
+        if event_type in _REDACTED_TOOL_EVENT_TYPES:
+            return redact_runtime_sensitive_payload(data)
+        return data
+
+    @staticmethod
+    def _fact_payload(
+        event: CoreTraceEvent, *, event_type: str, data: Any, protocol_event_id: str
+    ) -> dict[str, Any]:
+        return {
+            "data": data,
+            "step_id": event.step_id,
+            "protocol_event_id": protocol_event_id,
+            "event_type": event_type,
+            "parent_event_id": str(event.parent_id) if event.parent_id else None,
+        }
 
     def _save_trace_event(
         self,
@@ -1297,9 +1312,7 @@ class DatabaseTraceHandler(BaseTraceHandler):
     ) -> None:
         """Stage one trace event; ``commit=False`` leaves it for the caller.
 
-        A pair is staged by two calls under one transaction, so neither half
-        may commit on its own. ``pair_peer`` marks pair staging so the start
-        guard can recognize this exact pair already committed by a retry.
+        ``pair_peer`` lets the start guard accept this pair's own retry.
         """
         from .task_event_trace_handler import get_event_type_mapping
 
@@ -1311,15 +1324,10 @@ class DatabaseTraceHandler(BaseTraceHandler):
             timestamp = _convert_float_to_datetime(event.timestamp)
 
             # Serialize data to ensure JSON compatibility
-            if self.authoritative:
-                data = event.data or {}
-            elif prepared is not None:
+            if prepared is not None:
                 data = prepared.data
             else:
-                with observe_duration("xagent.trace.database.serialization.duration"):
-                    data = self._serialize_data_for_json(event.data or {})
-            if prepared is None and event_type_str in _REDACTED_TOOL_EVENT_TYPES:
-                data = redact_runtime_sensitive_payload(data)
+                data = self._canonical_event_data(event, event_type_str)
             if self.authoritative:
                 from .task_execution_event_store import (
                     lock_task_execution_events_no_commit,
@@ -1404,9 +1412,8 @@ class DatabaseTraceHandler(BaseTraceHandler):
                             if commit_state is not None
                             else None
                         )
-                        # The only rows this call may find are the start its own
-                        # earlier attempt inserted, plus -- when staging a pair --
-                        # this exact pair committed before the ack was lost.
+                        # Rows here are this call's own earlier start or, when
+                        # staging a pair, the exact pair committed before a lost ack.
                         if rows - {own_start} and not (
                             pair_peer is not None
                             and self._committed_pair_retry(
@@ -1424,15 +1431,12 @@ class DatabaseTraceHandler(BaseTraceHandler):
                 key = (
                     f"tool:{attempt}:{fact_type}" if attempt else f"runtime:{event.id}"
                 )
-                payload: dict[str, Any] = {
-                    "data": data,
-                    "step_id": event.step_id,
-                    "protocol_event_id": str(event.id),
-                    "event_type": event_type_str,
-                    "parent_event_id": str(event.parent_id)
-                    if event.parent_id
-                    else None,
-                }
+                payload = self._fact_payload(
+                    event,
+                    event_type=event_type_str,
+                    data=data,
+                    protocol_event_id=str(event.id),
+                )
                 if event_type_str == "action_end_compact" and self.build_id is None:
                     from .task_execution_event_writer import (
                         compact_transcript_event_watermark,

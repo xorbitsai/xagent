@@ -8,6 +8,7 @@ second one or run a tool twice.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
@@ -337,9 +338,11 @@ def tool_end(task_id: int, attempt: str) -> TraceEvent:
     )
 
 
-def pre_dispatch_pair(task_id: int, attempt: str) -> tuple[TraceEvent, TraceEvent]:
+def pre_dispatch_pair(
+    task_id: int, attempt: str, **extra_data
+) -> tuple[TraceEvent, TraceEvent]:
     start = tool_start(task_id, attempt)
-    start.data = {**start.data, "pre_dispatch": True}
+    start.data = {**start.data, "pre_dispatch": True, **extra_data}
     failed = TraceEvent(
         TraceEventType(TraceScope.ACTION, TraceAction.ERROR, TraceCategory.TOOL),
         task_id=str(task_id),
@@ -387,6 +390,39 @@ async def test_lost_pair_ack_replays_the_committed_pair(canonical, monkeypatch):
             "tool_execution_failed",
         ]
         assert len({row.tool_attempt_id for row in rows}) == 1
+
+
+@pytest.mark.asyncio
+async def test_lost_pair_ack_replays_redacted_sensitive_parameters(
+    canonical, monkeypatch
+):
+    from xagent.core.tools.adapters.vibe.connector_runtime import (
+        REDACTED_RUNTIME_SECRET,
+    )
+
+    factory, task_id = canonical
+    adapter = ExecutionEventTraceAdapter(task_id)
+    start, failed = pre_dispatch_pair(
+        task_id,
+        "attempt1",
+        tool_params={"api_key": "sk-test-secret", "path": "/tmp/out.txt"},
+    )
+    raised = fail_commits(monkeypatch, holds_staged_pair(task_id), committed=True)
+    # The retry must rebuild the exact redacted fact identity the first
+    # attempt stored, not the raw payload.
+    await adapter.commit_pair(start, failed)
+    assert len(raised) == 1
+    with factory() as db:
+        rows = tool_facts(db, task_id)
+        assert [row.kind for row in rows] == [
+            "tool_execution_start",
+            "tool_execution_failed",
+        ]
+        assert len({row.tool_attempt_id for row in rows}) == 1
+        assert [row.payload["data"]["tool_params"] for row in rows] == [
+            {"api_key": REDACTED_RUNTIME_SECRET, "path": "/tmp/out.txt"}
+        ] * 2
+        assert "sk-test-secret" not in json.dumps([row.payload for row in rows])
 
 
 @pytest.mark.asyncio

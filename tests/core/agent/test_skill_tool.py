@@ -134,6 +134,11 @@ async def test_load_skill_appends_second_skill_and_skips_reload() -> None:
         "coder",
     ]
 
+    reloaded = await tool.execute(skill_name="writer")
+
+    assert reloaded["already_loaded"] is True
+    assert context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] == ["coder", "writer"]
+
 
 @pytest.mark.asyncio
 async def test_load_skill_records_a_recovered_name_as_durable() -> None:

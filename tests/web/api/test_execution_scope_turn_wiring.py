@@ -49,6 +49,9 @@ from xagent.web.services.task_execution import (
     execute_resume_background,
     execute_task_background,
 )
+from xagent.web.services.task_execution_context_service import (
+    TaskExecutionRecoverySnapshot,
+)
 from xagent.web.services.task_lease_service import (
     TaskLease,
     TaskLeaseHeartbeatOutcome,
@@ -107,7 +110,7 @@ def _bg_patches(db: Any) -> list[Any]:
         conversation_history=(),
         conversation_watermark=None,
         conversation_event_watermark=None,
-        execution_recovery=SimpleNamespace(messages=(), selected_skill_name=None),
+        execution_recovery=TaskExecutionRecoverySnapshot(),
     )
 
     return [
@@ -382,7 +385,7 @@ async def test_bg_turn_resolves_scope_before_loading_snapshot_off_loop() -> None
             conversation_history=(),
             conversation_watermark=None,
             conversation_event_watermark=None,
-            execution_recovery=SimpleNamespace(messages=(), selected_skill_name=None),
+            execution_recovery=TaskExecutionRecoverySnapshot(),
         )
 
     agent_service = MagicMock()

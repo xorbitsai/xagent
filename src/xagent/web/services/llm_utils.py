@@ -4,7 +4,17 @@ import logging
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, List, Literal, Optional, Tuple, Union, cast
+from typing import (
+    Any,
+    Callable,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    TypeGuard,
+    Union,
+    cast,
+)
 
 from sqlalchemy.orm import Session, joinedload
 
@@ -49,6 +59,10 @@ logger = logging.getLogger(__name__)
 
 PLATFORM_MODEL_ID_PREFIX = "platform/"
 PLATFORM_MODEL_MANAGER = "platform"
+
+
+def _is_positive_context_window(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 class PlatformModelIdentityError(ValueError):
@@ -817,7 +831,7 @@ class UserAwareModelStorage:
         needs_catalog = mode == "routing" or any(
             candidate.target_model is not None
             and candidate.routing_model_id
-            and candidate.target_model.context_window is None
+            and not _is_positive_context_window(candidate.target_model.context_window)
             for candidate in config.candidates
         )
         if needs_catalog:
@@ -885,7 +899,7 @@ class UserAwareModelStorage:
             # Auto bindings usually save no window, so snapshot the profile's
             # ``context_length`` now; recovery then bounds a cold process.
             window = target_cfg.context_window
-            if not (isinstance(window, int) and window > 0) and catalog is not None:
+            if not _is_positive_context_window(window) and catalog is not None:
                 try:
                     window = getattr(
                         catalog.get(candidate.routing_model_id),
@@ -894,7 +908,7 @@ class UserAwareModelStorage:
                     )
                 except Exception:  # noqa: BLE001 - a missing profile adds no bound
                     window = None
-            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            if _is_positive_context_window(window):
                 windows_by_candidate[candidate_id] = window
             modalities_by_candidate[candidate_id] = [
                 "text",

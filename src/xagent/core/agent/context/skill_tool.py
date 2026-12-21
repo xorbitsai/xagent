@@ -97,12 +97,34 @@ def normalize_loaded_skill_names(value: Any) -> list[str]:
     return list(dict.fromkeys(name for name in names if name))
 
 
+def normalize_recent_loaded_skill_names(value: Any) -> list[str]:
+    """Normalize names keeping each name's last, most recent occurrence."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    names = [str(item).strip() for item in value]
+    return list(reversed(dict.fromkeys(name for name in reversed(names) if name)))
+
+
+def merge_loaded_skill_names(durable_names: Any, prompt_names: Any) -> list[str]:
+    """Merge prompt names into the authoritative durable load order.
+
+    ``durable_names`` is the full recency order (latest last). Names only in
+    the prompt predate that record, so they go first and the tail stays recent.
+    """
+    durable = normalize_recent_loaded_skill_names(durable_names)
+    seen = set(durable)
+    return [
+        name for name in normalize_loaded_skill_names(prompt_names) if name not in seen
+    ] + durable
+
+
 def _record_durable_loaded_skill(metadata: dict[str, Any], skill_name: str) -> None:
     names = normalize_loaded_skill_names(
         metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY)
     )
-    if skill_name not in names:
-        names.append(skill_name)
+    if skill_name in names:
+        names.remove(skill_name)
+    names.append(skill_name)
     metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = names
 
 

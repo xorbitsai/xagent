@@ -946,6 +946,7 @@ async def test_react_uses_selected_custom_memory_tool_factory() -> None:
         runtime=cast(Any, runtime),
         skill_manager=SkillManager(),
         allowed_skills=None,
+        llm=None,
     )
 
     assert tools[0] is custom_tool

@@ -23,6 +23,7 @@ from ...core.agent.context.execution import (
 from ...core.agent.context.skill_tool import (
     LOAD_SKILL_TOOL_NAME,
     normalize_loaded_skill_names,
+    normalize_recent_loaded_skill_names,
 )
 from ...core.agent.result import CONTROL_TOOL_NAMES
 from ...core.agent.transcript import build_assistant_transcript_content
@@ -294,7 +295,8 @@ def _load_loaded_skill_names_between(
 
 
 def _unique_skill_names(names: Iterable[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(name for name in names if name))
+    # Last occurrence wins so a reload refreshes the name's position.
+    return tuple(normalize_recent_loaded_skill_names(tuple(names)))
 
 
 def _loaded_skill_names_at_horizon(

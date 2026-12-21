@@ -211,6 +211,7 @@ class AgentExecutionAdapter:
         # The current service policy is trusted and must dominate both a
         # checkpoint and caller-supplied resume metadata.
         resume_metadata.update(self.config.execution_metadata)
+        resume_metadata.update(self._recovered_skill_metadata())
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities
         )
@@ -325,17 +326,7 @@ class AgentExecutionAdapter:
         recovered_skill_names = normalize_loaded_skill_names(
             self.config.recovered_loaded_skill_names
         )
-        durable_skill_names = normalize_loaded_skill_names(
-            self.config.recovered_durable_loaded_skill_names
-        )
-        if self.config.recovered_skill_context:
-            metadata[RECOVERED_SKILL_CONTEXT_METADATA_KEY] = (
-                self.config.recovered_skill_context
-            )
-        if recovered_skill_names:
-            metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_skill_names
-        if durable_skill_names:
-            metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = durable_skill_names
+        metadata.update(self._recovered_skill_metadata())
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
@@ -348,6 +339,24 @@ class AgentExecutionAdapter:
             metadata[PREFERRED_INPUT_MODALITIES_METADATA_KEY] = list(
                 preferred_modalities
             )
+        return metadata
+
+    def _recovered_skill_metadata(self) -> dict[str, Any]:
+        metadata: dict[str, Any] = {}
+        recovered_names = normalize_loaded_skill_names(
+            self.config.recovered_loaded_skill_names
+        )
+        durable_names = normalize_loaded_skill_names(
+            self.config.recovered_durable_loaded_skill_names
+        )
+        if self.config.recovered_skill_context:
+            metadata[RECOVERED_SKILL_CONTEXT_METADATA_KEY] = (
+                self.config.recovered_skill_context
+            )
+        if recovered_names:
+            metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_names
+        if durable_names:
+            metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = durable_names
         return metadata
 
     def _build_runner(self) -> tuple[AgentRunner, str]:

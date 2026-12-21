@@ -2863,7 +2863,7 @@ def test_compact_request_blocks_when_tokenizer_cannot_load(
     assert request is not None
     assert request["blocked"] is True
     assert request["metadata"]["llm_compact_tokenizer_unavailable"] is True
-    assert request["metadata"]["compact_tokenizer_error_type"] == "OSError"
+    assert request["metadata"]["compact_tokenizer_error_type"] == "RuntimeError"
     assert request["max_tokens"] == 0
     assert context.messages == original_messages
 
@@ -4637,6 +4637,24 @@ def test_compaction_caps_committed_loaded_skill_names(tmp_path):
         result.metadata[COMPACT_LOADED_SKILLS_METADATA_KEY]
         == names[-MAX_COMPACT_LOADED_SKILL_NAMES:]
     )
+
+
+def test_compaction_cap_keeps_a_reloaded_oldest_skill(tmp_path):
+    from xagent.core.agent.context.execution import MAX_COMPACT_LOADED_SKILL_NAMES
+    from xagent.core.agent.context.skill_tool import _record_durable_loaded_skill
+
+    ctx = _context_without_stored_results(tmp_path)
+    _record_durable_loaded_skill(ctx.metadata, "skill-000")
+    for index in range(1, MAX_COMPACT_LOADED_SKILL_NAMES + 1):
+        _record_durable_loaded_skill(ctx.metadata, f"skill-{index:03d}")
+    _record_durable_loaded_skill(ctx.metadata, "skill-000")
+
+    result = _compact_by_summary(ctx)
+
+    committed = result.metadata[COMPACT_LOADED_SKILLS_METADATA_KEY]
+    assert len(committed) == MAX_COMPACT_LOADED_SKILL_NAMES
+    assert committed[-1] == "skill-000"
+    assert "skill-001" not in committed
 
 
 @pytest.mark.parametrize("registry", ["stored_results", "no_registry"])

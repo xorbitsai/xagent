@@ -18,7 +18,11 @@ from xagent.core.agent import (
     ReActPattern,
 )
 from xagent.core.agent import execution_adapter as execution_adapter_module
-from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
+from xagent.core.agent.context.execution import (
+    COMPACT_LOADED_SKILLS_METADATA_KEY,
+    MODEL_CONTEXT_WATERMARK_METADATA_KEY,
+    TURN_CONTEXT_HEADER,
+)
 from xagent.core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
@@ -72,6 +76,7 @@ class BlockingLLM:
 class TracerCheckpointStore:
     def __init__(self) -> None:
         self.by_execution_id: dict[str, dict[str, Any]] = {}
+        self.events: list[dict[str, Any]] = []
 
     async def checkpoint(self, **payload: Any) -> None:
         self.by_execution_id[str(payload["execution_id"])] = dict(payload)
@@ -81,6 +86,7 @@ class TracerCheckpointStore:
         return dict(payload) if payload is not None else None
 
     async def trace_event(self, event_type: Any, **kwargs: Any) -> str:
+        self.events.append({"event_type": str(event_type), **kwargs})
         return f"{event_type}-{kwargs.get('execution_id', 'execution')}"
 
 
@@ -2250,6 +2256,58 @@ async def test_execution_adapter_resume_restores_from_tracer_after_restart() -> 
         message.role == "user" and message.content == "Resume with concise answer."
         for message in context_messages
     )
+
+
+@pytest.mark.asyncio
+async def test_resume_commits_pre_upgrade_covered_loads_after_compaction() -> None:
+    """A checkpoint with no durable set must still commit its covered loads."""
+    tracer = TracerCheckpointStore()
+    stored = ExecutionContext(execution_id="upgrade-resume-exec")
+    stored.compact_config.threshold = 1
+    stored.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = {
+        "scope_id": "root",
+        "event_id": "upgrade-event-1",
+        "sequence": 1,
+    }
+    for index in range(3):
+        stored.add_user_message(f"earlier message {index}")
+    checkpoint_context = stored.to_dict()
+    assert DURABLE_LOADED_SKILLS_METADATA_KEY not in checkpoint_context["metadata"]
+    await tracer.checkpoint(
+        execution_id="upgrade-resume-exec",
+        context=checkpoint_context,
+        status="interrupted",
+        pattern="ReActPattern",
+        pattern_state={},
+    )
+
+    llm = FakeLLM([{"content": "summary"}, {"content": "done"}])
+    llm.context_window = 32_000
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(
+            name="upgrade-resume",
+            pattern="react",
+            llm=llm,
+            tools=[],
+            tracer=tracer,
+            service_id="upgrade-resume-service",
+            skill_manager=NoSkillManager(),
+            recovered_durable_loaded_skill_names=["alpha"],
+            recovered_loaded_skill_names=["alpha"],
+        )
+    )
+
+    resumed = await adapter.resume("upgrade-resume-exec", task="continue")
+
+    assert resumed is not None
+    assert resumed["success"] is True
+    compact_end = next(
+        event for event in tracer.events if event["event_type"] == "action_end_compact"
+    )
+    assert compact_end["data"][COMPACT_LOADED_SKILLS_METADATA_KEY] == ["alpha"]
+    assert resumed["agent_result"]["context"].metadata[
+        DURABLE_LOADED_SKILLS_METADATA_KEY
+    ] == ["alpha"]
 
 
 @pytest.mark.asyncio

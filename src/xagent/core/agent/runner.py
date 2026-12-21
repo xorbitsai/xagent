@@ -88,6 +88,15 @@ from .context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
     reconcile_execution_memory_retrieval_cache,
 )
+from .context.skill_tool import (
+    DURABLE_LOADED_SKILLS_METADATA_KEY,
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_METADATA_KEY,
+    merge_loaded_skill_names,
+    normalize_loaded_skill_names,
+    normalize_recent_loaded_skill_names,
+)
 from .interruption import (
     INTERRUPTION_REASON_KEY,
     classify_run_failure,
@@ -2276,6 +2285,7 @@ class AgentRunner:
                     context.metadata[key] = metadata[key]
                 else:
                     context.metadata.pop(key, None)
+            self._merge_restored_skill_metadata(context, metadata)
             return
 
         current_metadata = dict(metadata)
@@ -2294,6 +2304,41 @@ class AgentRunner:
         request_context = metadata.get("request_context")
         if isinstance(request_context, dict):
             self._apply_request_context(context, request_context)
+
+    def _merge_restored_skill_metadata(
+        self,
+        context: ExecutionContext,
+        metadata: dict[str, Any],
+    ) -> None:
+        """Union setup recovery into a checkpoint that predates durable loads.
+
+        Without it, a resumed compaction commits a native baseline that says
+        the checkpoint's covered loads never existed.
+        """
+        recovered_context = metadata.get(RECOVERED_SKILL_CONTEXT_METADATA_KEY)
+        if isinstance(recovered_context, str) and recovered_context.strip():
+            context.metadata[RECOVERED_SKILL_CONTEXT_METADATA_KEY] = recovered_context
+        recovered_names = normalize_loaded_skill_names(
+            metadata.get(RECOVERED_LOADED_SKILLS_METADATA_KEY)
+        )
+        if recovered_names:
+            context.metadata[RECOVERED_LOADED_SKILLS_METADATA_KEY] = recovered_names
+        recovered_durable = normalize_recent_loaded_skill_names(
+            metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY)
+        )
+        if not recovered_durable:
+            recovered_durable = normalize_recent_loaded_skill_names(recovered_names)
+        if not recovered_durable:
+            return
+        checkpoint_names = merge_loaded_skill_names(
+            context.metadata.get(DURABLE_LOADED_SKILLS_METADATA_KEY),
+            context.metadata.get(LOADED_SKILLS_METADATA_KEY),
+        )
+        # Setup recovery is the fuller, fresher record; checkpoint-only names
+        # are older and go first so the 64-name tail stays recent.
+        context.metadata[DURABLE_LOADED_SKILLS_METADATA_KEY] = merge_loaded_skill_names(
+            recovered_durable, checkpoint_names
+        )
 
     def _reconcile_memory_retrieval_cache(
         self,

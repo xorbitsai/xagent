@@ -133,10 +133,11 @@ def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
             return True
         if payload.get("usage_status") == "unknown":
             return True
-    return any(
-        getattr(error, field, None) in _UNKNOWN_USAGE_CODES
-        for field in ("code", "type")
-    )
+    for field in ("code", "type"):
+        value = getattr(error, field, None)
+        if isinstance(value, str) and value in _UNKNOWN_USAGE_CODES:
+            return True
+    return False
 
 
 def _status_code_of(error: BaseException) -> int | None:

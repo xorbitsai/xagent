@@ -461,14 +461,17 @@ class _DisconnectingSSEStream(httpx.AsyncByteStream):
 
 
 def _install_broken_stream(
-    monkeypatch: pytest.MonkeyPatch, stream: httpx.AsyncByteStream
+    monkeypatch: pytest.MonkeyPatch,
+    stream: httpx.AsyncByteStream,
+    *,
+    veto_header: bool = True,
 ) -> list[str]:
+    headers = {"content-type": "text/event-stream"}
+    if veto_header:
+        headers["x-should-retry"] = "false"
+
     def respond(_request: httpx.Request, _index: int) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream", "x-should-retry": "false"},
-            stream=stream,
-        )
+        return httpx.Response(200, headers=headers, stream=stream)
 
     return _install_transport(monkeypatch, respond)
 
@@ -521,6 +524,48 @@ async def test_vetoed_midstream_disconnect_keeps_retryable_classification(
     assert retry_on(caught.value) is False
     assert retry_on(caught.value, honor_stream_veto=False) is True
     assert classify_provider_failure(caught.value) == PROVIDER_UNAVAILABLE
+    assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
+
+
+class _ReasoningThenDisconnectSSEStream(httpx.AsyncByteStream):
+    """Emits a reasoning-only delta, then drops the connection."""
+
+    async def __aiter__(self):
+        yield _sse_chunk(
+            {"role": "assistant", "reasoning_content": "thinking..."}
+        ).encode()
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)"
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_midstream_disconnect_after_hidden_work_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _install_broken_stream(
+        monkeypatch, _ReasoningThenDisconnectSSEStream(), veto_header=False
+    )
+    model = attach_chat_retry_wrapper(
+        OpenAILLM(
+            "gpt-4o-mini",
+            base_url="https://api.example.test/v1",
+            api_key="k",
+        ),
+        max_retries=3,
+    )
+
+    with pytest.raises(LLMRetryableError) as caught:
+        async for _ in model.stream_chat(messages=MESSAGES):
+            pass
+
+    assert len(requests) == 1
+    assert retry_on(caught.value) is False
+    assert retry_on(caught.value, honor_stream_veto=False) is True
     assert classify_run_failure(caught.value) == InterruptionReason.LLM_UNAVAILABLE
 
 

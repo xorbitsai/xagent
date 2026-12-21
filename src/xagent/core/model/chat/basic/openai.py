@@ -590,20 +590,11 @@ def _delta_reasoning_fields(delta: Any) -> tuple[list[str], list[str], bool]:
     return names, texts, opaque
 
 
-_UPSTREAM_WORK_DELTA_FIELDS = (
-    "content",
-    "tool_calls",
-    "function_call",
-    "refusal",
-    "audio",
-)
-
-
 def _raw_chunk_shows_upstream_work(raw_chunk: Any) -> bool:
     """Whether a raw SSE chunk proves the upstream has performed work.
 
-    Any non-empty delta field, finish reason or usage counts; an empty
-    keepalive does not. Missing financial metadata is not evidence of nothing.
+    Any delta field but ``role`` with a non-empty value counts, including
+    provider extras such as ``thought``, as do finish reason and usage.
     """
     if getattr(raw_chunk, "usage", None):
         return True
@@ -613,13 +604,12 @@ def _raw_chunk_shows_upstream_work(raw_chunk: Any) -> bool:
         delta = getattr(choice, "delta", None)
         if delta is None:
             continue
-        for name in _UPSTREAM_WORK_DELTA_FIELDS:
+        for name in _delta_field_names(delta):
+            if name == "role":
+                continue
             present, value = field_content(delta, name)
             if present and value not in (None, "", [], {}):
                 return True
-        _, texts, opaque = _delta_reasoning_fields(delta)
-        if any(texts) or opaque:
-            return True
     return False
 
 
@@ -1960,7 +1950,9 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except LLMTimeoutError as e:
             # Re-raise timeout errors for retry
-            self._stream_retryable(e, vetoed=stream_retry_vetoed)
+            self._stream_retryable(
+                e, vetoed=stream_retry_vetoed or upstream_work_started
+            )
             raise
 
         except openai.APITimeoutError as e:
@@ -1968,7 +1960,9 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI API timeout",
                 e,
-                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
+                retryable=self._stream_retryable(
+                    e, vetoed=stream_retry_vetoed or upstream_work_started
+                ),
             ) from e
 
         except openai.RateLimitError as e:
@@ -1978,7 +1972,9 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI rate limit exceeded",
                 e,
-                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
+                retryable=self._stream_retryable(
+                    e, vetoed=stream_retry_vetoed or upstream_work_started
+                ),
             ) from e
 
         except openai.APIConnectionError as e:
@@ -1988,7 +1984,9 @@ class OpenAICompatibleLLM(BaseLLM):
             raise _model_provider_error(
                 "OpenAI stream connection failed",
                 e,
-                retryable=self._stream_retryable(e, vetoed=stream_retry_vetoed),
+                retryable=self._stream_retryable(
+                    e, vetoed=stream_retry_vetoed or upstream_work_started
+                ),
             ) from e
 
         except openai.AuthenticationError as e:
@@ -2003,9 +2001,8 @@ class OpenAICompatibleLLM(BaseLLM):
 
         except openai.APIError as e:
             logger.error("OpenAI API error: %s", redact_sensitive_text(str(e)))
-            # A stream that already did upstream work, or a frame reporting
-            # unknown usage, may hold a pending reservation, so it must not be
-            # replayed; checkpoint recovery still sees the transient frame.
+            # Upstream work or an unknown-usage frame may hold a pending
+            # reservation; don't replay, but keep the frame for recovery.
             retryable = self._stream_retryable(
                 e,
                 retryable=is_retryable_stream_error_frame(e),
@@ -2024,7 +2021,7 @@ class OpenAICompatibleLLM(BaseLLM):
             logger.error("OpenAI stream chat failed: %s", redact_sensitive_text(str(e)))
             # Keep the transport classification that checkpoint recovery reads;
             # the veto only stops the retry predicate's immediate replay.
-            if stream_retry_vetoed:
+            if stream_retry_vetoed or upstream_work_started:
                 mark_provider_retry_vetoed(e)
             if _is_retryable_stream_transport_error(e):
                 raise LLMRetryableError(

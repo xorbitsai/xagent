@@ -65,7 +65,7 @@ import httpx
 from ..error import (
     is_context_length_error,
     is_recoverable_llm_error,
-    stream_frame_reports_unknown_usage,
+    stream_frame_confirms_no_charge,
     xinference_stream_frame_status,
 )
 from ..exceptions import LLMContextLengthError, LLMToolProtocolError
@@ -194,8 +194,8 @@ class ProviderCallError(RuntimeError):
     budget (for example OpenRouter's 402 "fewer max_tokens"), so the same
     request with a smaller budget may succeed. See :func:`names_output_budget`.
 
-    ``usage_unknown`` is a text-free flag: a gateway stream frame reported
-    that the original request's usage was not settled, so it must not resume.
+    ``resubmit_unsafe`` is a text-free flag: a gateway stream frame did not
+    prove the original request's hold was settled, so it must not resume.
     """
 
     def __init__(
@@ -204,12 +204,12 @@ class ProviderCallError(RuntimeError):
         *,
         transient: bool = False,
         budget_sensitive: bool = False,
-        usage_unknown: bool = False,
+        resubmit_unsafe: bool = False,
     ) -> None:
         self.code = code if code in PROVIDER_CALL_FAILURE_CODES else PROVIDER_ERROR
         self.transient = bool(transient)
         self.budget_sensitive = bool(budget_sensitive)
-        self.usage_unknown = bool(usage_unknown)
+        self.resubmit_unsafe = bool(resubmit_unsafe)
         super().__init__(_SAFE_MESSAGES[self.code])
 
 
@@ -388,7 +388,7 @@ class _Failure(NamedTuple):
     code: str
     transient: bool = False
     budget_sensitive: bool = False
-    usage_unknown: bool = False
+    resubmit_unsafe: bool = False
 
 
 def _safe_error(failure: _Failure) -> Exception:
@@ -398,7 +398,7 @@ def _safe_error(failure: _Failure) -> Exception:
         failure.code,
         transient=failure.transient,
         budget_sensitive=failure.budget_sensitive,
-        usage_unknown=failure.usage_unknown,
+        resubmit_unsafe=failure.resubmit_unsafe,
     )
 
 
@@ -541,7 +541,7 @@ class BoundaryLLM(BaseLLM):
                     code if code in PROVIDER_CALL_FAILURE_CODES else PROVIDER_ERROR,
                     getattr(exc, "transient", False) is True,
                     getattr(exc, "budget_sensitive", False) is True,
-                    getattr(exc, "usage_unknown", False) is True,
+                    getattr(exc, "resubmit_unsafe", False) is True,
                 )
             elif isinstance(exc, ProviderContextLengthError):
                 failure = _Failure(CONTEXT_LENGTH)
@@ -551,7 +551,9 @@ class BoundaryLLM(BaseLLM):
                     _retried_as_transient(exc),
                     names_output_budget(exc),
                     any(
-                        stream_frame_reports_unknown_usage(link) for link in _chain(exc)
+                        xinference_stream_frame_status(link) in {429, 502}
+                        and not stream_frame_confirms_no_charge(link)
+                        for link in _chain(exc)
                     ),
                 )
         except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure

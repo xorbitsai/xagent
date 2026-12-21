@@ -96,8 +96,8 @@ _XINFERENCE_STREAM_FRAME_STATUSES = {
 _XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
 
 
-def _xinference_stream_frame(error: BaseException) -> dict[str, object] | None:
-    """The frame of a statusless gateway stream error, if ``error`` is one."""
+def _stream_error_frames(error: BaseException) -> list[dict[str, object]] | None:
+    """The envelopes of a statusless gateway stream error: body, then nested."""
     if not isinstance(error, openai.APIError) or isinstance(
         error, openai.APIStatusError
     ):
@@ -106,13 +106,17 @@ def _xinference_stream_frame(error: BaseException) -> dict[str, object] | None:
     if not isinstance(body, dict):
         return None
     nested = body.get("error")
-    return nested if isinstance(nested, dict) else body
+    return [body, nested] if isinstance(nested, dict) else [body]
 
 
 def xinference_stream_frame_status(error: BaseException) -> int | None:
     """The status a gateway stream error frame stands for, or ``None``."""
-    frame = _xinference_stream_frame(error)
-    if frame is None or frame.get("type") != "upstream_error":
+    frames = _stream_error_frames(error)
+    if frames is None:
+        return None
+    # A nested ``error`` envelope takes precedence over the top-level body.
+    frame = frames[-1]
+    if frame.get("type") != "upstream_error":
         return None
     code = frame.get("code")
     if code == "upstream_rejected":
@@ -145,29 +149,60 @@ def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
     Such a frame keeps its diagnostic status but is never resubmitted: a
     prepaid gateway may still hold the original request's credit.
     """
-    if not isinstance(error, openai.APIError) or isinstance(
-        error, openai.APIStatusError
-    ):
+    frames = _stream_error_frames(error)
+    if frames is None:
         return False
-    body = getattr(error, "body", None)
-    if not isinstance(body, dict):
-        return False
-    frames = [body]
-    nested = body.get("error")
-    if isinstance(nested, dict):
-        frames.append(nested)
     return any(_frame_reports_unknown_usage(frame) for frame in frames)
 
 
-def is_transient_stream_error_frame(error: BaseException) -> bool:
-    """Whether ``error`` is a gateway SSE frame naming a transient failure.
+# The only financial states that affirmatively confirm no charge. Any other
+# value on any envelope layer (``pending``, ``held``, unknown future states,
+# non-string values) is treated as unsafe: the allowlist fails closed.
+_NO_CHARGE_FINANCIAL_STATES = ("released", "not_charged")
 
-    An unknown-usage frame is excluded: replaying it could place a second
-    hold on the original request.
+
+def _frame_financial_state_is_unsafe(frame: dict[str, object]) -> bool:
+    state = frame.get("financial_state")
+    return state is not None and state not in _NO_CHARGE_FINANCIAL_STATES
+
+
+def _frame_reports_a_charge(frame: dict[str, object]) -> bool:
+    return frame.get("charged") is True or _frame_financial_state_is_unsafe(frame)
+
+
+def _frame_confirms_no_charge(frame: dict[str, object]) -> bool:
+    if _frame_financial_state_is_unsafe(frame):
+        return False
+    return frame.get("charged") is False or (
+        frame.get("financial_state") in _NO_CHARGE_FINANCIAL_STATES
+    )
+
+
+def stream_frame_confirms_no_charge(error: BaseException) -> bool:
+    """Whether a statusless gateway frame proves no credit is still held.
+
+    Only such a frame is safe to resubmit: an unmarked frame, or one naming a
+    charge, a hold, unsettled usage, or any state outside the no-charge
+    allowlist, may have left the original request's hold open.
     """
     if stream_frame_reports_unknown_usage(error):
         return False
-    return xinference_stream_frame_status(error) in {429, 502}
+    frames = _stream_error_frames(error)
+    if frames is None or any(_frame_reports_a_charge(frame) for frame in frames):
+        return False
+    return any(_frame_confirms_no_charge(frame) for frame in frames)
+
+
+def is_transient_stream_error_frame(error: BaseException) -> bool:
+    """Whether ``error`` is a gateway SSE frame safe to resume from.
+
+    The diagnostic status survives for every such frame, but only one that
+    affirmatively proves no charge is resumed: replaying any other could
+    place a second hold on the original request.
+    """
+    return xinference_stream_frame_status(error) in {429, 502} and (
+        stream_frame_confirms_no_charge(error)
+    )
 
 
 def is_recoverable_llm_error(error: BaseException) -> bool:

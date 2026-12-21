@@ -178,9 +178,9 @@ def _guarded_provider_failure(
     with a ``ProviderCallError`` raised outside the handler, so it carries no
     cause for ``retry_on`` and no provider text for the refusal markers --
     the same blindness ``runtime._budget_cannot_help`` works around. Its
-    ``code`` and ``transient`` flag are exact and text-free, so they decide
-    instead. Returns ``(found, reason)``; imported lazily like
-    :func:`_is_provider_refusal`.
+    ``code``, ``transient`` and ``resubmit_unsafe`` flags are exact and
+    text-free, so they decide instead. Returns ``(found, reason)``; imported
+    lazily like :func:`_is_provider_refusal`.
     """
     from ..model.chat.basic.call_boundary import (
         CREDENTIAL_REJECTED,
@@ -196,7 +196,7 @@ def _guarded_provider_failure(
             continue
         if error.code in {PROVIDER_QUOTA, CREDENTIAL_REJECTED}:
             return True, None
-        if getattr(error, "usage_unknown", False) is True:
+        if error.resubmit_unsafe:
             return True, None
         if error.transient or error.code in {
             RATE_LIMITED,
@@ -226,9 +226,10 @@ def classify_run_failure(exc: BaseException) -> InterruptionReason | None:
        subclass ``LLMRetryableError``, which ``retry_on`` accepts, and a
        wrapper's ``retry_on`` looks one ``__cause__`` deep.
     5. A guarded model's ``ProviderCallError``, by its fixed code: an
-       exhausted quota, a rejected credential or an unknown-usage gateway
-       frame is terminal; a rate limit, timeout, unavailable provider or a
-       ``transient`` flag is ``LLM_UNAVAILABLE``; any other code is terminal.
+       exhausted quota, a rejected credential or a gateway frame that did not
+       prove resubmission safe is terminal; a rate limit, timeout, unavailable
+       provider or a ``transient`` flag is ``LLM_UNAVAILABLE``; any other code
+       is terminal.
     6. Transient provider failures (``is_recoverable_llm_error``: what
        ``retry_on`` accepts, plus the statusless gateway stream frames it
        refuses to replay) and capacity refusals, unless the provider-call

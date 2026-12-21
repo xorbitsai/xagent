@@ -34,6 +34,7 @@ from xagent.core.model.chat.error import (
     is_recoverable_llm_error,
     is_transient_stream_error_frame,
     retry_on,
+    stream_frame_confirms_no_charge,
     stream_frame_reports_unknown_usage,
     xinference_stream_frame_status,
 )
@@ -41,11 +42,24 @@ from xagent.core.model.chat.error import (
 REQUEST = httpx.Request("POST", "https://gateway.example/v1/chat/completions")
 MESSAGES = [{"role": "user", "content": "hi"}]
 
-TRANSIENT_FRAMES = [
+RESUMABLE_FRAMES = [
+    (
+        {"code": "upstream_error", "financial_state": "released"},
+        502,
+        PROVIDER_UNAVAILABLE,
+    ),
+    (
+        {"code": "upstream_rate_limited", "financial_state": "not_charged"},
+        429,
+        RATE_LIMITED,
+    ),
+    ({"code": "upstream_error", "charged": False}, 502, PROVIDER_UNAVAILABLE),
+]
+MARKERLESS_FRAMES = [
     ({"code": "upstream_error"}, 502, PROVIDER_UNAVAILABLE),
     ({"code": "upstream_rate_limited"}, 429, RATE_LIMITED),
 ]
-UNKNOWN_USAGE_FRAMES = [
+UNSETTLED_FRAMES = [
     (
         {"code": "upstream_error", "financial_state": "usage_unknown"},
         502,
@@ -56,6 +70,8 @@ UNKNOWN_USAGE_FRAMES = [
         429,
         RATE_LIMITED,
     ),
+    ({"code": "upstream_error", "charged": True}, 502, PROVIDER_UNAVAILABLE),
+    ({"code": "upstream_rate_limited", "financial_state": "held"}, 429, RATE_LIMITED),
 ]
 REJECTED_STATUSES = [400, 404, 409, 413, 415, 422]
 
@@ -152,8 +168,8 @@ async def _drain_with_retry_wrapper(
     return posts, caught.value
 
 
-class TestTransientFrames:
-    @pytest.mark.parametrize(("frame", "status", "failure_code"), TRANSIENT_FRAMES)
+class TestResumableFrames:
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), RESUMABLE_FRAMES)
     async def test_recovery_resumes_without_replaying_the_stream(
         self, frame, status, failure_code
     ):
@@ -173,9 +189,10 @@ class TestTransientFrames:
         guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
         with pytest.raises(ProviderCallError) as caught:
             await guarded.chat(MESSAGES)
+        assert caught.value.resubmit_unsafe is False
         assert classify_run_failure(caught.value) is InterruptionReason.LLM_UNAVAILABLE
 
-    @pytest.mark.parametrize(("frame", "status", "failure_code"), TRANSIENT_FRAMES)
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), RESUMABLE_FRAMES)
     async def test_boundary_reports_the_frame_as_transient(
         self, frame, status, failure_code
     ):
@@ -185,20 +202,107 @@ class TestTransientFrames:
             await guarded.chat(MESSAGES)
         assert caught.value.code == failure_code
         assert caught.value.transient is True
+        assert caught.value.resubmit_unsafe is False
         assert xinference_stream_frame_status(error) == status
 
 
-class TestUnknownUsageFrames:
-    @pytest.mark.parametrize(("frame", "status", "failure_code"), UNKNOWN_USAGE_FRAMES)
-    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
-    async def test_status_is_kept_but_the_frame_never_resumes(
-        self, frame, status, failure_code, nested
-    ):
-        payload = _frame(**frame)
-        body = {"error": payload} if nested else payload
-        error = openai.APIError(payload["message"], REQUEST, body=body)
+class TestNoChargeProof:
+    @pytest.mark.parametrize(
+        "proof",
+        [
+            {"financial_state": "released"},
+            {"financial_state": "not_charged"},
+            {"charged": False},
+        ],
+    )
+    def test_an_affirmative_proof_allows_resume(self, proof):
+        error = _sdk_error(_frame(code="upstream_error", **proof))
+        assert stream_frame_confirms_no_charge(error) is True
+        assert is_transient_stream_error_frame(error) is True
 
-        assert stream_frame_reports_unknown_usage(error) is True
+    @pytest.mark.parametrize(
+        "proof",
+        [
+            {},
+            {"financial_state": "usage_unknown"},
+            {"financial_state": "held"},
+            {"financial_state": "charged"},
+            {"charged": True},
+        ],
+    )
+    def test_a_missing_or_unsafe_proof_never_resumes(self, proof):
+        error = _sdk_error(_frame(code="upstream_error", **proof))
+        assert stream_frame_confirms_no_charge(error) is False
+        assert is_transient_stream_error_frame(error) is False
+
+    def test_both_envelope_levels_veto_a_charge(self):
+        unsafe_top = openai.APIError(
+            "failed",
+            REQUEST,
+            body={
+                "charged": True,
+                "error": _frame(code="upstream_error", financial_state="released"),
+            },
+        )
+        assert stream_frame_confirms_no_charge(unsafe_top) is False
+
+        unsafe_nested = openai.APIError(
+            "failed",
+            REQUEST,
+            body={
+                "charged": False,
+                "error": _frame(code="upstream_error", financial_state="held"),
+            },
+        )
+        assert stream_frame_confirms_no_charge(unsafe_nested) is False
+
+    def test_an_unlisted_state_vetoes_even_with_charged_false(self):
+        error = _sdk_error(
+            _frame(code="upstream_error", financial_state="pending", charged=False)
+        )
+        assert stream_frame_confirms_no_charge(error) is False
+        assert is_transient_stream_error_frame(error) is False
+        assert classify_run_failure(_wrapped(error)) is None
+
+    def test_a_nested_unlisted_state_vetoes_a_released_outer(self):
+        error = openai.APIError(
+            "failed",
+            REQUEST,
+            body={
+                "financial_state": "released",
+                "error": _frame(code="upstream_error", financial_state="pending"),
+            },
+        )
+        assert stream_frame_confirms_no_charge(error) is False
+        assert is_transient_stream_error_frame(error) is False
+        assert classify_run_failure(_wrapped(error)) is None
+
+    def test_a_nested_proof_is_enough(self):
+        error = openai.APIError(
+            "failed",
+            REQUEST,
+            body={
+                "error": _frame(code="upstream_error", financial_state="not_charged")
+            },
+        )
+        assert stream_frame_confirms_no_charge(error) is True
+        assert is_transient_stream_error_frame(error) is True
+
+    def test_a_status_error_never_proves_no_charge(self):
+        error = openai.BadRequestError(
+            "rejected",
+            response=httpx.Response(400, request=REQUEST),
+            body=_frame(code="upstream_error", financial_state="released"),
+        )
+        assert stream_frame_confirms_no_charge(error) is False
+
+
+class TestMarkerlessFrames:
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), MARKERLESS_FRAMES)
+    async def test_a_markerless_frame_is_diagnostic_only(
+        self, frame, status, failure_code
+    ):
+        error = _sdk_error(_frame(**frame))
         # The diagnostic status survives for both codes.
         assert xinference_stream_frame_status(error) == status
         assert retry_on(error) is False
@@ -211,7 +315,36 @@ class TestUnknownUsageFrames:
             await guarded.chat(MESSAGES)
         assert caught.value.code == failure_code
         assert caught.value.transient is False
-        assert caught.value.usage_unknown is True
+        assert caught.value.resubmit_unsafe is True
+
+        # Terminal on both the unguarded and the guarded path.
+        assert classify_run_failure(_wrapped(error)) is None
+        assert classify_run_failure(caught.value) is None
+
+
+class TestUnsettledFrames:
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), UNSETTLED_FRAMES)
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+    async def test_status_is_kept_but_the_frame_never_resumes(
+        self, frame, status, failure_code, nested
+    ):
+        payload = _frame(**frame)
+        body = {"error": payload} if nested else payload
+        error = openai.APIError(payload["message"], REQUEST, body=body)
+
+        # The diagnostic status survives for both codes.
+        assert xinference_stream_frame_status(error) == status
+        assert retry_on(error) is False
+        assert is_transient_stream_error_frame(error) is False
+        assert is_recoverable_llm_error(error) is False
+        assert classify_provider_failure(error) == failure_code
+
+        guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        assert caught.value.code == failure_code
+        assert caught.value.transient is False
+        assert caught.value.resubmit_unsafe is True
 
         # Terminal on both the unguarded and the guarded path.
         assert classify_run_failure(_wrapped(error)) is None
@@ -229,6 +362,7 @@ class TestUnknownUsageFrames:
     def test_each_unknown_usage_marker_is_recognized(self, marker):
         error = _sdk_error(_frame(code="upstream_error", **marker))
         assert stream_frame_reports_unknown_usage(error) is True
+        assert stream_frame_confirms_no_charge(error) is False
         assert is_transient_stream_error_frame(error) is False
 
 
@@ -269,13 +403,17 @@ class TestEdgeCases:
 
     def test_a_nested_error_body_is_read(self):
         error = openai.APIError(
-            "failed", REQUEST, body={"error": _frame(code="upstream_error")}
+            "failed",
+            REQUEST,
+            body={"error": _frame(code="upstream_error", financial_state="released")},
         )
         assert xinference_stream_frame_status(error) == 502
         assert is_recoverable_llm_error(error) is True
 
     def test_a_wrapped_cause_and_an_implicit_context_are_found(self):
-        error = _sdk_error(_frame(code="upstream_rate_limited"))
+        error = _sdk_error(
+            _frame(code="upstream_rate_limited", financial_state="released")
+        )
         assert is_recoverable_llm_error(_wrapped(error)) is True
 
         try:
@@ -294,3 +432,43 @@ class TestEdgeCases:
         error = openai.InternalServerError("busy", response=response, body=None)
         assert retry_on(error) is False
         assert is_recoverable_llm_error(error) is False
+
+
+class TestTaskSettlementBoundary:
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), MARKERLESS_FRAMES)
+    async def test_a_markerless_frame_settles_as_a_terminal_failure(
+        self, frame, status, failure_code
+    ):
+        from xagent.web.services.task_auto_recovery import (
+            settlement_interruption_for_failure,
+        )
+
+        error = _sdk_error(_frame(**frame))
+        assert settlement_interruption_for_failure(_wrapped(error)) is None
+
+        guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        assert settlement_interruption_for_failure(caught.value) is None
+
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), RESUMABLE_FRAMES)
+    async def test_a_proven_no_charge_frame_settles_as_resumable(
+        self, frame, status, failure_code
+    ):
+        from xagent.web.services.task_auto_recovery import (
+            settlement_interruption_for_failure,
+        )
+
+        error = _sdk_error(_frame(**frame))
+        assert (
+            settlement_interruption_for_failure(_wrapped(error))
+            is InterruptionReason.LLM_UNAVAILABLE
+        )
+
+        guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        assert (
+            settlement_interruption_for_failure(caught.value)
+            is InterruptionReason.LLM_UNAVAILABLE
+        )

@@ -5988,6 +5988,32 @@ class WebToolConfig(BaseToolConfig):
                         composio_accounts=legacy_token.composio_accounts,
                         provider_user_id=legacy_token.provider_user_id,
                     )
+                    from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
+
+                    # Only native direct-token launches get a fixed-endpoint builtin
+                    # fingerprint; Composio-backed grants may route through hosted
+                    # actions (e.g. Drive) or multi-account defaults (e.g. Gmail).
+                    if (
+                        slack_runtime_refresh_args is None
+                        and legacy_token.token_type != COMPOSIO_TOKEN_TYPE
+                        and not transport_config.get("composio")
+                    ):
+                        from ...core.tools.adapters.vibe.connector_runtime import (
+                            BUILTIN_OAUTH_APP_ID_KEY,
+                        )
+                        from ...web.mcp_apps import (
+                            canonical_fixed_endpoint_builtin_oauth_app_id,
+                        )
+
+                        canonical_builtin_app_id = (
+                            canonical_fixed_endpoint_builtin_oauth_app_id(
+                                server, app_info
+                            )
+                        )
+                        if canonical_builtin_app_id is not None:
+                            transport_config[BUILTIN_OAUTH_APP_ID_KEY] = (
+                                canonical_builtin_app_id
+                            )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[
                             SLACK_CHANNEL_ACCESS_POLICY_ENV

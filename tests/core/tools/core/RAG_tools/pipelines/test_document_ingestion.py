@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List, Union
 
 import pytest
@@ -621,9 +622,9 @@ def test_process_document_reports_embedding_progress_metadata(
     )
 
     assert result.status == "success"
-    task_id = "ingest_demo__tmp_table_xlsx"
-    task = manager.get_task_progress(task_id)
-    assert task is not None
+    tasks = list(manager.get_active_tasks(user_id=1).values())
+    assert len(tasks) == 1
+    task = tasks[0]
     assert task.metadata.get("steps") is not None
 
     compute_step = task.metadata["steps"]["compute_embeddings"]
@@ -792,6 +793,65 @@ def test_process_document_skips_embedding_when_no_pending(
     assert result.completed_steps[-1].name == "read_chunks_for_embedding"
     assert STATUS_EVENTS[-1]["status"] == DocumentProcessingStatus.SUCCESS.value
     assert "no pending embeddings" in STATUS_EVENTS[-1]["message"].lower()
+
+
+def test_process_document_completes_and_cleans_up_repeated_no_pending_tasks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Repeated no-pending ingestions must finalize tasks and allow disk cleanup."""
+    import time
+
+    from xagent.core.tools.core.RAG_tools.progress.persistence import (
+        ProgressPersistence,
+    )
+
+    _patch_pipeline_dependencies(monkeypatch)
+    empty_read = EmbeddingReadResponse(
+        chunks=[],
+        total_count=0,
+        pending_count=0,
+    ).model_dump()
+    monkeypatch.setattr(
+        document_ingestion,
+        "read_chunks_for_embedding",
+        lambda **_: empty_read,
+    )
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    manager = ProgressManager()
+    orig_persistence = manager.persistence
+    orig_last_cleanup = getattr(manager, "_last_persistence_cleanup", None)
+    manager.persistence = ProgressPersistence(storage_dir=str(tmp_path))
+    manager._last_persistence_cleanup = None
+    manager._active_tasks.clear()
+    try:
+        for _ in range(5):
+            result = document_ingestion.process_document(
+                collection="demo",
+                source_path="/tmp/doc.pdf",
+                config=IngestionConfig(),
+                progress_manager=manager,
+                user_id=1,
+            )
+            assert result.status == "success"
+
+        active_tasks = manager.get_active_tasks(user_id=1)
+        assert len(active_tasks) == 5
+        assert all(
+            task.status == DocumentProcessingStatus.SUCCESS
+            for task in active_tasks.values()
+        )
+        assert len(list(tmp_path.glob("*.json"))) == 5
+
+        now[0] += 48 * 3600
+        assert manager.get_active_tasks(user_id=1) == {}
+        assert list(tmp_path.glob("*.json")) == []
+    finally:
+        manager._active_tasks.clear()
+        manager.persistence = orig_persistence
+        manager._last_persistence_cleanup = orig_last_cleanup
 
 
 def _record_commits(monkeypatch: pytest.MonkeyPatch) -> List[Dict[str, object]]:

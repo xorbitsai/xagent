@@ -1418,9 +1418,35 @@ async def test_output_budget_refusal_is_not_hidden_by_an_unavailable_fallback(
             response=httpx.Response(402, request=_REQUEST),
             body=None,
         ),
+        openai.RateLimitError(
+            "Token budget exceeded",
+            response=httpx.Response(429, request=_REQUEST),
+            body={
+                "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                "type": "rate_limit_error",
+                "message": "Token budget exceeded",
+            },
+        ),
+        openai.RateLimitError(
+            "Token budget exceeded",
+            response=httpx.Response(429, request=_REQUEST),
+            body={
+                "error": {
+                    "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                    "type": "rate_limit_error",
+                    "param": None,
+                    "message": "Token budget exceeded",
+                }
+            },
+        ),
         ProviderCallError("provider_quota"),
     ],
-    ids=["raw", "guarded"],
+    ids=[
+        "raw-402",
+        "xinference-token-budget-flat",
+        "xinference-token-budget-nested",
+        "guarded",
+    ],
 )
 async def test_exhausted_quota_still_fails_over(monkeypatch, exhausted):
     primary = _FakeLLM("saved-deepseek", error=exhausted)
@@ -1431,6 +1457,33 @@ async def test_exhausted_quota_still_fails_over(monkeypatch, exhausted):
         "saved-gpt"
     )
     assert router_module._CANDIDATE_COOLDOWNS.active("saved-deepseek")
+    # Later calls skip the cooled-down candidate without trying it first again.
+    following = await router.prepare_for_call(MESSAGES)
+    assert following.model_name == FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_xinference_api_key_rate_limit_fails_over_without_cooldown(monkeypatch):
+    cause = openai.RateLimitError(
+        "Rate limit exceeded",
+        response=httpx.Response(429, request=_REQUEST),
+        body={
+            "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+            "type": "rate_limit_error",
+            "message": "Rate limit exceeded",
+        },
+    )
+    wrapped = _model_provider_error("OpenAI rate limit exceeded", cause)
+    wrapped.__cause__ = cause
+
+    primary = _FakeLLM("saved-deepseek", error=wrapped)
+    fallback = _FakeLLM("saved-gpt")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+
+    assert await (await router.prepare_for_call(MESSAGES)).chat(MESSAGES) == (
+        "saved-gpt"
+    )
+    assert not router_module._CANDIDATE_COOLDOWNS.active("saved-deepseek")
 
 
 @pytest.mark.asyncio

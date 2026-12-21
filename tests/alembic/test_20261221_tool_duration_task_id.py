@@ -21,7 +21,7 @@ from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-from tests.alembic.lock_retry_support import counting, held_lock
+from tests.alembic.lock_retry_support import counting, held_lock, release_before_nth
 from tests.alembic.test_20261217_add_tool_call_durations import INDEX as OLD_INDEX
 from tests.alembic.test_20261217_add_tool_call_durations import (
     _commit,
@@ -34,6 +34,10 @@ from tests.shared.postgres_disposable import (
     load_migration_module,
 )
 from xagent.db.config import create_alembic_config
+from xagent.db.migration import (
+    POSTGRES_MIGRATION_ADVISORY_LOCK_ID,
+    database_startup_lock,
+)
 from xagent.migrations.ddl_lock_retry import LOCK_NOT_AVAILABLE
 from xagent.web.models.database import Base
 from xagent.web.models.tool_call_duration import ToolCallDuration
@@ -420,6 +424,103 @@ def test_rows_are_written_while_the_index_is_built(pg_engine: sa.Engine) -> None
 
     with pg_engine.connect() as connection:
         assert _index_is_valid(connection) is True
+
+
+@pytest.mark.postgresql
+def test_the_build_finishes_while_a_process_waits_for_the_startup_lock(
+    pg_engine: sa.Engine,
+) -> None:
+    config = create_alembic_config(pg_engine)
+    with pg_engine.connect() as connection:
+        _table(with_task_id=False).create(connection)
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+
+    def wait_for_the_startup_lock() -> str:
+        with database_startup_lock(pg_engine) as connection:
+            assert connection is not None
+            return connection.execute(
+                sa.text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+
+    blocked = sa.text(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+    )
+    with (
+        counting(pg_engine, "advisory_lock(") as attempts,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        with database_startup_lock(pg_engine) as owner:
+            waiting = pool.submit(wait_for_the_startup_lock)
+            with pg_engine.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as observer:
+                deadline = time.monotonic() + 30
+                # The owner's attempt and two of the waiter's, or one that blocks.
+                while len(attempts) < 3 and not observer.execute(blocked).scalar_one():
+                    assert time.monotonic() < deadline, "the waiter never tried"
+                    time.sleep(0.02)
+            config.attributes["connection"] = owner
+            command.upgrade(config, REVISION)
+        assert waiting.result(timeout=30) == REVISION
+
+    with pg_engine.connect() as connection:
+        assert _index_is_valid(connection) is True
+
+
+def _set_lock_timeout_on_new_connections(engine: sa.Engine, value: str) -> None:
+    def on_connect(dbapi_connection: Any, _record: Any) -> None:
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute(f"SET lock_timeout = '{value}'")
+        dbapi_connection.commit()
+
+    sa.event.listen(engine, "connect", on_connect)
+
+
+@pytest.mark.postgresql
+def test_the_wait_for_the_startup_lock_ends_at_the_lock_timeout(
+    pg_engine: sa.Engine,
+) -> None:
+    def wait_for_the_startup_lock() -> None:
+        with database_startup_lock(pg_engine):
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database_startup_lock(pg_engine):
+            _set_lock_timeout_on_new_connections(pg_engine, "700ms")
+            started = time.monotonic()
+            waiting = pool.submit(wait_for_the_startup_lock)
+            with pytest.raises(sa.exc.OperationalError) as failure:
+                waiting.result(timeout=10)
+            assert failure.value.orig.pgcode == LOCK_NOT_AVAILABLE
+            assert time.monotonic() - started >= 0.7
+
+
+@pytest.mark.postgresql
+def test_a_startup_lock_freed_at_the_timeout_is_held_with_session_settings_kept(
+    pg_engine: sa.Engine,
+) -> None:
+    lock_id = {"lock_id": POSTGRES_MIGRATION_ADVISORY_LOCK_ID}
+    with pg_engine.connect() as owner:
+        owner.execute(sa.text("SELECT pg_advisory_xact_lock(:lock_id)"), lock_id)
+        _set_lock_timeout_on_new_connections(pg_engine, "200ms")
+        with (
+            counting(pg_engine, "SET LOCAL lock_timeout = '1ms'") as bounded,
+            release_before_nth(pg_engine, owner, "pg_advisory_lock(", 1),
+            database_startup_lock(pg_engine) as connection,
+        ):
+            assert connection is not None
+            assert not connection.in_transaction()
+            assert len(bounded) == 1
+            assert (
+                connection.execute(sa.text("SHOW lock_timeout")).scalar_one() == "200ms"
+            )
+            assert not owner.execute(
+                sa.text("SELECT pg_try_advisory_lock(:lock_id)"), lock_id
+            ).scalar_one()
 
 
 @pytest.mark.postgresql

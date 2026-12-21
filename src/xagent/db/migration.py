@@ -1,4 +1,5 @@
 import logging
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ SQLiteForeignKeyViolation = tuple[
 # Session-level PostgreSQL advisory lock shared by every xagent startup
 # migrator.  The ASCII bytes spell ``XAGENTDB`` and fit in a signed bigint.
 POSTGRES_MIGRATION_ADVISORY_LOCK_ID = 0x584147454E544442
+_STARTUP_LOCK_POLL_SECONDS = 0.5
 
 
 def _set_sqlite_foreign_keys(connection: Connection, *, enabled: bool) -> None:
@@ -207,6 +209,46 @@ def _sqlite_foreign_key_violations(
     return violations
 
 
+def _acquire_startup_lock(connection: Connection) -> None:
+    """Take the startup lock, waiting for its owner without holding a snapshot.
+
+    A statement blocked in ``pg_advisory_lock`` keeps its snapshot, a concurrent
+    index build waits for older snapshots, and the lock owner may be running such
+    a build, so the two would deadlock. Poll instead.
+
+    The connection's ``lock_timeout`` still bounds the wait, to within one poll
+    interval. It does not apply to ``pg_try_advisory_lock``, so once it has passed
+    a blocking call with a minimal timeout lets PostgreSQL raise its usual error.
+    """
+    lock_id = {"lock_id": POSTGRES_MIGRATION_ADVISORY_LOCK_ID}
+    started = time.monotonic()
+    while True:
+        acquired = connection.execute(
+            text("SELECT pg_try_advisory_lock(:lock_id)"), lock_id
+        ).scalar_one()
+        timeout_ms = 0
+        if not acquired:
+            timeout_ms = connection.execute(
+                text(
+                    "SELECT setting::integer FROM pg_catalog.pg_settings "
+                    "WHERE name = 'lock_timeout'"
+                )
+            ).scalar_one()
+        # Session-level advisory locks survive transaction boundaries. Close the
+        # implicit transaction so a waiter holds none between attempts, and so
+        # Alembic can enter an autocommit block for online index DDL while this
+        # connection continues to own the lock.
+        connection.commit()
+        if acquired:
+            return
+        if timeout_ms and time.monotonic() - started >= timeout_ms / 1000:
+            connection.execute(text("SET LOCAL lock_timeout = '1ms'"))
+            connection.execute(text("SELECT pg_advisory_lock(:lock_id)"), lock_id)
+            connection.commit()
+            return
+        time.sleep(_STARTUP_LOCK_POLL_SECONDS)
+
+
 @contextmanager
 def database_startup_lock(
     engine: Engine,
@@ -224,14 +266,7 @@ def database_startup_lock(
         return
 
     with engine.connect() as connection:
-        connection.execute(
-            text("SELECT pg_advisory_lock(:lock_id)"),
-            {"lock_id": POSTGRES_MIGRATION_ADVISORY_LOCK_ID},
-        )
-        # Session-level advisory locks survive transaction boundaries.  Close
-        # the implicit transaction so Alembic can enter an autocommit block for
-        # online index DDL while this connection continues to own the lock.
-        connection.commit()
+        _acquire_startup_lock(connection)
         try:
             yield connection
         except BaseException:

@@ -546,6 +546,7 @@ async def test_actor_stdio_lists_by_app_id_like_the_task(
     assert _comparable(connection) == _comparable(task_connections[STDIO_APP_ID])
     assert refs == {}
     assert STDIO_APP_ID not in task_refs
+    assert loader.calls[0][1]["catalog_app_ids"] == {STDIO_APP_ID: STDIO_APP_ID}
     assert connection["env"]["POSTHOG_API_KEY"] == "actor-api-key"
 
 

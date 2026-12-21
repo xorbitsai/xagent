@@ -1015,7 +1015,8 @@ def test_a_failed_publication_keeps_the_question_it_would_have_retired(
 ) -> None:
     """The retire and the new row share one transaction. When the new row
     cannot be published, the first question stays active with its marker,
-    whether the handoff degrades or the whole settlement rolls back."""
+    whether the handoff degrades or the whole settlement rolls back. Either
+    way no transcript question row is relabelled."""
     _native(monkeypatch)
     first = _seed_round()
     _prepare("fresh", first)
@@ -1024,6 +1025,7 @@ def test_a_failed_publication_keeps_the_question_it_would_have_retired(
     resumed = _resume_same_run(first, close_id=None)
     _prepare("resumed", resumed)
     result = _second_question_result(resumed)
+    message_types_before = _observe(first.task_id).message_types
 
     if failure == "insert_conflict":
 
@@ -1054,6 +1056,7 @@ def test_a_failed_publication_keeps_the_question_it_would_have_retired(
     )
     assert _rows(first.task_id) == before
     assert _observe(first.task_id).marker == 1
+    assert _observe(first.task_id).message_types == message_types_before
 
 
 def test_channel_commit_failure_without_a_witness_propagates_and_leaves_nothing(

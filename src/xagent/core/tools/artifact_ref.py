@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
-from .tool_result_spill import read_spill_for_artifact_ref
+from .tool_result_spill import is_valid_spill_filename, read_spill_for_artifact_ref
 
 if TYPE_CHECKING:
     from ..workspace import TaskWorkspace
@@ -23,8 +23,11 @@ ARTIFACT_REF_PREFIX = "xagent-artifact://"
 # must still be refused rather than summed into an unbounded argument.
 ARTIFACT_REF_MAX_BYTES = 2 * 1024 * 1024
 
-_REF_PATTERN = re.compile(
-    r"xagent-artifact://(file|spill)/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\Z"
+_SPILL_REF_PREFIX = f"{ARTIFACT_REF_PREFIX}spill/"
+# The spill branch is validated by the writer's own grammar (see
+# is_valid_spill_filename); only the file id shape lives here.
+_FILE_REF_PATTERN = re.compile(
+    r"xagent-artifact://file/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\Z"
 )
 
 _UNAVAILABLE = "xagent-artifact reference is unavailable"
@@ -34,11 +37,44 @@ class ArtifactRefError(ValueError):
     """An artifact reference could not be expanded safely."""
 
 
+def is_artifact_ref_candidate(value: Any) -> bool:
+    """Whether one string value is a whole-value reference candidate.
+
+    The single classifier detection, the guard checks and substitution share.
+    A reference is the value's entire text, so a URI that is followed by --
+    or embedded in -- prose is literal and must reach the tool byte for byte.
+    A single-token URI that fails to parse is still a candidate; substitution
+    rejects it rather than writing an accidental URI-looking literal.
+    """
+
+    return (
+        isinstance(value, str)
+        and value.startswith(ARTIFACT_REF_PREFIX)
+        and not any(char.isspace() for char in value)
+    )
+
+
+def parse_artifact_ref(value: str) -> tuple[str, str] | None:
+    """Return ``(kind, ref_id)`` for a well-formed candidate, otherwise None."""
+
+    if not is_artifact_ref_candidate(value):
+        return None
+    if value.startswith(_SPILL_REF_PREFIX):
+        spill_id = value[len(_SPILL_REF_PREFIX) :]
+        if not is_valid_spill_filename(spill_id):
+            return None
+        return "spill", spill_id
+    match = _FILE_REF_PATTERN.fullmatch(value)
+    if match is None:
+        return None
+    return "file", match.group(1)
+
+
 def contains_artifact_refs(value: Any) -> bool:
     """Return whether any string value anywhere is a reference candidate."""
 
     if isinstance(value, str):
-        return value.startswith(ARTIFACT_REF_PREFIX)
+        return is_artifact_ref_candidate(value)
     if isinstance(value, Mapping):
         return any(contains_artifact_refs(item) for item in value.values())
     if isinstance(value, (list, tuple)):
@@ -132,12 +168,12 @@ def _resolve_string(
     spill_root: Path | None,
     budget: list[int],
 ) -> str:
-    if not value.startswith(ARTIFACT_REF_PREFIX):
+    if not is_artifact_ref_candidate(value):
         return value
-    match = _REF_PATTERN.fullmatch(value)
-    if match is None:
+    parsed = parse_artifact_ref(value)
+    if parsed is None:
         raise ArtifactRefError("Invalid xagent-artifact reference")
-    kind, ref_id = match.groups()
+    kind, ref_id = parsed
     if kind == "file":
         raw = _read_file_ref(ref_id, workspace, budget[0])
     else:

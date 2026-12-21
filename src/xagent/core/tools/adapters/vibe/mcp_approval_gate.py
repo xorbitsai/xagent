@@ -1106,6 +1106,19 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return registration
         return None if in_scope is False else registration
 
+    def requires_approval_for_call(self) -> bool:
+        """Whether the current call would be evaluated by this gate's policy.
+
+        Read-only: runs the same registration and ``applies_to`` lookup
+        ``run_json_async`` makes before it asks the hook, without asking it.
+        False means the gate passes the call through, so callers may treat
+        the call like the unwrapped tool.
+        """
+
+        return (
+            self._gating_registration(current_tool_call_execution_context()) is not None
+        )
+
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
         registration = self._gating_registration(context)

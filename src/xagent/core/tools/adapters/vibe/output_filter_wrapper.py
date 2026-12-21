@@ -181,7 +181,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
         if not contains_artifact_refs(args):
             return args
-        self._refuse_artifact_refs_on_approval_gate()
+        self._refuse_unsupported_artifact_refs()
         return resolve_artifact_refs(
             args,
             workspace=self._artifact_workspace,
@@ -195,7 +195,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
         if not contains_artifact_refs(args):
             return args
-        self._refuse_artifact_refs_on_approval_gate()
+        self._refuse_unsupported_artifact_refs()
         return await resolve_artifact_refs_async(
             args,
             workspace=self._artifact_workspace,
@@ -208,18 +208,37 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             return None
         return Path(self._spill_target.spill_dir)
 
-    def _refuse_artifact_refs_on_approval_gate(self) -> None:
-        """Never let an approver see an unexpanded reference URI."""
+    def _refuse_unsupported_artifact_refs(self) -> None:
+        """Refuse references this dispatch path cannot carry expanded.
 
+        Runs before any referenced byte is read. Expanding first would let a
+        non-idempotent write tool bypass same-turn duplicate-write
+        deduplication, which keys on the arguments as submitted, and would
+        let an approval gate decide on content its reviewer never saw.
+        """
+
+        # Imported lazily: the react package pulls in the tool layer, so a
+        # module-level import here would close the cycle.
+        from ....agent.pattern.react.duplicate_write_guard import (
+            tool_requires_duplicate_write_guard,
+        )
         from .mcp_approval_gate import MCPApprovalGateTool
 
         # The gate may sit under a sandbox wrapper inside this output filter.
         # A seen set bounds the walk even if a wrapper chain is cyclic.
-        current: Any = self._target
+        current: Any = self
         seen: set[int] = set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))
-            if isinstance(current, MCPApprovalGateTool):
+            if tool_requires_duplicate_write_guard(current):
+                raise ArtifactRefError(
+                    "xagent-artifact:// references are not supported on "
+                    "non-idempotent write tools; pass literal arguments so "
+                    "duplicate-write detection sees exact content"
+                )
+            if isinstance(current, MCPApprovalGateTool) and (
+                current.requires_approval_for_call()
+            ):
                 raise ArtifactRefError(
                     "xagent-artifact:// references are not supported on "
                     "approval-gated tools; pass literal arguments so reviewers "

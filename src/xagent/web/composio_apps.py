@@ -166,63 +166,13 @@ QUICKBOOKS_REALM_RE = re.compile(r"[0-9]{1,32}")
 QUICKBOOKS_REALM_ID_ENV = "QUICKBOOKS_REALM_ID"
 # Where the company id Intuit hands back with the authorization code
 # (``realmId``) may sit on a Composio connected account. Composio documents
-# no QuickBooks field. The first live connects on stage (ITDEV-1136,
-# 2026-12-15) showed a ``realm_id`` key in both ``state.val`` and its
-# deprecated ``data`` mirror, but its value was not a decimal string: either
-# a JSON number, or masked like the credentials Composio redacts in
-# ``state.val`` (first four characters and "..."). So the realm is looked
-# for in every place it may be kept in full, in this order:
-#
-# 1. ``state.val`` and ``data``, under Composio's or Intuit's spelling;
-# 2. ``data.queryParams`` and ``data.extra_data``, where Composio may keep
-#    the callback's query parameters and other sign-in data;
-# 3. the path of ``base_url``, should Composio build the company's API root
-#    (``.../v3/company/<realm>``) into it.
-#
-# Taking the first well-formed one is safe: the CompanyInfo identity read
-# on that realm must succeed with the account's token before the grant is
-# stored, so a wrong id refuses the connect, it never binds another company.
-# Narrow this to the place actually seen once a live connect succeeds.
-_QUICKBOOKS_REALM_KEYS = ("realm_id", "realmId")
-_QUICKBOOKS_REALM_NESTED = ("queryParams", "extra_data")
-_QUICKBOOKS_BASE_URL_REALM_RE = re.compile(r"/v3/company/([0-9]{1,32})(?:/|$)")
-
-
-def _realm_text(value: object) -> str | None:
-    """A realm value as decimal text, or None when it is not one.
-
-    Intuit sends the realm as a query parameter (text), but Composio may
-    store it as a JSON number; Python parses JSON integers exactly, so the
-    number keeps every digit. ``bool`` is an ``int`` subclass and is never a
-    realm.
-    """
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        value = str(value)
-    if isinstance(value, str) and QUICKBOOKS_REALM_RE.fullmatch(value):
-        return value
-    return None
-
-
-def _realm_holders(account: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
-    """The mappings that may carry the realm, named for the diagnostic log,
-    in the order they are searched."""
-    state = account.get("state")
-    val = state.get("val") if isinstance(state, Mapping) else None
-    data = account.get("data")
-    holders = [("state.val", val), ("data", data)]
-    if isinstance(data, Mapping):
-        holders += [(f"data.{key}", data.get(key)) for key in _QUICKBOOKS_REALM_NESTED]
-    return [(name, holder) for name, holder in holders if isinstance(holder, Mapping)]
-
-
-def _base_url_realm(account: Mapping[str, Any]) -> str | None:
-    """The realm in the path of the account's ``data.base_url``, if any."""
-    data = account.get("data")
-    base_url = data.get("base_url") if isinstance(data, Mapping) else None
-    if not isinstance(base_url, str):
-        return None
-    match = _QUICKBOOKS_BASE_URL_REALM_RE.search(base_url)
-    return match.group(1) if match else None
+# no QuickBooks field: ``state.val`` is where the account keeps what it
+# learned at sign-in (``scope``, ``displayName`` and Salesforce's
+# ``base_url`` were seen live there or in its deprecated ``data`` mirror),
+# under either Intuit's own spelling or Composio's snake_case one.
+# UNVERIFIED until the first live connect (ITDEV-1136): narrow this to the
+# key actually seen.
+_QUICKBOOKS_REALM_KEYS = ("realmId", "realm_id")
 
 
 def quickbooks_realm_id(account: Mapping[str, Any]) -> str | None:
@@ -231,53 +181,38 @@ def quickbooks_realm_id(account: Mapping[str, Any]) -> str | None:
     ``account`` is the connected account as Composio's API returns it. Read
     once, at connect: the realm the identity read verifies is stored as the
     grant's provider_user_id, and the runtime takes it from there. None when
-    the account names no well-formed realm in any place it may be kept (see
-    ``_QUICKBOOKS_REALM_KEYS``).
+    the account names no well-formed realm.
     """
-    for _, holder in _realm_holders(account):
+    state = account.get("state")
+    holders = (
+        state.get("val") if isinstance(state, Mapping) else None,
+        account.get("data"),
+    )
+    for holder in holders:
+        if not isinstance(holder, Mapping):
+            continue
         for key in _QUICKBOOKS_REALM_KEYS:
-            realm = _realm_text(holder.get(key))
-            if realm is not None:
-                return realm
-    return _base_url_realm(account)
-
-
-def _value_shape(value: object) -> str:
-    """A value's type, and for text its length and whether it is all digits:
-    enough to tell a number, a masked id and an empty one apart without
-    logging the value."""
-    kind = type(value).__name__
-    if isinstance(value, str):
-        kind += f"(len={len(value)},digits={value.isdigit()})"
-    return kind
-
-
-def _realm_diagnostics(account: Mapping[str, Any]) -> str:
-    """Where the realm was looked for, for the no-realm warning: each
-    holder's key names and the shape of any realm key on it, and whether
-    ``base_url`` has a company path. Never a value."""
-    parts = []
-    for name, holder in _realm_holders(account):
-        realm_shapes = {
-            key: _value_shape(holder[key])
-            for key in _QUICKBOOKS_REALM_KEYS
-            if key in holder
-        }
-        parts.append(f"{name} keys={sorted(holder)} realm={realm_shapes}")
-    data = account.get("data")
-    base_url = data.get("base_url") if isinstance(data, Mapping) else None
-    has_company_path = isinstance(base_url, str) and "/v3/company/" in base_url
-    parts.append(f"base_url company path={has_company_path}")
-    return "; ".join(parts)
+            # Intuit sends it as a query parameter, so it arrives as text.
+            value = holder.get(key)
+            if isinstance(value, str) and QUICKBOOKS_REALM_RE.fullmatch(value):
+                return value
+    return None
 
 
 def _quickbooks_company_info_url(account: Mapping[str, Any]) -> str | None:
     """The CompanyInfo read of the account's company: the identity call."""
     realm = quickbooks_realm_id(account)
     if realm is None:
+        # Key names only, never values: they show where Composio keeps the
+        # realm while _QUICKBOOKS_REALM_KEYS is still unverified.
+        state = account.get("state")
+        val = state.get("val") if isinstance(state, Mapping) else None
+        data = account.get("data")
         logger.warning(
-            "Composio QuickBooks account names no realm (%s)",
-            _realm_diagnostics(account),
+            "Composio QuickBooks account names no realm "
+            "(state.val keys=%s data keys=%s)",
+            sorted(val) if isinstance(val, Mapping) else None,
+            sorted(data) if isinstance(data, Mapping) else None,
         )
         return None
     return f"https://{QUICKBOOKS_API_HOST}/v3/company/{realm}/companyinfo/{realm}"

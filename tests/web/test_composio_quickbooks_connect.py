@@ -227,15 +227,6 @@ def test_the_builtin_row_is_visible_and_composio_only():
         {"state": {"val": {"realmId": REALM}}},
         {"state": {"val": {"realm_id": REALM}}},
         {"data": {"realmId": REALM}},
-        # Composio may keep the realm as a JSON number.
-        {"state": {"val": {"realm_id": int(REALM)}}, "data": {"realm_id": int(REALM)}},
-        # Masked at the top level, kept in full with the callback's data.
-        {
-            "state": {"val": {"realm_id": REALM[:4] + "..."}},
-            "data": {"realm_id": REALM[:4] + "...", "queryParams": {"realmId": REALM}},
-        },
-        {"data": {"realm_id": "REDACTED", "extra_data": {"realm_id": REALM}}},
-        {"data": {"base_url": f"https://quickbooks.api.intuit.com/v3/company/{REALM}"}},
     ],
 )
 def test_the_realm_is_read_from_the_account(account):
@@ -249,19 +240,7 @@ def test_the_realm_is_read_from_the_account(account):
         {"state": {"val": {}}},
         {"state": {"val": {"realmId": ""}}},
         {"state": {"val": {"realmId": "123/../456"}}},
-        {"state": {"val": {"realmId": 0}}},
-        {"state": {"val": {"realmId": -5}}},
-        {"state": {"val": {"realmId": True}}},
-        {"state": {"val": {"realmId": 9130347596974445.0}}},
-        {"state": {"val": {"realm_id": REALM[:4] + "..."}}},
-        {"state": {"val": {"queryParams": {"realmId": REALM}}}},
-        {"data": {"queryParams": {"realmId": "123..."}}},
-        {"data": {"base_url": "https://quickbooks.api.intuit.com"}},
-        {
-            "data": {
-                "base_url": f"https://quickbooks.api.intuit.com/v3/company/{REALM}x"
-            }
-        },
+        {"state": {"val": {"realmId": 9130347596974445}}},
         {"params": {"realmId": REALM}},
         {"state": "ACTIVE", "data": None},
     ],
@@ -333,23 +312,6 @@ def test_an_account_naming_no_company_is_refused_without_a_proxy_call(
     ]
     assert "state.val keys=['scope']" in line
     assert "com.intuit" not in line
-
-
-def test_a_malformed_realm_is_logged_by_type_never_by_value(quickbooks, caplog):
-    db, user, composio = quickbooks
-    composio.quickbooks_state = {"realm_id": " 4620816365171352 "}
-
-    with caplog.at_level(logging.WARNING):
-        response = _connect_actor(db, user, composio)
-
-    assert response.status_code == 400
-    assert _identity_reads(composio) == []
-    (line,) = [
-        r.getMessage() for r in caplog.records if "names no realm" in r.getMessage()
-    ]
-    assert "realm={'realm_id': 'str(len=18,digits=False)'}" in line
-    assert "base_url company path=False" in line
-    assert "4620816365171352" not in line
 
 
 def test_a_reply_without_company_info_is_refused(quickbooks):

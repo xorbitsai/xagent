@@ -62,7 +62,11 @@ from typing import Any, List, NamedTuple, TypeGuard
 
 import httpx
 
-from ..error import is_context_length_error, retry_on
+from ..error import (
+    is_context_length_error,
+    is_recoverable_llm_error,
+    xinference_stream_frame_status,
+)
 from ..exceptions import LLMContextLengthError, LLMToolProtocolError
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM, ChatRequestIdentity
@@ -179,10 +183,10 @@ _BUDGET_MARKERS = ("max_tokens", "max_output_tokens", "max_completion_tokens")
 class ProviderCallError(RuntimeError):
     """A provider call failed; only a fixed code and message are kept.
 
-    ``transient`` is a text-free flag: the retry predicate (``retry_on``)
-    treats the failure as transient -- behind a retry layer, its retries are
-    already spent -- and the provider did not name the output budget as the
-    problem. A caller that steps its budget down after a failure (the
+    ``transient`` is a text-free flag: recovery treats the failure as
+    transient (``is_recoverable_llm_error``) -- the retry layer already
+    declined or exhausted replay -- and the provider did not name the output
+    budget as the problem. A caller that steps its budget down after a failure (the
     runtime's compaction-summary ladder) stops on it.
 
     ``budget_sensitive`` is a text-free flag: the provider named the output
@@ -249,48 +253,6 @@ def _is_http_status(value: object) -> TypeGuard[int]:
     )
 
 
-# The Xinference Model API opens the upstream connection after it has sent the
-# SSE headers, so an upstream failure arrives as an ``error`` event on an HTTP
-# 200 stream, and the openai SDK raises an ``APIError`` with no status for it.
-# The frame's ``type`` is always ``upstream_error`` and its ``code`` says what
-# failed (xinference-saas docs/inference-api-errors.md, "Streaming
-# responses"). Each code stands for the status the gateway answers the same
-# failure with when its headers are not out yet: ``upstream_error`` is a
-# backend 5xx, a transport failure or a backend status it does not pass on,
-# which it answers with a 502; ``upstream_rate_limited`` is the backend's 429;
-# ``upstream_rejected`` carries in ``status`` a backend 4xx the gateway passes
-# on, one of the statuses below.
-_XINFERENCE_STREAM_FRAME_STATUSES = {
-    "upstream_error": 502,
-    "upstream_rate_limited": 429,
-}
-# The backend statuses the gateway passes on as a rejection: its
-# ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
-# backend/app/api/inference_errors.py) without 429, which has its own code. It
-# turns any other backend status, 401, 402 and 403 included, into
-# ``upstream_error``, so a rejection naming one says nothing about the caller's
-# credential or quota.
-_XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
-
-
-def _xinference_stream_frame_status(exc: BaseException) -> int | None:
-    """The status a Xinference stream error frame stands for, if ``exc`` is one."""
-    if getattr(exc, "type", None) != "upstream_error":
-        return None
-    code = getattr(exc, "code", None)
-    if code == "upstream_rejected":
-        body = getattr(exc, "body", None)
-        status = body.get("status") if isinstance(body, dict) else None
-        # ``_is_http_status`` first: the set alone would take 400.0 and raise on
-        # an unhashable status.
-        if _is_http_status(status) and status in _XINFERENCE_STREAM_REJECTION_STATUSES:
-            return status
-        return None
-    if not isinstance(code, str):
-        return None
-    return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
-
-
 def _has_quota_code(exc: BaseException) -> bool:
     for name in ("code", "type"):
         value = getattr(exc, name, None)
@@ -326,7 +288,7 @@ def classify_provider_failure(exc: BaseException) -> str:
     statuses = {
         status
         for cause in causes
-        if (status := _http_status(cause) or _xinference_stream_frame_status(cause))
+        if (status := _http_status(cause) or xinference_stream_frame_status(cause))
         is not None
     }
     if (
@@ -398,15 +360,16 @@ def names_output_budget(exc: BaseException) -> bool:
 
 
 def _retried_as_transient(exc: BaseException) -> bool:
-    """Whether the retry predicate treats ``exc`` as transient.
+    """Whether recovery should treat ``exc`` as transient, not necessarily replay.
 
-    A refusal that names the output budget is excluded: a smaller budget may
-    still fix it.
+    A statusless gateway stream frame counts here although ``retry_on``
+    refuses to replay it. A refusal that names the output budget is excluded:
+    a smaller budget may still fix it.
     """
     if not isinstance(exc, Exception):
         return False
     try:
-        return retry_on(exc) and not names_output_budget(exc)
+        return is_recoverable_llm_error(exc) and not names_output_budget(exc)
     except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure
         return False
 

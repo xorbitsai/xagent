@@ -85,6 +85,76 @@ def _provider_vetoed_retry(error: BaseException) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
+# A statusless ``openai.APIError`` on an HTTP 200 is a Xinference stream
+# error frame; its ``code`` stands for the status due before the headers.
+_XINFERENCE_STREAM_FRAME_STATUSES = {
+    "upstream_error": 502,
+    "upstream_rate_limited": 429,
+}
+# The backend 4xx statuses passed on as ``upstream_rejected``; any other
+# backend status, 401/402/403 included, is answered as ``upstream_error``.
+_XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
+
+
+def _xinference_stream_frame(error: BaseException) -> dict[str, object] | None:
+    """The frame of a statusless gateway stream error, if ``error`` is one."""
+    if not isinstance(error, openai.APIError) or isinstance(
+        error, openai.APIStatusError
+    ):
+        return None
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        return None
+    nested = body.get("error")
+    return nested if isinstance(nested, dict) else body
+
+
+def xinference_stream_frame_status(error: BaseException) -> int | None:
+    """The status a gateway stream error frame stands for, or ``None``."""
+    frame = _xinference_stream_frame(error)
+    if frame is None or frame.get("type") != "upstream_error":
+        return None
+    code = frame.get("code")
+    if code == "upstream_rejected":
+        # Diagnostics only: a rejection is never replayed nor resumed.
+        status = frame.get("status")
+        if (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and status in _XINFERENCE_STREAM_REJECTION_STATUSES
+        ):
+            return status
+        return None
+    if not isinstance(code, str):
+        return None
+    return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
+
+
+def is_transient_stream_error_frame(error: BaseException) -> bool:
+    """Whether ``error`` is a gateway SSE frame naming a transient failure."""
+    return xinference_stream_frame_status(error) in {429, 502}
+
+
+def is_recoverable_llm_error(error: BaseException) -> bool:
+    """Whether checkpoint recovery should resume after ``error``.
+
+    ``retry_on`` keeps its own answer for ``error`` -- ``False`` for a
+    statusless gateway frame, so the retry wrapper never replays an HTTP 200
+    stream -- and recovery adds those frames, found down the cause chain or
+    when one is the implicit context of a wrapper.
+    """
+    if isinstance(error, Exception) and retry_on(error):
+        return True
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if is_transient_stream_error_frame(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def retry_on(e: Exception) -> bool:
     if is_model_network_policy_error(e):
         return False

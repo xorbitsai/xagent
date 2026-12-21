@@ -38,7 +38,7 @@ from collections.abc import Iterator, Mapping
 from enum import Enum
 from typing import Any
 
-from ..model.chat.error import matches_context_length_error, retry_on
+from ..model.chat.error import is_recoverable_llm_error, matches_context_length_error
 from ..model.chat.exceptions import (
     LLMEmptyContentError,
     LLMInvalidResponseError,
@@ -98,9 +98,12 @@ def _cause_chain(error: BaseException) -> Iterator[BaseException]:
     exception raised while another was being handled, so it can link an
     unrelated cleanup failure and misclassify the run.
 
-    Composed rules can still look further: ``retry_on`` (rule 5) starts with
-    ``is_context_length_error``, which follows ``__context__`` too. That can
+    Composed rules can still look further: ``is_recoverable_llm_error``
+    (rule 6) applies ``retry_on``, which starts with
+    ``is_context_length_error`` and so follows ``__context__`` too. That can
     only turn ``LLM_UNAVAILABLE`` into a terminal ``None``, never the reverse.
+    Rule 6's gateway-frame lookup is the one exception: a frame found through
+    ``__context__`` can make a failure resumable.
     """
     seen: set[int] = set()
     current: BaseException | None = error
@@ -141,7 +144,7 @@ def is_database_unavailable(error: BaseException) -> bool:
 
 
 def _is_llm_unavailable(error: BaseException) -> bool:
-    if isinstance(error, Exception) and retry_on(error):
+    if isinstance(error, Exception) and is_recoverable_llm_error(error):
         return True
     return is_capacity_error(error)
 
@@ -224,11 +227,13 @@ def classify_run_failure(exc: BaseException) -> InterruptionReason | None:
        exhausted quota or a rejected credential is terminal; a rate limit,
        timeout, unavailable provider or a ``transient`` flag is
        ``LLM_UNAVAILABLE``; any other code is terminal.
-    6. Transient provider failures (``retry_on``) and capacity refusals,
-       unless the provider-call boundary classifies the failure as an
-       exhausted quota or a rejected credential, which are terminal. That
-       text-based check is for unguarded models, whose raw provider errors
-       still carry the provider's code and message.
+    6. Transient provider failures (``is_recoverable_llm_error``: what
+       ``retry_on`` accepts, plus the statusless gateway stream frames it
+       refuses to replay) and capacity refusals, unless the provider-call
+       boundary classifies the failure as an exhausted quota or a rejected
+       credential, which are terminal. That text-based check is for unguarded
+       models, whose raw provider errors still carry the provider's code and
+       message.
 
     Anything else (configuration, authentication, bad requests, tool errors,
     iteration limits) is terminal and returns ``None``.

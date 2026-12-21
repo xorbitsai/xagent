@@ -47,7 +47,7 @@ from ..model.chat.basic.call_boundary import (
     ProviderCallError,
 )
 from ..model.chat.cache_lifecycle import AgentCacheSession
-from ..model.chat.error import is_context_length_error, retry_on
+from ..model.chat.error import is_context_length_error, is_recoverable_llm_error
 from ..model.chat.exceptions import (
     LLMContextLengthError,
     LLMToolProtocolError,
@@ -415,15 +415,16 @@ def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
 def _budget_cannot_help(exc: Exception) -> bool:
     """True when asking again with a smaller output budget is pointless.
 
-    Either the failure is transient by class (``retry_on``), so the model's
-    own retries are already spent, or it is a ``ProviderCallError`` -- which
-    by construction carries no cause for ``retry_on`` to read -- whose code a
+    Either the failure is transient by class (``is_recoverable_llm_error``),
+    so shrinking the output budget will not help, or it is a
+    ``ProviderCallError`` -- which by construction carries no cause for
+    ``retry_on`` to read -- whose code a
     smaller budget cannot fix, or whose ``transient`` flag says the guarded
     model's retry layer already treated it as transient. ``retry_on`` itself
     is deliberately not taught these: a host that wraps a guarded model in
     another retry layer would then retry every exhausted call again.
     """
-    if retry_on(exc):
+    if is_recoverable_llm_error(exc):
         return True
     return isinstance(exc, ProviderCallError) and (
         exc.code in BUDGET_INSENSITIVE_FAILURE_CODES or exc.transient

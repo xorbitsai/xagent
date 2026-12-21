@@ -346,3 +346,64 @@ def test_the_delegated_config_is_actually_wired_to_the_refusal() -> None:
             isinstance(inherited_read.value, ast.Name)
             and inherited_read.value.id == "self"
         )
+
+
+@pytest.mark.asyncio
+async def test_is_active_controls_nested_refusal_for_shared_source() -> None:
+    from contextvars import ContextVar
+
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
+        GateDecision,
+        register_mcp_approval_gate,
+        unregister_mcp_approval_gate,
+    )
+
+    tenant_active: ContextVar[bool] = ContextVar("tenant_active", default=True)
+    raise_in_predicate = [False]
+
+    def is_active() -> bool:
+        if raise_in_predicate[0]:
+            raise RuntimeError("predicate failure")
+        return tenant_active.get()
+
+    async def gate(_: Any) -> GateDecision:
+        return GateDecision.deny()
+
+    async def resume(**_: Any) -> Any:
+        raise AssertionError("resume unused")
+
+    handle = register_mcp_approval_gate(
+        task_source="external",
+        gate=gate,
+        resume=resume,
+        is_active=is_active,
+    )
+    try:
+        with bind_tool_call_execution_context(_parent_context("external")):
+            # Excluded ambient context on the shared source keeps child MCP enabled.
+            token = tenant_active.set(False)
+            try:
+                assert has_approval_gate_for_source("external") is False
+                assert _nested_mcp_refusal_reason() is None
+            finally:
+                tenant_active.reset(token)
+
+            # Active ambient context on the shared source refuses nested MCP.
+            token = tenant_active.set(True)
+            try:
+                assert has_approval_gate_for_source("external") is True
+                assert (
+                    _nested_mcp_refusal_reason()
+                    == NESTED_DELEGATION_NOT_APPROVABLE_REASON
+                )
+            finally:
+                tenant_active.reset(token)
+
+            # Raising predicate fails closed and refuses nested MCP.
+            raise_in_predicate[0] = True
+            assert has_approval_gate_for_source("external") is True
+            assert (
+                _nested_mcp_refusal_reason() == NESTED_DELEGATION_NOT_APPROVABLE_REASON
+            )
+    finally:
+        unregister_mcp_approval_gate(handle)

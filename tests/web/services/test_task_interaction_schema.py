@@ -1077,6 +1077,10 @@ def test_none_as_null_is_limited_to_explicit_column_contracts() -> None:
     run produced no structured result, which is also how rows that predate the
     column read.
 
+    A connector with no recorded permission choice stores SQL NULL, so
+    legacy grants and new grants without a selection are both absent from
+    the lookup for saved decisions. JSON null would match IS NOT NULL.
+
     Imports xagent.web.models first (same reason as
     test_table_is_registered_in_metadata above) so every model's table is
     actually registered on Base.metadata before this walks it. Only JSON
@@ -1099,6 +1103,7 @@ def test_none_as_null_is_limited_to_explicit_column_contracts() -> None:
         ("mcp_servers", "signed_uploads"),
         ("mcp_servers", "allowed_tools"),
         ("tasks", "structured_output_record"),
+        ("user_oauth", "scope_decision"),
     }
 
 

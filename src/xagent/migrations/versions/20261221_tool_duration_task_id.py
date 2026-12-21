@@ -1,7 +1,7 @@
 """Add the owning task to tool_call_durations.
 
 Revision ID: 20261221_tool_duration_task_id
-Revises: 20261217_tool_call_durations
+Revises: 20261221_connector_scopes
 Create Date: 2026-12-21
 
 ``task_id`` records which task a duration row belongs to, so the row is deleted
@@ -49,7 +49,7 @@ from xagent.migrations.ddl_lock_retry import (
 )
 
 revision: str = "20261221_tool_duration_task_id"
-down_revision: Union[str, None] = "20261217_tool_call_durations"
+down_revision: Union[str, None] = "20261221_connector_scopes"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

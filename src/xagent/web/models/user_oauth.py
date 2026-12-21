@@ -1,6 +1,7 @@
 import logging
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     Column,
     DateTime,
@@ -153,6 +154,7 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
     expires_at = Column(DateTime(timezone=True), nullable=True)
     token_type = Column(String(50), nullable=True)
     scope = Column(String, nullable=True)
+    scope_decision = Column(JSON(none_as_null=True), nullable=True)
     provider_user_id = Column(
         String, nullable=True
     )  # The user's ID in the provider system

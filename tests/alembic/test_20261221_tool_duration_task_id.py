@@ -45,7 +45,7 @@ from xagent.web.models.tool_call_duration import ToolCallDuration
 engine = engine_fixture
 
 REVISION = "20261221_tool_duration_task_id"
-DOWN_REVISION = "20261217_tool_call_durations"
+DOWN_REVISION = "20261221_connector_scopes"
 TABLE = "tool_call_durations"
 INDEX = "ix_tool_call_durations_task_id"
 MIGRATION = (

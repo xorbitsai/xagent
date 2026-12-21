@@ -2267,3 +2267,23 @@ async def test_artifact_expansion_reaches_react_under_auto_adapters(
 
     assert result["success"] is True
     assert tool.calls == [{"title": "invoice", "body": "expanded body"}]
+
+
+@pytest.mark.asyncio
+async def test_error_only_settlement_is_projected_to_a_bounded_error() -> None:
+    from xagent.core.tools.user_interaction import ToolInteractionSettlement
+
+    wrapper = OutputFilteredToolWrapper(
+        target_tool=_RecordingTool(),
+        max_chars=100,
+        max_fields=100,
+        max_recursion=10,
+    )
+    settlement = ToolInteractionSettlement.failed(error="boom " * 5_000)
+
+    projected = await wrapper._project_settlement_async(settlement)
+
+    assert projected is not None
+    assert projected.result is None
+    assert projected.error != settlement.error
+    assert len(projected.error) < len(settlement.error)

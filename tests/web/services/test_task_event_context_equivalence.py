@@ -988,6 +988,52 @@ def test_skill_selected_exactly_at_the_floor(canonical):
     assert sweep(factory, task_id)[1].selected_skill_name == "csv"
 
 
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_pre_dispatch_failure_straddling_the_floor_keeps_its_batch(
+    canonical, failure_first
+):
+    """A standalone pre-dispatch failure joins its batch on either side.
+
+    The batch id must pull the pre-floor failure when its sibling lands after
+    the floor, and must pull a pre-floor sibling when the failure lands after.
+    """
+    factory, task_id = canonical
+    with factory() as db:
+        say(db, task_id, "covered")
+
+        def pre_dispatch_failure(attempt):
+            fact(
+                db,
+                task_id,
+                "tool_execution_failed",
+                f"{attempt}:failed",
+                {
+                    "data": {
+                        "tool_name": "search",
+                        "tool_call_id": attempt,
+                        "tool_params": {"q": attempt},
+                        "pre_dispatch": True,
+                        "result": {"success": False, "error": "not found"},
+                    }
+                },
+                tool_attempt_id=attempt,
+                assistant_message_id="straddle",
+            )
+
+        if failure_first:
+            pre_dispatch_failure("a")
+            summarize(db, task_id, "s", last_root(db, task_id))
+            call(db, task_id, "straddle", "b")
+            done(db, task_id, "straddle", "b")
+        else:
+            call(db, task_id, "straddle", "a")
+            done(db, task_id, "straddle", "a")
+            summarize(db, task_id, "s", last_root(db, task_id))
+            pre_dispatch_failure("b")
+        db.commit()
+    assert tool_batches(messages(sweep(factory, task_id))) == [["a", "b"]]
+
+
 def test_standalone_pre_dispatch_failure_matches_the_oracle(canonical):
     factory, task_id = canonical
     with factory() as db:

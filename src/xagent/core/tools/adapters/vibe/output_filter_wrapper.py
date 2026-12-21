@@ -338,9 +338,8 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
     def _needs_projection(settled: Any) -> bool:
         from ...user_interaction import ToolInteractionSettlement
 
-        return (
-            isinstance(settled, ToolInteractionSettlement)
-            and settled.result is not None
+        return isinstance(settled, ToolInteractionSettlement) and (
+            settled.result is not None or bool(settled.error)
         )
 
     async def _project_settlement_async(self, settled: Any) -> Any:

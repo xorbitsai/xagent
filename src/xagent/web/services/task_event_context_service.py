@@ -178,6 +178,7 @@ _TOOL_KINDS = frozenset(
 _START_KINDS = frozenset({"tool_execution_start"})
 _ACCEPTED_KINDS = frozenset({"input_accepted"})
 _OUTCOME_KINDS = _TOOL_KINDS - _START_KINDS
+_FAILED_KINDS = frozenset({"tool_execution_failed"})
 
 
 def _page_root_events(
@@ -398,14 +399,32 @@ def _covered_facts_still_used(
         values=unmatched,
     )
     # Batch membership comes from starts: an outcome's own batch id may not
-    # match its start, which the projection must still reject.
+    # match its start, which the projection must still reject. A standalone
+    # pre-dispatch failure after the floor joins its batch without a start.
+    suffix_failures = [
+        e
+        for e in suffix
+        if e.kind in _FAILED_KINDS and _data(e).get("pre_dispatch") is True
+    ]
+    batches = {
+        e.assistant_message_id for e in (*suffix_starts, *early, *suffix_failures)
+    }
     early += _root_events_matching(
         db,
         task_id,
         through=floor,
         kinds=_START_KINDS,
         column=TaskExecutionEvent.assistant_message_id,
-        values={e.assistant_message_id for e in (*suffix_starts, *early)},
+        values=batches,
+    )
+    # A pre-dispatch failure has no start to pull it in by attempt id.
+    early += _root_events_matching(
+        db,
+        task_id,
+        through=floor,
+        kinds=_FAILED_KINDS,
+        column=TaskExecutionEvent.assistant_message_id,
+        values=batches,
     )
     prior += early
     prior += _root_events_matching(

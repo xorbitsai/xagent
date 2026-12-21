@@ -22,7 +22,14 @@ from xagent.core.agent import (
 )
 from xagent.core.agent.context.enrichment import MEMORY_CONTEXT_METADATA_KEY
 from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
-from xagent.core.agent.context.skill_tool import LOADED_SKILLS_METADATA_KEY
+from xagent.core.agent.context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY,
+    RECOVERED_SKILL_ENTRIES_METADATA_KEY,
+    RECOVERED_SKILL_NAMES_METADATA_KEY,
+    SKILL_CONTEXT_METADATA_KEY,
+    SKILL_INDEX_METADATA_KEY,
+)
 from xagent.core.agent.grounding import VALUE_KINDS
 from xagent.core.agent.language import (
     OUTPUT_LANGUAGE_METADATA_KEY,
@@ -643,6 +650,57 @@ async def test_auto_offers_load_skill_when_a_recovered_skill_still_leaves_one_la
         DECISION_TOOL_NAME,
         "load_skill",
     ]
+
+
+@pytest.mark.asyncio
+async def test_auto_drops_recovered_skill_that_overflows_selected_window() -> None:
+    class OneSkillManager:
+        async def list_skills(self) -> list[dict[str, Any]]:
+            return [{"name": "table", "description": "table skill", "when_to_use": ""}]
+
+        async def get_skill(self, name: str) -> dict[str, Any] | None:
+            return None
+
+    llm = FakeLLM(
+        responses=[decision_tool_response("react", "Skill routing decision.")]
+    )
+    llm.context_window = 4096  # type: ignore[attr-defined]
+    context = ExecutionContext(execution_id="auto-window-fit")
+    recovered = "## Available Skill: table\n\n" + "x" * 3000
+    context.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "table", "description": "table skill"}
+    ]
+    context.metadata[SKILL_CONTEXT_METADATA_KEY] = recovered
+    context.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = recovered
+    context.metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = [
+        {"name": "table", "text": recovered}
+    ]
+    context.metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = ["table"]
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = ["table"]
+    context.add_user_message("z" * 3000)
+    pattern = AutoPattern(react_pattern=CapturingChildPattern())  # type: ignore[arg-type]
+
+    result = await pattern.run(
+        context=context,
+        tools=[],
+        llm=llm,
+        skill_manager=OneSkillManager(),
+    )
+
+    assert result["success"] is True
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == []
+    assert [tool["function"]["name"] for tool in llm.calls[0]["tools"]] == [
+        DECISION_TOOL_NAME,
+        "load_skill",
+    ]
+    system = next(
+        message["content"]
+        for message in llm.calls[0]["messages"]
+        if message["role"] == "system"
+    )
+    assert "Available skills:" in system
+    assert "- table: table skill" in system
+    assert "Selected skill guidance" not in system
 
 
 @pytest.mark.asyncio

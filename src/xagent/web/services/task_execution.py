@@ -2995,6 +2995,7 @@ async def execute_task_background(
                 max_context_tokens=model_context_tokens(
                     getattr(agent_service, "llm", None)
                 ),
+                conversation_history=snapshot.conversation_history,
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
             await run_db_io_cancellation_safe(

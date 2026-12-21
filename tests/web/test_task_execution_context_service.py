@@ -7,6 +7,15 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from xagent.core.agent import ExecutionContext
+from xagent.core.agent.context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY,
+    RECOVERED_SKILL_ENTRIES_METADATA_KEY,
+    RECOVERED_SKILL_NAMES_METADATA_KEY,
+    SKILL_CONTEXT_METADATA_KEY,
+    SKILL_INDEX_METADATA_KEY,
+)
 from xagent.web.models.agent import Agent
 from xagent.web.models.database import Base
 from xagent.web.models.model import Model
@@ -678,6 +687,12 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
+        "recovered_skill_entries": [
+            {
+                "name": "translator",
+                "text": "## Available Skill: translator\n\nUse translation workflow.",
+            }
+        ],
         # Without an owner scope the name stays lazy so a personal skill of the
         # same name can still be loaded through the scoped manager.
         "loaded_skill_names": [],
@@ -996,6 +1011,7 @@ async def test_materialize_fails_closed_for_loaded_guidance_without_scope():
     assert state == {
         "messages": [],
         "skill_context": None,
+        "recovered_skill_entries": [],
         "loaded_skill_names": [],
     }
 
@@ -1207,6 +1223,94 @@ async def test_recovered_message_overhead_shrinks_guidance_budget(
     assert with_history["loaded_skill_names"] == []
     assert with_history["skill_context"] is None
     assert without_history["loaded_skill_names"] == ["tiny"]
+
+
+def _context_from_recovery_state(state):
+    context = ExecutionContext(system_prompt="Base prompt.")
+    context.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": name, "description": f"{name} skill"}
+        for name in state["loaded_skill_names"]
+    ]
+    context.metadata[SKILL_CONTEXT_METADATA_KEY] = state["skill_context"]
+    context.metadata[LOADED_SKILLS_METADATA_KEY] = state["loaded_skill_names"]
+    context.metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = state[
+        "recovered_skill_entries"
+    ]
+    context.metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = state["loaded_skill_names"]
+    if state["skill_context"]:
+        context.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = state[
+            "skill_context"
+        ]
+    return context
+
+
+@pytest.mark.asyncio
+async def test_outgoing_fit_omits_skill_past_early_cap_after_large_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skill within the setup cap still yields to a large latest input."""
+    manager = _SkillManager(
+        {"table": {"name": "table", "content": "Use the table workflow. " * 30}}
+    )
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+    state = await context_service.materialize_task_execution_recovery_state(
+        context_service.TaskExecutionRecoverySnapshot(
+            loaded_skill_names=("table",),
+            user_id=7,
+            allowed_skills=("table",),
+        ),
+        max_context_tokens=4096,
+    )
+    assert state["loaded_skill_names"] == ["table"]
+
+    context = _context_from_recovery_state(state)
+    context.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "table", "description": "A table skill"}
+    ]
+    context.add_user_message("z" * 3200)
+    context.fit_recovered_skill_guidance(context_window=4096, tool_schema_bytes=400)
+
+    assert context.metadata[LOADED_SKILLS_METADATA_KEY] == []
+    assert SKILL_CONTEXT_METADATA_KEY not in context.metadata
+    system = context.get_messages_for_llm()[0]["content"]
+    assert "Available skills:" in system
+    assert "- table: A table skill" in system
+    assert "Selected skill guidance" not in system
+
+
+@pytest.mark.asyncio
+async def test_v2_conversation_history_reserved_in_recovery_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _SkillManager({"tiny": {"name": "tiny", "content": "y" * 40}})
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("tiny",),
+        user_id=7,
+        allowed_skills=("tiny",),
+    )
+
+    with_history = await context_service.materialize_task_execution_recovery_state(
+        snapshot,
+        max_context_tokens=4096,
+        conversation_history=({"role": "user", "content": "x" * 1000},),
+    )
+    without_history = await context_service.materialize_task_execution_recovery_state(
+        snapshot,
+        max_context_tokens=4096,
+    )
+
+    assert with_history["loaded_skill_names"] == []
+    assert without_history["loaded_skill_names"] == ["tiny"]
+
+    context = ExecutionContext(system_prompt="Base prompt.")
+    context.add_user_message("x" * 1000)
+    context.fit_recovered_skill_guidance(context_window=8192)
+    outgoing_bytes = sum(
+        len(str(message["content"]).encode("utf-8"))
+        for message in context.get_messages_for_llm()
+    )
+    assert outgoing_bytes <= 8192
 
 
 def test_model_context_tokens_rejects_bool():

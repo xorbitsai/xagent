@@ -40,9 +40,11 @@ from ...language import (
 from ...runtime import (
     LLMCallInterrupted,
     PatternRuntime,
+    model_context_window,
     prepare_llm_for_context,
     resolve_compact_llm,
     resolved_llm_metadata,
+    tool_schema_utf8_bytes,
 )
 from ..base import (
     REQUIRED_TOOL_CALL_FAILURE_REASON,
@@ -860,6 +862,25 @@ class AutoPattern(AgentPattern):
         # This is a whole-loop budget, independent of the parse attempt budget.
         protocol_retries = 0
         while attempt < MAX_DECISION_PARSE_ATTEMPTS:
+            # Fit recovered guidance before the load gate reads loaded names,
+            # so a skill this request drops is offered through load_skill.
+            fit_recovered = getattr(context, "fit_recovered_skill_guidance", None)
+            if callable(fit_recovered):
+                fit_schema_tools = [self._decision_tool_schema()]
+                if load_skill_tool is not None:
+                    fit_schema_tools.append(
+                        self._load_skill_tool_schema(load_skill_tool)
+                    )
+                fit_recovered(
+                    context_window=model_context_window(route_llm),
+                    tool_schema_bytes=tool_schema_utf8_bytes(fit_schema_tools),
+                    extra_turn_text=self._decision_prompt(
+                        tools,
+                        memory_tools_available=memory_tools_available,
+                        skill_loading_available=load_skill_tool is not None,
+                        evidence_state=tool_evidence_state(context),
+                    ),
+                )
             skill_loading_available = self._can_load_another_routing_skill(
                 context=context,
                 load_skill_tool=load_skill_tool,

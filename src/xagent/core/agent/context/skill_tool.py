@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 LOAD_SKILL_TOOL_NAME = "load_skill"
 SKILL_INDEX_METADATA_KEY = "available_skills_index"
 LOADED_SKILLS_METADATA_KEY = "loaded_skills"
+# Cross-turn recovery state: per-skill sections, the names they cover, and the
+# exact rendered text, so a turn can drop recovered guidance without live loads.
+RECOVERED_SKILL_ENTRIES_METADATA_KEY = "recovered_skill_entries"
+RECOVERED_SKILL_NAMES_METADATA_KEY = "recovered_skill_names"
+RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY = "recovered_skill_context_baseline"
 INDEX_ENTRY_MAX_CHARS = 200
 
 

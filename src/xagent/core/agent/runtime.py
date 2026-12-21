@@ -412,6 +412,25 @@ def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
     return metadata
 
 
+def model_context_window(llm: Any) -> int | None:
+    """The positive context window a model handle carries, if any."""
+    for attribute in ("context_window", "recovery_context_window"):
+        window = getattr(llm, attribute, None)
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            return window
+    return None
+
+
+def tool_schema_utf8_bytes(tools: Any) -> int:
+    """Serialized tool-definition bytes, a conservative token upper bound."""
+    if not tools:
+        return 0
+    try:
+        return len(json.dumps(tools, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _budget_cannot_help(exc: Exception) -> bool:
     """True when asking again with a smaller output budget is pointless.
 

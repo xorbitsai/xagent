@@ -786,6 +786,7 @@ async def execute_channel_background(
         recovery = await materialize_task_execution_recovery_state(
             snapshot.execution_recovery,
             max_context_tokens=model_context_tokens(getattr(service, "llm", None)),
+            conversation_history=snapshot.conversation_history,
         )
         apply_task_execution_recovery_state(service, recovery)
         from .file_turn import resolve_turn_file_infos

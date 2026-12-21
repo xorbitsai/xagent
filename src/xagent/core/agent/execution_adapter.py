@@ -13,7 +13,12 @@ from ..task_runtime import (
 from .agent import Agent
 from .attachments import build_image_context_references
 from .budget import BudgetPolicyProvider
-from .context.skill_tool import LOADED_SKILLS_METADATA_KEY
+from .context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY,
+    RECOVERED_SKILL_ENTRIES_METADATA_KEY,
+    RECOVERED_SKILL_NAMES_METADATA_KEY,
+)
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
 from .interruption import (
     INTERRUPTION_REASON_KEY,
@@ -65,6 +70,8 @@ class AgentExecutionConfig:
     conversation_history: list[dict[str, Any]] = field(default_factory=list)
     execution_context_messages: list[dict[str, Any]] = field(default_factory=list)
     recovered_skill_context: str | None = None
+    # Rendered recovered sections, so the turn can drop one that no longer fits.
+    recovered_skill_entries: tuple[tuple[str, str], ...] = ()
     # Skills already materialized for the task; seeded so the index hides them
     # and the model does not load the same guidance twice.
     recovered_loaded_skill_names: tuple[str, ...] = ()
@@ -320,9 +327,21 @@ class AgentExecutionAdapter:
         if include_request_context:
             metadata["request_context"] = dict(request_context or {})
             metadata["selected_skill_context"] = self.config.recovered_skill_context
+            if self.config.recovered_skill_entries:
+                metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = [
+                    {"name": name, "text": text}
+                    for name, text in self.config.recovered_skill_entries
+                ]
             if self.config.recovered_loaded_skill_names:
                 metadata[LOADED_SKILLS_METADATA_KEY] = list(
                     self.config.recovered_loaded_skill_names
+                )
+                metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = list(
+                    self.config.recovered_loaded_skill_names
+                )
+            if self.config.recovered_skill_context:
+                metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = (
+                    self.config.recovered_skill_context
                 )
         preferred_modalities = normalize_input_modalities(
             self.config.preferred_input_modalities

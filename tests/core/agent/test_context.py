@@ -39,6 +39,13 @@ from xagent.core.agent.context.execution import (
     TURN_CONTEXT_HEADER,
     derive_compact_threshold,
 )
+from xagent.core.agent.context.skill_tool import (
+    LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY,
+    RECOVERED_SKILL_ENTRIES_METADATA_KEY,
+    RECOVERED_SKILL_NAMES_METADATA_KEY,
+    SKILL_INDEX_METADATA_KEY,
+)
 from xagent.core.agent.grounding import VALUE_KINDS, step_intent_not_fact_rule
 from xagent.core.agent.language import (
     OUTPUT_LANGUAGE_METADATA_KEY,
@@ -1050,6 +1057,121 @@ def test_get_messages_for_llm_injects_memory_and_skill_context() -> None:
     )
     assert "Selected skill guidance" in system_content
     assert "## Available Skill: docs" in system_content
+
+
+def _seed_recovered_skill(
+    ctx: ExecutionContext, *, name: str, text: str, loaded: list[str]
+) -> None:
+    ctx.metadata[SKILL_CONTEXT_METADATA_KEY] = text
+    ctx.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = text
+    ctx.metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = [{"name": name, "text": text}]
+    ctx.metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = [name]
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = loaded
+
+
+def test_fit_recovered_skill_guidance_drops_skill_behind_large_latest_input() -> None:
+    ctx = ExecutionContext(system_prompt="Base prompt.")
+    ctx.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "table", "description": "A table skill"}
+    ]
+    recovered = "## Available Skill: table\n\n" + "x" * 700
+    _seed_recovered_skill(ctx, name="table", text=recovered, loaded=["table"])
+    ctx.add_user_message("y" * 3200)
+
+    ctx.fit_recovered_skill_guidance(context_window=4096, tool_schema_bytes=400)
+
+    assert ctx.metadata[LOADED_SKILLS_METADATA_KEY] == []
+    assert SKILL_CONTEXT_METADATA_KEY not in ctx.metadata
+    system = ctx.get_messages_for_llm()[0]["content"]
+    assert "Available skills:" in system
+    assert "- table: A table skill" in system
+    assert "Selected skill guidance" not in system
+
+
+def test_fit_recovered_skill_guidance_keeps_live_loaded_skill() -> None:
+    ctx = ExecutionContext(system_prompt="Base prompt.")
+    recovered = "## Available Skill: table\n\n" + "x" * 3000
+    _seed_recovered_skill(ctx, name="table", text=recovered, loaded=["table"])
+    live = "## Available Skill: live\n\nUse the live workflow."
+    ctx.metadata[SKILL_CONTEXT_METADATA_KEY] = f"{recovered}\n\n{live}"
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = ["table", "live"]
+    ctx.add_user_message("y" * 4000)
+
+    ctx.fit_recovered_skill_guidance(context_window=4096)
+
+    assert ctx.metadata[SKILL_CONTEXT_METADATA_KEY] == live
+    assert ctx.metadata[LOADED_SKILLS_METADATA_KEY] == ["live"]
+
+
+def test_fit_recovered_skill_guidance_ignores_unknown_window() -> None:
+    ctx = ExecutionContext(system_prompt="Base prompt.")
+    recovered = "## Available Skill: table\n\n" + "x" * 3000
+    _seed_recovered_skill(ctx, name="table", text=recovered, loaded=["table"])
+
+    ctx.fit_recovered_skill_guidance(context_window=None)
+    ctx.fit_recovered_skill_guidance(context_window=True)  # type: ignore[arg-type]
+
+    assert ctx.metadata[SKILL_CONTEXT_METADATA_KEY] == recovered
+    assert ctx.metadata[LOADED_SKILLS_METADATA_KEY] == ["table"]
+
+
+def test_fit_recovered_skill_guidance_trims_baseline_only_recovery() -> None:
+    ctx = ExecutionContext(system_prompt="Base prompt.")
+    ctx.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "table", "description": "A table skill"}
+    ]
+    recovered = "## Available Skill: table\n\n" + "x" * 700
+    ctx.metadata[SKILL_CONTEXT_METADATA_KEY] = recovered
+    ctx.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = recovered
+    ctx.metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = ["table"]
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = ["table"]
+    ctx.add_user_message("y" * 3200)
+
+    ctx.fit_recovered_skill_guidance(context_window=4096, tool_schema_bytes=400)
+
+    assert SKILL_CONTEXT_METADATA_KEY not in ctx.metadata
+    assert RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY not in ctx.metadata
+    assert RECOVERED_SKILL_ENTRIES_METADATA_KEY not in ctx.metadata
+    assert ctx.metadata[LOADED_SKILLS_METADATA_KEY] == []
+    system = ctx.get_messages_for_llm()[0]["content"]
+    assert "Available skills:" in system
+    assert "- table: A table skill" in system
+    assert "Selected skill guidance" not in system
+
+
+def test_fit_recovered_skill_guidance_deducts_live_tail_from_budget() -> None:
+    ctx = ExecutionContext(system_prompt="Base prompt.")
+    ctx.metadata[SKILL_INDEX_METADATA_KEY] = [
+        {"name": "alpha", "description": "An alpha skill"},
+        {"name": "beta", "description": "A beta skill"},
+    ]
+    recovered = "## Available Skill: alpha\n\n" + "a" * 973
+    live = "## Available Skill: beta\n\n" + "b" * 1974
+    assert len(recovered.encode("utf-8")) == 1000
+    assert len(live.encode("utf-8")) == 2000
+    ctx.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = recovered
+    ctx.metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = [
+        {"name": "alpha", "text": recovered}
+    ]
+    ctx.metadata[RECOVERED_SKILL_NAMES_METADATA_KEY] = ["alpha"]
+    ctx.metadata[SKILL_CONTEXT_METADATA_KEY] = f"{recovered}\n\n{live}"
+    ctx.metadata[LOADED_SKILLS_METADATA_KEY] = ["alpha", "beta"]
+    ctx.add_user_message("hi")
+
+    ctx.fit_recovered_skill_guidance(context_window=8192)
+
+    assert ctx.metadata[SKILL_CONTEXT_METADATA_KEY] == live
+    assert ctx.metadata[LOADED_SKILLS_METADATA_KEY] == ["beta"]
+    assert RECOVERED_SKILL_ENTRIES_METADATA_KEY not in ctx.metadata
+    messages = ctx.get_messages_for_llm()
+    system = messages[0]["content"]
+    assert "- alpha: An alpha skill" in system
+    assert "## Available Skill: alpha" not in system
+    assert "## Available Skill: beta" in system
+    outgoing_bytes = sum(
+        len(str(message["content"]).encode("utf-8")) for message in messages
+    )
+    assert outgoing_bytes <= 8192
 
 
 def test_get_messages_for_llm_can_skip_system_time_context() -> None:

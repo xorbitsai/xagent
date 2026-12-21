@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, cast
@@ -200,6 +200,7 @@ class AgentService:
         self._conversation_history: list[dict[str, Any]] = []
         self._execution_context_messages: list[dict[str, Any]] = []
         self._recovered_skill_context: str | None = None
+        self._recovered_skill_entries: tuple[tuple[str, str], ...] = ()
         self._recovered_loaded_skill_names: tuple[str, ...] = ()
         self.allowed_skills = self._get_allowed_skills_from_config(tool_config)
         self.skill_scope_context = self._get_skill_scope_context_from_config(
@@ -659,6 +660,24 @@ class AgentService:
         if self._execution_adapter is not None:
             self._execution_adapter.config.recovered_skill_context = skill_context
 
+    def set_recovered_skill_entries(self, entries: Sequence[Any] | None) -> None:
+        """Publish per-skill recovered sections so a turn can drop one by name."""
+        normalized: list[tuple[str, str]] = []
+        for entry in entries or ():
+            if isinstance(entry, Mapping):
+                name, text = entry.get("name"), entry.get("text")
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                name, text = entry
+            else:
+                continue
+            if isinstance(text, str) and text.strip():
+                normalized.append((str(name or "").strip(), text))
+        self._recovered_skill_entries = tuple(normalized)
+        if self._execution_adapter is not None:
+            self._execution_adapter.config.recovered_skill_entries = (
+                self._recovered_skill_entries
+            )
+
     def set_recovered_loaded_skill_names(self, names: Sequence[str] | None) -> None:
         """Publish names already materialized so later turns keep them loaded."""
         self._recovered_loaded_skill_names = tuple(normalize_loaded_skill_names(names))
@@ -736,6 +755,9 @@ class AgentService:
             )
             self._execution_adapter.config.recovered_skill_context = (
                 self._recovered_skill_context
+            )
+            self._execution_adapter.config.recovered_skill_entries = (
+                self._recovered_skill_entries
             )
             self._execution_adapter.config.recovered_loaded_skill_names = (
                 self._recovered_loaded_skill_names
@@ -820,6 +842,7 @@ class AgentService:
                 conversation_history=self._conversation_history,
                 execution_context_messages=self._execution_context_messages,
                 recovered_skill_context=self._recovered_skill_context,
+                recovered_skill_entries=self._recovered_skill_entries,
                 recovered_loaded_skill_names=self._recovered_loaded_skill_names,
                 memory_store=self.memory if self.memory_enabled else None,
                 memory_tools_factory=(

@@ -575,6 +575,7 @@ class SlackBotInstance:
                 max_context_tokens=model_context_tokens(
                     getattr(agent_service, "llm", None)
                 ),
+                conversation_history=setup_snapshot.conversation_history,
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
 

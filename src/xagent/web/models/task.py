@@ -436,9 +436,10 @@ class Task(Base):  # type: ignore
     lease_attempt_id = Column(String(64), nullable=True)
 
     # Protocol version of the interaction row that backs this task's
-    # current wait. Four writer groups. The three wait finalizers
-    # (task_execution.py, managed_task_lease.py) write 1 in the settlement
-    # transaction when create() has staged a row, which needs the rollout
+    # current wait. Five writer groups. The three wait finalizers write 1
+    # in the settlement transaction, through
+    # publish_native_clarification_no_commit (task_clarification_publication.py),
+    # when create() has staged a row, which needs the rollout
     # policy to allow native publication; when nothing is published they
     # do not write it. The four legacy-resume injection sites
     # (handle_task_message, execute_resume_background,
@@ -453,7 +454,10 @@ class Task(Base):  # type: ignore
     # (clear_interaction_marker_if_unpaired, task_interaction_close.py).
     # The question cancel terminates the active row and reconciles the
     # column the same way (terminate_active_interaction_for_question_cancel,
-    # task_interaction_close.py). The read surface's consumers gate on
+    # task_interaction_close.py). Redacting a task's content deletes its
+    # interaction rows and clears this column to NULL in the same UPDATE that
+    # blanks its content columns (redact_task_rows, task_deletion.py). The
+    # read surface's consumers gate on
     # status == WAITING_FOR_USER first: a task that left the waiting state
     # by a path with no injection site (task cancel, delete, failure, TTL
     # reclaim, admin cleanup) can carry a stale 1. A later wait that

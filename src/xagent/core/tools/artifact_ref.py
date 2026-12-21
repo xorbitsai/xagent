@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 
 from ..utils.blocking import run_blocking
 from .tool_result_spill import is_valid_spill_filename, read_spill_for_artifact_ref
@@ -37,6 +37,9 @@ _FILE_REF_PATTERN = re.compile(
 _REF_CANDIDATE_PATTERN = re.compile(r"[A-Za-z0-9._/:%?\-\\\x00-\x08\x0e-\x1f\x7f]*\Z")
 
 _UNAVAILABLE = "xagent-artifact reference is unavailable"
+
+# Omitted spill_workspace keeps the historical single-workspace behavior.
+_INHERIT_WORKSPACE: object = object()
 
 _ARTIFACT_REF_EXPANDED: ContextVar[bool] = ContextVar(
     "xagent_artifact_ref_expanded", default=False
@@ -114,6 +117,7 @@ def resolve_artifact_refs(
     args: Mapping[str, Any],
     *,
     workspace: "TaskWorkspace | None",
+    spill_workspace: "TaskWorkspace | None | object" = _INHERIT_WORKSPACE,
     spill_root: Path | None,
     allow_file_refs: bool = True,
     allow_spill_refs: bool = True,
@@ -126,11 +130,17 @@ def resolve_artifact_refs(
     filtering. Raises :class:`ArtifactRefError` with a bounded, path-free
     message for any reference that is malformed, unauthorized, unavailable,
     oversized, or not valid UTF-8. ``max_bytes`` bounds the total expanded text
-    across the call.
+    across the call. ``spill_workspace`` authorizes spill reads independently
+    of ``workspace``; omitting it derives both from ``workspace``.
     """
 
     access = _RefAccess(
-        workspace=workspace,
+        file_workspace=workspace,
+        spill_workspace=(
+            workspace
+            if spill_workspace is _INHERIT_WORKSPACE
+            else cast("TaskWorkspace | None", spill_workspace)
+        ),
         spill_root=spill_root,
         allow_file_refs=allow_file_refs,
         allow_spill_refs=allow_spill_refs,
@@ -146,6 +156,7 @@ async def resolve_artifact_refs_async(
     args: Mapping[str, Any],
     *,
     workspace: "TaskWorkspace | None",
+    spill_workspace: "TaskWorkspace | None | object" = _INHERIT_WORKSPACE,
     spill_root: Path | None,
     allow_file_refs: bool = True,
     allow_spill_refs: bool = True,
@@ -157,6 +168,7 @@ async def resolve_artifact_refs_async(
         resolve_artifact_refs,
         args,
         workspace=workspace,
+        spill_workspace=spill_workspace,
         spill_root=spill_root,
         allow_file_refs=allow_file_refs,
         allow_spill_refs=allow_spill_refs,
@@ -166,7 +178,8 @@ async def resolve_artifact_refs_async(
 
 @dataclass(frozen=True)
 class _RefAccess:
-    workspace: "TaskWorkspace | None"
+    file_workspace: "TaskWorkspace | None"
+    spill_workspace: "TaskWorkspace | None"
     spill_root: Path | None
     allow_file_refs: bool
     allow_spill_refs: bool
@@ -202,14 +215,16 @@ def _resolve_string(value: str, *, access: _RefAccess, budget: list[int]) -> str
                 "xagent-artifact://file references require a bound read_file "
                 "tool in this tool set"
             )
-        raw = _read_file_ref(ref_id, access.workspace, budget[0])
+        raw = _read_file_ref(ref_id, access.file_workspace, budget[0])
     else:
         if not access.allow_spill_refs:
             raise ArtifactRefError(
                 "xagent-artifact://spill references require a bound "
                 "read_tool_result tool in this tool set"
             )
-        raw = _read_spill_ref(ref_id, access.workspace, access.spill_root, budget[0])
+        raw = _read_spill_ref(
+            ref_id, access.spill_workspace, access.spill_root, budget[0]
+        )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:

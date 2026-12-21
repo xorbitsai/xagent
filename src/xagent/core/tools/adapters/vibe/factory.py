@@ -960,8 +960,8 @@ class ToolFactory:
 
         An SDK allowlist can drop a reader after wrapping, and a wrapper may be
         shared by independently configured sets, so the passed wrappers are
-        never rebound in place. Each clone's input spill root comes from the
-        effective reader, leaving the writer's own spill target untouched.
+        never rebound in place. Each clone gets the reader that authorizes its
+        own reference kind, leaving the writer's own spill target untouched.
         """
         unwrapped = [ToolFactory._unwrap_output_filter(tool) for tool in tools]
         file_workspace = ToolFactory._resolve_artifact_workspace(
@@ -969,13 +969,6 @@ class ToolFactory:
         )
         spill_workspace = ToolFactory._resolve_artifact_workspace(
             unwrapped, SPILL_READ_TOOL_NAME
-        )
-        workspace = file_workspace if file_workspace is not None else spill_workspace
-        # Input spill refs read from the reader's directory, not the writer's.
-        spill_root = (
-            Path(spill_dir_for_workspace(spill_workspace.workspace_dir))
-            if spill_workspace is not None
-            else None
         )
         synced: list[Tool] = []
         for tool in tools:
@@ -986,11 +979,11 @@ class ToolFactory:
             is_spill_reader = tool.name == SPILL_READ_TOOL_NAME
             synced.append(
                 tool.with_artifact_ref_permissions(
-                    artifact_workspace=None if is_spill_reader else workspace,
+                    file_workspace=None if is_spill_reader else file_workspace,
+                    spill_workspace=None if is_spill_reader else spill_workspace,
                     allow_file_refs=file_workspace is not None and not is_spill_reader,
                     allow_spill_refs=spill_workspace is not None
                     and not is_spill_reader,
-                    artifact_spill_root=None if is_spill_reader else spill_root,
                 )
             )
         return synced

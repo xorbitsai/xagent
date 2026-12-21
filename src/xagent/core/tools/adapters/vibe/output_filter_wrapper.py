@@ -8,8 +8,10 @@ import asyncio
 import copy
 import inspect
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Type
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Type
 
 from pydantic import BaseModel
 
@@ -26,6 +28,7 @@ from ...tool_result_spill import (
     SpillRunBudget,
     SpillTarget,
     is_classified_tool_failure,
+    spill_dir_for_workspace,
     spill_oversized_values,
     strip_reserved_spill_key,
 )
@@ -41,6 +44,12 @@ if TYPE_CHECKING:
     from .base import ToolCategory
 
 logger = logging.getLogger(__name__)
+
+# Inner wrappers already reached by an outer wrapper's expansion forward args
+# verbatim for the rest of that dispatch.
+_SUPPRESSED_ARTIFACT_REF_WRAPPERS: ContextVar[frozenset[int]] = ContextVar(
+    "_suppressed_artifact_ref_wrappers", default=frozenset()
+)
 
 _INTERACTION_DISPLAY_KEYS = frozenset(
     {
@@ -130,11 +139,11 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         self._spill_target = spill_target
         self._spill_run_budget = spill_run_budget or SpillRunBudget()
         self._artifact_workspace = artifact_workspace
+        self._spill_artifact_workspace = artifact_workspace
         self._allow_file_refs = allow_file_refs
         self._allow_spill_refs = allow_spill_refs
         # Unbound: the input read root falls back to the writer's spill target.
-        self._bound_artifact_spill_root: Path | None = None
-        self._has_bound_artifact_spill_root = False
+        self._has_bound_spill_workspace = False
 
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
@@ -142,23 +151,23 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
     def with_artifact_ref_permissions(
         self,
         *,
-        artifact_workspace: Optional["TaskWorkspace"],
+        file_workspace: Optional["TaskWorkspace"],
+        spill_workspace: Optional["TaskWorkspace"],
         allow_file_refs: bool,
         allow_spill_refs: bool,
-        artifact_spill_root: Path | None = None,
     ) -> "OutputFilteredToolWrapper":
         """Return a shallow clone bound to this set's reference authority.
 
         Never mutates this wrapper: callers may share it across tool sets.
-        ``artifact_spill_root`` is the input reader's directory, kept apart
-        from the writer's spill target.
+        Spill authorization and the spill directory both come from the one
+        ``spill_workspace`` binding.
         """
         clone = copy.copy(self)
-        clone._artifact_workspace = artifact_workspace
+        clone._artifact_workspace = file_workspace
+        clone._spill_artifact_workspace = spill_workspace
+        clone._has_bound_spill_workspace = True
         clone._allow_file_refs = allow_file_refs
         clone._allow_spill_refs = allow_spill_refs
-        clone._bound_artifact_spill_root = artifact_spill_root
-        clone._has_bound_artifact_spill_root = True
         return clone
 
     @property
@@ -204,20 +213,52 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         """Execute tool synchronously with output filtering."""
-        result = self._target.run_json_sync(self._expand_artifact_refs(args))
+        if id(self) in _SUPPRESSED_ARTIFACT_REF_WRAPPERS.get():
+            result = self._target.run_json_sync(args)
+            return self._filter_result(result)
+        expanded = self._expand_artifact_refs(args)
+        with self._suppress_nested_artifact_ref_wrappers():
+            result = self._target.run_json_sync(expanded)
         return self._filter_result(result)
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         """Execute tool asynchronously with output filtering."""
-        expanded = await self._expand_artifact_refs_async(args)
-        if expanded is args:
+        if id(self) in _SUPPRESSED_ARTIFACT_REF_WRAPPERS.get():
             result = await self._target.run_json_async(args)
-        else:
-            # Approval scope is re-read inside the target; this marks the
-            # dispatch so a gate that becomes in scope still refuses it.
-            with expanded_artifact_ref_context():
-                result = await self._target.run_json_async(expanded)
+            return await self._filter_result_async(result)
+        expanded = await self._expand_artifact_refs_async(args)
+        with self._suppress_nested_artifact_ref_wrappers():
+            if expanded is args:
+                result = await self._target.run_json_async(args)
+            else:
+                # Approval scope is re-read inside the target; this marks the
+                # dispatch so a gate that becomes in scope still refuses it.
+                with expanded_artifact_ref_context():
+                    result = await self._target.run_json_async(expanded)
         return await self._filter_result_async(result)
+
+    @contextmanager
+    def _suppress_nested_artifact_ref_wrappers(self) -> Iterator[None]:
+        """Mark this dispatch's inner output-filter wrappers as already expanded."""
+
+        nested_ids: set[int] = set()
+        seen: set[int] = {id(self)}
+        current: Any = getattr(self, "_target", None)
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if isinstance(current, OutputFilteredToolWrapper):
+                nested_ids.add(id(current))
+            current = getattr(current, "_target", None)
+        if not nested_ids:
+            yield
+            return
+        token = _SUPPRESSED_ARTIFACT_REF_WRAPPERS.set(
+            _SUPPRESSED_ARTIFACT_REF_WRAPPERS.get() | nested_ids
+        )
+        try:
+            yield
+        finally:
+            _SUPPRESSED_ARTIFACT_REF_WRAPPERS.reset(token)
 
     def _expand_artifact_refs(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
         """Expand exact artifact references before the target sees them.
@@ -231,6 +272,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         return resolve_artifact_refs(
             args,
             workspace=self._artifact_workspace,
+            spill_workspace=self._spill_artifact_workspace,
             spill_root=self._artifact_spill_root,
             allow_file_refs=self._allow_file_refs,
             allow_spill_refs=self._allow_spill_refs,
@@ -250,6 +292,7 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         return await resolve_artifact_refs_async(
             args,
             workspace=self._artifact_workspace,
+            spill_workspace=self._spill_artifact_workspace,
             spill_root=self._artifact_spill_root,
             allow_file_refs=self._allow_file_refs,
             allow_spill_refs=self._allow_spill_refs,
@@ -257,8 +300,12 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     @property
     def _artifact_spill_root(self) -> Path | None:
-        if self._has_bound_artifact_spill_root:
-            return self._bound_artifact_spill_root
+        if self._has_bound_spill_workspace:
+            if self._spill_artifact_workspace is None:
+                return None
+            return Path(
+                spill_dir_for_workspace(self._spill_artifact_workspace.workspace_dir)
+            )
         if self._spill_target is None:
             return None
         return Path(self._spill_target.spill_dir)

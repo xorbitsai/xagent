@@ -1044,3 +1044,147 @@ async def test_add_tool_binds_the_added_spill_reader_read_root(tmp_path: Path) -
         {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
     )
     assert writer.written == ["stored"]
+
+
+def _independent_workspace(tmp_path: Path, name: str) -> TaskWorkspace:
+    return TaskWorkspace(name, str(tmp_path / name))
+
+
+def _denied_workspace(tmp_path: Path, name: str) -> TaskWorkspace:
+    workspace = _independent_workspace(tmp_path, name)
+    workspace.owner_user_id = 7
+    workspace.db_task_id = 10
+    workspace.file_operation_access_version = 99
+    return workspace
+
+
+def _register(workspace: TaskWorkspace, name: str, content: bytes) -> str:
+    path = workspace.temp_dir / name
+    path.write_bytes(content)
+    return workspace.register_internal_file(str(path))
+
+
+def _echo_with_readers(
+    file_workspace: TaskWorkspace | None,
+    spill_workspace: TaskWorkspace | None,
+    calls: list[str],
+) -> OutputFilteredToolWrapper:
+    readers = []
+    if file_workspace is not None:
+        readers.extend(
+            tool
+            for tool in WorkspaceFileTools(file_workspace).get_tools()
+            if tool.name == "read_file"
+        )
+    if spill_workspace is not None:
+        readers.extend(
+            tool
+            for tool in WorkspaceFileTools(spill_workspace).get_tools()
+            if tool.name == SPILL_READ_TOOL_NAME
+        )
+    tools = ToolFactory._apply_output_filters(
+        [*readers, _echo_tool(calls)], _FilterConfig()
+    )
+    return next(tool for tool in tools if tool.name == "echo")
+
+
+async def test_spill_ref_authorizes_against_the_spill_reader_workspace(
+    tmp_path: Path,
+) -> None:
+    file_workspace = _independent_workspace(tmp_path, "file_ws")
+    file_id = _register(file_workspace, "note.txt", b"payload")
+    spill_workspace = _denied_workspace(tmp_path, "spill_ws")
+    root = Path(spill_dir_for_workspace(spill_workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    calls: list[str] = []
+    echo = _echo_with_readers(file_workspace, spill_workspace, calls)
+
+    await echo.run_json_async({"body": f"xagent-artifact://file/{file_id}"})
+    with pytest.raises(ArtifactRefError, match="unavailable"):
+        await echo.run_json_async({"body": f"xagent-artifact://spill/{name}"})
+
+    assert calls == ["payload"]
+
+
+async def test_file_ref_authorizes_against_the_file_reader_workspace(
+    tmp_path: Path,
+) -> None:
+    file_workspace = _denied_workspace(tmp_path, "file_ws")
+    file_id = _register(file_workspace, "note.txt", b"payload")
+    spill_workspace = _independent_workspace(tmp_path, "spill_ws")
+    root = Path(spill_dir_for_workspace(spill_workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    calls: list[str] = []
+    echo = _echo_with_readers(file_workspace, spill_workspace, calls)
+
+    with pytest.raises(ArtifactRefError, match="unavailable"):
+        await echo.run_json_async({"body": f"xagent-artifact://file/{file_id}"})
+    await echo.run_json_async({"body": f"xagent-artifact://spill/{name}"})
+
+    assert calls == ["stored"]
+
+
+def _nested_via_factory(
+    workspace: TaskWorkspace,
+) -> tuple[OutputFilteredToolWrapper, _RecordingTool, OutputFilteredToolWrapper]:
+    leaf = _RecordingTool()
+    inner = OutputFilteredToolWrapper(leaf, 1000, 50, 5, artifact_workspace=workspace)
+    readers = [
+        tool
+        for tool in WorkspaceFileTools(workspace).get_tools()
+        if tool.name == "read_file"
+    ]
+    tools = ToolFactory._apply_output_filters([inner, *readers], _FilterConfig())
+    return next(tool for tool in tools if tool.name == "echo"), leaf, inner
+
+
+def _nested_direct(
+    workspace: TaskWorkspace,
+) -> tuple[OutputFilteredToolWrapper, _RecordingTool, OutputFilteredToolWrapper]:
+    leaf = _RecordingTool()
+    inner = OutputFilteredToolWrapper(leaf, 1000, 50, 5, artifact_workspace=workspace)
+    outer = OutputFilteredToolWrapper(inner, 1000, 50, 5, artifact_workspace=workspace)
+    return outer, leaf, inner
+
+
+@pytest.mark.parametrize("nested_via", ["factory", "direct"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_nested_wrappers_expand_references_only_once(
+    tmp_path: Path, nested_via: str, use_async: bool
+) -> None:
+    workspace = _independent_workspace(tmp_path, "ws")
+    inner_text = "inner payload"
+    file_b = _register(workspace, "b.txt", inner_text.encode())
+    file_a = _register(workspace, "a.txt", f"xagent-artifact://file/{file_b}".encode())
+    if nested_via == "factory":
+        outer, leaf, inner = _nested_via_factory(workspace)
+    else:
+        outer, leaf, inner = _nested_direct(workspace)
+
+    args = {"body": f"xagent-artifact://file/{file_a}"}
+    if use_async:
+        await outer.run_json_async(args)
+    else:
+        outer.run_json_sync(args)
+
+    assert leaf.calls == [{"body": f"xagent-artifact://file/{file_b}"}]
+
+    # An inner wrapper reached outside this dispatch is still not suppressed.
+    await inner.run_json_async({"body": f"xagent-artifact://file/{file_b}"})
+    assert leaf.calls[-1] == {"body": inner_text}
+
+
+async def test_outer_refusal_precedes_stale_inner_grant(tmp_path: Path) -> None:
+    workspace = _independent_workspace(tmp_path, "ws")
+    file_id = _register(workspace, "note.txt", b"payload")
+    leaf = _RecordingTool()
+    inner = OutputFilteredToolWrapper(
+        leaf, 1000, 50, 5, artifact_workspace=workspace, allow_file_refs=True
+    )
+    tools = ToolFactory._apply_output_filters([inner], _FilterConfig())
+    outer = next(tool for tool in tools if tool.name == "echo")
+
+    with pytest.raises(ArtifactRefError, match="read_file"):
+        await outer.run_json_async({"body": f"xagent-artifact://file/{file_id}"})
+
+    assert leaf.calls == []

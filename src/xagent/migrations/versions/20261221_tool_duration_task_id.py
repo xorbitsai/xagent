@@ -9,20 +9,35 @@ together with that task's execution records. It is nullable, and it is not a
 foreign key: a foreign key would make this upgrade lock the table and then
 ``tasks``, the opposite of the order a writer uses, which can deadlock.
 
-Existing rows get no value and nothing is deleted here. The prune loop deletes
-rows without a task on its next run, so the statistics start again from zero.
+Existing rows get no value and nothing is deleted here. The next successful run
+of the prune loop deletes rows without a task, so from then on the statistics
+hold only calls whose task is known.
 
 MIGRATION_OVERLAP_REVIEW: the change is additive. A release that does not know
 the column keeps working on this schema: it inserts rows without it, which
-read as NULL, and it never selects it. Those rows are deleted by the next prune
-of a release that knows the column. There is no backfill, so nothing races the
-older release's writes. PostgreSQL DDL runs under a five-second lock_timeout
-with two bounded retries, so a long transaction on ``tool_call_durations`` makes
-the revision fail instead of queueing every writer of the table behind it. The
-index is built non-concurrently: the table holds at most 30 days of rows and
-has no foreign keys. SQLite uses the normal add/drop path.
+read as NULL, and it never selects it. The next successful prune of a release
+that knows the column deletes those rows. There is no backfill, so nothing races
+the older release's writes. The older release's deletes do not know the column
+either. When it deletes a task, clears its content or expires its execution
+records, the rows a newer release wrote for that task stay, and count in the
+statistics, until they are 30 days old.
+
+PostgreSQL adds the column under a five-second lock_timeout with two bounded
+retries, so a long transaction on ``tool_call_durations`` makes the revision fail
+instead of queueing every writer of the table behind it. The index is built with
+``CONCURRENTLY`` outside a transaction, so writers continue during the build
+whatever the size of the table. The build waits for older transactions in the
+database, and this revision sets no lock_timeout for it: the wait blocks no
+writer, and giving up would leave an invalid index. After a failure, run the
+migration again. It keeps the column and replaces an index that is invalid or
+on another column.
+
+The downgrade drops the index with a plain ``DROP INDEX`` under the same
+lock_timeout, because dropping the column needs the same exclusive lock anyway.
+SQLite uses the normal add/drop path.
 """
 
+from contextlib import nullcontext
 from typing import Sequence, Union
 
 import sqlalchemy as sa
@@ -43,9 +58,13 @@ COLUMN = "task_id"
 INDEX = "ix_tool_call_durations_task_id"
 
 _PG_ADD_COLUMN = f"ALTER TABLE {TABLE} ADD COLUMN {COLUMN} INTEGER"
-_PG_CREATE_INDEX = f"CREATE INDEX {INDEX} ON {TABLE} ({COLUMN})"
 _PG_DROP_INDEX = f"DROP INDEX {INDEX}"
 _PG_DROP_COLUMN = f"ALTER TABLE {TABLE} DROP COLUMN {COLUMN}"
+
+_PG_INDEX_IS_VALID = sa.text(
+    "SELECT indisvalid FROM pg_catalog.pg_index "
+    "WHERE indexrelid = pg_catalog.to_regclass(:name)"
+)
 
 _LOCK_TIMEOUT = "5s"
 _LOCK_RETRY_DELAYS = (2.0, 4.0)
@@ -80,6 +99,25 @@ def _existing_names() -> set[str] | None:
     }
 
 
+def _index_is_usable() -> bool:
+    """Whether the existing index covers the column and finished building.
+
+    An interrupted concurrent build leaves an index that has the right name and
+    columns but is marked invalid, and that PostgreSQL never reads.
+    """
+    bind = op.get_bind()
+    (columns,) = [
+        index["column_names"]
+        for index in sa.inspect(bind).get_indexes(TABLE)
+        if index["name"] == INDEX
+    ]
+    if columns != [COLUMN]:
+        return False
+    if bind.dialect.name != "postgresql":
+        return True
+    return bool(bind.execute(_PG_INDEX_IS_VALID, {"name": INDEX}).scalar_one())
+
+
 def upgrade() -> None:
     context = op.get_context()
     # Offline SQL cannot inspect: emit every statement against a bare table.
@@ -92,11 +130,13 @@ def upgrade() -> None:
             _pg(_PG_ADD_COLUMN)
         else:
             op.add_column(TABLE, sa.Column(COLUMN, sa.Integer(), nullable=True))
-    if INDEX not in existing:
-        if postgresql:
-            _pg(_PG_CREATE_INDEX)
-        else:
-            op.create_index(INDEX, TABLE, [COLUMN])
+    if INDEX in existing and _index_is_usable():
+        return
+    # PostgreSQL refuses a concurrent build inside a transaction.
+    with context.autocommit_block() if postgresql else nullcontext():
+        if INDEX in existing:
+            op.drop_index(INDEX, table_name=TABLE, postgresql_concurrently=True)
+        op.create_index(INDEX, TABLE, [COLUMN], postgresql_concurrently=True)
 
 
 def downgrade() -> None:

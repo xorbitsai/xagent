@@ -124,9 +124,17 @@ def load_tool_duration_stats(
     tools with at least ``min_samples`` of them. A database error is raised,
     never reported as an empty list.
 
-    Calls of a deleted task are gone, so they are not counted, and when the
-    retention of execution records is shorter than the window only the calls
-    within that retention are seen.
+    All rows of a task are deleted together: when the task or its content is
+    deleted, and when its execution records expire, which depends on the task's
+    last activity and not on when each call finished. ``window_days`` filters
+    the remaining rows by finish time, so an old call of a recently active task
+    still counts.
+
+    Two kinds of rows count for longer. A row without a task, written before the
+    task column existed or by a release that does not write it, counts until the
+    next successful prune. When such a release deletes a task, clears its content
+    or expires its execution records during a rolling upgrade, the rows a newer
+    release wrote for that task count until they are 30 days old.
 
     Every call queries the database. A caller on the path of a tool call must
     keep the result and reuse it.

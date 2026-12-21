@@ -910,9 +910,17 @@ async def get_tool_durations(
     so fast failures can pull the percentiles down: read them together with
     ``sample_count`` and ``success_rate``.
 
-    Calls of a deleted session are no longer counted. When execution records
-    are kept for less than ``window_days``, only the calls within that
-    retention are seen.
+    All calls of a task stop counting together: when the task or its content is
+    deleted, and when its execution records expire, which depends on the task's
+    last activity and not on when each call finished. ``window_days`` filters
+    the remaining calls by finish time, so an old call of a recently active task
+    still counts.
+
+    After an upgrade from a release that does not record the task of a call, two
+    kinds of calls count for longer. Calls that release recorded count until the
+    next successful hourly cleanup. If that release deletes a task, clears its
+    content or expires its execution records while both releases run, the calls
+    the newer release recorded for that task count until they are 30 days old.
     """
     if not is_admin_user(current_user):
         raise HTTPException(status_code=403, detail="Admin privileges required")

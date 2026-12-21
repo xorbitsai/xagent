@@ -7,6 +7,9 @@ which reads ``XAGENT_TEST_POSTGRES_URL`` and skips when it is unset.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
@@ -18,6 +21,7 @@ from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+from tests.alembic.lock_retry_support import counting, held_lock
 from tests.alembic.test_20261217_add_tool_call_durations import INDEX as OLD_INDEX
 from tests.alembic.test_20261217_add_tool_call_durations import (
     _commit,
@@ -30,6 +34,7 @@ from tests.shared.postgres_disposable import (
     load_migration_module,
 )
 from xagent.db.config import create_alembic_config
+from xagent.migrations.ddl_lock_retry import LOCK_NOT_AVAILABLE
 from xagent.web.models.database import Base
 from xagent.web.models.tool_call_duration import ToolCallDuration
 
@@ -205,7 +210,9 @@ def test_upgrade_and_downgrade_can_be_repeated(engine: sa.Engine) -> None:
         new = _shape(connection)
     assert "task_id" in new["columns"]  # type: ignore[operator]
 
-    _run(engine, "upgrade")
+    with counting(engine, "INDEX") as index_statements:
+        _run(engine, "upgrade")
+    assert index_statements == []
     with engine.connect() as connection:
         assert _shape(connection) == new
 
@@ -217,19 +224,14 @@ def test_upgrade_and_downgrade_can_be_repeated(engine: sa.Engine) -> None:
 def test_offline_sql_adds_and_removes_the_same_column(engine: sa.Engine) -> None:
     config = create_alembic_config(engine)
 
-    def run_script(connection: sa.Connection) -> None:
-        for statement in config.output_buffer.getvalue().split(";"):
-            # The script brackets each PostgreSQL statement with session
-            # settings and transaction control a live connection already has.
-            if statement.strip().upper().split()[:1] in (
-                ["SET"],
-                ["RESET"],
-                ["COMMIT"],
-                ["BEGIN"],
-                [],
-            ):
-                continue
-            connection.exec_driver_sql(statement)
+    def run_script() -> None:
+        # Every statement runs as written, transaction control included, the way
+        # psql runs the file: PostgreSQL refuses a concurrent build between BEGIN
+        # and COMMIT.
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as raw:
+            for statement in config.output_buffer.getvalue().split(";"):
+                if statement.strip():
+                    raw.exec_driver_sql(statement)
         config.output_buffer = StringIO()
 
     with engine.connect() as connection:
@@ -240,41 +242,189 @@ def test_offline_sql_adds_and_removes_the_same_column(engine: sa.Engine) -> None
         command.stamp(config, DOWN_REVISION)
         _commit(connection)
 
-        config.output_buffer = StringIO()
-        command.upgrade(config, f"{DOWN_REVISION}:{REVISION}", sql=True)
-        run_script(connection)
+    config.output_buffer = StringIO()
+    command.upgrade(config, f"{DOWN_REVISION}:{REVISION}", sql=True)
+    run_script()
+    with engine.connect() as connection:
         assert _shape(connection) == new
 
-        command.downgrade(config, f"{REVISION}:{DOWN_REVISION}", sql=True)
-        run_script(connection)
+    command.downgrade(config, f"{REVISION}:{DOWN_REVISION}", sql=True)
+    run_script()
+    with engine.connect() as connection:
         assert _shape(connection) == old
 
 
-@pytest.mark.parametrize("step", ["upgrade", "downgrade"])
-def test_offline_postgresql_sql_bounds_every_statement_with_a_lock_timeout(
-    step: str,
-) -> None:
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        (
+            "upgrade",
+            [
+                "BEGIN",
+                "COMMIT",
+                "SET lock_timeout = '5s'",
+                "ALTER TABLE tool_call_durations ADD COLUMN task_id INTEGER",
+                "RESET lock_timeout",
+                "BEGIN",
+                "COMMIT",
+                f"CREATE INDEX CONCURRENTLY {INDEX} ON tool_call_durations (task_id)",
+                "BEGIN",
+                "COMMIT",
+            ],
+        ),
+        (
+            "downgrade",
+            [
+                "BEGIN",
+                "COMMIT",
+                "SET lock_timeout = '5s'",
+                f"DROP INDEX {INDEX}",
+                "RESET lock_timeout",
+                "BEGIN",
+                "COMMIT",
+                "SET lock_timeout = '5s'",
+                "ALTER TABLE tool_call_durations DROP COLUMN task_id",
+                "RESET lock_timeout",
+                "BEGIN",
+                "COMMIT",
+            ],
+        ),
+    ],
+)
+def test_offline_postgresql_statements(step: str, expected: list[str]) -> None:
     migration = load_migration_module(MIGRATION)
     buffer = StringIO()
     context = MigrationContext.configure(
         dialect_name="postgresql", opts={"as_sql": True, "output_buffer": buffer}
     )
-    with Operations.context(context):
+    with Operations.context(context), context.begin_transaction():
         getattr(migration, step)()
-    sql = buffer.getvalue()
-    expected = (
-        ["ADD COLUMN task_id", f"CREATE INDEX {INDEX}"]
-        if step == "upgrade"
-        else [f"DROP INDEX {INDEX}", "DROP COLUMN task_id"]
-    )
-    positions = [sql.index(fragment) for fragment in expected]
-    assert positions == sorted(positions)
-    assert sql.count("SET lock_timeout = '5s'") == len(expected)
+    statements = [part.strip() for part in buffer.getvalue().split(";")]
+    assert [statement for statement in statements if statement] == expected
+
+
+def test_an_index_on_another_column_is_replaced(engine: sa.Engine) -> None:
+    table = _frozen_table()
+    table.append_column(sa.Column("task_id", sa.Integer(), nullable=True))
+    sa.Index(INDEX, table.c.tool_name)
+    table.create(engine)
+
+    _run(engine, "upgrade")
+
+    with engine.connect() as connection:
+        assert _shape(connection)["indexes"] == {
+            OLD_INDEX: ["finished_at", "tool_name"],
+            INDEX: ["task_id"],
+        }
+
+
+@pytest.fixture
+def pg_engine() -> Iterator[sa.Engine]:
+    with disposable_database_factory("xagent_tool_duration_task_id") as make:
+        yield make("m")
+
+
+def _index_is_valid(connection: sa.Connection) -> bool | None:
+    return connection.execute(
+        sa.text(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+        ),
+        {"name": INDEX},
+    ).scalar_one_or_none()
 
 
 @pytest.mark.postgresql
-def test_postgresql_statements_go_through_the_lock_retry_helper(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_failed_index_build_is_repaired_by_the_next_run(
+    pg_engine: sa.Engine,
+) -> None:
+    config = create_alembic_config(pg_engine)
+    with pg_engine.connect() as connection:
+        _, new = _prepare(connection)
+        _table(with_task_id=False).create(connection)
+        # The build inherits the session's lock timeout, so it gives up on the
+        # open transaction below instead of waiting for it.
+        connection.execute(sa.text("SET lock_timeout = '200ms'"))
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+
+        # An old snapshot takes no lock on the table: the column is added, and
+        # only the build has to wait for the snapshot.
+        with pg_engine.connect().execution_options(
+            isolation_level="REPEATABLE READ"
+        ) as reader:
+            reader.execute(sa.text("SELECT count(*) FROM alembic_version"))
+            with pytest.raises(sa.exc.OperationalError) as failure:
+                command.upgrade(config, REVISION)
+            assert failure.value.orig.pgcode == LOCK_NOT_AVAILABLE
+        connection.rollback()
+
+        assert _shape(connection) == new
+        assert _index_is_valid(connection) is False
+        assert connection.execute(
+            sa.text("SELECT version_num FROM alembic_version")
+        ).scalars().all() == [DOWN_REVISION]
+        _commit(connection)
+
+        with counting(pg_engine, "INDEX") as index_statements:
+            command.upgrade(config, REVISION)
+        _commit(connection)
+        # Neither statement may block writers, so both are concurrent.
+        assert [statement.strip() for statement in index_statements] == [
+            f"DROP INDEX CONCURRENTLY {INDEX}",
+            f"CREATE INDEX CONCURRENTLY {INDEX} ON tool_call_durations (task_id)",
+        ]
+        assert _shape(connection) == new
+        assert _index_is_valid(connection) is True
+
+
+@pytest.mark.postgresql
+def test_rows_are_written_while_the_index_is_built(pg_engine: sa.Engine) -> None:
+    table = _table(with_task_id=True)
+    table.create(pg_engine)
+    (index,) = [i for i in table.indexes if i.name == INDEX]
+    index.drop(pg_engine)
+
+    building = sa.text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND query LIKE 'CREATE INDEX%' AND wait_event_type = 'Lock'"
+    )
+    # An open writer transaction holds the build at a known point, however it is
+    # built. It ends before the pool waits for the thread.
+    with ThreadPoolExecutor(max_workers=1) as pool, held_lock(pg_engine, TABLE) as held:
+        build = pool.submit(_run, pg_engine, "upgrade")
+        with pg_engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as observer:
+            deadline = time.monotonic() + 30
+            while not observer.execute(building).scalar_one():
+                assert not build.done(), build.result()
+                assert time.monotonic() < deadline, "the build never started to wait"
+                time.sleep(0.02)
+
+        with pg_engine.begin() as writer:
+            writer.execute(sa.text("SET LOCAL lock_timeout = '1s'"))
+            writer.execute(
+                table.insert().values(
+                    tool_name="search",
+                    duration_ms=12,
+                    success=True,
+                    finished_at=datetime.now(timezone.utc),
+                    task_id=7,
+                )
+            )
+        assert not build.done()
+        held.rollback()
+        build.result(timeout=30)
+
+    with pg_engine.connect() as connection:
+        assert _index_is_valid(connection) is True
+
+
+@pytest.mark.postgresql
+def test_postgresql_table_locks_go_through_the_lock_retry_helper(
+    pg_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     migration = load_migration_module(MIGRATION)
     calls: list[tuple[str, str]] = []
@@ -285,19 +435,16 @@ def test_postgresql_statements_go_through_the_lock_retry_helper(
         real(statement, table=table, **kwargs)
 
     monkeypatch.setattr(migration, "run_ddl_with_lock_retry", recording)
-    with disposable_database_factory("xagent_tool_duration_task_id") as make:
-        engine = make("lock_retry")
-        _table(with_task_id=False).create(engine)
+    _table(with_task_id=False).create(pg_engine)
 
-        _run(engine, "upgrade", migration=migration)
-        assert calls == [
-            ("ALTER TABLE tool_call_durations ADD COLUMN task_id INTEGER", TABLE),
-            (f"CREATE INDEX {INDEX} ON tool_call_durations (task_id)", TABLE),
-        ]
+    _run(pg_engine, "upgrade", migration=migration)
+    assert calls == [
+        ("ALTER TABLE tool_call_durations ADD COLUMN task_id INTEGER", TABLE)
+    ]
 
-        calls.clear()
-        _run(engine, "downgrade", migration=migration)
-        assert calls == [
-            (f"DROP INDEX {INDEX}", TABLE),
-            ("ALTER TABLE tool_call_durations DROP COLUMN task_id", TABLE),
-        ]
+    calls.clear()
+    _run(pg_engine, "downgrade", migration=migration)
+    assert calls == [
+        (f"DROP INDEX {INDEX}", TABLE),
+        ("ALTER TABLE tool_call_durations DROP COLUMN task_id", TABLE),
+    ]

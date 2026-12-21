@@ -1017,10 +1017,10 @@ def _duration_row(task_id: int) -> ToolCallDuration:
 
 
 @pytest.fixture
-def two_tasks(engine: sa.Engine, task_id: int) -> tuple[int, int, int, int]:
+def two_tasks(engine: sa.Engine, task_id: int) -> tuple[int, int, int]:
     """The fixture's task and one of another user, each with a trace and a row.
 
-    Returns ``(user_id, task_id, other_user_id, other_task_id)``.
+    Returns ``(user_id, task_id, other_task_id)``.
     """
     with Session(engine) as db:
         user_id = db.scalars(sa.select(Task.user_id).where(Task.id == task_id)).one()
@@ -1034,7 +1034,7 @@ def two_tasks(engine: sa.Engine, task_id: int) -> tuple[int, int, int, int]:
             db.add(_trace_row(owner, f"event-{owner}"))
             db.add(_duration_row(owner))
         db.commit()
-        return int(user_id), task_id, int(other_user.id), int(other_task.id)
+        return int(user_id), task_id, int(other_task.id)
 
 
 def _purge_task(db: Session, user_id: int, task_id: int) -> None:
@@ -1062,9 +1062,9 @@ def _expire_trace(db: Session, user_id: int, task_id: int) -> None:
     ids=["purge_task_rows", "redact_task_rows", "purge_user", "purge_trace_rows"],
 )
 def test_every_path_that_deletes_a_trace_deletes_its_duration_rows(
-    engine: sa.Engine, two_tasks: tuple[int, int, int, int], delete_rows: Any
+    engine: sa.Engine, two_tasks: tuple[int, int, int], delete_rows: Any
 ) -> None:
-    user_id, task_id, _, other_task_id = two_tasks
+    user_id, task_id, other_task_id = two_tasks
 
     with Session(engine) as db:
         delete_rows(db, user_id, task_id)
@@ -1092,11 +1092,11 @@ def test_clearing_content_with_only_a_duration_row_expires_no_trace(
 
 
 def test_a_row_committed_while_a_user_is_deleted_is_never_orphaned(
-    engine: sa.Engine, two_tasks: tuple[int, int, int, int]
+    engine: sa.Engine, two_tasks: tuple[int, int, int]
 ) -> None:
     if engine.dialect.name != "postgresql":
         pytest.skip("SQLite has one writer at a time")
-    user_id, task_id, _, _ = two_tasks
+    user_id, task_id, _ = two_tasks
     late = threading.Event()
 
     def commit_a_late_call(conn: Any, cursor: Any, statement: str, *_: Any) -> None:

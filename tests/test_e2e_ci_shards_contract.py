@@ -1,5 +1,7 @@
 """Every E2E and Milvus test file runs in exactly one CI shard of its job."""
 
+import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -25,8 +27,28 @@ def _selected(paths: str) -> set[str]:
 
 def _shard_counts(job: str) -> Counter[str]:
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    shards = workflow["jobs"][job]["strategy"]["matrix"]["include"]
-    return Counter(path for shard in shards for path in _selected(shard["paths"]))
+    suite = workflow["jobs"][job]
+    output = job.removeprefix("pytest-")
+    expression = suite["strategy"]["matrix"]["include"]
+    # Only a verified false may collapse a matrix to one reporting leg.
+    match = re.fullmatch(
+        r"\$\{\{ fromJSON\(needs\.changes\.outputs\."
+        + output
+        + r" == 'false' &&\s*'([^']+)' \|\|\s*'([^']+)'\) \}\}",
+        expression,
+    )
+    assert match
+    assert json.loads(match[1]) == [{"shard": "skip"}]
+    shards = json.loads(match[2])
+    assert len(shards) == {"e2e": 6, "milvus": 3}[output]
+    assert len({shard["shard"] for shard in shards}) == len(shards)
+    assert any(
+        "python -m pytest ${{ join(matrix.paths, ' ') }}" in step.get("run", "")
+        for step in suite["steps"]
+    )
+    return Counter(
+        path for shard in shards for path in _selected(" ".join(shard["paths"]))
+    )
 
 
 def test_every_e2e_file_is_in_exactly_one_shard():

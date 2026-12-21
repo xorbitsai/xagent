@@ -62,3 +62,11 @@ def test_a_malformed_shard_is_a_usage_error(value):
 def test_a_malformed_shard_stops_the_run(suite):
     result = suite.runpytest("-p", PLUGIN, "--shard=2/1")
     assert result.ret == pytest.ExitCode.USAGE_ERROR
+
+
+def test_web_shards_make_room_for_expensive_files_deterministically():
+    web = "tests/web/services/test_dispatch_fair_selection.py"
+    counts = {web: 110, "a": 180, "b": 180, "c": 180}
+    owners = assign_files(counts, 2)
+    assert owners == assign_files(dict(reversed(counts.items())), 2)
+    assert all(owners[path] != owners[web] for path in ("a", "b", "c"))

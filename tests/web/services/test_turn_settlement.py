@@ -489,7 +489,7 @@ async def _drive_channel(
     manager.get_agent_for_task = AsyncMock(return_value=service)
     manager.execute_task = execute_task
 
-    async def materialize(_recovery: Any) -> dict[str, Any]:
+    async def materialize(_recovery: Any, **_kwargs: Any) -> dict[str, Any]:
         return {}
 
     class Forwarder:

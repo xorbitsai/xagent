@@ -22,6 +22,7 @@ from ...core.utils.security import is_credential_key
 from ...skills.library import SkillScopeContext
 from ...skills.utils import create_skill_manager
 from ..models.agent import Agent
+from ..models.database import release_db_connection_if_clean
 from ..models.task import Task, TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
 from .client_error_messages import mask_provider_secrets
@@ -34,6 +35,9 @@ from .trace_event_types import (
 logger = logging.getLogger(__name__)
 
 MAX_RECOVERED_SKILL_GUIDANCE_CHARS = 24_000
+# Recovered guidance may only use a quarter of a known window; the rest is
+# reserved for the system prompt, the user message and the response.
+_RECOVERED_SKILL_WINDOW_DIVISOR = 4
 _TOOL_TRACE_EVENT_TYPES = (
     "tool_execution_start",
     "tool_execution_end",
@@ -108,38 +112,67 @@ def load_task_execution_recovery_snapshot_sync(
     )
 
 
+def model_context_tokens(llm: Any) -> int | None:
+    """The context window a built LLM already carries, without routing it."""
+    for attribute in ("context_window", "recovery_context_window"):
+        window = getattr(llm, attribute, None)
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            return window
+    return None
+
+
+def _message_payload_bytes(messages: Iterable[Any]) -> int:
+    """UTF-8 size of recovered messages, a conservative token upper bound."""
+    total = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            total += len(content.encode("utf-8"))
+        elif content is not None:
+            total += len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+    return total
+
+
 async def materialize_task_execution_recovery_state(
     snapshot: TaskExecutionRecoverySnapshot,
     *,
     skill_scope_context: Any | None = None,
     allowed_skills: Sequence[str] | None = None,
+    max_context_tokens: int | None = None,
 ) -> Dict[str, Any]:
     """Finish async skill loading after the DB snapshot has been detached."""
     # Duck-typed snapshots (test doubles) may implement only some fields.
     selected_name = (
         str(getattr(snapshot, "selected_skill_name", None) or "").strip() or None
     )
-    skill_context = None
-    if selected_name:
-        skill_context = await _load_skill_context_by_name(selected_name)
     scope = skill_scope_context
     user_id = getattr(snapshot, "user_id", None)
     if scope is None and user_id is not None:
         scope = SkillScopeContext(user_id=int(user_id))
     snapshot_allowed = getattr(snapshot, "allowed_skills", None)
+    recovered_names = [
+        name
+        for name in getattr(snapshot, "loaded_skill_names", ()) or ()
+        if name != selected_name
+    ]
+    # A legacy selection has no owner scope here, so keep it lazy: seeding it
+    # would hide a same-named personal skill the owner could still load.
+    legacy_skill_context = (
+        await _load_skill_context_by_name(selected_name)
+        if selected_name and scope is None
+        else None
+    )
+    scoped_selection = selected_name if scope is not None else None
     guidance, loaded_names = await load_loaded_skill_guidance_by_names(
-        [
-            name
-            for name in getattr(snapshot, "loaded_skill_names", ()) or ()
-            if name != selected_name
-        ],
+        [*recovered_names, *([scoped_selection] if scoped_selection else [])],
         skill_scope_context=scope,
         allowed_skills=(snapshot_allowed if allowed_skills is None else allowed_skills),
+        max_context_tokens=max_context_tokens,
+        reserved_chars=_message_payload_bytes(getattr(snapshot, "messages", ()) or ()),
+        lead_names=(scoped_selection,) if scoped_selection else (),
     )
-    if skill_context and selected_name:
-        loaded_names = (selected_name, *loaded_names)
     skill_context = (
-        "\n\n".join(part for part in (skill_context, guidance) if part) or None
+        "\n\n".join(part for part in (legacy_skill_context, guidance) if part) or None
     )
     return {
         "messages": [
@@ -167,6 +200,7 @@ async def load_task_execution_recovery_state(
     task_id: int,
     *,
     max_tool_events: int = 8,
+    max_context_tokens: int | None = None,
 ) -> Dict[str, Any]:
     """Load reusable execution recovery state for a task.
 
@@ -179,7 +213,13 @@ async def load_task_execution_recovery_state(
         task_id,
         max_tool_events=max_tool_events,
     )
-    return await materialize_task_execution_recovery_state(snapshot)
+    # Skill resolution opens its own Session; a clean read-only caller must
+    # hand its pool slot back first or a 1-slot pool deadlocks.
+    release_db_connection_if_clean(db)
+    return await materialize_task_execution_recovery_state(
+        snapshot,
+        max_context_tokens=max_context_tokens,
+    )
 
 
 def load_task_loaded_skill_names(db: Session, task_id: int) -> List[str]:
@@ -200,11 +240,15 @@ async def load_loaded_skill_guidance_by_names(
     allowed_skills: Sequence[str] | None = None,
     skill_manager: Any | None = None,
     max_chars: int = MAX_RECOVERED_SKILL_GUIDANCE_CHARS,
+    max_context_tokens: int | None = None,
+    reserved_chars: int = 0,
+    lead_names: Sequence[str] = (),
 ) -> tuple[Optional[str], tuple[str, ...]]:
-    """Render recovered skill guidance within a fixed character budget.
+    """Render recovered skill guidance within a fixed byte budget.
 
     Fails closed without a scope or explicit manager. Returns only the names
     actually materialized, so over-budget or missing skills stay lazy.
+    ``lead_names`` render first and are served first under a tight budget.
     """
     if skill_scope_context is None and skill_manager is None:
         return None, ()
@@ -212,10 +256,18 @@ async def load_loaded_skill_guidance_by_names(
     if allowed_skills is not None:
         allowed = set(allowed_skills)
         names = [name for name in names if name in allowed]
-    if not names or max_chars <= 0:
+    budget = max_chars
+    if isinstance(max_context_tokens, int) and max_context_tokens > 0:
+        # One UTF-8 byte is at least one token in the worst case, so byte
+        # length is a safe upper bound that needs no tokenizer.
+        available = max_context_tokens // _RECOVERED_SKILL_WINDOW_DIVISOR
+        budget = min(budget, max(0, available - max(0, int(reserved_chars))))
+    if not names or budget <= 0:
         return None, ()
+    lead = [name for name in normalize_loaded_skill_names(lead_names) if name in names]
+    lead_set = set(lead)
     # Newest first, so under a tight budget the latest skills survive.
-    ordered = list(reversed(names))
+    ordered = [*lead, *(name for name in reversed(names) if name not in lead_set)]
     if skill_manager is None:
         resolved = await asyncio.to_thread(
             _create_and_resolve_skills_sync, skill_scope_context, ordered
@@ -225,22 +277,26 @@ async def load_loaded_skill_guidance_by_names(
             (name, await _get_skill_or_none(skill_manager, name)) for name in ordered
         ]
 
-    chunks: List[str] = []
-    materialized: List[str] = []
-    remaining = max_chars
+    rendered: List[tuple[str, str]] = []
+    remaining = budget
     for name, skill in resolved:
         if not isinstance(skill, dict):
             continue
         text = _build_skill_context(skill)
-        cost = len(text) + (2 if chunks else 0)
+        cost = len(text.encode("utf-8")) + (2 if rendered else 0)
         if cost > remaining:
             continue
-        chunks.append(text)
-        materialized.append(name)
+        rendered.append((name, text))
         remaining -= cost
-    chunks.reverse()
-    materialized.reverse()
-    return ("\n\n".join(chunks) or None, tuple(materialized))
+    if not rendered:
+        return None, ()
+    lead_count = 0
+    while lead_count < len(rendered) and rendered[lead_count][0] in lead_set:
+        lead_count += 1
+    head = rendered[:lead_count]
+    tail = list(reversed(rendered[lead_count:]))
+    materialized = tuple(name for name, _ in (*head, *tail))
+    return "\n\n".join(text for _, text in (*head, *tail)), materialized
 
 
 async def _get_skill_or_none(skill_manager: Any, name: str) -> Any:

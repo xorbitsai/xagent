@@ -130,7 +130,7 @@ async def drive_channel_background(
         return_value=outcome if isinstance(outcome, dict) else None,
     )
 
-    async def materialize(_recovery: Any) -> dict[str, Any]:
+    async def materialize(_recovery: Any, **_kwargs: Any) -> dict[str, Any]:
         if fail_before_execute == "materialize":
             raise RuntimeError("materialize failed")
         return {}

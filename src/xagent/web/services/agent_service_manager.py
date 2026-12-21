@@ -144,6 +144,7 @@ from .task_execution_context_service import (
     apply_task_execution_recovery_state,
     load_task_execution_recovery_state,
     materialize_task_execution_recovery_state,
+    model_context_tokens,
 )
 from .task_lease_service import (
     TaskLease,
@@ -2110,7 +2111,11 @@ class AgentServiceManager:
         if agent is None:
             return
 
-        recovery_state = await load_task_execution_recovery_state(db, task_id)
+        recovery_state = await load_task_execution_recovery_state(
+            db,
+            task_id,
+            max_context_tokens=model_context_tokens(getattr(agent, "llm", None)),
+        )
         apply_task_execution_recovery_state(agent, recovery_state)
         execution_context_messages = recovery_state.get("messages", [])
         skill_context = recovery_state.get("skill_context")
@@ -3611,7 +3616,10 @@ class AgentServiceManager:
                         event_watermark=snapshot.conversation_event_watermark,
                     )
                     recovery_state = await materialize_task_execution_recovery_state(
-                        snapshot.execution_recovery
+                        snapshot.execution_recovery,
+                        max_context_tokens=model_context_tokens(
+                            getattr(agent_service, "llm", None)
+                        ),
                     )
                     apply_task_execution_recovery_state(agent_service, recovery_state)
                 elif task_exists and db is not None:
@@ -5265,7 +5273,10 @@ class AgentServiceManager:
                 event_watermark=snapshot.conversation_event_watermark,
             )
             recovery_state = await materialize_task_execution_recovery_state(
-                snapshot.execution_recovery
+                snapshot.execution_recovery,
+                max_context_tokens=model_context_tokens(
+                    getattr(agent_service, "llm", None)
+                ),
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
             logger.info(

@@ -765,6 +765,7 @@ async def execute_channel_background(
     from .task_execution_context_service import (
         apply_task_execution_recovery_state,
         materialize_task_execution_recovery_state,
+        model_context_tokens,
     )
 
     facts = turn_facts
@@ -783,7 +784,8 @@ async def execute_channel_background(
             event_watermark=snapshot.conversation_event_watermark,
         )
         recovery = await materialize_task_execution_recovery_state(
-            snapshot.execution_recovery
+            snapshot.execution_recovery,
+            max_context_tokens=model_context_tokens(getattr(service, "llm", None)),
         )
         apply_task_execution_recovery_state(service, recovery)
         from .file_turn import resolve_turn_file_infos

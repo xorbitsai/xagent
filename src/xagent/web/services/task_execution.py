@@ -2864,6 +2864,7 @@ async def execute_task_background(
     from .task_execution_context_service import (
         apply_task_execution_recovery_state,
         materialize_task_execution_recovery_state,
+        model_context_tokens,
     )
     from .task_setup_snapshot import load_task_setup_snapshot_sync
 
@@ -2990,7 +2991,10 @@ async def execute_task_background(
                 event_watermark=snapshot.conversation_event_watermark,
             )
             recovery_state = await materialize_task_execution_recovery_state(
-                snapshot.execution_recovery
+                snapshot.execution_recovery,
+                max_context_tokens=model_context_tokens(
+                    getattr(agent_service, "llm", None)
+                ),
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
             await run_db_io_cancellation_safe(

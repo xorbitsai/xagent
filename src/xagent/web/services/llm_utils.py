@@ -739,13 +739,18 @@ class UserAwareModelStorage:
                 model_config.model_provider, model_config.model_name
             ):
                 if model_config.model_provider == ROUTER_PROVIDER:
-                    configured_model, resolver = self._build_configured_router_resolver(
-                        model_config, db_model
+                    configured_model, resolver, recovery_window = (
+                        self._build_configured_router_resolver(model_config, db_model)
                     )
-                    return self.core_storage.create_llm_instance(
+                    llm = self.core_storage.create_llm_instance(
                         configured_model,
                         downstream_resolver=resolver,
                     )
+                    if llm is not None and recovery_window is not None:
+                        # Kept apart from context_window, which the router
+                        # resolves per selected candidate at call time.
+                        setattr(llm, "recovery_context_window", recovery_window)
+                    return llm
                 return self.core_storage.create_llm_instance(
                     model_config,
                     downstream_resolver=self._build_openrouter_resolver(model_config),
@@ -785,7 +790,7 @@ class UserAwareModelStorage:
 
     def _build_configured_router_resolver(
         self, router_cfg: ChatModelConfig, router_model: Model
-    ) -> tuple[ChatModelConfig, Callable[..., BaseLLM]]:
+    ) -> tuple[ChatModelConfig, Callable[..., BaseLLM], int | None]:
         """Snapshot the user's Auto bindings into a resolver for this run."""
 
         from .auto_model_service import (
@@ -894,6 +899,22 @@ class UserAwareModelStorage:
                 "Auto model has no active configured candidates"
             )
 
+        # A caller that pre-budgets recovery context must fit whichever
+        # candidate Auto routes to, so report the smallest resolved window.
+        candidate_windows: list[int] = []
+        for candidate_id, candidate_cfg in targets_by_candidate.items():
+            window: Any = candidate_cfg.context_window
+            if not (
+                isinstance(window, int) and not isinstance(window, bool) and window > 0
+            ):
+                window = None
+                if catalog is not None:
+                    profile = catalog.get(profiles_by_candidate[candidate_id])
+                    window = getattr(profile, "context_length", None)
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+                candidate_windows.append(window)
+        recovery_context_window = min(candidate_windows) if candidate_windows else None
+
         candidate_ids = list(targets_by_candidate)
         configured = router_cfg.model_copy(
             update={
@@ -933,7 +954,7 @@ class UserAwareModelStorage:
                 )
             return llm
 
-        return configured, _resolve
+        return configured, _resolve, recovery_context_window
 
     def _create_default_model(
         self, db_model: Model, user_id: Optional[int]

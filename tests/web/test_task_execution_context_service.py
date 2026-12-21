@@ -1,21 +1,30 @@
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from xagent.web.models.agent import Agent
 from xagent.web.models.database import Base
+from xagent.web.models.model import Model
 from xagent.web.models.task import Task, TaskStatus, TraceEvent
-from xagent.web.models.user import User
+from xagent.web.models.user import User, UserModel
+from xagent.web.schemas.model import AutoModelConfigUpdate
+from xagent.web.services import (
+    auto_model_service,
+)
 from xagent.web.services import task_execution_context_service as context_service
+from xagent.web.services.auto_model_service import AutoModelService
+from xagent.web.services.llm_utils import UserAwareModelStorage
 from xagent.web.services.task_execution_context_service import (
     apply_task_execution_recovery_state,
     load_loaded_skill_guidance_by_names,
     load_task_execution_context_messages,
     load_task_execution_recovery_state,
     load_task_loaded_skill_names,
+    model_context_tokens,
     summarize_execution_failure_event,
     summarize_tool_event,
 )
@@ -569,13 +578,16 @@ async def test_load_task_execution_recovery_state_recovers_skill_context(monkeyp
         )
         db_session.commit()
 
-        async def fake_load_skill_context_by_name(skill_name: str):
-            assert skill_name == "translator"
-            return "## Available Skill: translator\n\nUse translation workflow."
-
+        manager = _SkillManager(
+            {
+                "translator": {
+                    "name": "translator",
+                    "content": "Use translation workflow.",
+                }
+            }
+        )
         monkeypatch.setattr(
-            "xagent.web.services.task_execution_context_service._load_skill_context_by_name",
-            fake_load_skill_context_by_name,
+            context_service, "create_skill_manager", lambda **_: manager
         )
 
         recovery_state = await load_task_execution_recovery_state(
@@ -585,6 +597,7 @@ async def test_load_task_execution_recovery_state_recovers_skill_context(monkeyp
         assert recovery_state["skill_context"] == (
             "## Available Skill: translator\n\nUse translation workflow."
         )
+        assert recovery_state["loaded_skill_names"] == ["translator"]
         assert recovery_state["messages"] == []
     finally:
         db_session.close()
@@ -664,7 +677,9 @@ async def test_materialize_recovery_snapshot_loads_skill_without_database(
     assert state == {
         "messages": [{"role": "system", "content": "prior result"}],
         "skill_context": "## Available Skill: translator\n\nUse translation workflow.",
-        "loaded_skill_names": ["translator"],
+        # Without an owner scope the name stays lazy so a personal skill of the
+        # same name can still be loaded through the scoped manager.
+        "loaded_skill_names": [],
     }
 
 
@@ -982,3 +997,299 @@ async def test_materialize_fails_closed_for_loaded_guidance_without_scope():
         "skill_context": None,
         "loaded_skill_names": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_materialize_resolves_legacy_selection_in_owner_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A continued V1 selection must use the owner's bundle, not the filesystem one."""
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        selected_skill_name="writer",
+        user_id=7,
+        allowed_skills=("writer",),
+    )
+    scopes = []
+
+    class _PersonalManager:
+        async def get_skill(self, name):
+            return {"name": name, "content": "owner personal guidance"}
+
+    def fake_create_skill_manager(*, context=None, **kwargs):
+        scopes.append(context)
+        return _PersonalManager()
+
+    async def fake_legacy_loader(skill_name: str) -> str:
+        return "## Available Skill: writer\n\nfilesystem bundle guidance"
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", fake_create_skill_manager
+    )
+    monkeypatch.setattr(
+        context_service, "_load_skill_context_by_name", fake_legacy_loader
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(snapshot)
+
+    assert state["loaded_skill_names"] == ["writer"]
+    assert state["skill_context"] is not None
+    assert "owner personal guidance" in state["skill_context"]
+    assert "filesystem bundle guidance" not in state["skill_context"]
+    assert [getattr(scope, "user_id", None) for scope in scopes] == [7]
+
+
+@pytest.mark.asyncio
+async def test_recovery_state_releases_clean_connection_before_skill_resolution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A clean one-slot pool must hand its checkout to the scoped provider."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'pool.db'}",
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.2,
+    )
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    setup = SessionLocal()
+    try:
+        task = _create_task(setup)
+        task_id = int(task.id)
+        _add_tool_trace(
+            setup,
+            task,
+            "tool_execution_start",
+            call_id="a",
+            skill="writer",
+            event_id="start-a",
+        )
+        _add_tool_trace(
+            setup,
+            task,
+            "tool_execution_end",
+            call_id="a",
+            skill="writer",
+            event_id="end-a",
+        )
+        setup.commit()
+    finally:
+        setup.close()
+
+    checkouts = []
+
+    class _PoolProbeManager:
+        async def get_skill(self, name):
+            with SessionLocal() as other:
+                checkouts.append(
+                    other.execute(text("SELECT count(*) FROM tasks")).scalar()
+                )
+            return {"name": name, "content": "owner guidance"}
+
+    monkeypatch.setattr(
+        context_service, "create_skill_manager", lambda **_: _PoolProbeManager()
+    )
+
+    db = SessionLocal()
+    try:
+        state = await context_service.load_task_execution_recovery_state(db, task_id)
+    finally:
+        db.close()
+
+    assert checkouts == [1]
+    assert state["loaded_skill_names"] == ["writer"]
+    assert state["skill_context"] is not None
+
+
+@pytest.mark.asyncio
+async def test_recovery_state_keeps_uncommitted_caller_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session = _create_db_session()
+    try:
+        task = _create_task(db_session)
+        pending = Task(
+            user_id=int(task.user_id),
+            title="pending write",
+            description="not committed yet",
+            status=TaskStatus.COMPLETED,
+        )
+        db_session.add(pending)
+        monkeypatch.setattr(
+            context_service, "create_skill_manager", lambda **_: _SkillManager({})
+        )
+
+        await context_service.load_task_execution_recovery_state(
+            db_session, int(task.id)
+        )
+
+        db_session.commit()
+        assert db_session.query(Task).filter(Task.title == "pending write").count() == 1
+    finally:
+        db_session.close()
+
+
+def _code_table_content(count: int = 1000) -> str:
+    return " ".join(f"{index:05d}" for index in range(count))
+
+
+@pytest.mark.asyncio
+async def test_materialize_omits_guidance_that_overflows_small_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = _code_table_content()
+    manager = _SkillManager({"table": {"name": "table", "content": content}})
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("table",),
+        user_id=7,
+        allowed_skills=("table",),
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(
+        snapshot, max_context_tokens=4096
+    )
+
+    assert state["skill_context"] is None
+    assert state["loaded_skill_names"] == []
+
+
+@pytest.mark.asyncio
+async def test_materialize_keeps_large_skill_within_cap_on_large_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = _code_table_content()
+    manager = _SkillManager({"table": {"name": "table", "content": content}})
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+    snapshot = context_service.TaskExecutionRecoverySnapshot(
+        loaded_skill_names=("table",),
+        user_id=7,
+        allowed_skills=("table",),
+    )
+
+    state = await context_service.materialize_task_execution_recovery_state(
+        snapshot, max_context_tokens=128_000
+    )
+
+    assert state["loaded_skill_names"] == ["table"]
+    assert state["skill_context"] is not None
+    assert (
+        len(state["skill_context"].encode("utf-8"))
+        <= context_service.MAX_RECOVERED_SKILL_GUIDANCE_CHARS
+    )
+
+
+@pytest.mark.asyncio
+async def test_recovered_message_overhead_shrinks_guidance_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _SkillManager({"tiny": {"name": "tiny", "content": "y" * 40}})
+    monkeypatch.setattr(context_service, "create_skill_manager", lambda **_: manager)
+
+    with_history = await context_service.materialize_task_execution_recovery_state(
+        context_service.TaskExecutionRecoverySnapshot(
+            messages=({"role": "system", "content": "x" * 1000},),
+            loaded_skill_names=("tiny",),
+            user_id=7,
+            allowed_skills=("tiny",),
+        ),
+        max_context_tokens=4096,
+    )
+    without_history = await context_service.materialize_task_execution_recovery_state(
+        context_service.TaskExecutionRecoverySnapshot(
+            loaded_skill_names=("tiny",),
+            user_id=7,
+            allowed_skills=("tiny",),
+        ),
+        max_context_tokens=4096,
+    )
+
+    assert with_history["loaded_skill_names"] == []
+    assert with_history["skill_context"] is None
+    assert without_history["loaded_skill_names"] == ["tiny"]
+
+
+def test_model_context_tokens_rejects_bool():
+    assert model_context_tokens(SimpleNamespace(context_window=True)) is None
+
+
+@pytest.mark.asyncio
+async def test_auto_router_recovery_uses_smallest_candidate_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session = _create_db_session()
+    try:
+        owner = User(username="auto-owner", password_hash="hashed", is_admin=False)
+        db_session.add(owner)
+        db_session.commit()
+        db_session.refresh(owner)
+
+        target = Model(
+            model_id="small-window",
+            category="llm",
+            model_provider="openai",
+            model_name="gpt-4",
+            api_key="{{SECRET_ts2mg675}}",
+            base_url="https://example.invalid/v1",
+            abilities=["chat"],
+            context_window=4096,
+            is_active=True,
+        )
+        db_session.add(target)
+        db_session.flush()
+        db_session.add(
+            UserModel(
+                user_id=int(owner.id),
+                model_id=int(target.id),
+                is_owner=True,
+                can_edit=True,
+                can_delete=True,
+                is_shared=False,
+            )
+        )
+        db_session.commit()
+
+        profiles = {"text-a": SimpleNamespace(input_modalities=("text",))}
+        catalog = SimpleNamespace(
+            known_model_ids=lambda: tuple(profiles), get=profiles.__getitem__
+        )
+        monkeypatch.setattr(
+            auto_model_service, "load_router_profile_catalog", lambda: catalog
+        )
+
+        config = AutoModelService(db_session).upsert_config(
+            user_id=int(owner.id),
+            request=AutoModelConfigUpdate(
+                mode="sequential_failover",
+                candidates=[
+                    {"routing_model_id": "text-a", "target_model_id": int(target.id)}
+                ],
+            ),
+        )
+        router_llm = UserAwareModelStorage(db_session).get_llm_by_name_with_access(
+            config.router_model.model_id, int(owner.id)
+        )
+
+        assert router_llm is not None
+        # Per-candidate resolution still owns context_window.
+        assert router_llm.context_window is None
+        assert model_context_tokens(router_llm) == 4096
+
+        content = _code_table_content()
+        manager = _SkillManager({"table": {"name": "table", "content": content}})
+        monkeypatch.setattr(
+            context_service, "create_skill_manager", lambda **_: manager
+        )
+        snapshot = context_service.TaskExecutionRecoverySnapshot(
+            loaded_skill_names=("table",),
+            user_id=int(owner.id),
+            allowed_skills=("table",),
+        )
+
+        state = await context_service.materialize_task_execution_recovery_state(
+            snapshot, max_context_tokens=model_context_tokens(router_llm)
+        )
+
+        assert state["skill_context"] is None
+        assert state["loaded_skill_names"] == []
+    finally:
+        db_session.close()

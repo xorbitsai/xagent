@@ -103,6 +103,7 @@ from ...services.task_event_bridge import get_task_event_bridge
 from ...services.task_execution_context_service import (
     apply_task_execution_recovery_state,
     materialize_task_execution_recovery_state,
+    model_context_tokens,
 )
 from ...services.task_lease_service import TaskLeaseLostError
 from ...services.task_orchestrator import TaskTurnError, TaskTurnPayload
@@ -2316,7 +2317,10 @@ class TelegramBotInstance(BatchChannelControl[int]):
                 event_watermark=setup_snapshot.conversation_event_watermark,
             )
             recovery_state = await materialize_task_execution_recovery_state(
-                setup_snapshot.execution_recovery
+                setup_snapshot.execution_recovery,
+                max_context_tokens=model_context_tokens(
+                    getattr(agent_service, "llm", None)
+                ),
             )
             apply_task_execution_recovery_state(agent_service, recovery_state)
 

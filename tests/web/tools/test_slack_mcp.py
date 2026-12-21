@@ -4653,8 +4653,35 @@ async def test_lookup_and_mention_guidance():
     instructions = tools["slack_post_message"].description
     assert "slack_lookup_user" in instructions
     assert "same workspace" in instructions
-    assert "mentions[].id" in instructions
+    assert "independently verified" in instructions
+    assert "exact prior mention" in instructions
+    assert "use its mentions[].id" in instructions
+    assert "do not look up its label" in instructions
     assert "never guess" in instructions.lower()
+
+
+async def test_history_fallback_label_cannot_resolve_a_name_only_tag(monkeypatch):
+    # The author supplied this label. users.info cannot verify U999999.
+    history = _readable_slack(
+        users={},
+        read_payloads=[
+            {"ok": True, "messages": [{"ts": "1.1", "text": "<@U999999|Chelsea>"}]}
+        ],
+    )
+    monkeypatch.setattr(slack.requests, "request", history)
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+    (mention,) = result["messages"][0]["mentions"]
+    assert mention == {"id": "U999999", "name": "Chelsea"}
+
+    # A directory lookup for the same name resolves a different recipient.
+    target, _ = _lookup(monkeypatch, mention["name"], _page(_MEMBER))
+    assert target["mention"] == "<@U123ABC>"
+    tools = {
+        t.name: " ".join(t.description.split()) for t in await slack.mcp.list_tools()
+    }
+    assert "For a name alone, call slack_lookup_user" in tools["slack_post_message"]
+    assert "history label" in tools["slack_lookup_user"]
+    assert "supplied by the poster" in tools["slack_get_channel_history"]
 
 
 @pytest.mark.parametrize("code", ["token_revoked", "invalid_auth", "token_expired"])

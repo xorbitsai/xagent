@@ -1037,9 +1037,11 @@ _LOOKUP_INCOMPLETE = "Slack member lookup incomplete. Do not send. Ask for the e
 def slack_lookup_user(query: str) -> str:
     """Find one Slack member for an explicitly requested @mention.
     query: exact display name, full real name (case insensitive), or email.
-    Skip lookup if the intended member ID is already verified in this workspace.
-    Otherwise use the returned mention in slack_post_message. On any error
-    stop before posting. Never guess a user ID or pick between namesakes.
+    For a name alone, look up the member here even if a history label
+    matches. Use the returned mention in slack_post_message. Stop on error.
+    Do not call this tool for "the account tagged in that message": use the
+    original mentions[].id directly. Looking up its label can tag someone
+    else. Also skip lookup for an independently verified same-workspace ID.
     """
     # A channel grant does not authorize reading the workspace directory.
     if _runtime_policy_installed():
@@ -1090,10 +1092,14 @@ def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
     slack_list_direct_messages' "user" field), or a channel name (e.g.
     "#incidents" or "incidents" — a bare name is normalized to "#incidents").
     text: the message body (plain text or Slack mrkdwn). Only when explicitly
-    asked to tag someone, use <@USERID>. Reuse an ID verified for that
-    person in the same workspace (e.g. mentions[].id from Slack history).
-    Otherwise call slack_lookup_user and insert its exact mention. Never guess
-    an ID, choose between namesakes, or post if the lookup fails.
+    asked to tag someone, use <@USERID> from the same workspace:
+    - If the user explicitly targets an exact prior mention ("tag the same
+      account again"), use its mentions[].id directly; do not look up its label.
+    - An independently verified ID for the intended person can also be reused.
+    - For a name alone, call slack_lookup_user and insert its exact mention.
+      A matching name in history does not verify identity.
+    Never guess an ID or choose between namesakes. If lookup fails or the
+    intended person is unclear, stop and ask before posting.
     Do not turn quoted names or email addresses into mentions. Slack only
     notifies people already in the channel.
     thread_ts: optional parent message "ts" (from slack_get_channel_history,
@@ -1415,8 +1421,12 @@ def slack_get_channel_history(
     resolve them, the result also carries "channel_name", and each message
     its sender's "user_name" and a "permalink"; mentions inside "text" are
     rewritten to "@name" / "#name", and a message whose text mentioned people
-    lists them in "mentions" ({"id", "name"}). Sender names need the token's
-    users:read scope; without it messages keep only the "user" id. Each
+    lists them in "mentions" ({"id", "name"}). The name may be a label
+    supplied by the poster. Even a resolved name can be shared. The id
+    identifies the account tagged in this message, not everyone with that
+    name. Use that id directly only to repeat that specific mention.
+    Sender names need the token's users:read scope; without it messages
+    keep only the "user" id. Each
     message also has "time": when it was posted, in UTC (ISO 8601, e.g.
     "2024-03-09T16:00:00Z").
     Citing rule: when your answer mentions a channel, person or message,

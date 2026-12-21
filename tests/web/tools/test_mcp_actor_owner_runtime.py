@@ -2471,3 +2471,68 @@ async def test_another_actors_gmail_accounts_are_not_launched(
     assert [
         account["id"] for account in json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"])
     ] == ["ca_mine"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_personal_outlook_filters_discovery_and_checks_live_grant(
+    db_session,
+):
+    from xagent.core.tools.adapters.vibe.connector_runtime import (
+        mcp_adapter_connection_fingerprint,
+    )
+    from xagent.web.connector_scope_policy import resolve
+
+    db, user = db_session.db, db_session.user
+    app = get_builtin_public_mcp_app("outlook")
+    db.add(PublicMCPApp(**app))
+    server = MCPServer(
+        name="Outlook",
+        description="Outlook",
+        managed="external",
+        transport="oauth",
+        auth={"app_id": "outlook", "provider": "microsoft"},
+    )
+    db.add(server)
+    db.flush()
+    db.add(
+        UserMCPServer(
+            user_id=user.id, mcpserver_id=server.id, is_active=True, is_owner=False
+        )
+    )
+    choice = {
+        "policy_version": "outlook.v1",
+        "choices": {
+            "mail_read": True,
+            "mail_send": False,
+            "calendar": "none",
+            "contacts_read": False,
+        },
+    }
+    row = UserOAuth(
+        user_id=user.id,
+        provider="outlook",
+        oauth_provider="microsoft",
+        scope_decision=resolve("outlook", "microsoft", choice).snapshot(),
+        resource_owner_key=OWNER_A,
+        scope="User.Read Mail.Read",
+        access_token="actor-token",
+        provider_user_id="fixture",
+    )
+    db.add(row)
+    db.commit()
+    config = await _config(db_session, policy=_policy()).load_mcp_server_config(
+        server.id
+    )
+    # The approval gate must still recognize the app when access is narrowed.
+    assert mcp_adapter_connection_fingerprint(config["config"]) == "builtin:outlook"
+    assert config["config"]["read_only_tools"] == [
+        "outlook_get_message",
+        "outlook_get_profile",
+        "outlook_list_messages",
+    ]
+    guard = config["config"]["_personal_scope_guard"]
+    assert guard("outlook_get_message")
+    assert not guard("outlook_send_message")
+    row.access_token = "rotated"
+    db.commit()
+    assert not guard("outlook_get_message")

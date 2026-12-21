@@ -2452,6 +2452,28 @@ def _format_unavailable_mcp_tool_name(server_name: str, server_id: Any | None) -
     return name if name != "mcp_unavailable" else "mcp_server_unavailable"
 
 
+async def _scope_denial(
+    connection: Connection, tool_name: str
+) -> dict[str, Any] | None:
+    if "_personal_scope_guard" not in connection:
+        return None
+    guard = connection.get("_personal_scope_guard")
+    try:
+        if callable(guard) and await asyncio.to_thread(guard, tool_name) is True:
+            return None
+    except Exception:
+        logger.warning("Could not verify personal OAuth access")
+    return {
+        "is_error": True,
+        "success": False,
+        "content": [
+            {
+                "text": "This connection cannot perform that action. Check its permissions or reconnect."
+            }
+        ],
+    }
+
+
 class MCPToolAdapter(AbstractBaseTool):
     """
     Adapter that converts an MCP tool into an Agent system Tool.
@@ -4106,6 +4128,9 @@ class MCPToolAdapter(AbstractBaseTool):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
+        denial = await _scope_denial(self.connection, self.mcp_tool.name)
+        if denial is not None:
+            return denial
         if self._sandbox_transport is not None:
             from mcp.types import CallToolResult
 
@@ -4292,6 +4317,9 @@ class MCPToolAdapter(AbstractBaseTool):
         for.  It is the counterpart of ``_execute_mcp_call`` without the
         tool-specific post-processing, and does not replace it.
         """
+        denial = await _scope_denial(self.connection, tool_name)
+        if denial is not None:
+            return denial
         async with create_session(connection) as session:
             await session.initialize()
             result = await session.call_tool(

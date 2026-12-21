@@ -1,3 +1,4 @@
+from datetime import UTC
 from itertools import product
 
 import pytest
@@ -78,3 +79,91 @@ def test_unknown_policy_or_bad_input():
     ]:
         with pytest.raises(InvalidSelection):
             resolve("linear", "linear", bad)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "returned", ["User.Read Mail.Read", "User.Read Mail.Read Mail.Send", None]
+)
+async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from xagent.web.api import auth
+    from xagent.web.tools import config
+
+    selection = {
+        "policy_version": "outlook.v1",
+        "choices": {
+            "mail_read": True,
+            "mail_send": False,
+            "calendar": "none",
+            "contacts_read": False,
+        },
+    }
+    decision = resolve("outlook", "microsoft", selection)
+    account = SimpleNamespace(
+        provider="outlook",
+        oauth_provider="microsoft",
+        resource_owner_key="actor:alice",
+        scope="User.Read Mail.Read",
+        scope_decision=decision.snapshot(),
+        access_token="old",
+        refresh_token="old-refresh",
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        user_id=1,
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+        token_url="https://provider.test/token"
+    )
+    monkeypatch.setattr(
+        auth, "_resolve_oauth_client_per_field", lambda *args: ("id", "dummy")
+    )
+    send = AsyncMock(
+        return_value=SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "access_token": "new",
+                "refresh_token": "new-refresh",
+                "scope": returned,
+                "expires_in": 3600,
+            },
+        )
+    )
+    monkeypatch.setattr(config, "send_oauth_refresh_request", send)
+    if returned == "User.Read Mail.Read":
+        assert await config.refresh_oauth_token_if_needed(db, account, "microsoft")
+        assert account.access_token == "new"
+    else:
+        with pytest.raises(config._OAuthRefreshPermanentlyInvalid):
+            await config.refresh_oauth_token_if_needed(db, account, "microsoft")
+        assert account.access_token == "old"
+    assert (
+        set(send.call_args.args[1].kwargs["data"]["scope"].split())
+        == decision.requested
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_denied_before_remote_or_sandbox_call():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
+
+    sandbox = AsyncMock(side_effect=AssertionError("tool dispatched"))
+    connection = {"_personal_scope_guard": lambda name: name == "outlook_list_messages"}
+    adapter = SimpleNamespace(
+        connection=connection,
+        mcp_tool=SimpleNamespace(name="outlook_send_message"),
+        _sandbox_transport=sandbox,
+    )
+    result = await MCPToolAdapter._execute_mcp_call(adapter, connection, {}, None)
+    assert result["is_error"]
+    sandbox.assert_not_called()
+    result = await MCPToolAdapter._execute_named_mcp_call(
+        adapter, connection, "outlook_send_message", {}, None
+    )
+    assert result["is_error"]

@@ -86,6 +86,7 @@ from ..composio_apps import (
     QUICKBOOKS_REALM_ID_ENV,
     is_multi_account_app,
 )
+from ..connector_scope_policy import InvalidSelection, policy_for
 from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
     ActorMCPStdioSessionIdentity,
@@ -95,6 +96,7 @@ from ..services.mcp_runtime import (
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
+from ..services.personal_scope_guard import dispatch_guard, saved_decision
 from ..services.shopify_store_locks import shopify_store_of
 from ..services.slack_actor_runtime import (
     SLACK_ACTOR_RUNTIME_REFRESH_KEY,
@@ -287,6 +289,8 @@ class _LegacyOAuthTokenResolution:
     # The grant's UserOAuth.provider_user_id: the identity its connect
     # verified (QuickBooks' realm, which its subprocess needs).
     provider_user_id: str | None = None
+    scope_guard: Callable[[str], bool] | None = None
+    scope_tools: frozenset[str] | None = None
 
 
 TokenResolverResult = ResolvedToken | Awaitable[ResolvedToken | None] | None
@@ -1546,6 +1550,12 @@ async def refresh_oauth_token_if_needed(
         )
         return False
 
+    try:
+        decision = saved_decision(oauth_account)
+    except InvalidSelection as exc:
+        raise _OAuthRefreshPermanentlyInvalid() from exc
+    if decision and decision.provider != provider_name:
+        raise _OAuthRefreshPermanentlyInvalid()
     if not _oauth_token_expiring(oauth_account):
         return True  # No expiry set, or not expiring within the skew
 
@@ -1594,6 +1604,8 @@ async def refresh_oauth_token_if_needed(
             redirect_uri=getattr(oauth_account, "redirect_uri", None),
             user_id=oauth_account.user_id,
         )
+        if decision and normalized_provider == "microsoft":
+            request.kwargs["data"]["scope"] = " ".join(sorted(decision.requested))
         async with _oauth_refresh_http_client() as client:
             response = await _request_oauth_refresh_with_retries(
                 lambda: send_oauth_refresh_request(client, request),
@@ -1626,6 +1638,13 @@ async def refresh_oauth_token_if_needed(
         if response.status_code == 200:
             data = response.json()
             if "access_token" in data:
+                if decision is not None:
+                    if not decision.accepts(data.get("scope")):
+                        raise _OAuthRefreshPermanentlyInvalid()
+                    raw = data["scope"]
+                    oauth_account.scope = (
+                        " ".join(raw) if isinstance(raw, list) else raw
+                    )
                 oauth_account.access_token = data["access_token"]
                 if "refresh_token" in data:
                     oauth_account.refresh_token = data["refresh_token"]
@@ -5094,6 +5113,22 @@ class WebToolConfig(BaseToolConfig):
         instance_url = getattr(oauth_account, "instance_url", None)
         token_type = getattr(oauth_account, "token_type", None)
         provider_user_id = getattr(oauth_account, "provider_user_id", None)
+        guard = None
+        decision = saved_decision(oauth_account)
+        if (
+            isinstance(actor_app_id, str)
+            and resource_owner_key
+            and policy_for(actor_app_id, str(provider_name))
+        ):
+            if decision and actor_app_id != oauth_account.provider:
+                return _LegacyOAuthTokenResolution(
+                    access_token=None, refresh_failed=True
+                )
+            guard = dispatch_guard(
+                self._legacy_oauth_session_factory(), oauth_account, decision
+            )
+        elif decision:
+            return _LegacyOAuthTokenResolution(access_token=None, refresh_failed=True)
         oauth_db.commit()
         return _LegacyOAuthTokenResolution(
             access_token=access_token,
@@ -5101,6 +5136,8 @@ class WebToolConfig(BaseToolConfig):
             credential_present=True,
             token_type=token_type,
             provider_user_id=provider_user_id,
+            scope_guard=guard,
+            scope_tools=decision.tools if decision else None,
         )
 
     def _resolve_shared_google_oauth_account(
@@ -5734,6 +5771,7 @@ class WebToolConfig(BaseToolConfig):
             actor_catalog_app_info is not None
             and actor_catalog_app_info.get("auth_type") == "builtin_oauth"
         )
+        scope_tools = None
         actor_private = actor_private_owner_key is not None
         if actor_private:
             from ..services.actor_private_mcp import actor_private_row_refused
@@ -6014,6 +6052,11 @@ class WebToolConfig(BaseToolConfig):
                             transport_config[BUILTIN_OAUTH_APP_ID_KEY] = (
                                 canonical_builtin_app_id
                             )
+                    if legacy_token.scope_guard is not None:
+                        transport_config["_personal_scope_guard"] = (
+                            legacy_token.scope_guard
+                        )
+                        scope_tools = legacy_token.scope_tools
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[
                             SLACK_CHANNEL_ACCESS_POLICY_ENV
@@ -6453,6 +6496,17 @@ class WebToolConfig(BaseToolConfig):
                 owner_allowed_tools is not None
             ):
                 transport_config["read_only_tools"] = owner_allowed_tools
+            if scope_tools is not None:
+                # The existing allowlist is enforced by both discovery paths.
+                # Intersect it, never replace a more restrictive owner policy.
+                from ...core.tools.adapters.vibe.mcp_tool_allowlist import (
+                    read_only_tool_names,
+                )
+
+                existing = read_only_tool_names(transport_config)
+                transport_config["read_only_tools"] = sorted(
+                    scope_tools if existing is None else scope_tools & existing
+                )
         except _CatalogIdentityUnresolved:
             logger.warning(
                 "MCP server '%s' claims a catalog identity that does not resolve",

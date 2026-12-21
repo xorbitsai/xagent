@@ -1353,3 +1353,32 @@ def test_disconnect_during_authorization_cancels_pending_grant(
     token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
     assert _callback(db, flow).status_code == 400
     assert _actor_grants(db) == 0
+
+
+@pytest.mark.asyncio
+async def test_selected_grant_limits_tools_and_disconnect_invalidates_cached_adapter(
+    oauth_db, token_endpoint
+):
+    from xagent.web.tools.config import WebToolConfig
+
+    db, user = oauth_db
+    flow = _start(db, user, selection=_READ_MAIL)
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, flow).status_code == 200
+    factory = sessionmaker(bind=db.get_bind(), autoflush=False)
+    config = WebToolConfig(
+        db=db, db_factory=factory, request=None, user=user, user_id=int(user.id)
+    )
+    result = await config._resolve_legacy_oauth_access_token(
+        provider_name="microsoft", app_id="outlook", resource_owner_key=OWNER
+    )
+    assert result.scope_tools == {
+        "outlook_get_message",
+        "outlook_list_messages",
+        "outlook_get_profile",
+    }
+    assert result.scope_guard("outlook_get_message")
+    assert not result.scope_guard("outlook_send_message")
+    db.query(UserOAuth).delete()
+    db.commit()
+    assert not result.scope_guard("outlook_get_message")

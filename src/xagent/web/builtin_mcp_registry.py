@@ -22,6 +22,11 @@ from ..config import (
 
 logger = logging.getLogger(__name__)
 
+QUICKBOOKS_DESCRIPTION = (
+    "Connect to QuickBooks Online to view company details, query records "
+    "and run reports. New connections are read-only."
+)
+
 GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 GOOGLE_DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 GOOGLE_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
@@ -1767,7 +1772,7 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "quickbooks",
             "name": "QuickBooks",
-            "description": "Connect to QuickBooks Online to view company details, query records and run reports. New connections are read-only.",
+            "description": QUICKBOOKS_DESCRIPTION,
             "icon": "https://www.google.com/s2/favicons?domain=quickbooks.intuit.com&sz=128",
             "transport": "oauth",
             # Composio-only: there is no oauth_providers row for this

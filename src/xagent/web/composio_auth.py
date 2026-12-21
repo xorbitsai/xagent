@@ -2273,8 +2273,14 @@ def _store_grant(
             .filter(UserOAuth.provider == flow.app_id)
             .first()
         )
-        if previous and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(
-            str(previous.provider_user_id or "")
+        # Reconciliation clears the token of a confirmed-deleted account
+        # but leaves its numeric ID in place. It has no access to preserve.
+        if (
+            previous
+            and previous.access_token
+            and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(
+                str(previous.provider_user_id or "")
+            )
         ):
             raise _Rejected(
                 "quickbooks_read_only_reconnect",

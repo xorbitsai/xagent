@@ -116,6 +116,14 @@ def _managed_read(action: str, **arguments: Any) -> dict[str, Any]:
             version=QUICKBOOKS_TOOL_VERSION,
         )
     except composio_tools.ComposioToolError as exc:
+        if (
+            exc.status is not None
+            and 400 <= exc.status < 500
+            and exc.status not in (408, 429)
+        ):
+            raise QuickBooksError(
+                f"{exc}. Check the request parameters and QuickBooks connection."
+            ) from exc
         raise QuickBooksError("QuickBooks is unavailable. Try again later.") from exc
     data = quickbooks_document(result.data)
     if not result.successful or not data:
@@ -253,11 +261,22 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
         and fields.get("entity") == "Invoice"
         and isinstance(rows[0], dict)
     ):
+        # The paging note alone may have pushed a complete row over budget.
+        first = build(rows[:1], False)
+        if len(first) <= limit:
+            return first
         # A smaller page cannot shrink a single invoice. Consume exactly
         # one record and identify it even when its lines do not fit.
         summary = {
             key: rows[0][key]
-            for key in ("Id", "DocNumber", "TxnDate", "TotalAmt", "Balance")
+            for key in (
+                "Id",
+                "DocNumber",
+                "TxnDate",
+                "TotalAmt",
+                "Balance",
+                "CurrencyRef",
+            )
             if key in rows[0]
         }
         partial = json.dumps(
@@ -342,7 +361,7 @@ def quickbooks_query(query: str) -> str:
 
     query: QuickBooks' SQL-like query language, SELECT only, one entity per
     query, no joins. Examples:
-      "SELECT * FROM Invoice WHERE Balance > '0' ORDER BY DueDate"
+      "SELECT * FROM Invoice WHERE Balance > '0' ORDERBY DueDate"
       "SELECT * FROM Customer WHERE DisplayName LIKE 'Acme%'"
       "SELECT COUNT(*) FROM Bill WHERE TxnDate >= '2026-01-01'"
     Results are paged: QuickBooks returns at most 100 rows unless the query
@@ -422,6 +441,7 @@ def quickbooks_get_report(
                 "sort_order",
                 "group_by",
                 "cleared",
+                "columns",
             }:
                 raise QuickBooksError("Unsupported QuickBooks report parameter.")
             return _report_result(

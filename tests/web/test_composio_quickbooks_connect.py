@@ -414,15 +414,25 @@ def test_failed_managed_reconnect_preserves_the_working_account(quickbooks):
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
 
 
-def test_reconnect_cannot_downgrade_a_legacy_realm_grant(quickbooks):
+@pytest.mark.parametrize("deleted", [False, True])
+def test_only_live_legacy_grants_block_reconnect(quickbooks, deleted):
     db, user, api = quickbooks
     assert _connect_actor(db, user, api).status_code == 200
     first = api.created[-1]
     # Simulate a pre-upgrade row with a verified numeric company ID.
     (legacy,) = _grants(db)
     legacy.provider_user_id = REALM
+    if deleted:
+        legacy.access_token = ""
     db.commit()
     response = _connect_actor(db, user, api)
+    if deleted:
+        assert response.status_code == 200
+        (replacement,) = _grants(db)
+        assert (
+            replacement.provider_user_id == replacement.access_token == api.created[-1]
+        )
+        return
     assert response.status_code == 409
     assert "read-only" in response.body.decode()
     (grant,) = _grants(db)

@@ -527,11 +527,18 @@ def test_managed_reads_use_the_bound_account_without_a_realm(composio, monkeypat
     monkeypatch.setattr(composio_tools.requests, "request", request)
     assert _parsed(quickbooks.quickbooks_get_company_info())["status"] == "success"
     assert _parsed(quickbooks.quickbooks_query(statement))["rows"] == [{"Id": "1"}]
-    assert _parsed(quickbooks.quickbooks_get_report("BalanceSheet"))["rows"]
+    assert _parsed(
+        quickbooks.quickbooks_get_report(
+            "TransactionList", {"columns": "tx_date,amount"}
+        )
+    )["rows"]
     assert [(slug, body["arguments"]) for slug, body in calls] == [
         ("QUICKBOOKS_GET_COMPANY_INFO", {}),
         ("QUICKBOOKS_QUERY_ENTITIES", {"query": statement}),
-        ("QUICKBOOKS_GET_REPORTS", {"report_name": "BalanceSheet"}),
+        (
+            "QUICKBOOKS_GET_REPORTS",
+            {"report_name": "TransactionList", "columns": "tx_date,amount"},
+        ),
     ]
     for _, body in calls:
         assert body["connected_account_id"] == ACCOUNT_ID
@@ -545,11 +552,41 @@ def test_managed_reads_use_the_bound_account_without_a_realm(composio, monkeypat
 
 def test_oversized_invoice_returns_an_explicit_summary(composio, monkeypatch):
     monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
-    invoice = {"Id": "7", "Balance": 32, "Line": [{"Description": "x" * 2000}]}
+    invoice = {
+        "Id": "7",
+        "Balance": 32,
+        "CurrencyRef": {"value": "CAD"},
+        "Line": [{"Description": "x" * 2000}],
+    }
     composio.answer(200, {"QueryResponse": {"Invoice": [invoice]}})
     answer = quickbooks.quickbooks_query("SELECT * FROM Invoice")
     assert len(answer) <= 500
     result = _parsed(answer)
     assert result["truncated"]
-    assert result["rows"] == [{"Id": "7", "Balance": 32}]
+    assert result["rows"] == [
+        {"Id": "7", "Balance": 32, "CurrencyRef": {"value": "CAD"}}
+    ]
     assert "summary" in result["message"].lower()
+
+
+def test_full_invoice_fits_without_paging_note(monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    row = {"Id": "1", "PrivateNote": "x" * 340}
+    result = _parsed(
+        quickbooks._query_result({"QueryResponse": {"Invoice": [row, row]}})
+    )
+    assert result["truncated"]
+    assert result["rows"] == [row]
+
+
+@pytest.mark.parametrize("status", [400, 404, 422, 503])
+def test_only_transient_failures_suggest_retry(monkeypatch, status):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+
+    def refuse(*args, **kwargs):
+        raise quickbooks.composio_tools.ComposioToolError("refused", status=status)
+
+    monkeypatch.setattr(quickbooks.composio_tools, "execute_tool", refuse)
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+    assert result["status"] == "error"
+    assert ("Try again later" in result["message"]) == (status == 503)

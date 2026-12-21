@@ -217,15 +217,16 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             return error
         return RuntimeError(projected)
 
-    def bounded_error_text(self, error: BaseException) -> str:
+    def bounded_error_text(self, error: BaseException | str) -> str:
         """Project a raised error through the same string bound as a result.
 
         A target that echoes an expanded artifact argument in its exception
         would otherwise put that content in the observation and trace.
         """
 
-        projected = self._filter.filter(str(error), self.name)
-        return projected if isinstance(projected, str) else str(error)
+        text = str(error)
+        projected = self._filter.filter(text, self.name)
+        return projected if isinstance(projected, str) else text
 
     async def resolve_effective_args_async(
         self, args: Mapping[str, Any]
@@ -325,7 +326,11 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             if not self._needs_projection(settled):
                 return settled
             # A synchronous callback already accepts blocking work here.
-            return replace(settled, result=self._filter_result(settled.result))
+            return replace(
+                settled,
+                result=self._filter_result(settled.result),
+                error=self._bounded_settlement_error(settled.error),
+            )
 
         return resume_sync
 
@@ -341,7 +346,16 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
     async def _project_settlement_async(self, settled: Any) -> Any:
         if not self._needs_projection(settled):
             return settled
-        return replace(settled, result=await self._filter_result_async(settled.result))
+        return replace(
+            settled,
+            result=await self._filter_result_async(settled.result),
+            error=self._bounded_settlement_error(settled.error),
+        )
+
+    def _bounded_settlement_error(self, error: str | None) -> str | None:
+        if not isinstance(error, str) or not error:
+            return error
+        return self.bounded_error_text(error)
 
     @property
     def func(self) -> Any:

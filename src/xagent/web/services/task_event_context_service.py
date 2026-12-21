@@ -684,7 +684,15 @@ def _project(
                 starts[str(event.tool_attempt_id)] = event
                 batches.setdefault(str(event.assistant_message_id), []).append(event)
             else:
-                outcomes[str(event.tool_attempt_id)] = event
+                attempt = str(event.tool_attempt_id)
+                if attempt not in starts and data.get("pre_dispatch") is True:
+                    # A pre-dispatch failure writes no start fact, so it stands
+                    # in for both the declaration and its own observation.
+                    starts[attempt] = event
+                    batches.setdefault(str(event.assistant_message_id), []).append(
+                        event
+                    )
+                outcomes[attempt] = event
         elif event.kind == "execution_settled" and event.sequence > model_floor:
             data = _data(event)
             result = data.get("result")
@@ -730,7 +738,7 @@ def _project(
                 # A resumed interaction's settlement replaces the waiting
                 # outcome; the run that resumed the call commits it.
                 settles = _data(end).get("settlement_delivery") is True
-                if (
+                if end is not start and (
                     end.sequence <= start.sequence
                     or end.assistant_message_id != start.assistant_message_id
                     or (end.run_id != start.run_id and not settles)

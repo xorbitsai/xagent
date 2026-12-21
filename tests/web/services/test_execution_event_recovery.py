@@ -407,10 +407,27 @@ def _artifact_failure_tools(tmp_path, name):
 
 
 @pytest.mark.asyncio
-async def test_pre_dispatch_failure_without_terminal_is_safe_to_reprepare(
+async def test_refused_pre_dispatch_failure_dispatches_once_after_recovery(
     canonical, tmp_path
 ):
+    import hashlib
+    from pathlib import Path
+
     from xagent.core.agent.trace import TraceAction, TraceCategory
+    from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+        OutputFilteredToolWrapper,
+    )
+    from xagent.core.tools.artifact_ref import (
+        build_spilled_artifact_content_ref,
+        contains_artifact_content_ref,
+    )
+    from xagent.core.tools.tool_result_spill import (
+        SPILL_DIGEST_HEX_CHARS,
+        spill_dir_for_workspace,
+    )
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_context,
+    )
 
     factory, tid = canonical
     tracer = tracer_for(tid)
@@ -424,29 +441,72 @@ async def test_pre_dispatch_failure_without_terminal_is_safe_to_reprepare(
             raise ExecutionEventPersistenceError("write refused")
         await writer(event)
 
+    from tests.core.tools.test_artifact_ref import _ArtifactWriteTool, _workspace
+
+    workspace = _workspace(tmp_path, "pre_dispatch_recovery")
+    tool = _ArtifactWriteTool()
+    wrapper = OutputFilteredToolWrapper(
+        target_tool=tool,
+        max_chars=1_000_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+    content = b"recovered body"
+    digest = hashlib.sha256(content).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
+    relative = f"tool-results/payload-{digest}.txt"
+    call = {
+        "id": "call",
+        "name": "create_artifact_record",
+        "args": {
+            "title": "invoice",
+            "body": build_spilled_artifact_content_ref(relative),
+        },
+        "assistant_message_id": "batch",
+        "tool_attempt_id": "attempt",
+    }
+    assert contains_artifact_content_ref(call["args"])
+
     tracer.event_writer = refuse
     runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer))
-    call = _artifact_failure_call()
-
     with pytest.raises(ExecutionEventPersistenceError):
         await ReActPattern()._execute_tool_safely(
-            call,
-            [_artifact_failure_tools(tmp_path, "pre_dispatch_refused")],
-            runtime,
-            context=ExecutionContext(),
+            call, [wrapper], runtime, context=ExecutionContext()
         )
 
     with factory() as db:
-        tool_facts = [
+        assert [
             row for row in facts(db, tid) if row.kind.startswith("tool_execution")
-        ]
-    assert [row.kind for row in tool_facts] == ["tool_execution_start"]
-    assert tool_facts[0].payload["data"]["pre_dispatch"] is True
+        ] == []
     assert await runtime.load_committed_tool_outcome(call) is None
+
+    spill_dir = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    spill_dir.mkdir(parents=True, exist_ok=True)
+    (spill_dir / f"payload-{digest}.txt").write_bytes(content)
+
+    tracer.event_writer = writer
+    result = await ReActPattern()._execute_tool_safely(
+        call, [wrapper], runtime, context=ExecutionContext()
+    )
+    assert result["success"] is True
+    assert tool.calls == [{"title": "invoice", "body": "recovered body"}]
+    with factory() as db:
+        kinds = [
+            row.kind for row in facts(db, tid) if row.kind.startswith("tool_execution")
+        ]
+        messages = load_task_event_context(db, tid).messages
+    assert kinds == ["tool_execution_start", "tool_execution_end"]
+    assert messages[0]["tool_calls"][0]["id"] == "call"
+    assert messages[-1]["role"] == "tool"
+    assert messages[-1]["raw_result"]["success"] is True
 
 
 @pytest.mark.asyncio
 async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_context,
+    )
+
     factory, tid = canonical
     runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer_for(tid)))
     call = _artifact_failure_call()
@@ -463,51 +523,17 @@ async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
         tool_facts = [
             row for row in facts(db, tid) if row.kind.startswith("tool_execution")
         ]
-    assert [row.kind for row in tool_facts] == [
-        "tool_execution_start",
-        "tool_execution_failed",
-    ]
-    assert tool_facts[0].payload["data"]["pre_dispatch"] is True
+        messages = load_task_event_context(db, tid).messages
+    assert [row.kind for row in tool_facts] == ["tool_execution_failed"]
+    data = tool_facts[0].payload["data"]
+    assert data["pre_dispatch"] is True
+    assert data["tool_params"] == call["args"]
     outcome = await runtime.load_committed_tool_outcome(call)
     assert outcome is not None
     assert outcome["result"] == result
-
-
-@pytest.mark.asyncio
-async def test_orphan_pre_dispatch_start_is_reprepared(canonical, tmp_path):
-    from xagent.core.agent.trace import TraceAction, TraceCategory
-
-    factory, tid = canonical
-    tracer = tracer_for(tid)
-    writer = tracer.event_writer
-
-    async def refuse(event):
-        if (
-            event.event_type.action == TraceAction.ERROR
-            and event.event_type.category == TraceCategory.TOOL
-        ):
-            raise ExecutionEventPersistenceError("write refused")
-        await writer(event)
-
-    tracer.event_writer = refuse
-    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer))
-    call = _artifact_failure_call()
-    tools = [_artifact_failure_tools(tmp_path, "pre_dispatch_reprepare")]
-
-    with pytest.raises(ExecutionEventPersistenceError):
-        await ReActPattern()._execute_tool_safely(
-            call, tools, runtime, context=ExecutionContext()
-        )
-    assert await runtime.load_committed_tool_outcome(call) is None
-
-    tracer.event_writer = writer
-    result = await ReActPattern()._execute_tool_safely(
-        call, tools, runtime, context=ExecutionContext()
-    )
-    assert result["success"] is False
-    outcome = await runtime.load_committed_tool_outcome(call)
-    assert outcome is not None
-    assert outcome["result"]["success"] is False
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "create_artifact_record"
+    assert messages[-1]["role"] == "tool"
+    assert messages[-1]["raw_result"]["error"] == result["error"]
 
 
 @pytest.mark.asyncio

@@ -986,3 +986,55 @@ def test_skill_selected_exactly_at_the_floor(canonical):
         say(db, task_id, "tail")
         purge_legacy(db, task_id)
     assert sweep(factory, task_id)[1].selected_skill_name == "csv"
+
+
+def test_standalone_pre_dispatch_failure_matches_the_oracle(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        say(db, task_id, "covered")
+        summarize(db, task_id, "s", last_root(db, task_id))
+        say(db, task_id, "tail")
+        fact(
+            db,
+            task_id,
+            "tool_execution_failed",
+            "pd:failed",
+            {
+                "data": {
+                    "tool_name": "search",
+                    "tool_call_id": "pd",
+                    "tool_params": {"q": "pd"},
+                    "pre_dispatch": True,
+                    "result": {"success": False, "error": "not found"},
+                }
+            },
+            tool_attempt_id="pd",
+            assistant_message_id="batch",
+        )
+        purge_legacy(db, task_id)
+    result = messages(sweep(factory, task_id))
+    assert result[-2]["tool_calls"][0]["id"] == "pd"
+    assert result[-1]["raw_result"]["error"] == "not found"
+
+
+def test_unmarked_orphan_failure_is_rejected_by_both_readers(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        fact(
+            db,
+            task_id,
+            "tool_execution_failed",
+            "orphan:failed",
+            {
+                "data": {
+                    "tool_name": "search",
+                    "tool_call_id": "orphan",
+                    "tool_params": {"q": "orphan"},
+                    "result": {"success": False, "error": "boom"},
+                }
+            },
+            tool_attempt_id="orphan",
+            assistant_message_id="batch",
+        )
+        db.commit()
+    assert compare(factory, task_id)[0] == "error"

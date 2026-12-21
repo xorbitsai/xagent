@@ -7524,21 +7524,19 @@ class ReActPattern(AgentPattern):
         *,
         error: Exception | None = None,
     ) -> dict[str, Any]:
-        """Record a failure before dispatch, marked so no effect is implied.
+        """Record a failure before dispatch without claiming the tool ran.
 
-        A start fact is still published so V2 history can project the failed
-        call as a pair, but it carries ``pre_dispatch``: recovery reads a
-        marked start with no terminal as a no-effect attempt that is safe to
-        re-prepare instead of as an unknown external effect.
+        Only the terminal fact is written, marked ``pre_dispatch``: a start
+        fact would collide with the real one when recovery re-prepares and
+        dispatches this attempt, and recovery reuses the marked terminal.
         """
         error_result = {
             "success": False,
             "error": error_text,
             "tool_name": tool_call["name"],
         }
-        await runtime.on_tool_start(tool_call={**tool_call, "pre_dispatch": True})
         await runtime.on_tool_error(
-            tool_call=tool_call,
+            tool_call={**tool_call, "pre_dispatch": True},
             error=error if error is not None else ValueError(error_text),
             result=error_result,
         )

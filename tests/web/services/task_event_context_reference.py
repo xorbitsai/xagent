@@ -295,7 +295,15 @@ def reference_load_task_event_context(
                 starts[str(event.tool_attempt_id)] = event
                 batches.setdefault(str(event.assistant_message_id), []).append(event)
             else:
-                outcomes[str(event.tool_attempt_id)] = event
+                attempt = str(event.tool_attempt_id)
+                if attempt not in starts and data.get("pre_dispatch") is True:
+                    # A pre-dispatch failure writes no start fact, so it stands
+                    # in for both the declaration and its own observation.
+                    starts[attempt] = event
+                    batches.setdefault(str(event.assistant_message_id), []).append(
+                        event
+                    )
+                outcomes[attempt] = event
         elif event.kind == "execution_settled" and event.sequence > model_floor:
             data = _data(event)
             result = data.get("result")
@@ -334,7 +342,7 @@ def reference_load_task_event_context(
             data = _data(start)
             end = outcomes.get(str(start.tool_attempt_id))
             if end is not None:
-                if (
+                if end is not start and (
                     end.sequence <= start.sequence
                     or end.assistant_message_id != start.assistant_message_id
                     or end.run_id != start.run_id

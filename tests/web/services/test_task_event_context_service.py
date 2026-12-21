@@ -398,10 +398,9 @@ def test_question_and_unknown_tool_outcome(canonical):
     assert messages[-1]["raw_result"]["status"] == "unknown"
 
 
-def test_pre_dispatch_failure_pair_projects_cleanly(canonical):
+def test_standalone_pre_dispatch_failure_projects_cleanly(canonical):
     factory, task_id = canonical
     with factory() as db:
-        tool(db, task_id, "batch", "attempt", extra_data={"pre_dispatch": True})
         tool(
             db,
             task_id,
@@ -418,14 +417,30 @@ def test_pre_dispatch_failure_pair_projects_cleanly(canonical):
     assert messages[-1]["raw_result"]["error"] == "Artifact file was not found."
 
 
-def test_orphan_pre_dispatch_start_projects_cleanly(canonical):
+def test_orphan_start_projects_unknown_outcome(canonical):
     factory, task_id = canonical
     with factory() as db:
-        tool(db, task_id, "batch", "attempt", extra_data={"pre_dispatch": True})
+        tool(db, task_id, "batch", "attempt")
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert messages[0]["tool_calls"][0]["function"]["name"] == "search"
     assert messages[-1]["raw_result"]["status"] == "unknown"
+
+
+def test_unmarked_orphan_failure_is_rejected(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        tool(
+            db,
+            task_id,
+            "batch",
+            "attempt",
+            kind="tool_execution_failed",
+            result={"success": False, "error": "boom"},
+        )
+        db.commit()
+        with pytest.raises(ValueError, match="no matching start"):
+            load_task_event_context(db, task_id)
 
 
 @pytest.mark.parametrize("broken", ["version", "missing-start", "summary-scope"])

@@ -120,17 +120,6 @@ class ToolAttemptAlreadyStartedError(RuntimeError):
         self.tool_attempt_id = tool_attempt_id
 
 
-def _is_pre_dispatch_start(kind: str, payload: Any) -> bool:
-    """Whether one fact is a start marked as never having reached its tool."""
-
-    data = payload.get("data") if isinstance(payload, dict) else None
-    return (
-        kind == "tool_execution_start"
-        and isinstance(data, dict)
-        and data.get("pre_dispatch") is True
-    )
-
-
 @dataclass
 class CommitState:
     """What one ``commit_event`` call has staged across its retry attempts.
@@ -1211,39 +1200,25 @@ class DatabaseTraceHandler(BaseTraceHandler):
                             db.commit()
                             return
                     elif event_type_str == "tool_execution_start":
-                        rows = list(
-                            db.query(
-                                TaskExecutionEvent.event_id,
-                                TaskExecutionEvent.kind,
-                                TaskExecutionEvent.payload,
-                            )
-                            .filter(
+                        rows = {
+                            event_id
+                            for (event_id,) in db.query(
+                                TaskExecutionEvent.event_id
+                            ).filter(
                                 TaskExecutionEvent.task_id == self.task_id,
                                 TaskExecutionEvent.scope_id
                                 == (self.build_id or "root"),
                                 TaskExecutionEvent.tool_attempt_id == attempt,
                             )
-                            .all()
-                        )
+                        }
                         own_start = (
                             commit_state.start_event_id
                             if commit_state is not None
                             else None
                         )
-                        prior = [row for row in rows if row.event_id != own_start]
-                        if prior and data.get("pre_dispatch") is True:
-                            # A re-prepared pre-dispatch attempt has no external
-                            # effect; the marked start is already the durable
-                            # fact, so the replay writes nothing new.
-                            if all(
-                                _is_pre_dispatch_start(row.kind, row.payload)
-                                for row in prior
-                            ):
-                                db.commit()
-                                return
                         # The only row this call may find is the start its own
                         # earlier attempt inserted before losing the commit ack.
-                        if prior:
+                        if rows - {own_start}:
                             # Until event-based recovery reconciles the attempt,
                             # do not re-execute a possibly completed external
                             # effect.

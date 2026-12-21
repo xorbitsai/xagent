@@ -83,11 +83,13 @@ def tool(
     kind="tool_execution_start",
     result=None,
     scope_id="root",
+    extra_data=None,
 ):
     data = {
         "tool_name": "search",
         "tool_call_id": attempt,
         "tool_params": {"query": attempt},
+        **(extra_data or {}),
     }
     if kind != "tool_execution_start":
         data["result"] = result
@@ -393,6 +395,36 @@ def test_question_and_unknown_tool_outcome(canonical):
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert messages[0]["content"] == "Which file?"
+    assert messages[-1]["raw_result"]["status"] == "unknown"
+
+
+def test_pre_dispatch_failure_pair_projects_cleanly(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        tool(db, task_id, "batch", "attempt", extra_data={"pre_dispatch": True})
+        tool(
+            db,
+            task_id,
+            "batch",
+            "attempt",
+            kind="tool_execution_failed",
+            result={"success": False, "error": "Artifact file was not found."},
+            extra_data={"pre_dispatch": True},
+        )
+        db.commit()
+        messages = load_task_event_context(db, task_id).messages
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "search"
+    assert messages[-1]["role"] == "tool"
+    assert messages[-1]["raw_result"]["error"] == "Artifact file was not found."
+
+
+def test_orphan_pre_dispatch_start_projects_cleanly(canonical):
+    factory, task_id = canonical
+    with factory() as db:
+        tool(db, task_id, "batch", "attempt", extra_data={"pre_dispatch": True})
+        db.commit()
+        messages = load_task_event_context(db, task_id).messages
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "search"
     assert messages[-1]["raw_result"]["status"] == "unknown"
 
 

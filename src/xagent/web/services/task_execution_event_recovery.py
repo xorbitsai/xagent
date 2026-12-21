@@ -366,6 +366,7 @@ def _read_committed_tool_outcome(
         return None
     outcome: dict[str, Any] | None = None
     effective_args_hash: str | None = None
+    dispatched_start = False
     for event in rows:
         data = event.payload.get("data") if isinstance(event.payload, dict) else None
         if (
@@ -381,6 +382,11 @@ def _read_committed_tool_outcome(
                 ),
                 "corrupt",
             )
+        if (
+            event.kind == "tool_execution_start"
+            and data.get("pre_dispatch") is not True
+        ):
+            dispatched_start = True
         if isinstance(data.get("effective_args_hash"), str) and data.get(
             "effective_args_hash"
         ):
@@ -408,6 +414,10 @@ def _read_committed_tool_outcome(
                 else None,
             }
     if outcome is None:
+        if not dispatched_start:
+            # Only pre-dispatch starts: the tool was never invoked, so
+            # re-preparing this attempt has no external effect.
+            return None
         raise refused(
             UnknownToolEffectError(
                 "Tool attempt started without a committed result; automatic replay is unsafe",

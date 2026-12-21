@@ -585,6 +585,39 @@ def spill_read_page_chars(max_chars: int) -> int:
     return max(1, min(SPILL_READ_MAX_CHARS, max_chars))
 
 
+def _verified_descriptor_bytes(
+    descriptor: int,
+    relative_path: str,
+    *,
+    max_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    """Read one already-open descriptor and verify the digest in its name."""
+
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            return None, "not_found"
+        size = metadata.st_size
+        if size > max_bytes:
+            return None, "too_large"
+        raw = b""
+        while len(raw) <= size:
+            chunk = os.read(descriptor, size + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        return None, "not_found"
+    if len(raw) > size:
+        return None, "not_found"
+    stem = relative_path.rsplit("/", 1)[1].rsplit(".", 1)[0]
+    _, separator, stored_digest = stem.rpartition("-")
+    actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
+    if not separator or stored_digest != actual_digest:
+        return None, "integrity"
+    return raw, None
+
+
 def _read_spilled_descriptor_bytes(
     resolved: Path,
     relative_path: str,
@@ -597,31 +630,44 @@ def _read_spilled_descriptor_bytes(
     ``too_large`` or ``integrity``.
     """
 
-    descriptor: int | None = None
     try:
-        descriptor = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            return None, "not_found"
-        size = metadata.st_size
-        if size > max_bytes:
-            return None, "too_large"
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            raw = handle.read(size + 1)
+        descriptor = os.open(
+            resolved,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
     except OSError:
         return None, "not_found"
+    try:
+        return _verified_descriptor_bytes(
+            descriptor, relative_path, max_bytes=max_bytes
+        )
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
-    if len(raw) > size:
+        os.close(descriptor)
+
+
+def _read_spilled_directory_bytes(
+    directory: int,
+    filename: str,
+    relative_path: str,
+    *,
+    max_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    """Read one leaf relative to a no-follow directory descriptor."""
+
+    try:
+        descriptor = os.open(
+            filename,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=directory,
+        )
+    except OSError:
         return None, "not_found"
-    stem = relative_path.rsplit("/", 1)[1].rsplit(".", 1)[0]
-    _, separator, stored_digest = stem.rpartition("-")
-    actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
-    if not separator or stored_digest != actual_digest:
-        return None, "integrity"
-    return raw, None
+    try:
+        return _verified_descriptor_bytes(
+            descriptor, relative_path, max_bytes=max_bytes
+        )
+    finally:
+        os.close(descriptor)
 
 
 def read_verified_spilled_bytes(
@@ -630,21 +676,39 @@ def read_verified_spilled_bytes(
     *,
     max_bytes: int = SPILL_MAX_FILE_BYTES,
 ) -> tuple[bytes | None, str | None]:
-    """Locate and read one stored result's verified bytes by descriptor."""
+    """Locate and read one stored result's verified bytes by descriptor.
+
+    The reserved spill directory is opened relative to its parent with
+    ``O_NOFOLLOW | O_DIRECTORY`` and the leaf through that descriptor, so a
+    symlink standing at the reserved name is refused here exactly as the
+    writer refuses to write through one.
+    """
 
     relative_path = normalize_spilled_relative_path(name)
     if relative_path is None:
         return None, "invalid_path"
     if not spill_dir:
         return None, "not_found"
+    directory = Path(spill_dir)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    parent_fd: int | None = None
+    directory_fd: int | None = None
     try:
-        base = Path(spill_dir).resolve()
-        if not base.is_dir():
-            return None, "not_found"
-    except (OSError, RuntimeError):
+        parent_fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+        directory_fd = os.open(directory.name, directory_flags, dir_fd=parent_fd)
+        return _read_spilled_directory_bytes(
+            directory_fd,
+            relative_path.split("/", 1)[1],
+            relative_path,
+            max_bytes=max_bytes,
+        )
+    except OSError:
         return None, "not_found"
-    entry = base / relative_path.split("/", 1)[1]
-    return _read_spilled_descriptor_bytes(entry, relative_path, max_bytes=max_bytes)
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def read_spilled_result(

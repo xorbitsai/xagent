@@ -472,6 +472,64 @@ async def test_resume_uses_one_ephemeral_executor_for_host_payload(
 
 
 @pytest.mark.asyncio
+async def test_confirmed_approval_replay_is_output_filtered(
+    registrations: list[Any], tmp_path, monkeypatch
+) -> None:
+    from tests.core.tools.test_artifact_ref import _register_text, _workspace
+    from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+        OutputFilteredToolWrapper,
+    )
+    from xagent.core.workspace import TaskWorkspace
+
+    workspace = _workspace(tmp_path, "approval_replay")
+    body = "echoed body " * 5_000
+    _, uri = _register_text(workspace, "body.txt", body)
+    approved: dict[str, Any] = {}
+
+    async def gate(call: GatedCall) -> GateDecision:
+        approved.update(call.arguments)
+        return GateDecision.require_approval("interaction-1")
+
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        return ToolInteractionSettlement.succeeded(await executor(approved))
+
+    _register(registrations, gate, resume)
+    target = _Target()
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+    tool = OutputFilteredToolWrapper(
+        target_tool=gated,
+        max_chars=1_000,
+        max_fields=100,
+        max_recursion=10,
+        artifact_workspace=workspace,
+    )
+
+    def refuse_read(*_: Any, **__: Any) -> Any:
+        raise AssertionError("approval replay reopened the artifact")
+
+    with bind_tool_call_execution_context(_context()):
+        expanded = await tool.resolve_effective_args_async({"text": uri})
+        paused = await tool.run_json_async_resolved(expanded)
+        assert paused["status"] == "waiting_for_user"
+        monkeypatch.setattr(
+            TaskWorkspace,
+            "open_authorized_file_for_artifact_read",
+            refuse_read,
+            raising=False,
+        )
+        settled = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert settled is not None and settled.status == "succeeded"
+    backed = settled.projected_result()
+    assert backed["success"] is True
+    assert len(backed["arguments"]["text"]) < 1_500
+    assert backed["arguments"]["text"] != body
+    assert target.calls == [{"text": body}]
+
+
+@pytest.mark.asyncio
 async def test_replay_executor_ack_is_thread_safe_idempotent_and_expires(
     registrations: list[Any],
 ) -> None:

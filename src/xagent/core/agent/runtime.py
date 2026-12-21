@@ -2026,6 +2026,7 @@ class PatternRuntime:
         )
 
     async def on_tool_start(self, *, tool_call: dict[str, Any]) -> None:
+        pre_dispatch = tool_call.get("pre_dispatch") is True
         # Count one billable action per tool invocation, at invocation time.
         # Deliberately NOT gated on tool success: success is derived from the
         # tool's own return value, and custom MCP tools are user-controlled, so
@@ -2034,12 +2035,14 @@ class PatternRuntime:
         # (the MCP/compute round + the LLM turn that chose it) regardless of
         # outcome, so the non-gameable, resource-aligned signal is "it ran".
         # Fires once per tool, including each tool in a concurrent batch.
-        try:
-            from ..model.chat.token_context import add_tool_call_usage
+        # A pre-dispatch failure never reached its tool, so it never ran.
+        if not pre_dispatch:
+            try:
+                from ..model.chat.token_context import add_tool_call_usage
 
-            add_tool_call_usage(1)
-        except Exception:
-            logger.debug("tool-call metering failed", exc_info=True)
+                add_tool_call_usage(1)
+            except Exception:
+                logger.debug("tool-call metering failed", exc_info=True)
         data = {
             "tool_name": tool_call.get("name"),
             "tool_params": tool_call.get("args", {}),
@@ -2050,6 +2053,8 @@ class PatternRuntime:
                 if key in tool_call
             },
         }
+        if pre_dispatch:
+            data["pre_dispatch"] = True
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
         if tool_call.get("effective_args_hash"):

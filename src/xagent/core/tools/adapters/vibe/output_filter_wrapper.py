@@ -7,6 +7,7 @@ Wraps any tool with output length filtering capabilities.
 import asyncio
 import inspect
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Type
 
 from pydantic import BaseModel
@@ -16,6 +17,7 @@ from ...artifact_ref import (
     contains_artifact_content_ref,
     expand_artifact_content_refs,
 )
+from ...artifacts import restore_bounded_text_file_refs
 from ...tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SpillRunBudget,
@@ -290,7 +292,56 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
             target = object.__getattribute__(self, "_target")
         except AttributeError:
             raise AttributeError(name) from None
-        return getattr(target, name)
+        capability = getattr(target, name)
+        if name == "resume_user_interaction":
+            return self._resume_with_projection(capability)
+        return capability
+
+    def _resume_with_projection(self, resume: Any) -> Any:
+        """Wrap a resume callback so its settlement passes the output filter.
+
+        The approval gate replays the frozen call directly against its inner
+        adapter, so an approved artifact-backed call would otherwise settle
+        with the unbounded body ordinary dispatch filters.
+        """
+
+        if inspect.iscoroutinefunction(resume):
+
+            async def resume_async(*args: Any, **kwargs: Any) -> Any:
+                return await self._project_settlement_async(
+                    await resume(*args, **kwargs)
+                )
+
+            return resume_async
+
+        def resume_sync(*args: Any, **kwargs: Any) -> Any:
+            settled = resume(*args, **kwargs)
+            if inspect.isawaitable(settled):
+
+                async def resume_awaited() -> Any:
+                    return await self._project_settlement_async(await settled)
+
+                return resume_awaited()
+            if not self._needs_projection(settled):
+                return settled
+            # A synchronous callback already accepts blocking work here.
+            return replace(settled, result=self._filter_result(settled.result))
+
+        return resume_sync
+
+    @staticmethod
+    def _needs_projection(settled: Any) -> bool:
+        from ...user_interaction import ToolInteractionSettlement
+
+        return (
+            isinstance(settled, ToolInteractionSettlement)
+            and settled.result is not None
+        )
+
+    async def _project_settlement_async(self, settled: Any) -> Any:
+        if not self._needs_projection(settled):
+            return settled
+        return replace(settled, result=await self._filter_result_async(settled.result))
 
     @property
     def func(self) -> Any:
@@ -382,7 +433,9 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         path has exactly one thing to offload.
         """
 
-        return self._spill_oversized_values(strip_reserved_spill_key(result))
+        stripped = strip_reserved_spill_key(result)
+        spilled = self._spill_oversized_values(stripped)
+        return restore_bounded_text_file_refs(stripped, spilled)
 
     def _filter_after_spill(self, spilled: Any) -> Any:
         """Filter the tool's own payload; carry the engine's spill report past it.

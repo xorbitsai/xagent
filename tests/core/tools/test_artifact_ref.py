@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -52,12 +53,14 @@ from xagent.core.tools.artifact_ref import (
 from xagent.core.tools.artifacts import (
     build_generated_text_file_refs,
     changed_generated_artifact_files,
+    format_tool_result_for_observation,
     snapshot_generated_outputs,
     snapshot_generated_text_files,
 )
 from xagent.core.tools.tool_result_spill import (
     SPILL_DIGEST_HEX_CHARS,
     SpillTarget,
+    read_verified_spilled_bytes,
     spill_dir_for_workspace,
     spill_oversized_values,
 )
@@ -608,6 +611,62 @@ def test_python_executor_text_file_flows_into_observation_and_downstream_tool(
     wrapped.run_json_sync({"tag": "v1.0.0", "body": expected_uri})
 
     assert downstream.sync_calls == [{"tag": "v1.0.0", "body": expected_body}]
+
+
+def test_output_spill_keeps_bounded_text_refs(tmp_path) -> None:
+    from xagent.core.tools.tool_result_spill import SPILL_RESERVED_RESULT_KEY
+
+    workspace = _workspace(tmp_path, "spill_text_refs")
+    refs = [
+        {
+            "file_id": f"file-{index}",
+            "filename": f"part-{index:02d}.txt",
+            "mime_type": "text/plain",
+            "size": 12,
+            "artifact_ref": build_artifact_content_ref(f"file-{index}"),
+        }
+        for index in range(20)
+    ]
+
+    class _TextFileExecutor:
+        name = "execute_python_code"
+        description = "Writes text files."
+        tags: list[str] = []
+        is_sandboxed = True
+
+        async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+            return {
+                "success": True,
+                "output": "wrote 20 files",
+                "text_file_refs": [dict(ref) for ref in refs],
+            }
+
+    spill_dir = spill_dir_for_workspace(workspace.workspace_dir)
+    wrapper = OutputFilteredToolWrapper(
+        target_tool=_TextFileExecutor(),
+        max_chars=200,
+        max_fields=100,
+        max_recursion=20,
+        spill_target=SpillTarget(spill_dir=spill_dir, max_chars=200),
+        artifact_workspace=workspace,
+    )
+    result = asyncio.run(wrapper.run_json_async({}))
+
+    assert SPILL_RESERVED_RESULT_KEY in result
+    kept = result["text_file_refs"]
+    assert [ref["file_id"] for ref in kept] == [f"file-{index}" for index in range(8)]
+    assert result["text_file_refs_omitted"] == 12
+
+    records = tuple(result[SPILL_RESERVED_RESULT_KEY])
+    visible = {
+        key: value for key, value in result.items() if key != SPILL_RESERVED_RESULT_KEY
+    }
+    observation = format_tool_result_for_observation("execute_python_code", visible)
+    assert "text_artifacts" in observation
+    assert "text_artifacts_omitted" in observation
+    assert build_artifact_content_ref("file-0") in observation
+    hint = format_artifact_ref_observation_hint(visible, spill_records=records)
+    assert build_artifact_content_ref("file-7") in hint
 
 
 def test_snapshot_and_build_generated_text_file_refs(tmp_path) -> None:
@@ -1476,6 +1535,21 @@ def test_spilled_reference_rejects_symlink_replacement(tmp_path) -> None:
     stored_file.unlink()
     stored_file.symlink_to(target)
 
+    with pytest.raises(ArtifactRefResolutionError):
+        expand_artifact_content_refs({"value": uri}, workspace=workspace)
+
+
+def test_spilled_reference_rejects_symlinked_spill_directory(tmp_path) -> None:
+    workspace = _workspace(tmp_path, "spill_dir_symlink")
+    relative_path, uri = _make_spill(workspace, "stored payload " * 10)
+    spill_dir = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    moved = tmp_path / "moved"
+    spill_dir.rename(moved)
+    spill_dir.symlink_to(moved, target_is_directory=True)
+
+    raw, failure = read_verified_spilled_bytes(str(spill_dir), relative_path)
+    assert raw is None
+    assert failure == "not_found"
     with pytest.raises(ArtifactRefResolutionError):
         expand_artifact_content_refs({"value": uri}, workspace=workspace)
 

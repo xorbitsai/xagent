@@ -438,9 +438,10 @@ async def test_pre_dispatch_failure_without_terminal_is_safe_to_reprepare(
 
     with factory() as db:
         tool_facts = [
-            row.kind for row in facts(db, tid) if row.kind.startswith("tool_execution")
+            row for row in facts(db, tid) if row.kind.startswith("tool_execution")
         ]
-    assert tool_facts == []
+    assert [row.kind for row in tool_facts] == ["tool_execution_start"]
+    assert tool_facts[0].payload["data"]["pre_dispatch"] is True
     assert await runtime.load_committed_tool_outcome(call) is None
 
 
@@ -459,12 +460,54 @@ async def test_committed_pre_dispatch_failure_is_reused(canonical, tmp_path):
 
     assert result["success"] is False
     with factory() as db:
-        kinds = [row.kind for row in facts(db, tid)]
-    assert "tool_execution_start" not in kinds
-    assert "tool_execution_failed" in kinds
+        tool_facts = [
+            row for row in facts(db, tid) if row.kind.startswith("tool_execution")
+        ]
+    assert [row.kind for row in tool_facts] == [
+        "tool_execution_start",
+        "tool_execution_failed",
+    ]
+    assert tool_facts[0].payload["data"]["pre_dispatch"] is True
     outcome = await runtime.load_committed_tool_outcome(call)
     assert outcome is not None
     assert outcome["result"] == result
+
+
+@pytest.mark.asyncio
+async def test_orphan_pre_dispatch_start_is_reprepared(canonical, tmp_path):
+    from xagent.core.agent.trace import TraceAction, TraceCategory
+
+    factory, tid = canonical
+    tracer = tracer_for(tid)
+    writer = tracer.event_writer
+
+    async def refuse(event):
+        if (
+            event.event_type.action == TraceAction.ERROR
+            and event.event_type.category == TraceCategory.TOOL
+        ):
+            raise ExecutionEventPersistenceError("write refused")
+        await writer(event)
+
+    tracer.event_writer = refuse
+    runtime = PatternRuntime(tracer=TraceCheckpointStore(tracer))
+    call = _artifact_failure_call()
+    tools = [_artifact_failure_tools(tmp_path, "pre_dispatch_reprepare")]
+
+    with pytest.raises(ExecutionEventPersistenceError):
+        await ReActPattern()._execute_tool_safely(
+            call, tools, runtime, context=ExecutionContext()
+        )
+    assert await runtime.load_committed_tool_outcome(call) is None
+
+    tracer.event_writer = writer
+    result = await ReActPattern()._execute_tool_safely(
+        call, tools, runtime, context=ExecutionContext()
+    )
+    assert result["success"] is False
+    outcome = await runtime.load_committed_tool_outcome(call)
+    assert outcome is not None
+    assert outcome["result"]["success"] is False
 
 
 @pytest.mark.asyncio

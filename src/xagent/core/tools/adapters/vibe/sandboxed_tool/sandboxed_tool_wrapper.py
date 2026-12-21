@@ -17,6 +17,7 @@ from typing import (
     Mapping,
     Optional,
     Protocol,
+    Sequence,
     Type,
     TypeGuard,
     cast,
@@ -569,7 +570,16 @@ class SandboxedToolWrapper(AbstractBaseTool):
             return None
 
     @staticmethod
-    def _host_output_key(workspace: Any, ref: Mapping[str, Any]) -> str | None:
+    def _resolved_output_root(workspace: Any) -> Path | None:
+        try:
+            return Path(workspace.output_dir).resolve()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _host_output_key(
+        ref: Mapping[str, Any], output_root: Path | None
+    ) -> str | None:
         """Resolved key for a ref the host is willing to register.
 
         A guest-supplied path is not authorization to persist whatever it
@@ -578,14 +588,13 @@ class SandboxedToolWrapper(AbstractBaseTool):
         workspace's output directory is accepted.
         """
         raw = ref.get("file_path")
-        if not raw:
+        if not raw or output_root is None:
             return None
         candidate = Path(str(raw))
         try:
             if candidate.is_symlink() or not candidate.is_file():
                 return None
             resolved = candidate.resolve()
-            output_root = Path(workspace.output_dir).resolve()
         except OSError:
             return None
         if not resolved.is_relative_to(output_root):
@@ -643,6 +652,33 @@ class SandboxedToolWrapper(AbstractBaseTool):
             else:
                 oversized.append((index, key))
         return (eligible + oversized)[:MAX_SANDBOX_TEXT_FILE_REFS]
+
+    @classmethod
+    def _prepare_host_outputs(
+        cls,
+        workspace: Any,
+        file_refs: Sequence[Mapping[str, Any]],
+        text_refs: Sequence[Mapping[str, Any]],
+    ) -> tuple[
+        list[str | None],
+        list[str | None],
+        list[tuple[int, str]],
+        list[tuple[int, str]],
+    ]:
+        """Validate and rank guest refs in one worker pass.
+
+        Resolving the output root once and doing every path check and stat
+        here keeps a large guest batch off the shared event loop.
+        """
+
+        output_root = cls._resolved_output_root(workspace)
+        keys = [cls._host_output_key(ref, output_root) for ref in file_refs]
+        text_keys = [cls._host_output_key(ref, output_root) for ref in text_refs]
+        candidates = [
+            (index, key) for index, key in enumerate(text_keys) if key is not None
+        ]
+        selected = cls._select_text_ref_slots(candidates)
+        return keys, text_keys, candidates, selected
 
     @staticmethod
     def _without_unregistered_ids(ref: Mapping[str, Any]) -> dict[str, Any]:
@@ -705,10 +741,16 @@ class SandboxedToolWrapper(AbstractBaseTool):
         if not original_refs and not original_text_refs:
             return result
 
+        keys, text_keys, candidates, selected = await asyncio.to_thread(
+            self._prepare_host_outputs,
+            workspace,
+            original_refs,
+            original_text_refs,
+        )
+
         if original_refs:
             # Merge on resolved paths: a guest mount point deliberately keeps the
             # unresolved spelling, while FileRefs carry the resolved one.
-            keys = [self._host_output_key(workspace, ref) for ref in original_refs]
             paths = [key for key in keys if key]
             if paths:
                 rebuilt = await asyncio.to_thread(
@@ -736,13 +778,6 @@ class SandboxedToolWrapper(AbstractBaseTool):
                     ]
 
         if original_text_refs:
-            text_keys = [
-                self._host_output_key(workspace, ref) for ref in original_text_refs
-            ]
-            candidates = [
-                (index, key) for index, key in enumerate(text_keys) if key is not None
-            ]
-            selected = self._select_text_ref_slots(candidates)
             selected_indexes = {index for index, _ in selected}
             text_paths = [key for _, key in selected]
             if text_paths:

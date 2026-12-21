@@ -80,9 +80,13 @@ _OBSERVATION_EXCLUDED_KEYS = {
     "saved_to_workspace",
     "task_metric",
     "text_file_refs",
+    "text_file_refs_omitted",
     "usage",
     "video_url",
 }
+# Set beside a bounded ``text_file_refs`` list so the summary can report how
+# many usable refs it left out.
+TEXT_FILE_REFS_OMITTED_KEY = "text_file_refs_omitted"
 # Without artifact lines the URLs and filenames are the model's only handle on the
 # result, so the failure path only sheds the unbounded provider payload.
 _UNBOUNDED_PAYLOAD_KEYS = {"raw_response"}
@@ -190,7 +194,13 @@ def _bounded_observation_metadata(sanitized: dict[str, Any]) -> dict[str, Any]:
     text_refs = sanitized.get("text_file_refs")
     metadata = _observation_metadata(
         {key: value for key, value in sanitized.items() if key != "text_file_refs"},
-        _UNBOUNDED_PAYLOAD_KEYS,
+        _UNBOUNDED_PAYLOAD_KEYS | {TEXT_FILE_REFS_OMITTED_KEY},
+    )
+    reported_omitted = sanitized.get(TEXT_FILE_REFS_OMITTED_KEY)
+    omitted = (
+        reported_omitted
+        if isinstance(reported_omitted, int) and not isinstance(reported_omitted, bool)
+        else 0
     )
     if isinstance(text_refs, (list, tuple)):
         entries = [
@@ -201,10 +211,45 @@ def _bounded_observation_metadata(sanitized: dict[str, Any]) -> dict[str, Any]:
         summary = entries[:_TEXT_ARTIFACT_SUMMARY_MAX_ENTRIES]
         if summary:
             metadata["text_artifacts"] = summary
-            omitted = len(entries) - len(summary)
-            if omitted > 0:
-                metadata["text_artifacts_omitted"] = omitted
+            omitted += len(entries) - len(summary)
+    if omitted > 0:
+        metadata["text_artifacts_omitted"] = omitted
     return metadata
+
+
+def restore_bounded_text_file_refs(original: Any, spilled: Any) -> Any:
+    """Keep usable per-file refs when generic output spilling replaced them.
+
+    Spilling measures the whole ``text_file_refs`` list as one value, so an
+    individually usable list can be swapped for a placeholder before the
+    observation and its URI hint ever see it. Restoring a bounded summary
+    keeps a ``xagent-artifact://`` handle on the files this call generated.
+    """
+    if spilled is original:
+        return spilled
+    if not isinstance(original, dict) or not isinstance(spilled, dict):
+        return spilled
+    refs = original.get("text_file_refs")
+    if not isinstance(refs, (list, tuple)):
+        return spilled
+    if isinstance(spilled.get("text_file_refs"), (list, tuple)):
+        return spilled
+    usable = [
+        ref
+        for ref in refs
+        if isinstance(ref, dict)
+        and isinstance(ref.get("artifact_ref"), str)
+        and isinstance(ref.get("file_id"), str)
+        and not is_sandbox_local_file_id(ref["file_id"])
+    ]
+    if not usable:
+        return spilled
+    bounded = usable[:_TEXT_ARTIFACT_SUMMARY_MAX_ENTRIES]
+    restored = {**spilled, "text_file_refs": bounded}
+    omitted = len(refs) - len(bounded)
+    if omitted > 0:
+        restored[TEXT_FILE_REFS_OMITTED_KEY] = omitted
+    return restored
 
 
 def _observation_metadata(

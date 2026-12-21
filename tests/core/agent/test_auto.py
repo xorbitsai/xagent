@@ -1360,21 +1360,6 @@ async def test_auto_react_repetition_stays_in_single_react_trace() -> None:
                     }
                 ],
             },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"已有结果足够回答。"}'
-                            ),
-                        },
-                    }
-                ],
-            },
             final_answer_tool_response(
                 "可以基于已有搜索结果回答。", "Simplified Chinese"
             ),
@@ -1385,7 +1370,6 @@ async def test_auto_react_repetition_stays_in_single_react_trace() -> None:
     pattern = AutoPattern(
         react_pattern=ReActPattern(
             max_iterations=4,
-            repeated_tool_decision_after_consecutive_tool_calls=2,
         )
     )
     context = ExecutionContext(execution_id="auto-react-repeat")

@@ -2330,8 +2330,7 @@ def _mcp_return_value_as_string(value: Any) -> str:
 
 # The third-party Xero server can report a failed call as one line of
 # ordinary text, ``Error <doing something>: <cause>``, without setting
-# ``isError``. Left alone, such a result counts as a success for the agent's
-# repeated-tool accounting.
+# ``isError``. Report these errors to the agent as failed tool results.
 _PLAIN_TEXT_ERROR_PATTERN = re.compile(r"Error [^:\n]{1,80}: [^\n]+")
 _PLAIN_TEXT_ERROR_MAX_CHARS = 1000
 
@@ -2595,8 +2594,7 @@ class MCPToolAdapter(AbstractBaseTool):
         from .base import ToolCategory
 
         self.category = ToolCategory.MCP
-        # Every MCP tool shares ``ToolCategory.MCP``, which would otherwise
-        # make unrelated tools of any server one repeated-action stream.
+        # Preserve the public metadata exposed to existing MCP consumers.
         self.decision_group = self.name
 
         # Models are generated from the MCP tool schema and shared with every

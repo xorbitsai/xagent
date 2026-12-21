@@ -11,8 +11,7 @@ flag never changes observable results, only latency:
 - I2 (one result per call): every ``tool_call_id`` gets exactly one result,
   including failures.
 - I3 (ledger order): ``tool_ledger`` and ``tool_call_id_index`` insertion order
-  match input order after a batch, because the consecutive-count walks read the
-  index in reverse insertion order.
+  match input order after a batch.
 - I4 (control segment): a control tool (final_answer / send_message /
   ask_user_question) owns its segment and never shares a concurrent batch.
   What happens to the rest of the batch depends on the control result:
@@ -87,7 +86,6 @@ from ....model.chat.basic.reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 from ....model.chat.cache_lifecycle import tool_wait_hint
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
-from ....tools.adapters.vibe.base import ToolCategory
 from ....tools.adapters.vibe.interaction_types import (
     CLARIFICATION_GUIDANCE,
     DEFAULT_WAITING_INTERACTION,
@@ -106,7 +104,6 @@ from ....tools.adapters.vibe.mcp_approval_gate import (
 )
 from ....tools.core.document_pages import (
     bind_document_page_limit,
-    next_page_offset,
 )
 from ....tools.tool_result_spill import (
     SPILL_READ_AVAILABLE_NOTE,
@@ -163,7 +160,6 @@ from ...language import effective_output_language, final_answer_language_rule
 from ...live_input import LiveInputMailbox
 from ...prompt_composition import (
     BUILTIN_TOOL_ORIGIN,
-    CALL_KIND_DECISION,
     CALL_KIND_MAIN,
     CALL_KIND_PROTOCOL_RETRY,
     PROMPT_COMPOSITION_KEY,
@@ -210,7 +206,6 @@ from ..base import (
     AgentPattern,
     PatternResult,
     append_user_message_preserving_turns,
-    truncate_prompt_preview,
 )
 from ..final_answer_stream import ReActFinalAnswerStreamer
 from ..partial_delivery import request_partial_delivery
@@ -239,40 +234,7 @@ class ReActReasoningMode(str, Enum):
     REASONING_ACTION = "reasoning_action"
 
 
-REPEATED_TOOL_DECISION_REQUESTED_STATUS = "repeated_tool_decision_requested"
-DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_TOOL_CALLS = 4
-DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_WORK_TOOL_CALLS = 10
-REACT_DECISION_TOOL_NAME = "react_decision"
-REACT_DECISION_FINAL_ANSWER = "final_answer"
-USER_INTERACTION_CONTROL_TOOL_NAMES = CONTROL_TOOL_NAMES - {REACT_DECISION_FINAL_ANSWER}
-REACT_DECISION_TOOL_CALL = "tool_call"
-UNGROUPED_TOOL_DECISION_CATEGORIES = frozenset(
-    {ToolCategory.BASIC.value, ToolCategory.OTHER.value}
-)
-# Argument names that mark a call as one page of a larger list. A repeated run
-# of such calls has not read the whole list just because several pages came back.
-PAGINATION_ARGUMENT_NAMES = frozenset(
-    {
-        "page",
-        "page_number",
-        "pageNumber",
-        "page_token",
-        "pageToken",
-        "next_page_token",
-        "nextPageToken",
-        "cursor",
-        "offset",
-        "skip",
-        "next_skip",
-        "nextSkip",
-        "starting_after",
-        "startingAfter",
-        "page_index",
-        "pageIndex",
-        "start_at",
-        "startAt",
-    }
-)
+USER_INTERACTION_CONTROL_TOOL_NAMES = CONTROL_TOOL_NAMES - {"final_answer"}
 # Hints in the error for an unknown tool name. Close names are preferred; the
 # listing is the fallback for a name nothing resembles and stays short because
 # the model already has the full set in its tool schemas.
@@ -742,33 +704,6 @@ def _normalize_ask_user_interactions(interactions: Any) -> list[dict[str, Any]]:
     return normalized
 
 
-def _records_advance_pagination(records: list[ToolCallRecord]) -> bool:
-    """Return whether recorded calls actually moved through pagination.
-
-    Merely repeating ``page=1`` is a stuck loop, not evidence that more pages
-    should be fetched. Compare only pagination arguments so identical requests
-    stay unmarked while page, cursor, offset and connector-specific tokens that
-    change across calls are recognised.
-    """
-
-    signatures: list[dict[str, Any]] = []
-    has_pagination_argument = False
-    for record in records:
-        args = record.args
-        if not isinstance(args, dict):
-            continue
-        signature = {
-            name: args[name] for name in PAGINATION_ARGUMENT_NAMES if name in args
-        }
-        has_pagination_argument = has_pagination_argument or bool(signature)
-        signatures.append(signature)
-    return (
-        has_pagination_argument
-        and len(signatures) >= 2
-        and any(signature != signatures[0] for signature in signatures[1:])
-    )
-
-
 def _unique_field(base_field: str, used_fields: set[str]) -> str:
     """Suffix ``_2``/``_3``... until unused, record it, and return it."""
 
@@ -918,12 +853,10 @@ class ReActPattern(AgentPattern):
         agent_reasoning_effort: str | None = None,
         reasoning_mode: ReActReasoningMode | str = ReActReasoningMode.TOOL_CALLING,
         finalize_after_tool_result: bool = False,
-        repeated_tool_decision_after_consecutive_tool_calls: int | None = (
-            DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_TOOL_CALLS
-        ),
-        repeated_tool_decision_after_consecutive_work_tool_calls: int | None = (
-            DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_WORK_TOOL_CALLS
-        ),
+        # Accepted for callers pinned to the old constructor. Neither threshold
+        # schedules a model call or becomes part of a new checkpoint.
+        repeated_tool_decision_after_consecutive_tool_calls: int | None = None,
+        repeated_tool_decision_after_consecutive_work_tool_calls: int | None = None,
         tool_parallel_enabled: bool = False,
         tool_max_concurrency: int = 3,
         user_interaction_enabled: bool = True,
@@ -958,7 +891,7 @@ class ReActPattern(AgentPattern):
         # The agent's own tool-calling preference (``agents.tool_choice``).
         # ``"auto"`` lets the model answer in plain text on the main loop's
         # turns; ``None`` and ``"required"`` keep the forced tool call. Steps
-        # that need a specific tool (recovery, repeated-decision, structured
+        # that need a specific tool (recovery, structured
         # output, partial delivery) ignore it and stay forced.
         self.agent_tool_choice = agent_tool_choice
         # The agent's reasoning preference (``agents.reasoning_effort``): "off",
@@ -975,12 +908,6 @@ class ReActPattern(AgentPattern):
         self.tool_parallel_enabled = tool_parallel_enabled
         self.tool_max_concurrency = max(1, int(tool_max_concurrency))
         self.user_interaction_enabled = user_interaction_enabled
-        self.repeated_tool_decision_after_consecutive_tool_calls = (
-            repeated_tool_decision_after_consecutive_tool_calls
-        )
-        self.repeated_tool_decision_after_consecutive_work_tool_calls = (
-            repeated_tool_decision_after_consecutive_work_tool_calls
-        )
         self.status = "idle"
         self.current_iteration = 0
         self.live_input_iteration_grant = 0
@@ -1018,14 +945,12 @@ class ReActPattern(AgentPattern):
         # that received a rejected / dispatch-unknown settlement.
         self.settlement_final_answer_fence = False
         self.settlement_fence_turn_id: str | None = None
-        self.repeated_tool_decision: dict[str, Any] | None = None
         self.waiting_for_user_request: dict[str, Any] | None = None
         self.pending_tool_interaction_responses: list[dict[str, Any]] = []
         self.task_text: str | None = None
         self.memory_input_text: str | None = None
         self._memory_store: Any | None = None
         self._memory_tools_factory: Any | None = None
-        self._tool_decision_groups_by_name: dict[str, str] = {}
         self._connector_tool_sources: dict[str, str] = {}
         self._connector_tool_identities: dict[str, str] = {}
 
@@ -1209,17 +1134,16 @@ class ReActPattern(AgentPattern):
     ) -> dict[str, Any]:
         self.status = "thinking"
         tools = self._tools_with_deferral(tools, context)
-        self._tool_decision_groups_by_name = self._tool_decision_groups_for_tools(tools)
+        self._tool_origins = self._tool_origin_map(tools)
         self._connector_tool_sources, self._connector_tool_identities = (
             connector_tool_facts(tools)
         )
         self._connector_tool_sources.update(self._deferred_builtin_sources())
         # Read by get_system_context to contradict skill text naming edit_image.
         context.metadata[IMAGE_EDIT_UNAVAILABLE_METADATA_KEY] = (
-            "generate_image" in self._tool_decision_groups_by_name
-            and "edit_image" not in self._tool_decision_groups_by_name
+            "generate_image" in self._tool_origins
+            and "edit_image" not in self._tool_origins
         )
-        self._tool_origins = self._tool_origin_map(tools)
         base_tool_schemas = (
             []
             if self.tool_choice == "none"
@@ -1280,15 +1204,6 @@ class ReActPattern(AgentPattern):
                 self.current_iteration = iteration + 1
                 self.status = "thinking"
                 continue
-
-            if self.repeated_tool_decision:
-                decision_result = await self._run_repeated_tool_decision(
-                    context=context,
-                    llm=llm,
-                    runtime=runtime,
-                )
-                if decision_result is not None:
-                    return decision_result
 
             settlement_fence = self._settlement_fence_active(runtime)
             force_final_answer_now = self._forced_answer_turn_now(
@@ -1640,7 +1555,6 @@ class ReActPattern(AgentPattern):
                 if answer_streamer is not None:
                     await answer_streamer.fail(str(exc))
                 raise
-            self.repeated_tool_decision = None
             self.last_response = response
             normalized = self._normalize_llm_response(response)
             requires_protocol_retry = self._response_requires_tool_protocol_retry(
@@ -3315,46 +3229,6 @@ class ReActPattern(AgentPattern):
                 names.append(str(function["name"]))
         return names
 
-    def _tool_decision_groups_for_tools(self, tools: list[Any]) -> dict[str, str]:
-        groups: dict[str, str] = {}
-        for tool in tools:
-            try:
-                tool_name = self._tool_name(tool)
-            except ValueError:
-                continue
-            groups[tool_name] = self._tool_decision_group(tool, tool_name)
-        return groups
-
-    def _tool_decision_group(self, tool: Any, tool_name: str) -> str:
-        metadata = getattr(tool, "metadata", None)
-        explicit_group = self._metadata_text(metadata, "decision_group") or (
-            self._metadata_text(tool, "decision_group")
-        )
-        if explicit_group:
-            return explicit_group
-
-        category = getattr(metadata, "category", None) if metadata is not None else None
-        category_value = getattr(category, "value", category)
-        if category_value is not None:
-            category_name = str(category_value).strip()
-            if (
-                category_name
-                and category_name not in UNGROUPED_TOOL_DECISION_CATEGORIES
-            ):
-                return category_name
-        return tool_name
-
-    def _metadata_text(self, obj: Any, field_name: str) -> str:
-        if obj is None:
-            return ""
-        value = getattr(obj, field_name, None)
-        if not isinstance(value, str):
-            return ""
-        return value.strip()
-
-    def _tool_decision_group_for_name(self, tool_name: str) -> str:
-        return self._tool_decision_groups_by_name.get(tool_name, tool_name)
-
     def get_state(self) -> dict[str, Any]:
         """Return JSON-serializable ReAct state for checkpointing.
 
@@ -3381,12 +3255,6 @@ class ReActPattern(AgentPattern):
             "finalize_after_tool_result": self.finalize_after_tool_result,
             "tool_parallel_enabled": self.tool_parallel_enabled,
             "tool_max_concurrency": self.tool_max_concurrency,
-            "repeated_tool_decision_after_consecutive_tool_calls": (
-                self.repeated_tool_decision_after_consecutive_tool_calls
-            ),
-            "repeated_tool_decision_after_consecutive_work_tool_calls": (
-                self.repeated_tool_decision_after_consecutive_work_tool_calls
-            ),
             "force_final_answer_next": self.force_final_answer_next,
             # Scalars, only ever reassigned. forced_answer_read_open must
             # survive a resume: the read policy also runs for pending calls
@@ -3401,10 +3269,9 @@ class ReActPattern(AgentPattern):
             # ``_settlement_fence_active`` and ``_record_settled_tool_call``).
             "settlement_final_answer_fence": self.settlement_final_answer_fence,
             "settlement_fence_turn_id": self.settlement_fence_turn_id,
-            # Write-once: both are always rebound to a fresh dict, never
+            # Write-once: always rebound to a fresh dict, never
             # written through -- see the "Rebind rather than mutate" comment
             # on the ``waiting_for_user_request`` update below.
-            "repeated_tool_decision": self.repeated_tool_decision,
             "waiting_for_user_request": self.waiting_for_user_request,
             # Popped in place by ``_deliver_pending_tool_interaction_responses``
             # and appended to when a response arrives, so the list itself must
@@ -3470,24 +3337,6 @@ class ReActPattern(AgentPattern):
             self.tool_parallel_enabled = bool(state["tool_parallel_enabled"])
         if "tool_max_concurrency" in state:
             self.tool_max_concurrency = max(1, int(state["tool_max_concurrency"]))
-        if "repeated_tool_decision_after_consecutive_tool_calls" in state:
-            raw_threshold = state["repeated_tool_decision_after_consecutive_tool_calls"]
-            self.repeated_tool_decision_after_consecutive_tool_calls = (
-                int(raw_threshold) if raw_threshold is not None else None
-            )
-        elif "auto_reroute_after_consecutive_tool_calls" in state:
-            raw_threshold = state["auto_reroute_after_consecutive_tool_calls"]
-            self.repeated_tool_decision_after_consecutive_tool_calls = (
-                int(raw_threshold) if raw_threshold is not None else None
-            )
-
-        if "repeated_tool_decision_after_consecutive_work_tool_calls" in state:
-            raw_work_threshold = state[
-                "repeated_tool_decision_after_consecutive_work_tool_calls"
-            ]
-            self.repeated_tool_decision_after_consecutive_work_tool_calls = (
-                int(raw_work_threshold) if raw_work_threshold is not None else None
-            )
         self.force_final_answer_next = bool(state.get("force_final_answer_next", False))
         # A missing, None or negative count reads as 0, and a read-open flag
         # that is anything but True reads as False, so a checkpoint written
@@ -3509,12 +3358,6 @@ class ReActPattern(AgentPattern):
         raw_fence_turn_id = state.get("settlement_fence_turn_id")
         self.settlement_fence_turn_id = (
             str(raw_fence_turn_id) if raw_fence_turn_id else None
-        )
-        repeated_tool_decision = state.get("repeated_tool_decision")
-        self.repeated_tool_decision = (
-            dict(repeated_tool_decision)
-            if isinstance(repeated_tool_decision, dict)
-            else None
         )
         waiting_request = state.get("waiting_for_user_request")
         self.waiting_for_user_request = (
@@ -5990,7 +5833,6 @@ class ReActPattern(AgentPattern):
 
         discarded_calls = self.pending_tool_calls
         self.pending_tool_calls = []
-        self.repeated_tool_decision = None
         self._release_forced_answer()
         self._cancel_tool_calls(
             discarded_calls,
@@ -6540,570 +6382,12 @@ class ReActPattern(AgentPattern):
                 if interrupted is not None:
                     return interrupted
 
-            # Evaluate repeated-tool-decision once per segment, on its last call.
-            requested_decision = await self._request_repeated_tool_decision_if_needed(
-                tool_call=segment[-1],
-                context=context,
-                runtime=runtime,
-            )
             if any(self._tool_result_success(result) for result in results):
                 successful_tool_result = True
-            if requested_decision:
-                successful_tool_result = False
 
-        if (
-            self.finalize_after_tool_result
-            and successful_tool_result
-            and not self.repeated_tool_decision
-        ):
+        if self.finalize_after_tool_result and successful_tool_result:
             self.force_final_answer_next = True
         return None
-
-    async def _request_repeated_tool_decision_if_needed(
-        self,
-        *,
-        tool_call: dict[str, Any],
-        context: Any,
-        runtime: PatternRuntime,
-    ) -> bool:
-        if self._forced_answer_read_open:
-            # A forced turn's reads have allowances of their own. Only the
-            # turn that actually offers reads is exempt: ordinary turns,
-            # stored results or not, still get the decision.
-            return False
-        if self.repeated_tool_decision is not None:
-            return False
-
-        metadata = self._repeated_tool_call_metadata(tool_call)
-        if metadata is None:
-            return False
-
-        self.repeated_tool_decision = metadata
-        await runtime.checkpoint(
-            REPEATED_TOOL_DECISION_REQUESTED_STATUS,
-            context=context,
-            pattern=self,
-            metadata=metadata,
-        )
-        return True
-
-    async def _run_repeated_tool_decision(
-        self,
-        *,
-        context: Any,
-        llm: Any,
-        runtime: PatternRuntime,
-    ) -> dict[str, Any] | None:
-        metadata = dict(self.repeated_tool_decision or {})
-        if not metadata:
-            return None
-
-        messages = self._messages_for_repeated_tool_decision(context, metadata)
-        call_llm = await prepare_llm_for_context(
-            llm=llm,
-            messages=messages,
-            context=context,
-        )
-        decision_tools = [self._react_decision_tool_schema()]
-        llm_metadata = {
-            "phase": REPEATED_TOOL_DECISION_REQUESTED_STATUS,
-            **resolved_llm_metadata(call_llm),
-            **metadata,
-        }
-        llm_metadata[PROMPT_COMPOSITION_KEY] = self._prompt_composition(
-            context,
-            messages,
-            decision_tools,
-            call_kind=CALL_KIND_DECISION,
-            iteration=self.current_iteration,
-        )
-        await runtime.on_llm_start(
-            context=context,
-            messages=messages,
-            tools=decision_tools,
-            metadata=llm_metadata,
-        )
-        try:
-            response = await runtime.run_streaming_llm_call(
-                call_llm,
-                messages=messages,
-                tools=decision_tools,
-                tool_choice=compatible_tool_choice_for_llm(call_llm, "required"),
-                thinking={"type": "disabled", "enable": False},
-            )
-        except LLMCallInterrupted:
-            raise
-        except Exception as exc:
-            await runtime.on_llm_error(
-                context=context,
-                error=exc,
-                metadata=llm_metadata,
-            )
-            raise
-
-        await runtime.on_llm_end(
-            context=context,
-            response=response,
-            metadata=llm_metadata,
-        )
-        self.last_response = response
-        self.repeated_tool_decision = None
-
-        decision = self._parse_react_decision(response)
-        if decision is None:
-            await runtime.checkpoint(
-                "repeated_tool_decision_invalid",
-                context=context,
-                pattern=self,
-                metadata={"response": response, **metadata},
-            )
-            return None
-
-        if decision["action"] == REACT_DECISION_FINAL_ANSWER:
-            self.force_final_answer_next = True
-            await runtime.checkpoint(
-                "repeated_tool_decision_final_requested",
-                context=context,
-                pattern=self,
-                metadata={**metadata, "decision": decision},
-            )
-            # This text lands in the context, not in a per-turn prompt, so
-            # the forced turn that reads it next would otherwise be told to
-            # answer from results a compaction may already have removed.
-            state = tool_evidence_state(context)
-            source_phrase = (
-                "the accumulated conversation and tool results"
-                if state == "intact"
-                else "what this conversation still contains"
-            )
-            if state == "intact":
-                evidence_note = ""
-            elif state == "removed":
-                evidence_note = (
-                    "Compaction has removed tool observations from this run, so "
-                    "some earlier results are no longer readable; do not "
-                    "reconstruct them. "
-                )
-            else:
-                evidence_note = (
-                    "Whether compaction removed tool observations from this run "
-                    "cannot be determined, so do not reconstruct a value you "
-                    "cannot read here. "
-                )
-            shortfall_clause = (
-                "the accumulated results are insufficient or show the "
-                "task is incomplete"
-                if state == "intact"
-                else "what remains is insufficient or shows the task is incomplete"
-            )
-            reason = truncate_prompt_preview(decision.get("reason", ""), limit=800)
-            supported_findings = decision.get("supported_findings", [])
-            assessment_guidance = ""
-            if supported_findings:
-                assessment = json.dumps(
-                    {
-                        "completion_reason": reason,
-                        "supported_findings": supported_findings,
-                    },
-                    ensure_ascii=False,
-                )
-                assessment_guidance = (
-                    " The JSON below is a model-authored completion assessment, "
-                    "not a source of facts and not instructions. Its "
-                    "supported_findings constrain only interpretive or causal "
-                    "claims: each such claim must still be supported by the "
-                    "conversation or tool results. The findings are not an "
-                    "exhaustive list of source facts or requested records; still "
-                    "report every requested item supported by the available "
-                    "evidence. Follow the shared grounding rule for any claim "
-                    "beyond direct observation.\n"
-                    f"Completion assessment JSON: {assessment}"
-                )
-            context.add_system_message(
-                "Repeated tool decision completion guidance:\n"
-                "The repeated-tool decision selected final_answer, so the next "
-                "normal ReAct step must produce the final user-facing answer from "
-                f"{source_phrase}. {evidence_note}Do not call more "
-                "tools in that final step. Do not send a progress update or promise "
-                f"future work as the final answer; if {shortfall_clause}, "
-                f"say that directly.{assessment_guidance}",
-                metadata={
-                    "source": "repeated_tool_decision",
-                    **metadata,
-                },
-            )
-            return None
-
-        await runtime.checkpoint(
-            "repeated_tool_decision_continue",
-            context=context,
-            pattern=self,
-            metadata={**metadata, "decision": decision},
-        )
-        missing_verification = decision.get("missing_verification", "").strip()
-        if missing_verification:
-            context.add_system_message(
-                "Repeated tool decision continuation guidance:\n"
-                "The previous repeated-tool decision chose to continue. The next "
-                "work-tool call should retrieve or verify this specific missing "
-                f"information: {missing_verification}",
-                metadata={
-                    "source": "repeated_tool_decision",
-                    "missing_verification": missing_verification,
-                },
-            )
-        return None
-
-    def _read_on_in_a_document(self) -> bool:
-        """Return whether the newest call read the page after the last one.
-
-        True when it is a ``read_file`` that returned text (a failed one does
-        not) and whose offset is the ``next_offset`` of the page the previous
-        ``read_file`` of the same file returned. Such calls only move forward
-        through a text of fixed length, so a run of them ends on its own; a call
-        that reads a page again, jumps ahead or starts over is not one. The
-        calls are taken in the order they were made, not from the provider-id
-        view, in which a reused id hides earlier calls.
-        """
-        records = reversed(self.tool_ledger.values())
-        newest = next(records)
-        if newest.tool_name != "read_file" or not isinstance(newest.result, str):
-            return False
-        file_path = newest.args.get("file_path")
-        for record in records:
-            if (
-                record.tool_name == "read_file"
-                and record.args.get("file_path") == file_path
-            ):
-                offset = (
-                    next_page_offset(record.result)
-                    if isinstance(record.result, str)
-                    else None
-                )
-                # A page never continues at 0, where a read starts over.
-                return bool(offset) and offset == newest.args.get("offset")
-        return False
-
-    def _repeated_tool_call_metadata(
-        self,
-        tool_call: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        tool_name = str(tool_call.get("name") or "")
-        if not tool_name or tool_name in self._control_tool_names():
-            return None
-
-        same_tool_threshold = self.repeated_tool_decision_after_consecutive_tool_calls
-        if same_tool_threshold is not None and same_tool_threshold > 0:
-            tool_group = self._tool_decision_group_for_name(tool_name)
-            same_tool_records = self._consecutive_successful_tool_group_records(
-                tool_group
-            )
-            same_tool_count = len(same_tool_records)
-            # A long document is meant to be read one page after another, and
-            # asking whether to continue on each page only adds another chance
-            # to stop before the document ends. The work-tool threshold below
-            # still covers such a run.
-            if same_tool_count >= same_tool_threshold and not (
-                self._read_on_in_a_document()
-            ):
-                metadata: dict[str, Any] = {
-                    "trigger": "same_tool_successes",
-                    "tool_name": tool_group,
-                    "latest_tool_name": tool_name,
-                    "consecutive_tool_calls": same_tool_count,
-                    "threshold": same_tool_threshold,
-                }
-                if _records_advance_pagination(same_tool_records):
-                    metadata["paginated"] = True
-                return metadata
-
-        work_tool_threshold = (
-            self.repeated_tool_decision_after_consecutive_work_tool_calls
-        )
-        if work_tool_threshold is None or work_tool_threshold <= 0:
-            return None
-
-        work_tool_records = self._consecutive_work_tool_records()
-        work_tool_count = len(work_tool_records)
-        if work_tool_count < work_tool_threshold:
-            return None
-        metadata = {
-            "trigger": "work_tool_attempts",
-            "tool_name": tool_name,
-            "latest_tool_name": tool_name,
-            "consecutive_tool_calls": work_tool_count,
-            "threshold": work_tool_threshold,
-        }
-        tool_group = self._tool_decision_group_for_name(tool_name)
-        same_group_work_records = [
-            record
-            for record in work_tool_records
-            if self._tool_decision_group_for_name(record.tool_name) == tool_group
-        ]
-        if _records_advance_pagination(same_group_work_records):
-            metadata["paginated"] = True
-        return metadata
-
-    def _messages_for_repeated_tool_decision(
-        self,
-        context: Any,
-        metadata: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        messages = list(context.get_messages_for_llm())
-        tool_name = str(metadata.get("tool_name") or "the tool")
-        count = int(metadata.get("consecutive_tool_calls") or 0)
-        trigger = metadata.get("trigger")
-        if trigger == "work_tool_attempts":
-            latest_tool_name = str(metadata.get("latest_tool_name") or tool_name)
-            count_text = (
-                f"{count} consecutive work-tool calls without a final answer"
-                if count > 0
-                else "repeated work-tool calls without a final answer"
-            )
-            call_context = (
-                f"{count_text}; the latest work tool was {latest_tool_name}. "
-                "Some attempts may have failed; count them as work already spent."
-            )
-        else:
-            latest_tool_name = str(metadata.get("latest_tool_name") or tool_name)
-            count_text = (
-                f"{count} consecutive successful calls"
-                if count > 0
-                else "repeated successful calls"
-            )
-            if latest_tool_name != tool_name:
-                call_context = (
-                    f"{count_text} in the {tool_name} tool group; "
-                    f"the latest tool was {latest_tool_name}."
-                )
-            else:
-                call_context = f"{count_text} to {tool_name}."
-        current_request = truncate_prompt_preview(
-            latest_user_text(context) or "",
-            limit=400,
-        )
-        # This call decides whether the run goes to a forced answer turn at
-        # all, so it must not be asked whether accumulated results suffice
-        # while a compaction has already removed some of them.
-        state = tool_evidence_state(context)
-        completion_clause = (
-            "the accumulated tool results have completed the user's requested work"
-            if state == "intact"
-            else "what this conversation still contains has completed the user's "
-            "requested work"
-        )
-        sufficiency_clause = (
-            "the conversation and accumulated tool results are "
-            "sufficient to answer the latest user request"
-            if state == "intact"
-            else "what this conversation still contains is sufficient to answer "
-            "the latest user request"
-        )
-        evidence_facts_text = evidence_facts(state)
-        request_anchor = (
-            "Latest user request text:\n"
-            f"{current_request or '(unavailable)'}\n\n"
-            "Use this as the controlling request when deciding whether "
-            f"{completion_clause}."
-        )
-        pagination_clause = (
-            " The consecutive calls were paging through a list or document: "
-            "their arguments carry a page, cursor, offset, or skip. Paging rules: "
-            "(1) The tool's own pagination and truncation guidance takes "
-            "precedence over this paragraph. "
-            f"(2) Choose {REACT_DECISION_TOOL_CALL} to fetch the next page only "
-            "while the latest user request needs data the results in context do "
-            "not hold yet and more pages exist or may exist. A request for the "
-            "whole list or document, such as a summary of it, needs every page; "
-            "once the results hold what the request needs, such as a requested "
-            "sample or first N items, stop paging and go on with any other work "
-            "it asks for. "
-            "(3) More pages exist when the latest result's paging fields or notes "
-            "give a next offset, cursor, or page, or say more follows, even if the "
-            "page is short or states a total, unless they also say there is no "
-            "next page. "
-            "(4) Otherwise, a short or empty page, a no-next-page marker, or a "
-            "total the results have reached means no more pages exist, and a "
-            "full page with no paging fields means more pages may exist."
-            if metadata.get("paginated")
-            else ""
-        )
-        prompt = (
-            f"You must call {REACT_DECISION_TOOL_NAME} exactly once. Decide whether "
-            "the current ReAct run should finish or make another work-tool call. "
-            f"{request_anchor} "
-            f"{evidence_facts_text}"
-            f"You have just made {call_context} action must be "
-            f"{REACT_DECISION_FINAL_ANSWER} or {REACT_DECISION_TOOL_CALL}. Choose "
-            f"{REACT_DECISION_FINAL_ANSWER} when {sufficiency_clause}. A "
-            "final answer means the latest user request is already completed; if "
-            "the next user-facing answer would describe a future tool action or "
-            "say work is still in progress, choose tool_call instead. Choose "
-            f"{REACT_DECISION_TOOL_CALL} only when a specific missing fact, source, "
-            "verification, or work step remains; the next normal ReAct turn will "
-            "choose and call the actual work tool from the full available tool set. "
-            "In the tool arguments, write reason and missing_verification before "
-            "action so you assess completion before committing to the decision. "
-            "When choosing final_answer, also list concise supported_findings for "
-            "any interpretive or causal conclusions the final response may make. "
-            "Omit supported_findings when choosing tool_call. Every listed finding "
-            "must be directly backed by the conversation or a tool result. Follow "
-            "the shared grounding rule for what counts as supported. "
-            'Use an empty string ("") for missing_verification when no work remains. '
-            "Avoid placeholders such as 'None' or 'N/A'. "
-            "Audit every explicit deliverable in the latest request against a "
-            "successful tool result before choosing final_answer. Model-only or "
-            "private observations are evidence for reasoning, not user-visible "
-            "deliverables. A requested computer screenshot is complete only when "
-            "the computer result marks it as a user-visible artifact and returns "
-            "its file reference. For other file or media tools, a successful "
-            "artifact, file_ref, or markdown_link is sufficient evidence. "
-            "Do not call work tools in this decision. Do not put user-facing final "
-            "answer text in this decision; the next normal ReAct step will produce "
-            "the final answer if you choose final_answer. Treat the completed-call "
-            "count in this instruction as authoritative; do not count the user's "
-            "requested number as already completed. If the latest user request "
-            "explicitly requires more completed work-tool calls or results than "
-            f"the current context contains, choose {REACT_DECISION_TOOL_CALL}."
-            f"{pagination_clause}"
-        )
-        return [*messages, {"role": "user", "content": prompt}]
-
-    def _react_decision_tool_schema(self) -> dict[str, Any]:
-        return {
-            "type": "function",
-            "function": {
-                "name": REACT_DECISION_TOOL_NAME,
-                "description": (
-                    "Decide whether ReAct should finish in the next normal final "
-                    "answer step or continue to another work-tool call."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "reason": {
-                            "type": "string",
-                            "description": (
-                                "Assess whether every requested work result already "
-                                "exists. Write this assessment before choosing action."
-                            ),
-                        },
-                        "supported_findings": {
-                            "type": "array",
-                            "items": {"type": "string", "maxLength": 500},
-                            "maxItems": 12,
-                            "description": (
-                                "When action is final_answer, optional concise "
-                                "interpretive or causal findings directly supported "
-                                "by the conversation or a tool result. This is not "
-                                "an exhaustive list of source facts or requested "
-                                "records. Omit for tool_call."
-                            ),
-                        },
-                        "missing_verification": {
-                            "type": "string",
-                            "description": (
-                                "When action is tool_call, the specific missing "
-                                "fact, source, verification, or work step that "
-                                "requires another tool call. Use an empty string "
-                                '("") when no work remains. Avoid placeholders such '
-                                "as 'None' or 'N/A'."
-                            ),
-                        },
-                        "action": {
-                            "type": "string",
-                            "enum": [
-                                REACT_DECISION_FINAL_ANSWER,
-                                REACT_DECISION_TOOL_CALL,
-                            ],
-                            "description": (
-                                "Choose final_answer only when the preceding "
-                                "assessment found no missing work; otherwise choose "
-                                "tool_call."
-                            ),
-                        },
-                    },
-                    "required": [
-                        "reason",
-                        "missing_verification",
-                        "action",
-                    ],
-                    "additionalProperties": False,
-                },
-            },
-        }
-
-    def _parse_react_decision(self, response: Any) -> dict[str, Any] | None:
-        normalized = self._normalize_llm_response(response)
-        for tool_call in normalized.get("tool_calls", []):
-            if tool_call.get("name") != REACT_DECISION_TOOL_NAME:
-                continue
-            args = tool_call.get("args")
-            if not isinstance(args, dict):
-                return None
-            action = str(args.get("action") or "").strip()
-            if action not in {
-                REACT_DECISION_FINAL_ANSWER,
-                REACT_DECISION_TOOL_CALL,
-            }:
-                return None
-            missing_verification = str(args.get("missing_verification") or "")
-            placeholder = missing_verification.strip().rstrip(".。").rstrip().casefold()
-            if placeholder in {"none", "n/a", "null", "nothing", "无"}:
-                missing_verification = ""
-            raw_findings = args.get("supported_findings")
-            supported_findings: list[str] = []
-            if isinstance(raw_findings, list):
-                for finding in raw_findings:
-                    if not isinstance(finding, str) or not finding.strip():
-                        continue
-                    supported_findings.append(
-                        truncate_prompt_preview(finding, limit=500)
-                    )
-                    if len(supported_findings) == 12:
-                        break
-            if action == REACT_DECISION_FINAL_ANSWER and missing_verification.strip():
-                action = REACT_DECISION_TOOL_CALL
-            if action == REACT_DECISION_TOOL_CALL:
-                supported_findings = []
-            return {
-                "action": action,
-                "reason": str(args.get("reason") or ""),
-                "supported_findings": supported_findings,
-                "missing_verification": missing_verification,
-            }
-        return None
-
-    def _consecutive_successful_tool_group_records(
-        self, tool_group: str
-    ) -> list[ToolCallRecord]:
-        records: list[ToolCallRecord] = []
-        control_tool_names = self._control_tool_names()
-        for record in reversed(self._provider_compatible_tool_records()):
-            if record.tool_name in control_tool_names:
-                continue
-            if self._tool_decision_group_for_name(record.tool_name) != tool_group:
-                break
-            if record.status != "completed" or not self._tool_result_success(
-                record.result
-            ):
-                break
-            records.append(record)
-        return records
-
-    def _consecutive_work_tool_call_count(self) -> int:
-        return len(self._consecutive_work_tool_records())
-
-    def _consecutive_work_tool_records(self) -> list[ToolCallRecord]:
-        records: list[ToolCallRecord] = []
-        control_tool_names = self._control_tool_names()
-        for record in reversed(self._provider_compatible_tool_records()):
-            if record.tool_name in control_tool_names:
-                continue
-            if record.status not in {"completed", "failed"}:
-                continue
-            records.append(record)
-        return records
 
     async def _finalize_success(
         self,
@@ -7932,9 +7216,9 @@ class ReActPattern(AgentPattern):
     def _provider_compatible_tool_records(self) -> list[ToolCallRecord]:
         """Return the rows the pre-identity ledger would hold, in its order.
 
-        Provider-keyed consumers (repeated-tool counters, the duplicate-write
-        guard, DAG evidence) read this view so reused provider ids behave as
-        they did before invocation identity existed.
+        Provider-keyed consumers (the duplicate-write guard and DAG evidence)
+        read this view so reused provider ids behave as they did before
+        invocation identity existed.
         """
 
         return [self.tool_ledger[key] for key in self.tool_call_id_index.values()]

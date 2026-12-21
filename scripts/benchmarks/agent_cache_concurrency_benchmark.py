@@ -277,8 +277,6 @@ async def run_agent(
         result = await ReActPattern(
             max_iterations=14,
             user_interaction_enabled=False,
-            repeated_tool_decision_after_consecutive_tool_calls=None,
-            repeated_tool_decision_after_consecutive_work_tool_calls=None,
         ).run(
             context=context,
             tools=[

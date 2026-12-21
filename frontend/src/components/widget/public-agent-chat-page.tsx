@@ -480,7 +480,12 @@ function PublicConversationContent({
     if (!openRequest) return
     if (!hasResolvedStoredTask || isBootstrappingTask || isSendInFlight) return
     const continued = openRequest.continueConversation && state.taskId !== null
-    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || state.isHistoryLoading)) return
+    if (continued && connectionPhase !== "lost") {
+      if (turnBusy || isTurnStarting || state.isHistoryLoading) return
+      // ai_message can finish the visible answer before task_completed advances
+      // the version. Sending now would let that old version change release the next question.
+      if (state.currentTask?.status === "completed" && state.currentTask.controlState === "running") return
+    }
     if (!continued && state.taskId !== null) {
       if (resetIssuedForTaskIdRef.current !== state.taskId) {
         resetIssuedForTaskIdRef.current = state.taskId

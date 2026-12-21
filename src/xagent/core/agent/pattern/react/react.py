@@ -7715,6 +7715,12 @@ class ReActPattern(AgentPattern):
         dag_step_id = metadata.get("dag_step_id")
         task_source = metadata.get("task_source")
         run_id = metadata.get("run_id")
+        raw_invocation_id = tool_call.get("invocation_id")
+        invocation_id = (
+            raw_invocation_id.strip()
+            if isinstance(raw_invocation_id, str) and raw_invocation_id.strip()
+            else None
+        )
         return ToolCallExecutionContext(
             task_source=str(task_source) if task_source else None,
             task_id=str(
@@ -7731,6 +7737,7 @@ class ReActPattern(AgentPattern):
                 str(tool_call.get("step_id")) if tool_call.get("step_id") else None
             ),
             dag_step_id=str(dag_step_id) if dag_step_id else None,
+            invocation_id=invocation_id,
         )
 
     def _tool_connector(

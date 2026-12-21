@@ -135,6 +135,18 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
 
+    def bind_artifact_ref_permissions(
+        self,
+        *,
+        workspace: Optional["TaskWorkspace"],
+        allow_file_refs: bool,
+        allow_spill_refs: bool,
+    ) -> None:
+        """Rebind reference authority to the tool set that will execute."""
+        self._artifact_workspace = workspace
+        self._allow_file_refs = allow_file_refs
+        self._allow_spill_refs = allow_spill_refs
+
     @property
     def is_sandboxed(self) -> bool:
         return getattr(self._target, "is_sandboxed", False)

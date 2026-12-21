@@ -8,7 +8,6 @@ prose that merely mentions a reference is passed through untouched.
 
 from __future__ import annotations
 
-import asyncio
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
+from ..utils.blocking import run_blocking
 from .tool_result_spill import is_valid_spill_filename, read_spill_for_artifact_ref
 
 if TYPE_CHECKING:
@@ -149,7 +149,7 @@ async def resolve_artifact_refs_async(
 ) -> dict[str, Any]:
     """Run :func:`resolve_artifact_refs` without blocking the event loop."""
 
-    return await asyncio.to_thread(
+    return await run_blocking(
         resolve_artifact_refs,
         args,
         workspace=workspace,

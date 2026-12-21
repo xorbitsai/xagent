@@ -914,21 +914,6 @@ class ToolFactory:
         max_fields = config.get_max_field_count()
         max_recursion = config.get_max_recursion_depth()
         spill_target = ToolFactory._resolve_spill_target(tools, max_chars)
-        artifact_file_workspace = ToolFactory._resolve_artifact_workspace(
-            tools, _ARTIFACT_FILE_TOOL_NAME
-        )
-        artifact_spill_workspace = ToolFactory._resolve_artifact_workspace(
-            tools, SPILL_READ_TOOL_NAME
-        )
-        artifact_workspace = (
-            artifact_file_workspace
-            if artifact_file_workspace is not None
-            else artifact_spill_workspace
-        )
-        # Each reference kind is authorized only by its own reader: a set that
-        # kept read_tool_result but dropped read_file must not expose file bytes.
-        allow_file_refs = artifact_file_workspace is not None
-        allow_spill_refs = artifact_spill_workspace is not None
         # One budget per tool-set construction, shared by reference with
         # every wrapper built below: the 64-file cap accumulates across every
         # tool result produced while this one set of tools is in use -- not
@@ -953,15 +938,13 @@ class ToolFactory:
                     # placeholder, so a read-back would return nothing.
                     spill_target=None if is_spill_reader else spill_target,
                     spill_run_budget=spill_run_budget,
-                    # The reader takes literal spill names, never references.
-                    artifact_workspace=None if is_spill_reader else artifact_workspace,
-                    allow_file_refs=allow_file_refs and not is_spill_reader,
-                    allow_spill_refs=allow_spill_refs and not is_spill_reader,
                 )
                 filtered_tools.append(wrapper)
             else:
                 # For non-AbstractBaseTool tools, keep as is
                 filtered_tools.append(tool)
+
+        ToolFactory.sync_artifact_ref_permissions(filtered_tools)
 
         if filtered_tools:
             logger.debug(
@@ -970,6 +953,38 @@ class ToolFactory:
             )
 
         return filtered_tools
+
+    @staticmethod
+    def sync_artifact_ref_permissions(tools: list[Tool]) -> None:
+        """Derive reference authority from the tool set that will execute.
+
+        An SDK allowlist can drop a reader after wrapping, so permissions are
+        recomputed from the surviving readers rather than captured at wrap time.
+        """
+        unwrapped = [ToolFactory._unwrap_output_filter(tool) for tool in tools]
+        file_workspace = ToolFactory._resolve_artifact_workspace(
+            unwrapped, _ARTIFACT_FILE_TOOL_NAME
+        )
+        spill_workspace = ToolFactory._resolve_artifact_workspace(
+            unwrapped, SPILL_READ_TOOL_NAME
+        )
+        workspace = file_workspace if file_workspace is not None else spill_workspace
+        for tool in tools:
+            if not isinstance(tool, OutputFilteredToolWrapper):
+                continue
+            # The spill reader takes literal names, never references.
+            is_spill_reader = tool.name == SPILL_READ_TOOL_NAME
+            tool.bind_artifact_ref_permissions(
+                workspace=None if is_spill_reader else workspace,
+                allow_file_refs=file_workspace is not None and not is_spill_reader,
+                allow_spill_refs=spill_workspace is not None and not is_spill_reader,
+            )
+
+    @staticmethod
+    def _unwrap_output_filter(tool: Tool) -> Tool:
+        while isinstance(tool, OutputFilteredToolWrapper):
+            tool = tool._target
+        return tool
 
     @staticmethod
     def _resolve_artifact_workspace(

@@ -1040,6 +1040,8 @@ class AgentService:
                             if hasattr(tool, "name") and tool.name in allowed_set
                         ]
 
+                ToolFactory.sync_artifact_ref_permissions(self.tools)
+
                 self.agent.tools = self.tools
                 if self._execution_adapter is not None:
                     self._execution_adapter.config.tools = self.tools

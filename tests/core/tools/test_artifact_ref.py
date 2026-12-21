@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from xagent.core.agent.service import AgentService
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.function import FunctionTool
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
@@ -790,3 +791,102 @@ async def test_file_reader_only_allows_file_refs(tmp_path: Path) -> None:
     with pytest.raises(ArtifactRefError, match="read_tool_result"):
         await echo.run_json_async({"body": "xagent-artifact://spill/result-abc.txt"})
     assert calls == ["payload"]
+
+
+class _AllowlistConfig:
+    _workspace_config = None
+
+    def __init__(self, allowed_tools: set[str]) -> None:
+        self._allowed_tools = allowed_tools
+
+    def get_user_tool_overrides(self) -> dict[str, dict[str, bool]]:
+        return {}
+
+    def get_allowed_tools(self) -> list[str]:
+        return sorted(self._allowed_tools)
+
+
+class _WritingTools:
+    def __init__(self) -> None:
+        self.written: list[str] = []
+
+    def write_file(self, file_path: str = "", content: str = "") -> dict[str, str]:
+        self.written.append(content)
+        return {"file_path": file_path, "ok": content}
+
+
+async def _service_with_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: TaskWorkspace,
+    allowed: set[str],
+) -> tuple[AgentService, _WritingTools]:
+    writer = _WritingTools()
+    readers = [
+        tool
+        for tool in WorkspaceFileTools(workspace).get_tools()
+        if tool.name in {"read_file", SPILL_READ_TOOL_NAME}
+    ]
+    write_file = FunctionTool(writer.write_file, name="write_file")
+    wrapped = ToolFactory._apply_output_filters([*readers, write_file], _FilterConfig())
+
+    async def create_all_tools(config: object) -> list[object]:
+        return wrapped
+
+    monkeypatch.setattr(
+        "xagent.core.tools.adapters.vibe.factory.ToolFactory.create_all_tools",
+        create_all_tools,
+    )
+    service = AgentService(
+        name="artifact-ref-allowlist",
+        id="artifact-ref-allowlist",
+        tool_config=_AllowlistConfig(allowed),
+        enable_workspace=False,
+    )
+    await service._ensure_tools_initialized()
+    return service, writer
+
+
+async def test_legacy_allowlist_without_read_file_refuses_file_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    root = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    service, writer = await _service_with_allowlist(
+        monkeypatch, workspace, {SPILL_READ_TOOL_NAME, "write_file"}
+    )
+    assert "read_file" not in {tool.name for tool in service.tools}
+    write_file = next(tool for tool in service.tools if tool.name == "write_file")
+
+    with pytest.raises(ArtifactRefError, match="read_file"):
+        await write_file.run_json_async(
+            {"file_path": "out.txt", "content": f"xagent-artifact://file/{file_id}"}
+        )
+
+    await write_file.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+    )
+    assert writer.written == ["stored"]
+
+
+async def test_legacy_allowlist_without_spill_reader_refuses_spill_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, file_id = _registered(tmp_path, b"payload")
+    root = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    service, writer = await _service_with_allowlist(
+        monkeypatch, workspace, {"read_file", "write_file"}
+    )
+    assert SPILL_READ_TOOL_NAME not in {tool.name for tool in service.tools}
+    write_file = next(tool for tool in service.tools if tool.name == "write_file")
+
+    with pytest.raises(ArtifactRefError, match="read_tool_result"):
+        await write_file.run_json_async(
+            {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+        )
+
+    await write_file.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://file/{file_id}"}
+    )
+    assert writer.written == ["payload"]

@@ -7,7 +7,7 @@ permissions and file materialization remain at their existing boundaries.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from sqlalchemy import ARRAY, Text, case, func, literal, select, type_coerce
@@ -40,7 +40,10 @@ from .execution_event_signals import (
     measure_execution_event_read,
 )
 from .task_conversation_context_service import _resolve_tool_result
-from .task_execution_context_service import summarize_execution_failure_event
+from .task_execution_context_service import (
+    loaded_skill_names_from_tool_events,
+    summarize_execution_failure_event,
+)
 from .task_execution_event_store import MAX_EXECUTION_EVENT_PAGE_SIZE
 
 
@@ -49,6 +52,8 @@ class TaskEventContext:
     messages: list[dict[str, Any]]
     watermark: dict[str, Any] | None
     selected_skill_name: str | None
+    # Kept out of equality: the frozen full-history oracle predates it.
+    loaded_skill_names: tuple[str, ...] = field(default=(), compare=False)
 
 
 def _data(event: TaskExecutionEvent) -> dict[str, Any]:
@@ -156,6 +161,24 @@ def load_task_event_skill_name(db: Session, task_id: int) -> str | None:
         .limit(1)
     )
     return _selected_skill_name(event) if event is not None else None
+
+
+def load_task_event_loaded_skill_names(db: Session, task_id: int) -> list[str]:
+    """Read successful ``load_skill`` names from the active model suffix only."""
+    horizon = db.scalar(
+        select(Task.conversation_event_sequence).where(Task.id == task_id)
+    )
+    if horizon is None:
+        return []
+    found = _latest_summary_floor(db, task_id, horizon)
+    # Legacy coordinates cover transcript facts only, so the model floor is 0
+    # there -- mirror ``_project``'s ``model_floor`` exactly.
+    floor = (found[0] if found[1] else 0) if found is not None else 0
+    events = _root_events(db, task_id, after=floor, through=horizon, kinds=_TOOL_KINDS)
+    return loaded_skill_names_from_tool_events(
+        (str(event.kind), str(event.tool_attempt_id or event.event_id), _data(event))
+        for event in events
+    )
 
 
 _MODEL_KINDS = frozenset(
@@ -585,6 +608,14 @@ def _project(
             if coverage is not None:
                 summary, transcript_floor, model_floor = coverage
 
+    # V2 restores loads only from the active suffix after model_floor; the
+    # summary keeps load observations but pre-floor guidance stays lazy.
+    loaded_skill_names = loaded_skill_names_from_tool_events(
+        (str(event.kind), str(event.tool_attempt_id or event.event_id), _data(event))
+        for event in events
+        if event.sequence > model_floor and event.kind in _TOOL_KINDS
+    )
+
     entries: list[tuple[int, list[dict[str, Any]]]] = []
     if summary is not None:
         entries.append((0, [summary]))
@@ -833,4 +864,4 @@ def _project(
             "sequence": int(events[-1].sequence),
         }
     )
-    return TaskEventContext(messages, watermark, skill_name)
+    return TaskEventContext(messages, watermark, skill_name, tuple(loaded_skill_names))

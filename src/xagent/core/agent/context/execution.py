@@ -93,6 +93,9 @@ from .message import LLMCallRecord, Message
 from .skill_tool import (
     LOAD_SKILL_TOOL_NAME,
     LOADED_SKILLS_METADATA_KEY,
+    RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY,
+    RECOVERED_SKILL_ENTRIES_METADATA_KEY,
+    RECOVERED_SKILL_NAMES_METADATA_KEY,
     SKILL_INDEX_METADATA_KEY,
 )
 
@@ -346,6 +349,10 @@ COMPACT_THRESHOLD_SOURCE_CONTEXT_WINDOW = "context_window"
 COMPACT_THRESHOLD_SOURCE_DEFAULT = "default"
 # Restored from a checkpoint written before the field existed.
 COMPACT_THRESHOLD_SOURCE_UNKNOWN = "unknown"
+
+SKILL_GUIDANCE_HEADER = (
+    "Selected skill guidance. Use it when relevant to the current task:\n"
+)
 
 
 def derive_compact_threshold(context_window: Any) -> tuple[int, str] | None:
@@ -1539,6 +1546,8 @@ class ExecutionContext:
         form_answer_continuation_target: Message | None = None,
         request_in_latest_user_message: bool = False,
         extra_turn_text: str = "",
+        include_recovered_skill_context: bool = True,
+        skill_index_exclude_names: set[str] | None = None,
     ) -> tuple[str, str]:
         """Return ``(static_text, turn_text)``.
 
@@ -1736,6 +1745,8 @@ class ExecutionContext:
             loaded_names = (
                 set(loaded_skills) if isinstance(loaded_skills, list) else set()
             )
+            if skill_index_exclude_names:
+                loaded_names -= skill_index_exclude_names
             index_lines = []
             for entry in skill_index:
                 if not isinstance(entry, dict):
@@ -1757,11 +1768,8 @@ class ExecutionContext:
                     "skills unrelated to the task.\n" + "\n".join(index_lines)
                 )
         skill_context = self.metadata.get(SKILL_CONTEXT_METADATA_KEY)
-        if skill_context:
-            parts.append(
-                "Selected skill guidance. Use it when relevant to the current task:\n"
-                f"{str(skill_context).strip()}"
-            )
+        if include_recovered_skill_context and skill_context:
+            parts.append(f"{SKILL_GUIDANCE_HEADER}{str(skill_context).strip()}")
             # Skill text is injected verbatim and cannot know which tools were
             # registered, so the correction has to come after it.
             if (
@@ -1789,6 +1797,147 @@ class ExecutionContext:
         turn_text = "\n\n".join(part.strip() for part in turn_parts if part.strip())
         turn_text = f"{TURN_CONTEXT_HEADER}\n\n{turn_text}\n\n{TURN_CONTEXT_END}"
         return static_text, turn_text
+
+    def _recovered_skill_entry_pairs(self) -> list[tuple[str, str]]:
+        raw = self.metadata.get(RECOVERED_SKILL_ENTRIES_METADATA_KEY)
+        if not isinstance(raw, list):
+            return []
+        entries: list[tuple[str, str]] = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                name, text = entry.get("name"), entry.get("text")
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                name, text = entry
+            else:
+                continue
+            if isinstance(text, str) and text.strip():
+                entries.append((str(name or "").strip(), text))
+        return entries
+
+    def fit_recovered_skill_guidance(
+        self,
+        *,
+        context_window: int | None,
+        tool_schema_bytes: int = 0,
+        extra_turn_text: str = "",
+    ) -> None:
+        """Drop recovered skill guidance that no longer fits the outgoing prompt.
+
+        Recovered sections are optional; live ``load_skill`` guidance is not.
+        Bytes stand in for tokens because one UTF-8 byte is at least one token.
+        """
+        if (
+            isinstance(context_window, bool)
+            or not isinstance(context_window, int)
+            or context_window <= 0
+        ):
+            return
+        entries = self._recovered_skill_entry_pairs()
+        baseline = str(
+            self.metadata.get(RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY) or ""
+        )
+        if not entries and not baseline:
+            return
+        if not entries:
+            # Baseline-only callers publish no per-skill sections; the whole
+            # baseline is the one droppable block.
+            entries = [("", baseline)]
+        current = str(self.metadata.get(SKILL_CONTEXT_METADATA_KEY) or "")
+        rendered = "\n\n".join(text for _, text in entries)
+        live_tail = ""
+        if rendered:
+            if current.startswith(rendered):
+                live_tail = current[len(rendered) :].lstrip("\n")
+            elif not current:
+                return
+            else:
+                # Opaque or externally rewritten text: one droppable block.
+                entries = [("", current)]
+                rendered = current
+        elif current:
+            live_tail = current
+        if not entries:
+            return
+
+        recovered_skill_names: set[str] = {name for name, _ in entries if name}
+        published_names = self.metadata.get(RECOVERED_SKILL_NAMES_METADATA_KEY)
+        if isinstance(published_names, list):
+            recovered_skill_names.update(
+                str(name).strip() for name in published_names if str(name).strip()
+            )
+
+        visible_messages = [message for message in self.messages if not message.hidden]
+        static_text, turn_text = self._split_context(
+            request_in_latest_user_message=self._request_is_latest_user_message(
+                visible_messages
+            ),
+            extra_turn_text=extra_turn_text,
+            include_recovered_skill_context=False,
+            # Dropping a recovered skill re-exposes its index line, so the
+            # worst case counts them all against the live tail too.
+            skill_index_exclude_names=recovered_skill_names,
+        )
+        base_bytes = len((self.system_prompt or "").encode("utf-8"))
+        base_bytes += len(static_text.encode("utf-8")) + len(turn_text.encode("utf-8"))
+        for message in visible_messages:
+            base_bytes += len(
+                json.dumps(message.to_dict(), ensure_ascii=False, default=str).encode(
+                    "utf-8"
+                )
+            )
+        base_bytes += max(0, int(tool_schema_bytes or 0))
+        headroom = max(256, min(2048, context_window // 8))
+        remaining = max(0, context_window - base_bytes - headroom)
+        live_tail_text = live_tail.strip("\n")
+        if live_tail_text:
+            remaining = max(
+                0,
+                remaining
+                - len(live_tail_text.encode("utf-8"))
+                - len(SKILL_GUIDANCE_HEADER.encode("utf-8"))
+                - 4,
+            )
+
+        kept_flags = [False] * len(entries)
+        kept_count = 0
+        for index in range(len(entries) - 1, -1, -1):  # Newest first.
+            _, text = entries[index]
+            cost = len(text.encode("utf-8")) + (2 if kept_count else 0)
+            if cost <= remaining:
+                kept_flags[index] = True
+                kept_count += 1
+                remaining -= cost
+        kept = [entry for entry, flag in zip(entries, kept_flags) if flag]
+        omitted = [entry for entry, flag in zip(entries, kept_flags) if not flag]
+        rendered_kept = "\n\n".join(text for _, text in kept)
+        combined = "\n\n".join(
+            part for part in (rendered_kept, live_tail.strip("\n")) if part.strip()
+        )
+        if combined.strip():
+            self.metadata[SKILL_CONTEXT_METADATA_KEY] = combined
+            self.metadata[RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY] = rendered_kept
+        else:
+            self.metadata.pop(SKILL_CONTEXT_METADATA_KEY, None)
+            self.metadata.pop(RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY, None)
+        if kept:
+            self.metadata[RECOVERED_SKILL_ENTRIES_METADATA_KEY] = [
+                {"name": name, "text": text} for name, text in kept
+            ]
+        else:
+            self.metadata.pop(RECOVERED_SKILL_ENTRIES_METADATA_KEY, None)
+
+        omitted_names = {name for name, _ in omitted if name}
+        if not kept:
+            recovered_names = self.metadata.get(RECOVERED_SKILL_NAMES_METADATA_KEY)
+            if isinstance(recovered_names, list):
+                omitted_names.update(
+                    str(name).strip() for name in recovered_names if str(name).strip()
+                )
+        loaded = self.metadata.get(LOADED_SKILLS_METADATA_KEY)
+        if omitted_names and isinstance(loaded, list):
+            filtered = [name for name in loaded if name not in omitted_names]
+            if filtered != loaded:
+                self.metadata[LOADED_SKILLS_METADATA_KEY] = filtered
 
     def get_recent_messages(self, n: int = 10) -> list[Message]:
         if n <= 0:

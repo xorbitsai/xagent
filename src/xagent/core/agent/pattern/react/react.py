@@ -195,9 +195,11 @@ from ...runtime import (
     LLMCallPreempted,
     PatternRuntime,
     ToolCallInterrupted,
+    model_context_window,
     prepare_llm_for_context,
     resolve_compact_llm,
     resolved_llm_metadata,
+    tool_schema_utf8_bytes,
 )
 from ...tool_access import (
     TOOL_ACCESS_RULES,
@@ -1441,6 +1443,21 @@ class ReActPattern(AgentPattern):
             supports_forced_tool_choice = getattr(
                 call_llm, "supports_forced_tool_choice", True
             )
+            # Recovered guidance is optional: fit it to this request's real
+            # budget so a large latest input never pushes the call over.
+            fit_recovered = getattr(context, "fit_recovered_skill_guidance", None)
+            if callable(fit_recovered):
+                fit_recovered(
+                    context_window=model_context_window(call_llm),
+                    tool_schema_bytes=tool_schema_utf8_bytes(tool_schemas),
+                    extra_turn_text=(
+                        self._tool_turn_facts(
+                            context, self._schema_tool_names(tool_schemas)
+                        )
+                        if tool_schemas and not force_final_answer_now
+                        else ""
+                    ),
+                )
             messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),

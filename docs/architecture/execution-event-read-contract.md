@@ -394,7 +394,10 @@ Question outbounds supply their transcript content. Failed/cancelled settlements
 supply one outcome instead of a safe failure placeholder plus another summary.
 Normal waiting, paused and interrupted settlements do not add a failure outcome,
 including after a successful continuation.
-Selected-skill loading continues through the existing business loader.
+Selected-skill loading continues through the existing business loader. V1
+continuation still replays its legacy transcript context, while skill recovery
+also reads `load_skill` names from V1 traces and resolves legacy selections
+under the task owner's scope.
 
 The existing newest-first budget of 16 historical image references is shared by
 message attachments, tool-result references and retained summary references.

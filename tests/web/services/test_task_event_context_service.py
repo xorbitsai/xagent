@@ -889,12 +889,17 @@ def test_skill_only_recovery_reads_latest_root_selection_without_model_payloads(
             sa.event.remove(db.get_bind(), "before_cursor_execute", record)
         assert recovered.selected_skill_name == "csv"
         assert recovered.messages == ()
-        assert len(statements) == 2  # storage version + one bounded skill selection
-        parameters = statements[-1][1]
-        assert "skill_select_end" in (
-            parameters.values() if isinstance(parameters, dict) else parameters
+        assert recovered.loaded_skill_names == ()
+        # Bounded reads only: storage version, owner scope, the selection and
+        # the active suffix; never the full model history.
+        assert len(statements) <= 6
+        selection = next(
+            statement
+            for statement, parameters in statements
+            if "skill_select_end"
+            in (parameters.values() if isinstance(parameters, dict) else parameters)
         )
-        assert "LIMIT" in statements[-1][0]
+        assert "LIMIT" in selection
         db.get(Task, task_id).conversation_event_sequence = future.sequence
         fact(
             db,
@@ -1025,3 +1030,160 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
         assert load_task_event_context(db, task_id).messages == [
             {"role": "assistant", "content": "Which city?"}
         ]
+
+
+def load_skill(
+    db,
+    task_id,
+    batch,
+    attempt,
+    *,
+    skill,
+    kind="tool_execution_start",
+    success=True,
+):
+    data = {
+        "tool_name": "load_skill",
+        "tool_call_id": attempt,
+        "tool_params": {"skill_name": skill},
+    }
+    if kind != "tool_execution_start":
+        data["result"] = {"success": success, "skill_name": skill}
+        data["success"] = success
+    return fact(
+        db,
+        task_id,
+        kind,
+        f"{attempt}:{kind}",
+        {"data": data},
+        tool_attempt_id=attempt,
+        assistant_message_id=batch,
+    )
+
+
+def test_event_loaded_skill_names_ignore_failed_and_orphaned_attempts(canonical):
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_loaded_skill_names,
+    )
+
+    factory, task_id = canonical
+    with factory() as db:
+        for skill, attempt in (("first", "a"), ("second", "b"), ("first", "a-2")):
+            load_skill(db, task_id, "batch", attempt, skill=skill)
+            load_skill(
+                db, task_id, "batch", attempt, skill=skill, kind="tool_execution_end"
+            )
+        load_skill(db, task_id, "batch", "c", skill="failed")
+        load_skill(
+            db,
+            task_id,
+            "batch",
+            "c",
+            skill="failed",
+            kind="tool_execution_failed",
+            success=False,
+        )
+        load_skill(
+            db, task_id, "batch", "orphan", skill="orphan", kind="tool_execution_end"
+        )
+        db.commit()
+
+        assert load_task_event_loaded_skill_names(db, task_id) == ["second", "first"]
+
+
+def test_event_loaded_skill_names_read_only_the_active_suffix(canonical):
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_loaded_skill_names,
+    )
+    from xagent.web.services.task_execution_context_service import (
+        load_task_loaded_skill_names,
+    )
+
+    factory, task_id = canonical
+    with factory() as db:
+        load_skill(db, task_id, "batch", "old", skill="covered")
+        load_skill(
+            db, task_id, "batch", "old", skill="covered", kind="tool_execution_end"
+        )
+        db.commit()
+        prior = load_task_event_context(db, task_id)
+        fact(
+            db,
+            task_id,
+            "action_end_compact",
+            "summary",
+            {
+                "data": {
+                    "summary": "saved summary",
+                    MODEL_CONTEXT_WATERMARK_METADATA_KEY: prior.watermark,
+                }
+            },
+        )
+        load_skill(db, task_id, "batch", "new", skill="fresh")
+        load_skill(
+            db, task_id, "batch", "new", skill="fresh", kind="tool_execution_end"
+        )
+        db.commit()
+
+        assert load_task_event_loaded_skill_names(db, task_id) == ["fresh"]
+        assert load_task_event_context(db, task_id).loaded_skill_names == ("fresh",)
+        assert load_task_loaded_skill_names(db, task_id) == ["fresh"]
+
+
+def test_event_loaded_skill_names_match_projection_for_legacy_summary(canonical):
+    from xagent.web.services.task_event_context_service import (
+        load_task_event_loaded_skill_names,
+    )
+    from xagent.web.services.task_execution_context_service import (
+        load_task_loaded_skill_names,
+    )
+
+    factory, task_id = canonical
+    with factory() as db:
+        accept(db, task_id, "old")
+        apply(db, task_id, "old")
+        load_skill(db, task_id, "batch", "covered", skill="covered")
+        load_skill(
+            db,
+            task_id,
+            "batch",
+            "covered",
+            skill="covered",
+            kind="tool_execution_end",
+        )
+        db.commit()
+        prior = load_task_event_context(db, task_id)
+        assert prior.watermark is not None
+        coordinate = {
+            "scope_id": "root",
+            "sequence": prior.watermark["sequence"],
+            "event_id": prior.watermark["event_id"],
+        }
+        fact(
+            db,
+            task_id,
+            "action_end_compact",
+            "summary",
+            {
+                "data": {"summary": "legacy summary"},
+                "transcript_watermark": coordinate,
+            },
+        )
+        load_skill(db, task_id, "batch", "fresh", skill="fresh")
+        load_skill(
+            db,
+            task_id,
+            "batch",
+            "fresh",
+            skill="fresh",
+            kind="tool_execution_end",
+        )
+        db.commit()
+
+        expected = load_task_event_context(db, task_id).loaded_skill_names
+        # A legacy coordinate covers transcript facts only, so covered loads
+        # stay eligible and both readers must agree.
+        assert load_task_event_loaded_skill_names(db, task_id) == list(expected)
+        assert load_task_loaded_skill_names(db, task_id) == list(expected)
+
+    assert expected == ("covered", "fresh")

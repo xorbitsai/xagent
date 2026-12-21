@@ -391,7 +391,7 @@ async def test_shared_channel_turn_binds_the_snapshot_source(
         task=SimpleNamespace(source="internal", user_id=5),
     )
 
-    async def _materialize(_recovery: Any) -> dict[str, Any]:
+    async def _materialize(_recovery: Any, **_kwargs: Any) -> dict[str, Any]:
         return {}
 
     monkeypatch.setattr(

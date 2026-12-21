@@ -23,7 +23,28 @@ logger = logging.getLogger(__name__)
 LOAD_SKILL_TOOL_NAME = "load_skill"
 SKILL_INDEX_METADATA_KEY = "available_skills_index"
 LOADED_SKILLS_METADATA_KEY = "loaded_skills"
+# Cross-turn recovery state: per-skill sections, the names they cover, and the
+# exact rendered text, so a turn can drop recovered guidance without live loads.
+RECOVERED_SKILL_ENTRIES_METADATA_KEY = "recovered_skill_entries"
+RECOVERED_SKILL_NAMES_METADATA_KEY = "recovered_skill_names"
+RECOVERED_SKILL_CONTEXT_BASELINE_METADATA_KEY = "recovered_skill_context_baseline"
 INDEX_ENTRY_MAX_CHARS = 200
+
+
+def normalize_loaded_skill_names(names: Any) -> list[str]:
+    """Strip, drop empties, and dedupe keeping the last-seen order."""
+    if names is None:
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in reversed(list(names)):
+        name = str(raw or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        ordered.append(name)
+    ordered.reverse()
+    return ordered
 
 
 def _index_text(value: Any, limit: int = INDEX_ENTRY_MAX_CHARS) -> str:
@@ -80,8 +101,9 @@ class LoadSkillTool:
                 "error": f"Skill '{skill_name}' is not available for this agent.",
             }
 
-        loaded = self.context.metadata.setdefault(LOADED_SKILLS_METADATA_KEY, [])
-        if isinstance(loaded, list) and skill_name in loaded:
+        loaded = self.context.metadata.get(LOADED_SKILLS_METADATA_KEY)
+        loaded_names = loaded if isinstance(loaded, list) else []
+        if skill_name in loaded_names:
             return {
                 "success": True,
                 "skill_name": skill_name,
@@ -115,8 +137,11 @@ class LoadSkillTool:
             "description": skill.get("description"),
             "when_to_use": skill.get("when_to_use"),
         }
-        if isinstance(loaded, list):
-            loaded.append(skill_name)
+        # Rebind, never append: DAG siblings shallow-copy metadata and would
+        # otherwise see a name whose guidance only this context received.
+        self.context.metadata[LOADED_SKILLS_METADATA_KEY] = (
+            normalize_loaded_skill_names([*loaded_names, skill_name])
+        )
         logger.info(
             "Loaded skill %s into execution %s",
             skill_name,

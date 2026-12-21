@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable
 
 from sqlalchemy.orm import Session, joinedload
@@ -51,7 +52,8 @@ def load_router_profile_catalog() -> Any:
         raise AutoModelDependencyError(
             "Auto model configuration needs xrouter-llm>=0.3.7"
         ) from exc
-    return load_benchmark_profiles(default_models_dir())
+    models_dir = os.getenv("XAGENT_XROUTER_MODELS_DIR") or default_models_dir()
+    return load_benchmark_profiles(models_dir)
 
 
 def list_router_profiles() -> list[dict[str, Any]]:

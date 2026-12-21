@@ -132,6 +132,9 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         self._artifact_workspace = artifact_workspace
         self._allow_file_refs = allow_file_refs
         self._allow_spill_refs = allow_spill_refs
+        # Unbound: the input read root falls back to the writer's spill target.
+        self._bound_artifact_spill_root: Path | None = None
+        self._has_bound_artifact_spill_root = False
 
         # Create output filter
         self._filter = OutputValueFilter(max_chars, max_fields, max_recursion)
@@ -142,15 +145,20 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
         artifact_workspace: Optional["TaskWorkspace"],
         allow_file_refs: bool,
         allow_spill_refs: bool,
+        artifact_spill_root: Path | None = None,
     ) -> "OutputFilteredToolWrapper":
         """Return a shallow clone bound to this set's reference authority.
 
         Never mutates this wrapper: callers may share it across tool sets.
+        ``artifact_spill_root`` is the input reader's directory, kept apart
+        from the writer's spill target.
         """
         clone = copy.copy(self)
         clone._artifact_workspace = artifact_workspace
         clone._allow_file_refs = allow_file_refs
         clone._allow_spill_refs = allow_spill_refs
+        clone._bound_artifact_spill_root = artifact_spill_root
+        clone._has_bound_artifact_spill_root = True
         return clone
 
     @property
@@ -249,6 +257,8 @@ class OutputFilteredToolWrapper(AbstractBaseTool):
 
     @property
     def _artifact_spill_root(self) -> Path | None:
+        if self._has_bound_artifact_spill_root:
+            return self._bound_artifact_spill_root
         if self._spill_target is None:
             return None
         return Path(self._spill_target.spill_dir)

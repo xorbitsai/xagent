@@ -641,7 +641,13 @@ async def test_retained_agent_services_wait_without_holding_postgres_pool(
                     },
                 }
             ]
-            assert service.tools == tools
+            # Binding clones wrappers, so compare the effective set instead.
+            assert [tool.name for tool in service.tools] == [
+                tool.name for tool in tools
+            ]
+            assert [
+                ToolFactory._unwrap_output_filter(tool) for tool in service.tools
+            ] == [ToolFactory._unwrap_output_filter(tool) for tool in tools]
             assert config is service.tool_config
             assert pool.checkedout() == 0
 

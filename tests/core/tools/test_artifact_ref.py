@@ -1008,3 +1008,39 @@ async def test_legacy_allowlist_without_spill_reader_refuses_spill_refs(
         {"file_path": "out.txt", "content": f"xagent-artifact://file/{file_id}"}
     )
     assert writer.written == ["payload"]
+
+
+async def test_add_tool_binds_the_added_spill_reader_read_root(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    root = Path(spill_dir_for_workspace(workspace.workspace_dir))
+    name = _published_spill(root, "result", "stored", "text")
+    writer = _WritingTools()
+    write_file = FunctionTool(writer.write_file, name="write_file")
+    # Wrapped with no reader in the set, so the writer has no spill target.
+    wrapped = ToolFactory._apply_output_filters([write_file], _FilterConfig())
+    service = AgentService(
+        name="artifact-ref-added-reader",
+        id="artifact-ref-added-reader",
+        tools=wrapped,
+        enable_workspace=False,
+    )
+    write_wrapper = next(tool for tool in service.tools if tool.name == "write_file")
+
+    with pytest.raises(ArtifactRefError, match="read_tool_result"):
+        await write_wrapper.run_json_async(
+            {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+        )
+
+    reader = next(
+        tool
+        for tool in WorkspaceFileTools(workspace).get_tools()
+        if tool.name == SPILL_READ_TOOL_NAME
+    )
+    service.add_tool(reader)
+
+    write_wrapper = next(tool for tool in service.tools if tool.name == "write_file")
+    assert write_wrapper._spill_target is None
+    await write_wrapper.run_json_async(
+        {"file_path": "out.txt", "content": f"xagent-artifact://spill/{name}"}
+    )
+    assert writer.written == ["stored"]

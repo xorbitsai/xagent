@@ -218,10 +218,19 @@ def test_context_of_eight_usable_results():
             + [_stopped("book", id=1), _stopped("book", id=2)],
             [
                 _usable_line("ok"),
-                _stopped_line("book", ' (tool_params: {"id": 1})'),
+                _stopped_line("book", ' (tool_params: {"id": 1})')
+                + " 2 separate calls ended this way.",
                 _stopped_line("book", ' (tool_params: {"id": 2})'),
             ],
             id="same_stopped_call_is_listed_once_at_its_latest",
+        ),
+        pytest.param(
+            [_stopped("send", to="a@x.io")]
+            + [_stopped(f"book-{i}") for i in range(7)]
+            + [_stopped("send", to=to) for to in ("b@x.io", "c@x.io")],
+            [_stopped_line(f"book-{i}") for i in range(7)]
+            + [_stopped_line("send") + " 3 separate calls ended this way."],
+            id="stopped_calls_that_read_the_same_are_counted_in_one_place",
         ),
         pytest.param(
             [_usable("ok")] + [_paused("p")] * 31,

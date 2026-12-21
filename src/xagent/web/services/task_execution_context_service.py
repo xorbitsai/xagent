@@ -107,14 +107,15 @@ def load_task_execution_context_messages(
     *,
     max_tool_events: int = 8,
 ) -> List[Dict[str, str]]:
-    """Load reusable prior execution context for a task as planner-visible messages.
+    """Load reusable prior execution context for a task as system messages.
 
     The latest ``max_tool_events`` usable tool results are kept, looking back
     over at most ``TOOL_EVENT_WINDOW_FACTOR`` times as many tool end events. A
     repeated result is listed once but uses one of those places. An event
     without a usable result uses none. A call that a stop cut while it ran is
     listed as such in its place among the results, up to ``max_tool_events``
-    such calls, until that many later results push it out.
+    such lines, until that many later results push it out. Stopped calls that
+    read the same share one line, which then says how many they are.
     """
     trace_events = (
         db.query(TraceEvent)
@@ -131,7 +132,9 @@ def load_task_execution_context_messages(
     tool_summaries: List[str] = []
     seen_summaries: set[str] = set()
     usable_events = 0
-    stopped_calls = 0
+    # Calls behind each line about a stopped call. Distinct calls can read the
+    # same, because only identifier-like arguments are shown.
+    stopped_calls: Dict[str, int] = {}
 
     for trace_event in trace_events:
         if usable_events >= max_tool_events:
@@ -150,11 +153,13 @@ def load_task_execution_context_messages(
         if not stopped:
             usable_events += 1
         if summary in seen_summaries:
+            if stopped:
+                stopped_calls[summary] += 1
             continue
         if stopped:
-            if stopped_calls >= max_tool_events:
+            if len(stopped_calls) >= max_tool_events:
                 continue
-            stopped_calls += 1
+            stopped_calls[summary] = 1
         seen_summaries.add(summary)
         tool_summaries.append(summary)
 
@@ -166,7 +171,12 @@ def load_task_execution_context_messages(
     context_lines = []
     if failure_summary:
         context_lines.append(failure_summary)
-    context_lines.extend(tool_summaries)
+    context_lines.extend(
+        f"{summary} {calls} separate calls ended this way."
+        if (calls := stopped_calls.get(summary, 1)) > 1
+        else summary
+        for summary in tool_summaries
+    )
     content = (
         "=== Previous Execution Context ===\n"
         "Prior execution context for this task. Reuse when relevant; rerun only if needed.\n"

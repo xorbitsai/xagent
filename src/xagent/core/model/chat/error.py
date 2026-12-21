@@ -130,8 +130,43 @@ def xinference_stream_frame_status(error: BaseException) -> int | None:
     return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
 
 
+def _frame_reports_unknown_usage(frame: dict[str, object]) -> bool:
+    return (
+        frame.get("financial_state") == "usage_unknown"
+        or frame.get("usage_unknown") is True
+        or frame.get("unknown_usage") is True
+        or frame.get("usage_status") == "unknown"
+    )
+
+
+def stream_frame_reports_unknown_usage(error: BaseException) -> bool:
+    """Whether a statusless gateway frame says the request's usage is unsettled.
+
+    Such a frame keeps its diagnostic status but is never resubmitted: a
+    prepaid gateway may still hold the original request's credit.
+    """
+    if not isinstance(error, openai.APIError) or isinstance(
+        error, openai.APIStatusError
+    ):
+        return False
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        return False
+    frames = [body]
+    nested = body.get("error")
+    if isinstance(nested, dict):
+        frames.append(nested)
+    return any(_frame_reports_unknown_usage(frame) for frame in frames)
+
+
 def is_transient_stream_error_frame(error: BaseException) -> bool:
-    """Whether ``error`` is a gateway SSE frame naming a transient failure."""
+    """Whether ``error`` is a gateway SSE frame naming a transient failure.
+
+    An unknown-usage frame is excluded: replaying it could place a second
+    hold on the original request.
+    """
+    if stream_frame_reports_unknown_usage(error):
+        return False
     return xinference_stream_frame_status(error) in {429, 502}
 
 

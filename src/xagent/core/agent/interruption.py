@@ -196,6 +196,8 @@ def _guarded_provider_failure(
             continue
         if error.code in {PROVIDER_QUOTA, CREDENTIAL_REJECTED}:
             return True, None
+        if getattr(error, "usage_unknown", False) is True:
+            return True, None
         if error.transient or error.code in {
             RATE_LIMITED,
             TIMEOUT,
@@ -224,9 +226,9 @@ def classify_run_failure(exc: BaseException) -> InterruptionReason | None:
        subclass ``LLMRetryableError``, which ``retry_on`` accepts, and a
        wrapper's ``retry_on`` looks one ``__cause__`` deep.
     5. A guarded model's ``ProviderCallError``, by its fixed code: an
-       exhausted quota or a rejected credential is terminal; a rate limit,
-       timeout, unavailable provider or a ``transient`` flag is
-       ``LLM_UNAVAILABLE``; any other code is terminal.
+       exhausted quota, a rejected credential or an unknown-usage gateway
+       frame is terminal; a rate limit, timeout, unavailable provider or a
+       ``transient`` flag is ``LLM_UNAVAILABLE``; any other code is terminal.
     6. Transient provider failures (``is_recoverable_llm_error``: what
        ``retry_on`` accepts, plus the statusless gateway stream frames it
        refuses to replay) and capacity refusals, unless the provider-call

@@ -15,6 +15,7 @@ import openai
 import pytest
 
 from xagent.core.agent.interruption import InterruptionReason, classify_run_failure
+from xagent.core.model.chat.basic.adapter import attach_chat_retry_wrapper
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.basic.call_boundary import (
     INVALID_REQUEST,
@@ -25,14 +26,17 @@ from xagent.core.model.chat.basic.call_boundary import (
     classify_provider_failure,
     guard_llm_calls,
 )
-from xagent.core.model.chat.basic.openai import _model_provider_error
+from xagent.core.model.chat.basic.openai import (
+    OpenAICompatibleLLM,
+    _model_provider_error,
+)
 from xagent.core.model.chat.error import (
     is_recoverable_llm_error,
     is_transient_stream_error_frame,
     retry_on,
+    stream_frame_reports_unknown_usage,
     xinference_stream_frame_status,
 )
-from xagent.core.retry.wrapper import RetryWrapper
 
 REQUEST = httpx.Request("POST", "https://gateway.example/v1/chat/completions")
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -41,7 +45,24 @@ TRANSIENT_FRAMES = [
     ({"code": "upstream_error"}, 502, PROVIDER_UNAVAILABLE),
     ({"code": "upstream_rate_limited"}, 429, RATE_LIMITED),
 ]
+UNKNOWN_USAGE_FRAMES = [
+    (
+        {"code": "upstream_error", "financial_state": "usage_unknown"},
+        502,
+        PROVIDER_UNAVAILABLE,
+    ),
+    (
+        {"code": "upstream_rate_limited", "financial_state": "usage_unknown"},
+        429,
+        RATE_LIMITED,
+    ),
+]
 REJECTED_STATUSES = [400, 404, 409, 413, 415, 422]
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("XAGENT_LLM_RETRY_DEADLINE_SECONDS", raising=False)
 
 
 def _frame(**fields: Any) -> dict[str, Any]:
@@ -92,25 +113,10 @@ class _FailingLLM(BaseLLM):
         yield  # pragma: no cover
 
 
-class _StreamingCall:
-    """One streamed completion, the unit ``RetryWrapper`` retries."""
-
-    def __init__(self, client: openai.AsyncOpenAI) -> None:
-        self.client = client
-
-    async def ainvoke(self, *args: Any, **kwargs: Any) -> None:
-        stream = await self.client.chat.completions.create(
-            model="gateway-model",
-            messages=MESSAGES,
-            stream=True,
-        )
-        async for _ in stream:
-            pass
-
-
 async def _drain_with_retry_wrapper(
     frame: dict[str, Any],
-) -> tuple[list[httpx.URL], openai.APIError]:
+) -> tuple[list[httpx.URL], BaseException]:
+    """Drive the production streaming adapter through its retry wrapper."""
     posts: list[httpx.URL] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -127,12 +133,20 @@ async def _drain_with_retry_wrapper(
         base_url="http://gateway.test/v1",
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    wrapper = RetryWrapper(
-        target=_StreamingCall(client), retry_on=retry_on, max_retries=3
+    llm = OpenAICompatibleLLM(
+        model_name="gateway-model",
+        base_url="http://gateway.test/v1",
+        api_key="synthetic-key",
     )
+    # Skip client construction so the SDK client carrying the mock transport
+    # is the one the adapter streams through.
+    llm._client = client
+    retrying = attach_chat_retry_wrapper(llm, max_retries=3)
+    assert retrying is not None
     try:
-        with pytest.raises(openai.APIError) as caught:
-            await wrapper.ainvoke()
+        with pytest.raises(Exception) as caught:
+            async for _ in retrying.stream_chat(MESSAGES):
+                pass
     finally:
         await client.close()
     return posts, caught.value
@@ -148,14 +162,18 @@ class TestTransientFrames:
         assert len(posts) == 1
         assert retry_on(error) is False
 
-        assert xinference_stream_frame_status(error) == status
-        assert is_transient_stream_error_frame(error) is True
+        sdk_error = error.__cause__
+        assert isinstance(sdk_error, openai.APIError)
+        assert xinference_stream_frame_status(sdk_error) == status
+        assert is_transient_stream_error_frame(sdk_error) is True
         assert is_recoverable_llm_error(error) is True
         assert classify_provider_failure(error) == failure_code
+        assert classify_run_failure(error) is InterruptionReason.LLM_UNAVAILABLE
 
-        wrapped = _wrapped(error)
-        assert is_recoverable_llm_error(wrapped) is True
-        assert classify_run_failure(wrapped) is InterruptionReason.LLM_UNAVAILABLE
+        guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        assert classify_run_failure(caught.value) is InterruptionReason.LLM_UNAVAILABLE
 
     @pytest.mark.parametrize(("frame", "status", "failure_code"), TRANSIENT_FRAMES)
     async def test_boundary_reports_the_frame_as_transient(
@@ -168,6 +186,50 @@ class TestTransientFrames:
         assert caught.value.code == failure_code
         assert caught.value.transient is True
         assert xinference_stream_frame_status(error) == status
+
+
+class TestUnknownUsageFrames:
+    @pytest.mark.parametrize(("frame", "status", "failure_code"), UNKNOWN_USAGE_FRAMES)
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+    async def test_status_is_kept_but_the_frame_never_resumes(
+        self, frame, status, failure_code, nested
+    ):
+        payload = _frame(**frame)
+        body = {"error": payload} if nested else payload
+        error = openai.APIError(payload["message"], REQUEST, body=body)
+
+        assert stream_frame_reports_unknown_usage(error) is True
+        # The diagnostic status survives for both codes.
+        assert xinference_stream_frame_status(error) == status
+        assert retry_on(error) is False
+        assert is_transient_stream_error_frame(error) is False
+        assert is_recoverable_llm_error(error) is False
+        assert classify_provider_failure(error) == failure_code
+
+        guarded = guard_llm_calls(_FailingLLM(error), call_scope=nullcontext)
+        with pytest.raises(ProviderCallError) as caught:
+            await guarded.chat(MESSAGES)
+        assert caught.value.code == failure_code
+        assert caught.value.transient is False
+        assert caught.value.usage_unknown is True
+
+        # Terminal on both the unguarded and the guarded path.
+        assert classify_run_failure(_wrapped(error)) is None
+        assert classify_run_failure(caught.value) is None
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            {"financial_state": "usage_unknown"},
+            {"usage_unknown": True},
+            {"unknown_usage": True},
+            {"usage_status": "unknown"},
+        ],
+    )
+    def test_each_unknown_usage_marker_is_recognized(self, marker):
+        error = _sdk_error(_frame(code="upstream_error", **marker))
+        assert stream_frame_reports_unknown_usage(error) is True
+        assert is_transient_stream_error_frame(error) is False
 
 
 class TestRejectedFrames:

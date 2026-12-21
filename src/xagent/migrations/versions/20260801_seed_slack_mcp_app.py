@@ -55,8 +55,8 @@ APP_ID = "slack"
 # by 20260720_seed_docs_slides_hubspot.py's own HubSpot row when its scopes
 # were later expanded in 20260810_add_hubspot_marketing_scopes.py. Existing
 # databases are unaffected (this migration only inserts when the row is
-# absent); the follow-up 20260812_add_slack_history_reactions_files_scopes and
-# 20260825_add_slack_channels_join_scope migrations are what actually upgrade
+# absent); the follow-up 20260812, 20260825 and 20261221
+# Slack scope migrations are what actually upgrade
 # an already-seeded row.
 SLACK_SCOPES = [
     "chat:write",
@@ -72,6 +72,8 @@ SLACK_SCOPES = [
     "mpim:history",
     "reactions:write",
     "files:write",
+    "users:read",
+    "users:read.email",
 ]
 
 

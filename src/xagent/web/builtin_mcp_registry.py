@@ -209,6 +209,8 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
                 "mpim:history",
                 "reactions:write",
                 "files:write",
+                "users:read",
+                "users:read.email",
             ],
         },
         {
@@ -1198,6 +1200,8 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "mpim:history",
                 "reactions:write",
                 "files:write",
+                "users:read",
+                "users:read.email",
             ],
             "is_visible_in_connector": True,
             "launch_config": {

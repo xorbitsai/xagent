@@ -909,6 +909,10 @@ async def get_tool_durations(
     any wait for a free worker thread. Failed calls are part of the samples,
     so fast failures can pull the percentiles down: read them together with
     ``sample_count`` and ``success_rate``.
+
+    Calls of a deleted session are no longer counted. When execution records
+    are kept for less than ``window_days``, only the calls within that
+    retention are seen.
     """
     if not is_admin_user(current_user):
         raise HTTPException(status_code=403, detail="Admin privileges required")

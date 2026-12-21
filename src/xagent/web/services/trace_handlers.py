@@ -1403,7 +1403,11 @@ class DatabaseTraceHandler(BaseTraceHandler):
                     )
 
             stage_tool_duration_no_commit(
-                db, event_type=event_type_str, data=data, finished_at=timestamp
+                db,
+                task_id=self.task_id,
+                event_type=event_type_str,
+                data=data,
+                finished_at=timestamp,
             )
 
             with observe_duration("xagent.trace.database.commit.duration"):

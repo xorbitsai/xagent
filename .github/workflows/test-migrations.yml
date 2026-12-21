@@ -188,6 +188,7 @@ on:
       - 'src/xagent/web/models/expired_task.py'
       - 'tests/web/services/test_task_retention_purge.py'
       - 'src/xagent/web/services/task_deletion.py'
+      - 'src/xagent/web/api/admin_users.py'
       - 'src/xagent/web/models/task_command.py'
       - 'tests/web/services/test_task_retention_purge_postgresql.py'
       - 'tests/web/services/test_task_retention_anchor_postgresql.py'
@@ -536,6 +537,7 @@ jobs:
             src/xagent/web/models/expired_task.py
             tests/web/services/test_task_retention_purge.py
             src/xagent/web/services/task_deletion.py
+            src/xagent/web/api/admin_users.py
             src/xagent/web/models/task_command.py
             tests/web/services/test_task_retention_purge_postgresql.py
             tests/web/services/test_task_retention_anchor_postgresql.py
@@ -894,6 +896,19 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' pg-tool-call-durations-migration.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test tool call duration task id migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/alembic/test_20261221_tool_duration_task_id.py -m postgresql 2>&1 | tee pg-tool-duration-task-id-migration.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-tool-duration-task-id-migration.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-tool-duration-task-id-migration.log
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

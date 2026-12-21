@@ -22,6 +22,7 @@ from ..models.task import (
 )
 from ..models.task_auto_recovery import TaskAutoRecovery, TaskRecoveryEvent
 from ..models.task_interaction import TaskInteractionRequest
+from ..models.tool_call_duration import ToolCallDuration
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.user import UserListResponse, UserResponse
@@ -140,10 +141,19 @@ def _purge_user_task_rows(db: Session, *, user_id: int) -> None:
 
     # Children without a DB-level ``ON DELETE`` clause -- these are the rows a
     # bare ``DELETE FROM tasks`` would strand or fail on under strict FKs.
+    #
+    # ToolCallDuration has no foreign key, so it must come after TraceEvent and
+    # before the ``tasks`` delete. This path takes no row fence, so a writer can
+    # still commit a new trace event and duration row for one of these tasks
+    # while it runs. Deleted after the trace events, a late pair leaves a trace
+    # event behind, whose foreign key fails the ``tasks`` delete and rolls the
+    # whole purge back. Deleted before them, a late duration row could survive
+    # a purge that succeeds.
     for model in (
         TraceCheckpointBlob,
         TraceMessageBlob,
         TraceEvent,
+        ToolCallDuration,
         DAGExecution,
     ):
         db.query(model).filter(model.task_id.in_(task_ids)).delete(

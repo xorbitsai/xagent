@@ -2,7 +2,20 @@
 
 One row per tool call that actually ran and finished. Percentiles and success
 rates per tool are computed from these rows. There are no columns for
-arguments, results, error text, user, team or task.
+arguments, results, error text, user or team.
+
+``task_id`` names the task the call ran for, so a row lives no longer than that
+task's execution records. The one exception is a rolling upgrade: a delete run
+by a release that does not know the column misses these rows, and they stay
+until the 30-day retention expires them. A row without a ``task_id`` (written
+before the column existed, or by a release that does not know it) is deleted by
+the next prune.
+
+The column is deliberately not a foreign key: on PostgreSQL a foreign key makes
+the upgrade and the writer take the table and ``tasks`` locks in opposite
+orders, which can deadlock. Every path that deletes a task's ``trace_events``
+therefore deletes its rows here too, and a new such path must do the same, or
+the rows stay until the retention expires them.
 """
 
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String
@@ -27,3 +40,5 @@ class ToolCallDuration(Base):  # type: ignore
     duration_ms = Column(Integer, nullable=False)
     success = Column(Boolean, nullable=False)
     finished_at = Column(DateTime(timezone=True), nullable=False)
+    # Nullable so a release that does not write it can still insert rows.
+    task_id = Column(Integer, nullable=True, index=True)

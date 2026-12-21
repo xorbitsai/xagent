@@ -159,23 +159,25 @@ async def test_cua_driver_client_restores_sessions_before_using_restarted_worker
 
     await client.call_tool(
         "start_session",
-        {"session": "task-1", "capture_scope": "window"},
+        {"session": "task-1"},
     )
     assert client._queue is not None
     assert client._worker is not None
     await client._queue.put(None)
     await client._worker
 
-    await client.call_tool("capture", {"session": "task-1"})
+    await client.call_tool(
+        "get_window_state", {"session": "task-1", "pid": 200, "window_id": 20}
+    )
     await client.close()
 
     assert len(sessions) == 2
     assert sessions[1].calls == [
         (
             "start_session",
-            {"session": "task-1", "capture_scope": "window"},
+            {"session": "task-1"},
         ),
-        ("capture", {"session": "task-1"}),
+        ("get_window_state", {"session": "task-1", "pid": 200, "window_id": 20}),
     ]
 
 

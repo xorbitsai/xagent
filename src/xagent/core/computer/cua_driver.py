@@ -80,9 +80,8 @@ class CuaDriverMCPClient:
         self._queue: asyncio.Queue[_ToolCallRequest | None] | None = None
         self._ready: asyncio.Future[None] | None = None
         self._lifecycle_lock = asyncio.Lock()
-        # Sessions are process-local inside cua-driver. Keep only successfully
-        # established registrations so a replacement worker can restore their
-        # capture scope before it accepts another tool call.
+        # Replay successful session registrations after a worker restart.
+        # The browser adapter binds each operation to its target window.
         self._active_sessions: dict[str, dict[str, Any]] = {}
 
     async def call_tool(

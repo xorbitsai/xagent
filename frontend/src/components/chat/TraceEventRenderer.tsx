@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence, useIsPresent } from 'framer-motion';
 import {
   CheckCircle2,
   Loader2,
@@ -166,7 +166,7 @@ interface StepAction {
     sandboxed?: boolean;
     inline?: boolean;
     workforceSummary?: boolean;
-    progressNarration?: boolean;
+    progressNarrationOccurrence?: string;
     statusLine?: boolean;
     // A stop cut the call off, and whether it took effect is not known.
     outcomeUnknown?: boolean;
@@ -237,9 +237,14 @@ interface TraceEventRendererProps {
   // The narration ChatMessage would otherwise show in its status line. A step
   // that renders it in the trace registers so the status line can avoid
   // repeating the same rich text. Empty when there is no candidate.
-  statusProgressNarration?: string;
+  statusProgressNarrationOccurrence?: string;
   // Returns the cleanup for one matching, visibly rendered step.
   registerVisibleProgressNarration?: () => () => void;
+}
+
+export function getTraceEventOccurrenceId(event: TraceEvent, sanitizedIndex: number): string {
+  const eventId = typeof event.event_id === 'string' ? event.event_id.trim() : '';
+  return eventId ? `event-id:${eventId}` : `input-index:${sanitizedIndex}`;
 }
 
 export interface AgentExecutionSummary {
@@ -647,7 +652,7 @@ export function processTraceEvents(
               output: message,
               inline: true,
               workforceSummary: isWorkforceManagerSummary,
-              progressNarration: true,
+              progressNarrationOccurrence: getTraceEventOccurrenceId(event, index),
             }
           });
         }
@@ -1499,6 +1504,7 @@ const ToolDetailsRenderer = ({ action, filesDisabled, onOpenTerminal, isRunning,
 interface StepActionItemProps {
   action: StepAction;
   filesDisabled: boolean;
+  isStatusProgressNarration?: boolean;
   showToolStatus: boolean;
   onViewDetail: (action: StepAction) => void;
   onOpenTerminal: (code: string, output: string, toolName: string, filePath?: string) => void;
@@ -1509,6 +1515,7 @@ interface StepActionItemProps {
 function StepActionItem({
   action,
   filesDisabled,
+  isStatusProgressNarration = false,
   showToolStatus,
   onViewDetail,
   onOpenTerminal,
@@ -1516,6 +1523,7 @@ function StepActionItem({
   onAgentClick,
 }: StepActionItemProps) {
   const { t } = useI18n();
+  const isPresent = useIsPresent();
   const displayAction = useMemo(
     () => filesDisabled
       ? projectFilesDisabledPresentation(action) as StepAction
@@ -1676,6 +1684,7 @@ function StepActionItem({
   }
 
   if (displayAction.type === 'info' && displayAction.data.inline) {
+    if (isStatusProgressNarration && !isPresent) return null;
     return (
       <div className="px-3 py-1.5">
         <MarkdownRenderer
@@ -1887,12 +1896,9 @@ function getWorkforceSummaries(step: ProcessedStep): StepAction[] {
   );
 }
 
-function showsProgressNarration(action: StepAction, narration: string): boolean {
-  return (
-    action.data.progressNarration === true &&
-    typeof action.data.output === 'string' &&
-    action.data.output.trim() === narration
-  );
+function showsProgressNarration(action: StepAction, occurrence?: string): boolean {
+  if (!occurrence) return false;
+  return action.data.progressNarrationOccurrence === occurrence;
 }
 
 // A generic step with nothing to show would render as a bare spinner or status
@@ -1976,7 +1982,7 @@ interface StepItemProps {
   defaultExpanded?: boolean;
   startCollapsed?: boolean;
   holdGenericStep: boolean;
-  statusProgressNarration?: string;
+  statusProgressNarrationOccurrence?: string;
   registerVisibleProgressNarration?: () => () => void;
 }
 
@@ -1993,7 +1999,7 @@ function StepItem({
   defaultExpanded = false,
   startCollapsed = false,
   holdGenericStep,
-  statusProgressNarration,
+  statusProgressNarrationOccurrence,
   registerVisibleProgressNarration,
 }: StepItemProps) {
   const { t } = useI18n();
@@ -2020,13 +2026,13 @@ function StepItem({
   const usesAgentInspector = Boolean(step.agentExecution && onAgentExecutionClick);
   const canExpandProcess = processActions.length > 0 && !usesAgentInspector;
   const rendersStatusProgressNarration = Boolean(
-    statusProgressNarration &&
+    statusProgressNarrationOccurrence &&
     (
-      workforceSummaries.some((action) => showsProgressNarration(action, statusProgressNarration)) ||
+      workforceSummaries.some((action) => showsProgressNarration(action, statusProgressNarrationOccurrence)) ||
       (
         isExpanded &&
         canExpandProcess &&
-        processActions.some((action) => showsProgressNarration(action, statusProgressNarration))
+        processActions.some((action) => showsProgressNarration(action, statusProgressNarrationOccurrence))
       )
     ),
   );
@@ -2151,6 +2157,7 @@ function StepItem({
                   key={action.id}
                   action={action}
                   filesDisabled={filesDisabled}
+                  isStatusProgressNarration={showsProgressNarration(action, statusProgressNarrationOccurrence)}
                   showToolStatus={showToolStatus}
                   onViewDetail={onViewDetail}
                   onOpenTerminal={onOpenTerminal}
@@ -2167,7 +2174,7 @@ function StepItem({
 }
 
 // Main TraceEventRenderer Component
-export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false, toolCallsOnly = false, holdGenericStep = false, statusProgressNarration = '', registerVisibleProgressNarration }: TraceEventRendererProps) {
+export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false, toolCallsOnly = false, holdGenericStep = false, statusProgressNarrationOccurrence = '', registerVisibleProgressNarration }: TraceEventRendererProps) {
   const { t } = useI18n();
   const { filesDisabled, openFilePreview, dispatch } = useApp();
   const { sanitizedEvents, steps, skillSelection, hasExecutionPlan, hasVisibleContent } = useVisibleTrace({
@@ -2324,7 +2331,7 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
               defaultExpanded={defaultExpandSteps || toolCallsOnly}
               startCollapsed={collapseSteps}
               holdGenericStep={holdGenericStep}
-              statusProgressNarration={statusProgressNarration}
+              statusProgressNarrationOccurrence={statusProgressNarrationOccurrence}
               registerVisibleProgressNarration={registerVisibleProgressNarration}
             />
           ))}

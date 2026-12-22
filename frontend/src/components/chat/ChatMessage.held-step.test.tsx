@@ -1,6 +1,6 @@
 /// <reference types="@testing-library/jest-dom/vitest" />
 import React from "react"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 // Renders the real TraceEventRenderer under ChatMessage, so the held generic
@@ -66,9 +66,23 @@ const FORMATTED_PROGRESS_EVENTS = [
   },
 ] as never[]
 
+const NEXT_PROGRESS = "Now reviewing the billing settings."
+
+const NEXT_PROGRESS_EVENTS = [
+  ...FORMATTED_PROGRESS_EVENTS,
+  {
+    event_id: "next-progress",
+    event_type: "agent_progress",
+    step_id: "react",
+    timestamp: 3000,
+    data: { message: NEXT_PROGRESS },
+  },
+] as never[]
+
 const STEP_A_FIRST = "First, checking the pricing page."
 const STEP_B = "Now comparing the plan tiers."
 const STEP_A_LATEST = "Back to the pricing page for a final check."
+const SHARED_PROGRESS = "Checking the same pricing table again."
 
 const RETURNED_TO_EARLIER_STEP_EVENTS = [
   { event_id: "a-start", event_type: "react_task_start", step_id: "a", timestamp: 1000, data: {} },
@@ -95,6 +109,53 @@ const RETURNED_TO_EARLIER_STEP_EVENTS = [
     data: { message: STEP_A_LATEST },
   },
 ] as never[]
+
+function getStep(container: HTMLElement, stepId: string): HTMLElement {
+  const step = container.querySelector(`[data-step-id="${stepId}"]`)
+  if (!(step instanceof HTMLElement)) {
+    throw new Error(`step ${stepId} not found`)
+  }
+  return step
+}
+
+function getRunningStatusLine(container: HTMLElement): HTMLElement {
+  const dot = container.querySelector(".dot")
+  const statusLine = dot?.parentElement?.parentElement
+  if (!(statusLine instanceof HTMLElement)) {
+    throw new Error("running status line not found")
+  }
+  return statusLine
+}
+
+function duplicateProgressEvents(withIds: boolean): never[] {
+  const event = (id: string, value: object) => withIds ? { event_id: id, ...value } : value
+  return [
+    event("a-start", {
+      event_type: "dag_step_start",
+      step_id: "a",
+      timestamp: 1000,
+      data: { step_name: "Step A" },
+    }),
+    event("a-progress", {
+      event_type: "agent_progress",
+      step_id: "a",
+      timestamp: 2000,
+      data: { message: SHARED_PROGRESS },
+    }),
+    event("b-start", {
+      event_type: "dag_step_start",
+      step_id: "b",
+      timestamp: 3000,
+      data: { step_name: "Step B" },
+    }),
+    event("b-progress", {
+      event_type: "agent_progress",
+      step_id: "b",
+      timestamp: 4000,
+      data: { message: SHARED_PROGRESS },
+    }),
+  ] as never[]
+}
 
 afterEach(() => {
   cleanup()
@@ -174,8 +235,8 @@ describe("ChatMessage with a held generic step", () => {
     expect(container.querySelectorAll(".dot")).toHaveLength(3)
   })
 
-  it("uses the latest narration when it returns to an earlier step", () => {
-    render(
+  it("uses the latest narration when it returns to an earlier step", async () => {
+    const { container } = render(
       <ChatMessage
         role="assistant"
         content={null}
@@ -186,13 +247,58 @@ describe("ChatMessage with a held generic step", () => {
       />,
     )
 
-    expect(screen.getByText("common.thinking")).toBeInTheDocument()
-    expect(screen.getAllByText(STEP_A_LATEST)).toHaveLength(1)
-    expect(screen.getByText(STEP_B)).toBeInTheDocument()
+    expect(getRunningStatusLine(container)).toHaveTextContent("common.thinking")
+
+    const stepA = getStep(container, "a")
+    const stepB = getStep(container, "b")
+    fireEvent.click(within(stepA).getByRole("button", { name: "traceEventRenderer.hideProcess" }))
+
+    await waitFor(() => {
+      expect(getRunningStatusLine(container)).toHaveTextContent(STEP_A_LATEST)
+    })
+    expect(getRunningStatusLine(container)).not.toHaveTextContent("common.thinking")
+    expect(getStep(container, "b")).toBe(stepB)
+    expect(within(stepB).getByText(STEP_B)).toBeInTheDocument()
+    expect(within(stepB).getByRole("button", { name: "traceEventRenderer.hideProcess" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    )
+  })
+
+  it.each([
+    ["with event ids", true],
+    ["without event ids", false],
+  ])("returns the selected progress to the footer when another step repeats it %s", async (_label, withIds) => {
+    const { container } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={duplicateProgressEvents(withIds)}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    expect(getRunningStatusLine(container)).toHaveTextContent("common.thinking")
+    expect(within(getStep(container, "a")).getByText(SHARED_PROGRESS)).toBeInTheDocument()
+    expect(within(getStep(container, "b")).getByText(SHARED_PROGRESS)).toBeInTheDocument()
+
+    fireEvent.click(
+      within(getStep(container, "b")).getByRole("button", { name: "traceEventRenderer.hideProcess" }),
+    )
+
+    await waitFor(() => {
+      expect(getRunningStatusLine(container)).toHaveTextContent(SHARED_PROGRESS)
+    })
+    expect(within(getStep(container, "a")).getByText(SHARED_PROGRESS)).toBeInTheDocument()
+    expect(
+      within(getStep(container, "b")).getByRole("button", { name: "traceEventRenderer.showProcess" }),
+    ).toHaveAttribute("aria-expanded", "false")
   })
 
   it("returns the narration to the status while folded and hides it again when reopened", async () => {
-    render(
+    const { container } = render(
       <ChatMessage
         role="assistant"
         content={null}
@@ -210,16 +316,54 @@ describe("ChatMessage with a held generic step", () => {
     fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
 
     await waitFor(() => {
-      expect(screen.getByText(FORMATTED_PROGRESS)).toBeInTheDocument()
+      expect(getRunningStatusLine(container)).toHaveTextContent(FORMATTED_PROGRESS)
     })
+    expect(screen.queryByText("pricing")).toBeNull()
     expect(screen.queryByText("common.thinking")).toBeNull()
 
     fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
 
     await waitFor(() => {
       expect(screen.getByText("common.thinking")).toBeInTheDocument()
+      expect(getRunningStatusLine(container)).not.toHaveTextContent(FORMATTED_PROGRESS)
+      expect(screen.getByText("pricing").tagName).toBe("CODE")
     })
-    expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
+  })
+
+  it("shows a newer narration while the previous step is still exiting", async () => {
+    const { container, rerender } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={FORMATTED_PROGRESS_EVENTS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
+    await waitFor(() => {
+      expect(getRunningStatusLine(container)).toHaveTextContent(FORMATTED_PROGRESS)
+    })
+    expect(screen.queryByText("pricing")).toBeNull()
+
+    rerender(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={NEXT_PROGRESS_EVENTS}
+        showProcessView
+        processStatus="running"
+        taskStatus="running"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(getRunningStatusLine(container)).toHaveTextContent(NEXT_PROGRESS)
+    })
+    expect(getRunningStatusLine(container)).not.toHaveTextContent("common.thinking")
+    expect(getRunningStatusLine(container)).not.toHaveTextContent(FORMATTED_PROGRESS)
   })
 
   it("replaces the running narration with the reply when the turn completes", async () => {

@@ -7,7 +7,13 @@ import pytest
 from openai.types.chat import ChatCompletion
 
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
+from xagent.core.model.chat.types import ChunkType, StreamChunk
+from xagent.core.tools.adapters.vibe.config import ToolConfig
+from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.function import FunctionTool
+from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+    OutputFilteredToolWrapper,
+)
 from xagent.core.tools.adapters.vibe.python_executor import (
     RAW_PYTHON_CONTROLS_REJECTED_KEY,
     PythonExecutorArgs,
@@ -385,12 +391,12 @@ class TestReActNormalization:
         assert call["args"]["code"] == "print(7)"
 
 
-async def _assert_restored_rejection(restored, call_id, sentinel):
+async def _assert_restored_rejection(restored, call_id, sentinel, tools=None):
     context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
     context.add_user_message("Continue.")
     result = await restored.run(
         context=context,
-        tools=[PythonExecutorTool()],
+        tools=[PythonExecutorTool()] if tools is None else tools,
         llm=FakeLLM([final_answer_response("done")]),
         runtime=PatternRuntime(execution_id="t"),
     )
@@ -405,7 +411,117 @@ async def _assert_restored_rejection(restored, call_id, sentinel):
     assert "\x19" not in content
 
 
+async def _factory_python_tools(sandboxed):
+    tools = [PythonExecutorToolForBasic()]
+    if sandboxed:
+        tools = await ToolFactory._wrap_sandbox_tools(tools, sandbox=object())
+    tools = ToolFactory._apply_output_filters(tools, ToolConfig({}))
+    assert len(tools) == 1
+    assert isinstance(tools[0], OutputFilteredToolWrapper)
+    assert tools[0].is_sandboxed is sandboxed
+    return tools
+
+
 class TestReActSnapshotAndExecution:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sandboxed", [False, True])
+    async def test_factory_python_tools_clean_and_nul(self, sandboxed):
+        tools = await _factory_python_tools(sandboxed)
+
+        with reject_raw_python_controls():
+            calls = ReActPattern()._normalize_tool_calls(
+                _tool_call_response("execute_python_code", {"code": "print(1)"})[
+                    "tool_calls"
+                ],
+                tools=tools,
+            )
+        assert len(calls) == 1
+        assert calls[0]["args"] == {"code": "print(1)"}
+        assert RAW_PYTHON_CONTROLS_REJECTED_KEY not in calls[0]
+
+        calls = ReActPattern()._normalize_tool_calls(
+            _tool_call_response("execute_python_code", {"code": "print(1)\x00"})[
+                "tool_calls"
+            ],
+            tools=tools,
+        )
+        assert len(calls) == 1
+        assert calls[0]["args"] == {"code": "print(1)"}
+        assert RAW_PYTHON_CONTROLS_REJECTED_KEY not in calls[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sandboxed", [False, True])
+    async def test_factory_wrapped_executor_rejects_split_nul_stream(self, sandboxed):
+        sentinel, call_bad, nul = "NUL_SENTINEL", "call_bad", "\x00"
+        code = f"print('{sentinel}1{nul}7')"
+        raw = json.dumps({"code": code})
+        pos = raw.index("\\u0000") + 3
+        arg1, arg2 = raw[:pos], raw[pos:]
+
+        class LLM:
+            sent = False
+
+            async def chat(self, *args, **kwargs):
+                pytest.fail("chat should not be called")
+
+            async def stream_chat(self, *args, **kwargs):
+                if self.sent:
+                    yield StreamChunk(
+                        type=ChunkType.TOOL_CALL,
+                        tool_calls=final_answer_response("done")["tool_calls"],
+                    )
+                    yield StreamChunk(type=ChunkType.END)
+                    return
+
+                self.sent = True
+                yield StreamChunk(
+                    type=ChunkType.TOOL_CALL,
+                    tool_calls=[
+                        {
+                            "index": 0,
+                            "id": call_bad,
+                            "function": {
+                                "name": "execute_python_code",
+                                "arguments": arg1,
+                            },
+                        }
+                    ],
+                )
+                yield StreamChunk(
+                    type=ChunkType.TOOL_CALL,
+                    tool_calls=[{"index": 0, "function": {"arguments": arg2}}],
+                )
+                yield StreamChunk(type=ChunkType.END)
+
+        tools = await _factory_python_tools(sandboxed)
+        context = ExecutionContext()
+        context.add_user_message("Run.")
+        runtime = PatternRuntime()
+        with reject_raw_python_controls():
+            result = await ReActPattern(max_iterations=4).run(
+                context=context, tools=tools, llm=LLM(), runtime=runtime
+            )
+        assert result["success"] is True
+        [message] = [
+            m
+            for m in context.messages
+            if m.role == "tool" and m.tool_call_id == call_bad
+        ]
+        assert "raw C0 control character" in str(message.content)
+        assert sentinel not in str(message.content)
+        cp = next(c for c in runtime.checkpoints if c.get("label") == "after_llm")
+        dumped = json.dumps(
+            DatabaseTraceHandler(1)._serialize_data_for_json(cp["pattern_state"]),
+            ensure_ascii=False,
+        )
+        assert sentinel not in dumped
+        restored = ReActPattern()
+        restored.load_state(json.loads(dumped))
+        [call] = restored.pending_tool_calls
+        assert call["args"] == {}
+        assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+        await _assert_restored_rejection(restored, "call_bad", sentinel, tools)
+
     def test_last_response_snapshot_drops_rejected_source(self):
         payload = "CUSTOMER_SNAPSHOT"
         response = _tool_call_response(
@@ -464,7 +580,10 @@ class TestReActSnapshotAndExecution:
         await _assert_restored_rejection(restored, call["id"], payload)
 
     @pytest.mark.asyncio
-    async def test_real_same_name_function_tool_preserves_control_character(self):
+    @pytest.mark.parametrize("factory_filtered", [False, True])
+    async def test_real_same_name_function_tool_preserves_control_character(
+        self, factory_filtered
+    ):
         for tool_name in _PYTHON_TOOL_NAMES:
             seen = {}
 
@@ -473,6 +592,9 @@ class TestReActSnapshotAndExecution:
                 return "ok"
 
             tool = FunctionTool(custom, name=tool_name)
+            tools = [tool]
+            if factory_filtered:
+                tools = ToolFactory._apply_output_filters(tools, ToolConfig({}))
             code = "print('x\x197')"
             llm = FakeLLM(
                 [
@@ -490,7 +612,7 @@ class TestReActSnapshotAndExecution:
             with reject_raw_python_controls():
                 result = await ReActPattern(max_iterations=4).run(
                     context=context,
-                    tools=[tool],
+                    tools=tools,
                     llm=llm,
                     runtime=PatternRuntime(execution_id=f"t-{tool_name}"),
                 )

@@ -81,14 +81,16 @@ def _reject_raw_python_controls_in_code(code: str) -> None:
 
 
 def is_python_executor_tool(tool: object) -> bool:
-    if isinstance(tool, (PythonExecutorTool, PythonExecutorFunctionTool)):
-        return True
+    from .output_filter_wrapper import OutputFilteredToolWrapper
     from .sandboxed_tool.sandboxed_tool_wrapper import SandboxedToolWrapper
 
-    return isinstance(tool, SandboxedToolWrapper) and isinstance(
-        tool._reconstruction_target,
-        (PythonExecutorTool, PythonExecutorFunctionTool),
-    )
+    if isinstance(tool, OutputFilteredToolWrapper):
+        tool = tool._target
+
+    if isinstance(tool, SandboxedToolWrapper):
+        tool = tool._reconstruction_target
+
+    return isinstance(tool, (PythonExecutorTool, PythonExecutorFunctionTool))
 
 
 def has_rejected_python_source(arguments: Mapping[str, object]) -> bool:

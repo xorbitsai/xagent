@@ -105,7 +105,7 @@ class TestTryUpgradeDb:
                 events.append("try")
                 result.scalar_one.side_effect = lambda: next(attempts)
             elif "lock_timeout" in str(statement):
-                result.scalar_one.return_value = 0
+                result.scalar_one.return_value = None
             else:
                 events.append("unlock")
             return result

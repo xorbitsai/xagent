@@ -13,14 +13,21 @@ Existing rows get no value and nothing is deleted here. The next successful run
 of the prune loop deletes rows without a task, so from then on the statistics
 hold only calls whose task is known.
 
-MIGRATION_OVERLAP_REVIEW: the change is additive. A release that does not know
-the column keeps working on this schema: it inserts rows without it, which
-read as NULL, and it never selects it. The next successful prune of a release
-that knows the column deletes those rows. There is no backfill, so nothing races
-the older release's writes. The older release's deletes do not know the column
-either. When it deletes a task, clears its content or expires its execution
-records, the rows a newer release wrote for that task stay, and count in the
-statistics, until they are 30 days old.
+MIGRATION_OVERLAP_REVIEW: the change is additive. A process of a release that
+does not know the column, if it is already running, keeps working on this
+schema: it inserts rows without it, which read as NULL, and it never selects it.
+The next successful prune of a release that knows the column deletes those rows.
+There is no backfill, so nothing races the older release's writes. The older
+release's deletes do not know the column either. When it deletes a task, clears
+its content or expires its execution records, the rows a newer release wrote for
+that task stay, and count in the statistics, until they are 30 days old.
+
+Do not start or restart a process of such a release while this revision runs or
+afterwards. During the index build it waits for the startup lock with a blocking
+call, which can deadlock with the build, and either side can be the one that
+fails. Once this revision is recorded, that release refuses to start because it
+does not know the revision. Start replacements, and retry the migration, with the
+release that contains this revision.
 
 PostgreSQL adds the column under a five-second lock_timeout with two bounded
 retries, so a long transaction on ``tool_call_durations`` makes the revision fail
@@ -29,8 +36,15 @@ instead of queueing every writer of the table behind it. The index is built with
 whatever the size of the table. The build waits for older transactions in the
 database, and this revision sets no lock_timeout for it: the wait blocks no
 writer, and giving up would leave an invalid index. After a failure, run the
-migration again. It keeps the column and replaces an index that is invalid or
-on another column.
+online migration again. It keeps the column and replaces an index that is invalid
+or on another column.
+
+Offline SQL (``--sql``) records the revision in a transaction after the index
+build. Run the script with a client that stops at the first error, for example
+``psql -v ON_ERROR_STOP=1 -f``. Otherwise a failed build is still recorded as
+applied, and a later online upgrade skips this revision and leaves the index
+invalid. The script does not check what already exists, so after a failure finish
+with an online upgrade, which repairs the index.
 
 The downgrade drops the index with a plain ``DROP INDEX`` under the same
 lock_timeout, because dropping the column needs the same exclusive lock anyway.

@@ -216,9 +216,12 @@ def _acquire_startup_lock(connection: Connection) -> None:
     index build waits for older snapshots, and the lock owner may be running such
     a build, so the two would deadlock. Poll instead.
 
-    The connection's ``lock_timeout`` still bounds the wait, to within one poll
-    interval. It does not apply to ``pg_try_advisory_lock``, so once it has passed
-    a blocking call with a minimal timeout lets PostgreSQL raise its usual error.
+    The connection's ``lock_timeout``, ``statement_timeout`` and
+    ``transaction_timeout`` would each have ended one blocking call. They do not
+    add up over separate attempts, so the smallest one that is set bounds the
+    whole wait, to within one poll interval. Once it has passed, a blocking call
+    with a minimal ``lock_timeout`` lets PostgreSQL raise its lock timeout error,
+    whichever setting was the smallest.
     """
     lock_id = {"lock_id": POSTGRES_MIGRATION_ADVISORY_LOCK_ID}
     started = time.monotonic()
@@ -226,12 +229,13 @@ def _acquire_startup_lock(connection: Connection) -> None:
         acquired = connection.execute(
             text("SELECT pg_try_advisory_lock(:lock_id)"), lock_id
         ).scalar_one()
-        timeout_ms = 0
+        timeout_ms = None
         if not acquired:
             timeout_ms = connection.execute(
                 text(
-                    "SELECT setting::integer FROM pg_catalog.pg_settings "
-                    "WHERE name = 'lock_timeout'"
+                    "SELECT min(nullif(setting, '0')::integer) "
+                    "FROM pg_catalog.pg_settings WHERE name IN "
+                    "('lock_timeout', 'statement_timeout', 'transaction_timeout')"
                 )
             ).scalar_one()
         # Session-level advisory locks survive transaction boundaries. Close the

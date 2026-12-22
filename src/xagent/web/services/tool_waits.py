@@ -106,7 +106,12 @@ def _windows(total: Histogram) -> WaitWindows:
 
 
 class ToolWaitHistory:
-    """Only this process's elected refresher owns the rolling histogram."""
+    """Only this process's elected refresher owns the rolling histogram.
+
+    Rows are not checked again after they are read. A row deleted later, with its
+    task or by the prune loop, can therefore keep counting until it is seven days
+    old. Only a digest of the tool name and the durations are kept, not the task.
+    """
 
     def __init__(self, sessions: Callable[[], Session]) -> None:
         self.sessions = sessions

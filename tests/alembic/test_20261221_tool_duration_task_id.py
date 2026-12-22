@@ -230,8 +230,8 @@ def test_offline_sql_adds_and_removes_the_same_column(engine: sa.Engine) -> None
 
     def run_script() -> None:
         # Every statement runs as written, transaction control included, the way
-        # psql runs the file: PostgreSQL refuses a concurrent build between BEGIN
-        # and COMMIT.
+        # psql runs the file with ON_ERROR_STOP: PostgreSQL refuses a concurrent
+        # build between BEGIN and COMMIT.
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as raw:
             for statement in config.output_buffer.getvalue().split(";"):
                 if statement.strip():
@@ -471,18 +471,29 @@ def test_the_build_finishes_while_a_process_waits_for_the_startup_lock(
         assert _index_is_valid(connection) is True
 
 
-def _set_lock_timeout_on_new_connections(engine: sa.Engine, value: str) -> None:
+def _set_on_new_connections(engine: sa.Engine, **settings: str) -> None:
     def on_connect(dbapi_connection: Any, _record: Any) -> None:
         with dbapi_connection.cursor() as cursor:
-            cursor.execute(f"SET lock_timeout = '{value}'")
+            for name, value in settings.items():
+                cursor.execute(f"SET {name} = '{value}'")
         dbapi_connection.commit()
 
     sa.event.listen(engine, "connect", on_connect)
 
 
 @pytest.mark.postgresql
-def test_the_wait_for_the_startup_lock_ends_at_the_lock_timeout(
-    pg_engine: sa.Engine,
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"lock_timeout": "700ms"},
+        {"statement_timeout": "700ms"},
+        {"transaction_timeout": "700ms"},
+        {"lock_timeout": "30s", "statement_timeout": "700ms"},
+    ],
+    ids=["lock", "statement", "transaction", "lock-30s-statement"],
+)
+def test_the_wait_for_the_startup_lock_ends_at_the_shortest_timeout(
+    pg_engine: sa.Engine, settings: dict[str, str]
 ) -> None:
     def wait_for_the_startup_lock() -> None:
         with database_startup_lock(pg_engine):
@@ -490,7 +501,7 @@ def test_the_wait_for_the_startup_lock_ends_at_the_lock_timeout(
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with database_startup_lock(pg_engine):
-            _set_lock_timeout_on_new_connections(pg_engine, "700ms")
+            _set_on_new_connections(pg_engine, **settings)
             started = time.monotonic()
             waiting = pool.submit(wait_for_the_startup_lock)
             with pytest.raises(sa.exc.OperationalError) as failure:
@@ -506,7 +517,7 @@ def test_a_startup_lock_freed_at_the_timeout_is_held_with_session_settings_kept(
     lock_id = {"lock_id": POSTGRES_MIGRATION_ADVISORY_LOCK_ID}
     with pg_engine.connect() as owner:
         owner.execute(sa.text("SELECT pg_advisory_xact_lock(:lock_id)"), lock_id)
-        _set_lock_timeout_on_new_connections(pg_engine, "200ms")
+        _set_on_new_connections(pg_engine, lock_timeout="200ms")
         with (
             counting(pg_engine, "SET LOCAL lock_timeout = '1ms'") as bounded,
             release_before_nth(pg_engine, owner, "pg_advisory_lock(", 1),

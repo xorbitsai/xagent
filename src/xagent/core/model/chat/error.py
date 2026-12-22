@@ -71,7 +71,7 @@ def _status_code_of(error: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def _provider_vetoed_retry(error: BaseException) -> bool:
+def provider_vetoed_retry(error: BaseException) -> bool:
     """Whether the provider told us not to replay this response.
 
     ``x-should-retry: false`` is an explicit veto that the SDK honoured ahead
@@ -139,7 +139,7 @@ def retry_on(e: Exception) -> bool:
         # the same reason: a vetoed 429 reaches the tuple test below and keeps
         # retrying exactly as it did before this layer existed. Narrowing that
         # is a behaviour change, not a repair of what this layer introduced.
-        if isinstance(exc, openai.APIStatusError) and not _provider_vetoed_retry(exc):
+        if isinstance(exc, openai.APIStatusError) and not provider_vetoed_retry(exc):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):
                 return True
@@ -148,7 +148,7 @@ def retry_on(e: Exception) -> bool:
         if (
             ZaiAPIStatusError is not None
             and isinstance(exc, ZaiAPIStatusError)
-            and not _provider_vetoed_retry(exc)
+            and not provider_vetoed_retry(exc)
         ):
             status = _status_code_of(exc)
             if status is not None and is_retryable_http_status(status):

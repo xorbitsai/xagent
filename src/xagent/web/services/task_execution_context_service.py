@@ -22,6 +22,11 @@ from .trace_event_types import (
     TASK_GENERAL_ERROR_EVENT_TYPE,
 )
 
+# How many tool end events are read per usable result kept. Calls that were
+# stopped, paused or left waiting for the user end with no usable result, so
+# more events than results have to be read; the read stays bounded.
+TOOL_EVENT_WINDOW_FACTOR = 4
+
 
 @dataclass(frozen=True)
 class TaskExecutionRecoverySnapshot:
@@ -102,7 +107,16 @@ def load_task_execution_context_messages(
     *,
     max_tool_events: int = 8,
 ) -> List[Dict[str, str]]:
-    """Load reusable prior execution context for a task as planner-visible messages."""
+    """Load reusable prior execution context for a task as system messages.
+
+    The latest ``max_tool_events`` usable tool results are kept, looking back
+    over at most ``TOOL_EVENT_WINDOW_FACTOR`` times as many tool end events. A
+    repeated result is listed once but uses one of those places. An event
+    without a usable result uses none. A call that a stop cut while it ran is
+    listed as such in its place among the results, up to ``max_tool_events``
+    such lines, until that many later results push it out. Stopped calls that
+    read the same share one line, which then says how many they are.
+    """
     trace_events = (
         db.query(TraceEvent)
         .filter(
@@ -111,20 +125,41 @@ def load_task_execution_context_messages(
             TraceEvent.event_type == "tool_execution_end",
         )
         .order_by(TraceEvent.timestamp.desc(), TraceEvent.id.desc())
-        .limit(max_tool_events)
+        .limit(max_tool_events * TOOL_EVENT_WINDOW_FACTOR)
         .all()
     )
 
     tool_summaries: List[str] = []
     seen_summaries: set[str] = set()
+    usable_events = 0
+    # Calls behind each line about a stopped call. Distinct calls can read the
+    # same, because only identifier-like arguments are shown.
+    stopped_calls: Dict[str, int] = {}
 
     for trace_event in trace_events:
+        if usable_events >= max_tool_events:
+            break
         data: Dict[str, Any] = (
             trace_event.data if isinstance(trace_event.data, dict) else {}
         )
-        summary = summarize_tool_event(data)
-        if not summary or summary in seen_summaries:
+        stopped = data.get("outcome_unknown") is True
+        summary = (
+            _summarize_stopped_tool_event(data)
+            if stopped
+            else summarize_tool_event(data)
+        )
+        if not summary:
             continue
+        if not stopped:
+            usable_events += 1
+        if summary in seen_summaries:
+            if stopped:
+                stopped_calls[summary] += 1
+            continue
+        if stopped:
+            if len(stopped_calls) >= max_tool_events:
+                continue
+            stopped_calls[summary] = 1
         seen_summaries.add(summary)
         tool_summaries.append(summary)
 
@@ -136,7 +171,12 @@ def load_task_execution_context_messages(
     context_lines = []
     if failure_summary:
         context_lines.append(failure_summary)
-    context_lines.extend(tool_summaries)
+    context_lines.extend(
+        f"{summary} {calls} separate calls ended this way."
+        if (calls := stopped_calls.get(summary, 1)) > 1
+        else summary
+        for summary in tool_summaries
+    )
     content = (
         "=== Previous Execution Context ===\n"
         "Prior execution context for this task. Reuse when relevant; rerun only if needed.\n"
@@ -211,6 +251,19 @@ def summarize_tool_event(data: Dict[str, Any]) -> Optional[str]:
     if params_summary:
         summary = f"{summary} (tool_params: {params_summary})"
     return f"- Tool {tool_name} previously returned: {summary}"
+
+
+def _summarize_stopped_tool_event(data: Dict[str, Any]) -> Optional[str]:
+    """Say that a call was cut by a stop, so its effect has to be checked."""
+    tool_name = str(data.get("tool_name") or "").strip()
+    if not tool_name:
+        return None
+    params_summary = _summarize_tool_params(data.get("tool_params"))
+    params = f" (tool_params: {params_summary})" if params_summary else ""
+    return (
+        f"- Tool {tool_name} was stopped while it was running; whether it took "
+        f"effect is unknown{params}. Check before running it again."
+    )
 
 
 def _summarize_tool_params(

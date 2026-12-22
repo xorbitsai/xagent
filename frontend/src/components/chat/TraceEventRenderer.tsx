@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { motion, AnimatePresence, useIsPresent } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import {
   CheckCircle2,
   Loader2,
@@ -1504,7 +1504,6 @@ const ToolDetailsRenderer = ({ action, filesDisabled, onOpenTerminal, isRunning,
 interface StepActionItemProps {
   action: StepAction;
   filesDisabled: boolean;
-  isStatusProgressNarration?: boolean;
   showToolStatus: boolean;
   onViewDetail: (action: StepAction) => void;
   onOpenTerminal: (code: string, output: string, toolName: string, filePath?: string) => void;
@@ -1515,7 +1514,6 @@ interface StepActionItemProps {
 function StepActionItem({
   action,
   filesDisabled,
-  isStatusProgressNarration = false,
   showToolStatus,
   onViewDetail,
   onOpenTerminal,
@@ -1523,7 +1521,6 @@ function StepActionItem({
   onAgentClick,
 }: StepActionItemProps) {
   const { t } = useI18n();
-  const isPresent = useIsPresent();
   const displayAction = useMemo(
     () => filesDisabled
       ? projectFilesDisabledPresentation(action) as StepAction
@@ -1684,7 +1681,6 @@ function StepActionItem({
   }
 
   if (displayAction.type === 'info' && displayAction.data.inline) {
-    if (isStatusProgressNarration && !isPresent) return null;
     return (
       <div className="px-3 py-1.5">
         <MarkdownRenderer
@@ -2025,15 +2021,16 @@ function StepItem({
   const processActions = getProcessActions(step, holdGenericStep);
   const usesAgentInspector = Boolean(step.agentExecution && onAgentExecutionClick);
   const canExpandProcess = processActions.length > 0 && !usesAgentInspector;
+  const hasStatusProgressInProcess = Boolean(
+    statusProgressNarrationOccurrence &&
+    canExpandProcess &&
+    processActions.some((action) => showsProgressNarration(action, statusProgressNarrationOccurrence)),
+  );
   const rendersStatusProgressNarration = Boolean(
     statusProgressNarrationOccurrence &&
     (
       workforceSummaries.some((action) => showsProgressNarration(action, statusProgressNarrationOccurrence)) ||
-      (
-        isExpanded &&
-        canExpandProcess &&
-        processActions.some((action) => showsProgressNarration(action, statusProgressNarrationOccurrence))
-      )
+      (isExpanded && hasStatusProgressInProcess)
     ),
   );
   useLayoutEffect(() => {
@@ -2141,34 +2138,35 @@ function StepItem({
         </div>
       ))}
 
-      <AnimatePresence>
-        {isExpanded && canExpandProcess && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="overflow-hidden"
-          >
-            {/* Actions List (replaces nested Execution Details) */}
-            <div className="ml-2.5 pl-6 border-l-2 border-border/40 space-y-2 pt-1 pb-2">
-              {processActions.map((action) => (
-                <StepActionItem
-                  key={action.id}
-                  action={action}
-                  filesDisabled={filesDisabled}
-                  isStatusProgressNarration={showsProgressNarration(action, statusProgressNarrationOccurrence)}
-                  showToolStatus={showToolStatus}
-                  onViewDetail={onViewDetail}
-                  onOpenTerminal={onOpenTerminal}
-                  onFileClick={onFileClick}
-                  onAgentClick={onAgentClick}
-                />
-              ))}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {(isExpanded || !hasStatusProgressInProcess) && (
+        <AnimatePresence>
+          {isExpanded && canExpandProcess && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="overflow-hidden"
+            >
+              {/* Actions List (replaces nested Execution Details) */}
+              <div className="ml-2.5 pl-6 border-l-2 border-border/40 space-y-2 pt-1 pb-2">
+                {processActions.map((action) => (
+                  <StepActionItem
+                    key={action.id}
+                    action={action}
+                    filesDisabled={filesDisabled}
+                    showToolStatus={showToolStatus}
+                    onViewDetail={onViewDetail}
+                    onOpenTerminal={onOpenTerminal}
+                    onFileClick={onFileClick}
+                    onAgentClick={onAgentClick}
+                  />
+                ))}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      )}
     </motion.div>
   );
 }

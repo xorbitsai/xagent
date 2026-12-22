@@ -297,12 +297,22 @@ describe("ChatMessage with a held generic step", () => {
     ).toHaveAttribute("aria-expanded", "false")
   })
 
-  it("returns the narration to the status while folded and hides it again when reopened", async () => {
+  it("folds and immediately reopens the selected narration without losing the process", () => {
+    const traceEvents = [
+      ...PROGRESS,
+      {
+        event_id: "formatted-progress",
+        event_type: "agent_progress",
+        step_id: "react",
+        data: { message: FORMATTED_PROGRESS },
+        timestamp: 3000,
+      },
+    ] as never[]
     const { container } = render(
       <ChatMessage
         role="assistant"
         content={null}
-        traceEvents={FORMATTED_PROGRESS_EVENTS}
+        traceEvents={traceEvents}
         showProcessView
         processStatus="running"
         taskStatus="running"
@@ -312,25 +322,32 @@ describe("ChatMessage with a held generic step", () => {
     expect(screen.getByText("common.thinking")).toBeInTheDocument()
     expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
     expect(screen.getByText("pricing").tagName).toBe("CODE")
+    expect(screen.getByText(EXPANDED_PROGRESS)).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
-
-    await waitFor(() => {
+    const expectFolded = () => {
       expect(getRunningStatusLine(container)).toHaveTextContent(FORMATTED_PROGRESS)
-    })
-    expect(screen.queryByText("pricing")).toBeNull()
-    expect(screen.queryByText("common.thinking")).toBeNull()
-
-    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
-
-    await waitFor(() => {
+      expect(screen.queryByText("pricing")).toBeNull()
+      expect(screen.queryByText("common.thinking")).toBeNull()
+      expect(screen.queryByText(EXPANDED_PROGRESS)).toBeNull()
+    }
+    const expectExpanded = () => {
       expect(screen.getByText("common.thinking")).toBeInTheDocument()
       expect(getRunningStatusLine(container)).not.toHaveTextContent(FORMATTED_PROGRESS)
       expect(screen.getByText("pricing").tagName).toBe("CODE")
-    })
+      expect(screen.getByText(EXPANDED_PROGRESS)).toBeInTheDocument()
+    }
+
+    // Fold and reopen twice in quick succession. The entire process must
+    // disappear and reappear immediately, without waiting for an exit.
+    for (let round = 0; round < 2; round += 1) {
+      fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
+      expectFolded()
+      fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
+      expectExpanded()
+    }
   })
 
-  it("shows a newer narration while the previous step is still exiting", async () => {
+  it("shows a newer narration immediately after folding the process", () => {
     const { container, rerender } = render(
       <ChatMessage
         role="assistant"
@@ -343,9 +360,7 @@ describe("ChatMessage with a held generic step", () => {
     )
 
     fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.hideProcess" }))
-    await waitFor(() => {
-      expect(getRunningStatusLine(container)).toHaveTextContent(FORMATTED_PROGRESS)
-    })
+    expect(getRunningStatusLine(container)).toHaveTextContent(FORMATTED_PROGRESS)
     expect(screen.queryByText("pricing")).toBeNull()
 
     rerender(
@@ -359,9 +374,7 @@ describe("ChatMessage with a held generic step", () => {
       />,
     )
 
-    await waitFor(() => {
-      expect(getRunningStatusLine(container)).toHaveTextContent(NEXT_PROGRESS)
-    })
+    expect(getRunningStatusLine(container)).toHaveTextContent(NEXT_PROGRESS)
     expect(getRunningStatusLine(container)).not.toHaveTextContent("common.thinking")
     expect(getRunningStatusLine(container)).not.toHaveTextContent(FORMATTED_PROGRESS)
   })

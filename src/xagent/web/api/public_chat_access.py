@@ -54,6 +54,7 @@ from ..services.share_rate_limit import (
     get_share_rate_limiter,
     remote_ip_from_request,
 )
+from ..services.task_execution_controller import task_execution_controller
 from ..services.task_interaction_service import (
     InteractionPrincipal,
     public_chat_identity_matches,
@@ -1914,6 +1915,19 @@ async def public_chat_websocket_endpoint(
                 await handle_execute_task(websocket, task_id, message_data)
             elif message_type == "intervention":
                 await handle_intervention(websocket, task_id, message_data)
+            elif message_type == "status_request":
+                # Reconcile only the reauthorized socket task. Replaying history
+                # here would also resend answers already visible to the guest.
+                snapshot = await task_execution_controller.snapshot(task_id)
+                if snapshot is not None:
+                    await manager.send_personal_message(
+                        {
+                            "type": "task_stream_snapshot",
+                            "task_id": task_id,
+                            **snapshot.as_dict(),
+                        },
+                        websocket,
+                    )
     except Exception as exc:
         from fastapi import WebSocketDisconnect
 

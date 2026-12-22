@@ -480,3 +480,40 @@ def test_widget_guest_token_with_bool_entity_id_claim_is_rejected() -> None:
 
     assert response.status_code == 401, response.text
     assert response.json()["detail"] == "Invalid widget token"
+
+
+@pytest.mark.timeout(60)
+def test_widget_status_request_reads_only_the_authorized_socket_task() -> None:
+    from xagent.web.models.task import Task, TaskStatus
+
+    guest = _agent_widget_guest()
+    url = f"/api/widget/chat/ws/{guest.task_id}"
+    with client.websocket_connect(url, subprotocols=_guest_protocols(guest)) as ws:
+        ws.send_json({"type": "intervention", "action": "noop"})
+        assert _receive_until(ws, "intervention_processed")
+        # Commit without broadcasting a terminal frame on this connection.
+        with _direct_db_session() as db:
+            task = db.query(Task).filter(Task.id == guest.task_id).one()
+            task.status = TaskStatus.COMPLETED
+            task.control_state = "completed"
+            task.state_version = 7
+            task.run_id = "guest-run"
+            db.commit()
+
+        ws.send_json({"type": "status_request", "task_id": guest.task_id + 1})
+        # A marker makes an ignored request fail without waiting for a timeout.
+        ws.send_json({"type": "intervention", "action": "noop"})
+        assert ws.receive_json() == {
+            "type": "task_stream_snapshot",
+            "task_id": guest.task_id,
+            "status": "completed",
+            "control_state": "completed",
+            "state_version": 7,
+            "run_id": "guest-run",
+        }
+        assert _receive_until(ws, "intervention_processed")
+        guest.disable()
+        ws.send_json({"type": "status_request"})
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == 4003

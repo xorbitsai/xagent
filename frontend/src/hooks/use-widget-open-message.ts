@@ -35,6 +35,7 @@ interface UseWidgetOpenMessageOptions {
 export function useWidgetOpenMessage({ enabled }: UseWidgetOpenMessageOptions): {
   request: WidgetOpenRequest | null
   take: (seq: number) => boolean
+  failAllWaiting: (seq: number) => boolean
 } {
   const [requests, setRequests] = useState<WidgetOpenRequest[]>([])
   // The list as last set, for calls that arrive before the next render.
@@ -71,5 +72,13 @@ export function useWidgetOpenMessage({ enabled }: UseWidgetOpenMessageOptions): 
     return true
   }, [setWaiting])
 
-  return { request: requests[0] ?? null, take }
+  // A late failure must not discard a replacement conversation's messages.
+  const failAllWaiting = useCallback((seq: number) => {
+    if (waitingRef.current[0]?.seq !== seq) return false
+    lastTakenRef.current = seqRef.current
+    setWaiting([])
+    return true
+  }, [setWaiting])
+
+  return { request: requests[0] ?? null, take, failAllWaiting }
 }

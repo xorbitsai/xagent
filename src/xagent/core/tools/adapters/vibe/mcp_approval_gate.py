@@ -88,8 +88,8 @@ never changes a known rejection into an uncertain write or a retryable error.
    :meth:`MCPApprovalReplayExecutor.acknowledge_dispatch` before awaiting the
    executor. From that acknowledgement onward the gate treats the call as
    possibly committed, even if cancellation lands before executor entry. Old
-   integrations remain safe and source-compatible: entering the executor
-   performs the same acknowledgement automatically. Only the host's own marker
+   integrations remain compatible. The executor acknowledges automatically
+   immediately before dispatch. Only the host's own marker
    lets a later replay tell "never dispatched" from "may have landed"; without
    it, a replay can issue a second external write.
 
@@ -1019,12 +1019,16 @@ async def _call_resume_hook(
     dispatch_observe_seconds: float,
     **kwargs: Any,
 ) -> Any:
-    """Bound only pre-dispatch resume policy; never cancel a started write.
+    """Bound preparation, authorization and denial persistence independently.
+
+    A governed executor can refuse after marker acknowledgement. Before the
+    permission check finishes, or on a known denial, there is no connector
+    call to shield. The host may need settlement-only reconciliation.
 
     Cancellation semantics, post-dispatch
     -------------------------------------
-    Once the host has acknowledged its durable marker (or entered the executor,
-    which acknowledges automatically), this function's job is to make sure the
+    After authorization and acknowledgement (automatic immediately before
+    connector dispatch for legacy hooks), this function ensures the
     possibly-started connector write is *observed*, not to keep the caller alive.
     An external cancellation that arrives after acknowledgement therefore still
     propagates: the drained hook's settlement, if it produced one, is deliberately
@@ -1231,8 +1235,8 @@ def _cancel_and_drain_hook(hook_task: "asyncio.Future[Any]") -> None:
         if error is not None:
             logger.warning(
                 "MCP approval resume hook failed after the gate stopped "
-                "observing it: %r",
-                error,
+                "observing it: %s",
+                type(error).__name__,
             )
 
     hook_task.add_done_callback(_retrieve)

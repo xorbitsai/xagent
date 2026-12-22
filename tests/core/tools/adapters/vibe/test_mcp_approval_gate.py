@@ -2504,7 +2504,9 @@ async def test_missing_registration_cannot_enable_a_governed_retry(source):
     "mode",
     ["persisted", "timeout", "raised", "cancelled", "retry_failed", "retry_stalled"],
 )
-async def test_unfinished_denial_only_reconciles_settlement(registrations, mode):
+async def test_unfinished_denial_only_reconciles_settlement(
+    registrations, mode, caplog
+):
     seen = []
     writing = asyncio.Event()
 
@@ -2523,7 +2525,10 @@ async def test_unfinished_denial_only_reconciles_settlement(registrations, mode)
         if mode == "retry_failed":
             raise RuntimeError("storage unavailable")
         if mode == "retry_stalled":
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise RuntimeError("private host details") from None
 
     _register_governed(
         registrations,
@@ -2564,3 +2569,8 @@ async def test_unfinished_denial_only_reconciles_settlement(registrations, mode)
             tool_name=target.name,
             connector_ref=ConnectorRef("mcp", 41),
         )
+    if mode == "retry_stalled":
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert "RuntimeError" in caplog.text
+        assert "private host details" not in caplog.text

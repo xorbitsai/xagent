@@ -1,12 +1,9 @@
 """QuickBooks Online connector (ITDEV-1136).
 
-QuickBooks has no native Intuit client here: every grant is held by
-Composio's managed QuickBooks app, so this server only ever runs on a
-Composio grant and sends each call through Composio's proxy, which adds the
-token (see ``composio_proxy``). Every QuickBooks Online path lives under
-``/v3/company/<realm>``; the realm (company id) is the one the connect
-verified and stored as the grant's ``provider_user_id``, launched here as
-``QUICKBOOKS_REALM_ID`` (``tools.config._composio_grant_env``).
+Existing grants with a verified numeric company ID use the original proxy.
+All new connections use managed Composio actions for company info, queries
+and reports, regardless of whether the account exposes a company ID.
+Both modes keep the same tool names for existing permission policies.
 
 The tools mirror the QuickBooks Online Accounting API rather than wrapping
 each entity: one query tool (QuickBooks' SQL-like query language), one
@@ -45,10 +42,14 @@ from ....config import get_tool_max_output_length
 from ...composio_apps import (
     QUICKBOOKS_API_HOST,
     QUICKBOOKS_MINOR_VERSION,
+    QUICKBOOKS_READ_ONLY_ENV,
     QUICKBOOKS_REALM_ID_ENV,
     QUICKBOOKS_REALM_RE,
+    QUICKBOOKS_TOOL_VERSION,
+    quickbooks_company_verified,
+    quickbooks_document,
 )
-from . import composio_proxy
+from . import composio_proxy, composio_tools
 from .composio_metering import ComposioMeteringFastMCP
 from .utils import success_with_capped_dict, url_path_id
 
@@ -105,8 +106,38 @@ def _error(message: str) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
+def _managed_read(action: str, **arguments: Any) -> dict[str, Any]:
+    """Only the server selects the action and the launch supplies both IDs."""
+    try:
+        result = composio_tools.execute_tool(
+            f"QUICKBOOKS_{action}",
+            arguments,
+            toolkit="QuickBooks",
+            version=QUICKBOOKS_TOOL_VERSION,
+        )
+    except composio_tools.ComposioToolError as exc:
+        if (
+            exc.status is not None
+            and 400 <= exc.status < 500
+            and exc.status not in (408, 429)
+        ):
+            raise QuickBooksError(
+                f"{exc}. Check the request parameters and QuickBooks connection."
+            ) from exc
+        raise QuickBooksError("QuickBooks is unavailable. Try again later.") from exc
+    data = quickbooks_document(result.data)
+    if not result.successful and result.error and result.error.strip():
+        # execute_tool already redacts credentials and caps provider errors.
+        raise QuickBooksError(result.error.strip())
+    if not result.successful or not data:
+        raise QuickBooksError("QuickBooks could not complete the read.")
+    return data
+
+
 def _realm() -> str:
     """The company this process serves: the grant's verified realm."""
+    if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
+        raise QuickBooksError("This QuickBooks connection is read-only.")
     realm = (os.environ.get(QUICKBOOKS_REALM_ID_ENV) or "").strip()
     if not QUICKBOOKS_REALM_RE.fullmatch(realm):
         raise QuickBooksError(
@@ -227,6 +258,44 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
     while len(response) > limit and kept:
         kept = kept[: len(kept) // 2]
         response = build(kept, True)
+    if not kept and rows and "entity" in fields:
+        entity = fields["entity"]
+        # The paging note alone may have pushed a complete row over budget.
+        first = build(rows[:1], False)
+        if len(first) <= limit:
+            return first
+        # A smaller page cannot shrink a single record. Only advance past
+        # it when we can identify the record we are summarizing.
+        if not isinstance(rows[0], dict) or not rows[0].get("Id"):
+            return _error(
+                f"{entity} exceeds the output limit. Open QuickBooks for details."
+            )
+        summary = {
+            key: rows[0][key]
+            for key in (
+                "Id",
+                "DocNumber",
+                "TxnDate",
+                "TotalAmt",
+                "Balance",
+                "CurrencyRef",
+            )
+            if key in rows[0]
+        }
+        partial = json.dumps(
+            {
+                "status": "success",
+                "entity": entity,
+                "rows": [summary],
+                "truncated": True,
+                "message": f"{entity} summary only. Advance STARTPOSITION by one. Open QuickBooks for details.",
+            }
+        )
+        if len(partial) <= limit:
+            return partial
+        return _error(
+            f"{entity} exceeds the output limit. Open QuickBooks for details."
+        )
     if len(response) > limit:
         # Only the note itself is still over an operator's tiny limit.
         response = build(kept, False)
@@ -249,7 +318,7 @@ def _query_result(data: Any) -> str:
     paging = {key: value for key, value in answer.items() if key != entity}
     return _capped_rows(
         rows,
-        "Read fewer rows per call with MAXRESULTS and page with STARTPOSITION.",
+        "Advance STARTPOSITION by the rows returned, or reduce MAXRESULTS.",
         entity=entity,
         **paging,
     )
@@ -276,6 +345,11 @@ def quickbooks_get_company_info() -> str:
     """
 
     def call() -> str:
+        if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
+            data = _managed_read("GET_COMPANY_INFO")
+            if not quickbooks_company_verified(data):
+                raise QuickBooksError("QuickBooks returned no company details.")
+            return _result(data)
         realm = _realm()
         return _result(_request("GET", f"/companyinfo/{realm}"))
 
@@ -293,7 +367,7 @@ def quickbooks_query(query: str) -> str:
     query: QuickBooks' SQL-like query language, SELECT only, one entity per
     query, no joins. Examples:
       "SELECT * FROM Invoice WHERE Balance > '0' ORDERBY DueDate"
-      "SELECT Id, DisplayName FROM Customer WHERE DisplayName LIKE 'Acme%'"
+      "SELECT * FROM Customer WHERE DisplayName LIKE 'Acme%'"
       "SELECT COUNT(*) FROM Bill WHERE TxnDate >= '2026-01-01'"
     Results are paged: QuickBooks returns at most 100 rows unless the query
     ends with MAXRESULTS n (up to 1000); read further pages with
@@ -301,10 +375,13 @@ def quickbooks_query(query: str) -> str:
     Filters work on QuickBooks' filterable fields only, and string values
     are single-quoted.
     """
-    return _run(
-        "query",
-        lambda: _query_result(_request("GET", "/query", query={"query": query})),
-    )
+
+    def call() -> str:
+        if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
+            return _query_result(_managed_read("QUERY_ENTITIES", query=query))
+        return _query_result(_request("GET", "/query", query={"query": query}))
+
+    return _run("query", call)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -342,6 +419,10 @@ def quickbooks_get_report(
     {"start_date": "2026-01-01", "end_date": "2026-03-31",
     "accounting_method": "Accrual", "summarize_column_by": "Month"} or
     {"date_macro": "Last Fiscal Year"}, or {"customer": "<customer id>"}.
+    Managed connections accept start_date, end_date, report_date, date_macro,
+    customer, vendor, department, accounting_method, summarize_column_by,
+    sort_by, sort_order, group_by, cleared and columns.
+    Use {"department": "12,34"} to select departments.
     Pass either start_date and end_date or a date_macro (Today, This Month,
     Last Month, This Fiscal Quarter, This Fiscal Year-to-date, Last Fiscal
     Year, ...) so the period is the one asked for.
@@ -353,7 +434,39 @@ def quickbooks_get_report(
                 f"report_name must be a QuickBooks report name such as "
                 f"ProfitAndLoss, got {report_name!r}"
             )
-        query = {str(name): str(value) for name, value in (params or {}).items()}
+        query: dict[str, Any] = {
+            str(name): str(value) for name, value in (params or {}).items()
+        }
+        if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
+            # Do not forward arbitrary auth, company or action overrides.
+            unsupported = query.keys() - {
+                "start_date",
+                "end_date",
+                "report_date",
+                "date_macro",
+                "customer",
+                "vendor",
+                "accounting_method",
+                "summarize_column_by",
+                "sort_by",
+                "sort_order",
+                "group_by",
+                "cleared",
+                "columns",
+                "department",
+            }
+            if unsupported:
+                raise QuickBooksError(
+                    f"Unsupported QuickBooks report parameter: {min(unsupported)!r}."
+                )
+            if "department" in query:
+                ids = [item.strip() for item in query.pop("department").split(",")]
+                if not all(ids):
+                    raise QuickBooksError("Provide comma-separated department IDs.")
+                query["department_ids"] = ids
+            return _report_result(
+                _managed_read("GET_REPORTS", report_name=report_name, **query)
+            )
         return _report_result(_request("GET", f"/reports/{report_name}", query=query))
 
     return _run("report", call)
@@ -518,5 +631,15 @@ def quickbooks_send_entity(
     return _run("send", call)
 
 
+def _server() -> ComposioMeteringFastMCP:
+    """Never advertise legacy writes or direct entity reads without a realm."""
+    if os.getenv(QUICKBOOKS_READ_ONLY_ENV) != "1":
+        return mcp
+    server = ComposioMeteringFastMCP("quickbooks-mcp")
+    for read in (quickbooks_get_company_info, quickbooks_query, quickbooks_get_report):
+        server.add_tool(read, annotations=READ_ONLY)
+    return server
+
+
 if __name__ == "__main__":
-    mcp.run()
+    _server().run()

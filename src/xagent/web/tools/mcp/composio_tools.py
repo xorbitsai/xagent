@@ -162,7 +162,11 @@ def _upload_url(answer: Mapping[str, Any]) -> str | None:
 
 
 def execute_tool(
-    tool_slug: str, arguments: Mapping[str, Any], *, toolkit: str
+    tool_slug: str,
+    arguments: Mapping[str, Any],
+    *,
+    toolkit: str,
+    version: str | None = None,
 ) -> ToolResult:
     """Run ``tool_slug`` for the launched grant with ``arguments``.
 
@@ -177,6 +181,8 @@ def execute_tool(
         "user_id": _required_env(COMPOSIO_USER_ID_ENV),
         "arguments": dict(arguments),
     }
+    if version is not None:
+        payload["version"] = version
     status, answer = _call(f"/tools/execute/{tool_slug}", payload)
     if not 200 <= status < 300:
         raise _api_error(f"Composio could not run the {toolkit} tool", status, answer)

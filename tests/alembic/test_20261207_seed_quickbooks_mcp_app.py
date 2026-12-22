@@ -129,7 +129,16 @@ def test_seed_row_matches_registry():
     (registry_row,) = [
         r for r in get_builtin_public_mcp_app_rows() if r["app_id"] == "quickbooks"
     ]
-    assert migration.ROW == registry_row
+    from xagent.web.mcp_apps import _app_to_dict
+    from xagent.web.models.public_mcp import PublicMCPApp
+
+    # The frozen seed advertised writes. Only its display copy has changed.
+    assert {**migration.ROW, "description": registry_row["description"]} == registry_row
+    assert "read-only" in registry_row["description"]
+    row = PublicMCPApp(**migration.ROW)
+    assert _app_to_dict(row)["description"] == registry_row["description"]
+    row.description = "Custom company instructions"
+    assert _app_to_dict(row)["description"] == row.description
 
 
 def test_seed_row_classifies_builtin_oauth():

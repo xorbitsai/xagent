@@ -11,8 +11,8 @@ and stay native, as do the other Google apps. Each app reads its identity its
 own way; Composio's Instagram toolkit uses Instagram Login, so its identity
 comes from ``graph.instagram.com``, Gmail and Drive read Google's OIDC
 ``sub``, Salesforce reads the userinfo on the org's own host, taken from
-the connected account, and QuickBooks reads the CompanyInfo of the company
-(realm) the connected account names and is keyed by that realm.
+the connected account, and QuickBooks verifies company access with a
+managed tool and stores the account ID only in the encrypted token.
 
 The browser makes three trips, all to one shared callback URL whatever the
 app's provider (``shared_callback_url``: ``XAGENT_COMPOSIO_CALLBACK_URL``, or
@@ -37,11 +37,9 @@ for, and only accepted under, its app's own provider:
    checks run first, then ``complete_auth`` is called with the Composio user
    id of the flow's owner. The account it activates
    says which flow this was; only that flow is spent. It must be ``ACTIVE``,
-   of its app's auth config and toolkit. The app's own identity read through
-   the proxy (``identity_url``, fixed or built from that account, with
-   ``identity_params``) gives the provider user id, which must match
-   ``identity_id_pattern``, and the grant is stored
-   for the app's runtime to execute. A completion refused after its flow is
+   of its app's auth config and toolkit. QuickBooks verifies access with
+   its company info tool. Other apps read an identity through the proxy
+   and check it against the provider's ID pattern. A completion refused after its flow is
    spent deletes the account it activated.
 
 Before the identity read, an app with a ``required_scope`` (Gmail) refuses an
@@ -146,6 +144,7 @@ from ..config import COMPOSIO_CALLBACK_URL as COMPOSIO_CALLBACK_URL_ENV
 from ..config import OAUTH_ALIAS_ENTRY_ENABLED as OAUTH_ALIAS_ENTRY_ENABLED_ENV
 from ..config import get_composio_callback_url, get_connector_oauth_callback_uri
 from ..core.utils import public_requests as requests
+from . import composio_apps
 from .auth_sessions import lock_current_session_epoch
 from .composio_apps import _CALLBACK_PATHS as _CALLBACK_PATHS
 from .composio_apps import _GOOGLE_SUBJECT_RE as _GOOGLE_SUBJECT_RE
@@ -749,15 +748,39 @@ def fetch_provider_user_id(
     app_id: str,
     account: Mapping[str, Any],
 ) -> str:
-    """Read the account's own id once through Composio's proxy.
+    """Verify the provider identity for this connected account.
 
     ``account`` is the connected account ``verify_account`` returned.
     """
     app = COMPOSIO_APPS[app_id]
-    if isinstance(app.identity_url, str):
-        identity_url: str | None = app.identity_url
-    else:
-        identity_url = app.identity_url(account)
+    # Composio resolves the company for every new QuickBooks connection.
+    # Never choose a different tool set based on which OAuth fields it masks.
+    if app_id == composio_apps.QUICKBOOKS_APP_ID:
+        status, result = _call(
+            config.api_key,
+            "POST",
+            "/tools/execute/QUICKBOOKS_GET_COMPANY_INFO",
+            body={
+                "connected_account_id": account_id,
+                "user_id": user_id,
+                "arguments": {},
+                "version": composio_apps.QUICKBOOKS_TOOL_VERSION,
+            },
+        )
+        if (
+            status != 200
+            or not isinstance(result, dict)
+            or result.get("successful") is not True
+            or not composio_apps.quickbooks_company_verified(
+                composio_apps.quickbooks_document(result.get("data"))
+            )
+        ):
+            raise ComposioError("identity_missing")
+        return composio_apps.QUICKBOOKS_MANAGED_ID
+
+    identity_url = (
+        app.identity_url(account) if callable(app.identity_url) else app.identity_url
+    )
     if identity_url is None:
         # The account's own values are never logged: they come from what the
         # member typed on Composio's page.
@@ -787,17 +810,14 @@ def fetch_provider_user_id(
     data = payload.get("data") if isinstance(payload, dict) else None
     upstream_status = payload.get("status") if isinstance(payload, dict) else None
     provider_user_id: object = None
-    if isinstance(data, dict):
-        provider_user_id = (
-            data.get(app.identity_field)
-            if isinstance(app.identity_field, str)
-            else app.identity_field(data, account)
-        )
+    if isinstance(data, dict) and app.identity_field is not None:
+        provider_user_id = data.get(app.identity_field)
     if (
         not 200 <= status < 300
         or type(upstream_status) is not int
         or not 200 <= upstream_status < 300
         or not isinstance(provider_user_id, str)
+        or app.identity_id_pattern is None
         or not app.identity_id_pattern.fullmatch(provider_user_id)
     ):
         logger.warning(
@@ -2241,6 +2261,31 @@ def _store_grant(
     ):
         db.rollback()
         raise _reject("session_epoch_changed_after_exchange", False) from None
+    # Re-check under the owner lock. A read-only reconnect must never
+    # silently replace an existing write-capable company connection.
+    if flow.app_id == composio_apps.QUICKBOOKS_APP_ID:
+        from .services.user_oauth import scoped_user_oauth_query
+
+        # Check presence in SQL. A nonempty ciphertext can look like an
+        # empty token in Python when the current key cannot decrypt it.
+        previous = (
+            scoped_user_oauth_query(
+                db, user_id=flow.user_id, resource_owner_key=flow.owner_key
+            )
+            .filter(UserOAuth.provider == flow.app_id, UserOAuth.access_token != "")
+            .with_entities(UserOAuth.provider_user_id)
+            .scalar()
+        )
+        if previous and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(str(previous)):
+            raise _Rejected(
+                "quickbooks_read_only_reconnect",
+                _page(
+                    "QuickBooks connection unchanged",
+                    "The new connection is read-only. Disconnect the existing company first if you want to replace it.",
+                    status_code=409,
+                ),
+                flow.actor_flow,
+            )
     if app_info is not None:
         from .api.auth import _ensure_user_mcp_server
 

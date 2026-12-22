@@ -13,6 +13,7 @@ working. Keep this module dependency-free:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -77,22 +78,12 @@ class ComposioApp(NamedTuple):
     backend_env: str | None
     auth_config_env: str
     toolkit_slug: str
-    # GET this through the proxy with ``identity_params`` as its query;
-    # ``identity_field`` of the reply, which must fully match
-    # ``identity_id_pattern``, is stored as the grant's provider_user_id.
-    # Either a fixed URL, or, for an app whose identity lives on the
-    # account's own host, a function of the connected account that
-    # ``verify_account`` read, returning None when the account names no
-    # usable host.
-    identity_url: str | Callable[[Mapping[str, Any]], str | None]
-    # Either the name of a top-level field of the reply, or, for an app whose
-    # reply does not carry the id it is keyed by, a function of the reply and
-    # the connected account returning the id (None when the reply does not
-    # prove it). QuickBooks keys a grant by the company (realm) the account
-    # names; the reply only proves the account can read that company.
-    identity_field: str | Callable[[Mapping[str, Any], Mapping[str, Any]], object]
-    identity_params: tuple[tuple[str, str], ...]
-    identity_id_pattern: re.Pattern[str]
+    # Proxy identity reads use a fixed URL or one derived from the account.
+    # QuickBooks uses a managed tool instead and needs no proxy settings.
+    identity_url: str | Callable[[Mapping[str, Any]], str | None] | None = None
+    identity_field: str | None = None
+    identity_params: tuple[tuple[str, str], ...] = ()
+    identity_id_pattern: re.Pattern[str] | None = None
     # Shown by the connect UI while the app goes through Composio:
     # ``before_connect`` before the sign-in window opens, ``not_connected``
     # when it closes without a connection. None for an app that needs none.
@@ -103,8 +94,7 @@ class ComposioApp(NamedTuple):
     identity_host_help: str | None = None
     # What that page says the account failed to name ("doesn't name ...").
     identity_host_noun: str = "an address"
-    # Headers sent with the identity read, for a provider that needs one
-    # (QuickBooks answers XML unless asked for JSON).
+    # Optional headers sent with the proxy identity read.
     identity_headers: tuple[tuple[str, str], ...] = ()
     # Whether ordinary (web) connects also go through Composio; an actor
     # start follows the app's switch alone.
@@ -149,6 +139,31 @@ _SALESFORCE_HOST_RE = re.compile(
 # before urlsplit, which would silently drop tabs and newlines.
 _VISIBLE_ASCII_RE = re.compile(r"[!-~]+")
 
+QUICKBOOKS_TOOL_VERSION = "20261214_00"
+# One grant per owner. Keep the account ID only in the encrypted token.
+QUICKBOOKS_MANAGED_ID = "quickbooks-managed"
+QUICKBOOKS_READ_ONLY_ENV = "QUICKBOOKS_READ_ONLY"
+
+
+def quickbooks_document(data: Any) -> dict[str, Any]:
+    """Composio can return a JSON document or its serialized form."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return {}
+    return data if isinstance(data, dict) and "Fault" not in data else {}
+
+
+def quickbooks_company_verified(document: dict[str, Any]) -> bool:
+    """A company name proves access. It is never used as the grant key."""
+    info = document.get("CompanyInfo", document)
+    return isinstance(info, dict) and any(
+        isinstance(name, str) and name.strip()
+        for name in (info.get("CompanyName"), info.get("LegalName"))
+    )
+
+
 QUICKBOOKS_APP_ID = "quickbooks"
 COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV = "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
 # QuickBooks Online's production API host. Composio's managed QuickBooks app
@@ -164,136 +179,6 @@ QUICKBOOKS_REALM_RE = re.compile(r"[0-9]{1,32}")
 # The grant's verified realm (its provider_user_id), as the QuickBooks
 # subprocess is launched with it (tools.config._composio_grant_env).
 QUICKBOOKS_REALM_ID_ENV = "QUICKBOOKS_REALM_ID"
-# Where the company id Intuit hands back with the authorization code
-# (``realmId``) may sit on a Composio connected account. Composio documents
-# no QuickBooks field. The first live connects on stage (ITDEV-1136,
-# 2026-12-15) showed a ``realm_id`` key in both ``state.val`` and its
-# deprecated ``data`` mirror, but its value was not a decimal string: either
-# a JSON number, or masked like the credentials Composio redacts in
-# ``state.val`` (first four characters and "..."). So the realm is looked
-# for in every place it may be kept in full, in this order:
-#
-# 1. ``state.val`` and ``data``, under Composio's or Intuit's spelling;
-# 2. ``data.queryParams`` and ``data.extra_data``, where Composio may keep
-#    the callback's query parameters and other sign-in data;
-# 3. the path of ``base_url``, should Composio build the company's API root
-#    (``.../v3/company/<realm>``) into it.
-#
-# Taking the first well-formed one is safe: the CompanyInfo identity read
-# on that realm must succeed with the account's token before the grant is
-# stored, so a wrong id refuses the connect, it never binds another company.
-# Narrow this to the place actually seen once a live connect succeeds.
-_QUICKBOOKS_REALM_KEYS = ("realm_id", "realmId")
-_QUICKBOOKS_REALM_NESTED = ("queryParams", "extra_data")
-_QUICKBOOKS_BASE_URL_REALM_RE = re.compile(r"/v3/company/([0-9]{1,32})(?:/|$)")
-
-
-def _realm_text(value: object) -> str | None:
-    """A realm value as decimal text, or None when it is not one.
-
-    Intuit sends the realm as a query parameter (text), but Composio may
-    store it as a JSON number; Python parses JSON integers exactly, so the
-    number keeps every digit. ``bool`` is an ``int`` subclass and is never a
-    realm.
-    """
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        value = str(value)
-    if isinstance(value, str) and QUICKBOOKS_REALM_RE.fullmatch(value):
-        return value
-    return None
-
-
-def _realm_holders(account: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
-    """The mappings that may carry the realm, named for the diagnostic log,
-    in the order they are searched."""
-    state = account.get("state")
-    val = state.get("val") if isinstance(state, Mapping) else None
-    data = account.get("data")
-    holders = [("state.val", val), ("data", data)]
-    if isinstance(data, Mapping):
-        holders += [(f"data.{key}", data.get(key)) for key in _QUICKBOOKS_REALM_NESTED]
-    return [(name, holder) for name, holder in holders if isinstance(holder, Mapping)]
-
-
-def _base_url_realm(account: Mapping[str, Any]) -> str | None:
-    """The realm in the path of the account's ``data.base_url``, if any."""
-    data = account.get("data")
-    base_url = data.get("base_url") if isinstance(data, Mapping) else None
-    if not isinstance(base_url, str):
-        return None
-    match = _QUICKBOOKS_BASE_URL_REALM_RE.search(base_url)
-    return match.group(1) if match else None
-
-
-def quickbooks_realm_id(account: Mapping[str, Any]) -> str | None:
-    """The QuickBooks company (realm) id a Composio connected account names.
-
-    ``account`` is the connected account as Composio's API returns it. Read
-    once, at connect: the realm the identity read verifies is stored as the
-    grant's provider_user_id, and the runtime takes it from there. None when
-    the account names no well-formed realm in any place it may be kept (see
-    ``_QUICKBOOKS_REALM_KEYS``).
-    """
-    for _, holder in _realm_holders(account):
-        for key in _QUICKBOOKS_REALM_KEYS:
-            realm = _realm_text(holder.get(key))
-            if realm is not None:
-                return realm
-    return _base_url_realm(account)
-
-
-def _value_shape(value: object) -> str:
-    """A value's type, and for text its length and whether it is all digits:
-    enough to tell a number, a masked id and an empty one apart without
-    logging the value."""
-    kind = type(value).__name__
-    if isinstance(value, str):
-        kind += f"(len={len(value)},digits={value.isdigit()})"
-    return kind
-
-
-def _realm_diagnostics(account: Mapping[str, Any]) -> str:
-    """Where the realm was looked for, for the no-realm warning: each
-    holder's key names and the shape of any realm key on it, and whether
-    ``base_url`` has a company path. Never a value."""
-    parts = []
-    for name, holder in _realm_holders(account):
-        realm_shapes = {
-            key: _value_shape(holder[key])
-            for key in _QUICKBOOKS_REALM_KEYS
-            if key in holder
-        }
-        parts.append(f"{name} keys={sorted(holder)} realm={realm_shapes}")
-    data = account.get("data")
-    base_url = data.get("base_url") if isinstance(data, Mapping) else None
-    has_company_path = isinstance(base_url, str) and "/v3/company/" in base_url
-    parts.append(f"base_url company path={has_company_path}")
-    return "; ".join(parts)
-
-
-def _quickbooks_company_info_url(account: Mapping[str, Any]) -> str | None:
-    """The CompanyInfo read of the account's company: the identity call."""
-    realm = quickbooks_realm_id(account)
-    if realm is None:
-        logger.warning(
-            "Composio QuickBooks account names no realm (%s)",
-            _realm_diagnostics(account),
-        )
-        return None
-    return f"https://{QUICKBOOKS_API_HOST}/v3/company/{realm}/companyinfo/{realm}"
-
-
-def _quickbooks_identity(
-    reply: Mapping[str, Any], account: Mapping[str, Any]
-) -> object:
-    """The realm, once the CompanyInfo reply proves the account can read it.
-
-    CompanyInfo's own ``Id`` is a per-company record id (usually "1"), not
-    the realm, so the grant is keyed by the realm the request was sent to.
-    """
-    if not isinstance(reply.get("CompanyInfo"), Mapping):
-        return None
-    return quickbooks_realm_id(account)
 
 
 def _salesforce_userinfo_url(account: Mapping[str, Any]) -> str | None:
@@ -457,9 +342,6 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
     # Composio-only (no backend switch): no native Intuit client exists, so
     # both web and actor connects go through Composio's managed QuickBooks
     # app (ITDEV-1136), offered wherever its auth config is set.
-    # The grant records the realm it read, but like every app that is not
-    # multi_account, a reconnect replaces the owner's grant whatever the
-    # company: one company per owner.
     QUICKBOOKS_APP_ID: ComposioApp(
         app_id=QUICKBOOKS_APP_ID,
         provider=QUICKBOOKS_APP_ID,
@@ -467,15 +349,10 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         backend_env=None,
         auth_config_env=COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV,
         toolkit_slug=QUICKBOOKS_APP_ID,
-        identity_url=_quickbooks_company_info_url,
-        identity_field=_quickbooks_identity,
-        identity_params=(("minorversion", QUICKBOOKS_MINOR_VERSION),),
-        identity_id_pattern=QUICKBOOKS_REALM_RE,
-        identity_host_help=(
-            "on Intuit's page choose the QuickBooks Online company to connect."
-        ),
-        identity_host_noun="a QuickBooks Online company",
-        identity_headers=(("Accept", "application/json"),),
+        connect_guidance={
+            "before_connect": "New QuickBooks Online connections are read-only. You can view company details, query records and run reports.",
+            "not_connected": "QuickBooks was not connected. Choose a QuickBooks Online company you can access and try again.",
+        },
         web_start=True,
     ),
 }

@@ -487,3 +487,165 @@ def test_an_error_body_that_is_not_a_fault_is_reported_as_json(composio):
         "status": "error",
         "message": 'QuickBooks error 500: {"error": "internal"}',
     }
+
+
+def test_managed_grant_exposes_only_existing_read_names(monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    tools = quickbooks._server()._tool_manager.list_tools()
+    assert {tool.name for tool in tools} == {
+        "quickbooks_get_company_info",
+        "quickbooks_query",
+        "quickbooks_get_report",
+    }
+    assert all(tool.annotations.readOnlyHint for tool in tools)
+
+
+def test_managed_grant_blocks_a_stale_write_even_with_a_realm(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    result = quickbooks.quickbooks_create_entity("Customer", {"DisplayName": "Acme"})
+    assert _parsed(result)["status"] == "error"
+    assert composio.calls == []
+
+
+def test_managed_reads_use_the_bound_account_without_a_realm(composio, monkeypatch):
+    from xagent.web.tools.mcp import composio_tools
+
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    monkeypatch.delenv("QUICKBOOKS_REALM_ID")
+    statement = "SELECT * FROM Customer STARTPOSITION 1 MAXRESULTS 10"
+    calls = []
+
+    def request(**kwargs):
+        calls.append((kwargs["url"].split("/")[-1], kwargs["json"]))
+        return _Response(200, {"successful": True, "data": json.dumps(answers.pop(0))})
+
+    answers = [
+        {"CompanyInfo": {"CompanyName": "Acme"}},
+        {"QueryResponse": {"Customer": [{"Id": "1"}]}},
+        {"Rows": {"Row": [{"type": "Data"}]}},
+    ]
+    monkeypatch.setattr(composio_tools.requests, "request", request)
+    assert _parsed(quickbooks.quickbooks_get_company_info())["status"] == "success"
+    assert _parsed(quickbooks.quickbooks_query(statement))["rows"] == [{"Id": "1"}]
+    assert _parsed(
+        quickbooks.quickbooks_get_report(
+            "TransactionList", {"columns": "tx_date,amount"}
+        )
+    )["rows"]
+    assert [(slug, body["arguments"]) for slug, body in calls] == [
+        ("QUICKBOOKS_GET_COMPANY_INFO", {}),
+        ("QUICKBOOKS_QUERY_ENTITIES", {"query": statement}),
+        (
+            "QUICKBOOKS_GET_REPORTS",
+            {"report_name": "TransactionList", "columns": "tx_date,amount"},
+        ),
+    ]
+    for _, body in calls:
+        assert body["connected_account_id"] == ACCOUNT_ID
+        assert body["user_id"] == COMPOSIO_USER
+        assert body["version"] == "20261214_00"
+
+    result = quickbooks.quickbooks_get_report("BalanceSheet", {"realm_id": "42"})
+    assert _parsed(result)["status"] == "error"
+    assert len(calls) == 3
+
+
+def test_oversized_invoice_returns_an_explicit_summary(composio, monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    invoice = {
+        "Id": "7",
+        "Balance": 32,
+        "CurrencyRef": {"value": "CAD"},
+        "Line": [{"Description": "x" * 2000}],
+    }
+    composio.answer(200, {"QueryResponse": {"Invoice": [invoice]}})
+    answer = quickbooks.quickbooks_query("SELECT * FROM Invoice")
+    assert len(answer) <= 500
+    result = _parsed(answer)
+    assert result["truncated"]
+    assert result["rows"] == [
+        {"Id": "7", "Balance": 32, "CurrencyRef": {"value": "CAD"}}
+    ]
+    assert "summary" in result["message"].lower()
+
+
+def test_full_invoice_fits_without_paging_note(monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    row = {"Id": "1", "PrivateNote": "x" * 340}
+    result = _parsed(
+        quickbooks._query_result({"QueryResponse": {"Invoice": [row, row]}})
+    )
+    assert result["truncated"]
+    assert result["rows"] == [row]
+
+
+@pytest.mark.parametrize("status", [400, 404, 422, 503])
+def test_only_transient_failures_suggest_retry(monkeypatch, status):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+
+    def refuse(*args, **kwargs):
+        raise quickbooks.composio_tools.ComposioToolError("refused", status=status)
+
+    monkeypatch.setattr(quickbooks.composio_tools, "execute_tool", refuse)
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+    assert result["status"] == "error"
+    assert ("Try again later" in result["message"]) == (status == 503)
+
+
+def test_managed_report_translates_department_filter(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    calls = []
+
+    def request(**kwargs):
+        calls.append(kwargs["json"]["arguments"])
+        return _Response(200, {"successful": True, "data": {"Rows": {"Row": []}}})
+
+    monkeypatch.setattr(quickbooks.composio_tools.requests, "request", request)
+    report = quickbooks.quickbooks_get_report
+    assert (
+        _parsed(report("DepartmentSales", {"department": "12,34"}))["status"]
+        == "success"
+    )
+    for invalid in (
+        {"department": "12,,34"},
+        {"department_ids": "12"},
+        {"user_id": "other"},
+    ):
+        assert _parsed(report("DepartmentSales", invalid))["status"] == "error"
+    assert calls == [{"report_name": "DepartmentSales", "department_ids": ["12", "34"]}]
+
+
+def test_managed_read_retains_redacted_action_error(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+
+    def request(**kwargs):
+        return _Response(
+            200, {"successful": False, "error": f"Invalid filter on {ACCOUNT_ID}"}
+        )
+
+    monkeypatch.setattr(quickbooks.composio_tools.requests, "request", request)
+    result = _parsed(quickbooks.quickbooks_query("SELECT * FROM Invoice"))
+    assert "Invalid filter" in result["message"]
+    assert ACCOUNT_ID not in result["message"]
+
+
+def test_oversized_bill_does_not_hide_following_rows(monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    rows = [{"Id": "17", "Line": [{"Description": "x" * 2000}]}, {"Id": "18"}]
+    result = _parsed(quickbooks._query_result({"QueryResponse": {"Bill": rows}}))
+    assert result["status"] == "success"
+    assert result["entity"] == "Bill"
+    assert result["rows"] == [{"Id": "17"}]
+    assert result["truncated"]
+    assert "STARTPOSITION by one" in result["message"]
+
+
+def test_managed_report_names_unsupported_filter(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    result = _parsed(
+        quickbooks.quickbooks_get_report("ProfitAndLoss", {"class": "secret"})
+    )
+    assert result["status"] == "error"
+    assert "class" in result["message"]
+    assert "secret" not in result["message"]
+    assert not composio.calls

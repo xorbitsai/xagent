@@ -915,3 +915,13 @@ describe("PROVIDER_DISPLAY_NAMES", () => {
     }
   });
 });
+
+it("shows QuickBooks access guidance before opening OAuth", () => {
+  mcpAppsMock.apps = [makeApp({
+    id: "quickbooks", name: "QuickBooks", provider: "quickbooks",
+    connect_guidance: { before_connect: "New connections are read-only." },
+  })];
+  render(<ConnectAppsField interaction={{ ...LEO_INTERACTION, apps: ["QuickBooks"] }} onSkip={vi.fn()} />);
+  expect(screen.getByText("New connections are read-only.")).toBeInTheDocument();
+  expect(openBuiltinOAuthPopupMock).not.toHaveBeenCalled();
+});

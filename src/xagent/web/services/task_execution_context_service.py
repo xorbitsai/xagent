@@ -10,7 +10,9 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
+from ...core.agent.result import tool_result_requires_authentication
 from ...core.file_ref import build_file_id_ref
+from ...core.tools.user_interaction import tool_result_waits_for_user
 from ...core.utils.security import is_credential_key
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
@@ -114,19 +116,35 @@ def load_task_execution_context_messages(
     repeated result is listed once but uses one of those places. An event
     without a usable result uses none. A call that a stop cut while it ran is
     listed as such in its place among the results, up to ``max_tool_events``
-    such lines, until that many later results push it out. Stopped calls that
+    such lines, until that many later results push it out. So is a call that
+    ended without a usable result while a stop let it finish. Such calls that
     read the same share one line, which then says how many they are.
     """
-    trace_events = (
-        db.query(TraceEvent)
-        .filter(
-            TraceEvent.task_id == task_id,
-            TraceEvent.build_id.is_(None),
-            TraceEvent.event_type == "tool_execution_end",
+
+    def latest(event_type: str) -> List[TraceEvent]:
+        return (
+            db.query(TraceEvent)
+            .filter(
+                TraceEvent.task_id == task_id,
+                TraceEvent.build_id.is_(None),
+                TraceEvent.event_type == event_type,
+            )
+            .order_by(TraceEvent.timestamp.desc(), TraceEvent.id.desc())
+            .limit(max_tool_events * TOOL_EVENT_WINDOW_FACTOR)
+            .all()
         )
-        .order_by(TraceEvent.timestamp.desc(), TraceEvent.id.desc())
-        .limit(max_tool_events * TOOL_EVENT_WINDOW_FACTOR)
-        .all()
+
+    # Read apart from the end events, so that ordinary failures, which are not
+    # listed, take no room from them.
+    failed_during_stop = [
+        event
+        for event in latest("tool_execution_failed")
+        if isinstance(event.data, dict) and event.data.get("during_stop") is True
+    ]
+    trace_events = sorted(
+        [*latest("tool_execution_end"), *failed_during_stop],
+        key=lambda event: (event.timestamp, event.id),
+        reverse=True,
     )
 
     tool_summaries: List[str] = []
@@ -142,12 +160,10 @@ def load_task_execution_context_messages(
         data: Dict[str, Any] = (
             trace_event.data if isinstance(trace_event.data, dict) else {}
         )
-        stopped = data.get("outcome_unknown") is True
-        summary = (
-            _summarize_stopped_tool_event(data)
-            if stopped
-            else summarize_tool_event(data)
-        )
+        summary = _summarize_stopped_tool_event(data)
+        stopped = summary is not None
+        if summary is None:
+            summary = summarize_tool_event(data)
         if not summary:
             continue
         if not stopped:
@@ -254,15 +270,46 @@ def summarize_tool_event(data: Dict[str, Any]) -> Optional[str]:
 
 
 def _summarize_stopped_tool_event(data: Dict[str, Any]) -> Optional[str]:
-    """Say that a call was cut by a stop, so its effect has to be checked."""
+    """Say how a call ended that a stop cut or let finish without a result.
+
+    ``None`` for every other event: a usable result, an ordinary failure, or a
+    call cut by a pause.
+    """
     tool_name = str(data.get("tool_name") or "").strip()
     if not tool_name:
         return None
     params_summary = _summarize_tool_params(data.get("tool_params"))
     params = f" (tool_params: {params_summary})" if params_summary else ""
+    outcome_unknown = data.get("outcome_unknown")
+    if outcome_unknown is True:
+        return (
+            f"- Tool {tool_name} was stopped while it was running; whether it took "
+            f"effect is unknown{params}. Check before running it again."
+        )
+    if outcome_unknown is False:
+        return (
+            f"- Tool {tool_name} was stopped before it returned; it produced no "
+            f"result{params}."
+        )
+    if data.get("during_stop") is not True:
+        return None
+    if tool_result_waits_for_user(data) or tool_result_requires_authentication(
+        data.get("result")
+    ):
+        # Without the tool's message: it can carry a sign-in link.
+        return (
+            f"- Tool {tool_name} needed the user to act when the turn was "
+            f"stopped{params}. Check before running it again."
+        )
+    # Masked before it is cut to the length of any other result, and quoted, which
+    # also keeps it on one line.
+    reason = _summarize_generic_result(
+        mask_provider_secrets(str(data.get("error") or ""))
+    )
+    detail = f": {json.dumps(reason, ensure_ascii=False)}" if reason else ""
     return (
-        f"- Tool {tool_name} was stopped while it was running; whether it took "
-        f"effect is unknown{params}. Check before running it again."
+        f"- Tool {tool_name} did not succeed while the turn was being "
+        f"stopped{params}{detail}. Check before running it again."
     )
 
 

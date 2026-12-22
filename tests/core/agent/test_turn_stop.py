@@ -529,9 +529,16 @@ async def test_sibling_failure_at_the_stop_costs_no_record(failure: str) -> None
 
 
 @pytest.mark.parametrize("mode", ["react", "dag"])
-async def test_a_stop_after_a_pause_cancels_the_run(mode: str) -> None:
-    """The pause already cut the call; the stop decides how the run ends."""
+@pytest.mark.parametrize("tool_wait", [None, 10], ids=["plain", "waiting"])
+async def test_a_stop_after_a_pause_cancels_the_run(
+    mode: str, tool_wait: float | None
+) -> None:
+    """The pause already cut the call; the stop decides how the run ends.
+
+    A stop that lets tools finish leaves the cleanup alone.
+    """
     cleaning, finish = asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
 
     class SlowCleanupTool(FakeTool):
         async def execute(self, **kwargs: Any) -> Any:
@@ -541,6 +548,7 @@ async def test_a_stop_after_a_pause_cancels_the_run(mode: str) -> None:
             finally:
                 cleaning.set()
                 await finish.wait()
+                cleaned.append(True)
 
     tool = SlowCleanupTool("book")
     tracer = RecordingTracer()
@@ -553,11 +561,12 @@ async def test_a_stop_after_a_pause_cancels_the_run(mode: str) -> None:
     await wait_for(lambda: bool(tool.calls))
     runtime.request_interrupt("paused by user")
     await asyncio.wait_for(cleaning.wait(), timeout=10)
-    stop(signal, task)
+    stop(signal, task, tool_wait)
     await let_run()
     finish.set()
     await ended(task)
 
+    assert bool(cleaned) is (tool_wait is not None)
     [end] = tracer.of(TOOL_END)
     assert_cut(end)
 
@@ -585,14 +594,16 @@ async def test_pause_interrupt_unchanged() -> None:
     assert not signal.requested
 
 
-async def test_a_delegated_run_records_its_own_cut_call() -> None:
+@pytest.mark.parametrize("tool_wait", [None, 10], ids=["plain", "waiting"])
+async def test_a_delegated_run_records_its_own_call(tool_wait: float | None) -> None:
     """A tool that runs a whole agent in its own coroutine shares the stop.
 
     The delegated run's cut call is recorded through the delegated run's
-    tracer, and the delegating call through the parent's.
+    tracer, and the delegating call through the parent's. A stop that lets
+    tools finish waits for the inner call, and the delegating call ends with it.
     """
     inner_tool = FakeTool("lookup", gate=asyncio.Event())
-    inner_tracer = RecordingTracer()
+    inner_tracer, inner_llm = RecordingTracer(), ToolCallingLLM(("lookup", "inner-1"))
 
     class DelegatingTool(FakeTool):
         async def execute(self, **kwargs: Any) -> Any:
@@ -600,26 +611,35 @@ async def test_a_delegated_run_records_its_own_cut_call() -> None:
             return await run_pattern(
                 build_pattern("react", ["lookup"]),
                 tools=[inner_tool],
-                llm=ToolCallingLLM(("lookup", "inner-1")),
+                llm=inner_llm,
                 runtime=PatternRuntime(execution_id="inner", tracer=inner_tracer),
             )
 
     tracer = RecordingTracer()
     task, signal, _ = start_turn(
-        build_pattern("react", ["delegate"]),
-        tools=[DelegatingTool("delegate")],
-        llm=ToolCallingLLM(("delegate", "call-1")),
+        build_pattern("react", ["agent_7"]),
+        tools=[DelegatingTool("agent_7")],
+        llm=ToolCallingLLM(("agent_7", "call-1")),
         tracer=tracer,
     )
     await wait_for(lambda: bool(inner_tool.calls))
-    stop(signal, task)
+    stop(signal, task, tool_wait)
+    if tool_wait is not None:
+        await let_run()
+        assert not task.done()
+        assert inner_tool._gate is not None
+        inner_tool._gate.set()
     await ended(task)
+    assert inner_llm.requests == 1
 
     [inner_end] = inner_tracer.of(TOOL_END)
     [outer_end] = tracer.of(TOOL_END)
     assert inner_end["tool_name"] == "lookup"
-    assert outer_end["tool_name"] == "delegate"
-    assert_cut(inner_end)
+    assert outer_end["tool_name"] == "agent_7"
+    if tool_wait is None:
+        assert_cut(inner_end)
+    else:
+        assert inner_end["success"] is True
     assert_cut(outer_end)
     assert signal.end_event_attempts == 2
 

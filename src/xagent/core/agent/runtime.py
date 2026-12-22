@@ -96,10 +96,13 @@ from .prompt_prefix import PROMPT_PREFIX_KEY, PromptPrefixObserver
 from .result import normalize_tool_failure_code, tool_result_succeeded
 from .streaming import merge_streamed_tool_call_arguments
 from .turn_stop import (
+    STOP_CUT_READ_ONLY_MESSAGE,
     STOP_CUT_UNKNOWN_MESSAGE,
     STOP_RECORD_HANDLER_TIMEOUT_SECONDS,
     active_turn_stop_signal,
+    read_only_claim,
     stop_requested,
+    stopped_tool_wait,
 )
 
 logger = logging.getLogger(__name__)
@@ -648,17 +651,21 @@ class PatternRuntime:
         return applied
 
     async def _record_stopped_tool_call(
-        self, tool_call: dict[str, Any] | None, task: asyncio.Future[Any]
+        self, tool_call: dict[str, Any] | None, task: asyncio.Future[Any], tool: Any
     ) -> None:
         """Write the end event of a call whose wait a stop's cancellation ended.
 
         Called once the tool task has settled, so its state says what the
         call did. A tool task that ended cancelled was cut while it ran, and
-        its outcome is unknown. A tool task that had already returned or
-        raised when the cancellation reached its waiter is recorded with
-        that outcome, through the same callbacks and payload as a call that
-        was not stopped. The pattern writes no end event for a call whose
-        wait was cancelled, so this is the only one.
+        its outcome is unknown, unless the stop lets tools finish and the tool
+        itself declares that it only reads: then the call produced nothing. A
+        tool task that returned or raised, before the cancellation reached its
+        waiter or while the stop let it finish, is recorded with that outcome,
+        through the same callbacks and payload as a call that was not stopped.
+        If the stop lets tools finish, the event of such a call also says
+        ``during_stop`` when it has no usable result: no model saw how the
+        call ended, so the next turn has to be told. The pattern writes no end
+        event for a call whose wait was cancelled, so this is the only one.
 
         The write runs as its own task, so a further cancellation of this one
         does not cut it short. Storing the event has no time limit, and each
@@ -677,6 +684,8 @@ class PatternRuntime:
             or not (tool_call.get("invocation_id") or tool_call.get("id"))
         ):
             return
+        if signal.tool_wait_over is not None:
+            tool_call = {**tool_call, "during_stop": True}
         error = None if task.cancelled() else task.exception()
         record: Coroutine[Any, Any, None]
         if not task.cancelled() and error is None:
@@ -697,11 +706,19 @@ class PatternRuntime:
             )
         else:
             # Cancelled, interrupted, or ended without an ordinary result or
-            # error: nothing says whether the call took effect.
+            # error: nothing says whether the call took effect, except that a
+            # read-only one has none.
+            no_effect = (
+                signal.tool_wait_over is not None and read_only_claim(tool) == "own"
+            )
             record = self.on_tool_cancelled(
                 tool_call=tool_call,
-                reason=STOP_CUT_UNKNOWN_MESSAGE,
-                outcome_unknown=True,
+                reason=(
+                    STOP_CUT_READ_ONLY_MESSAGE
+                    if no_effect
+                    else STOP_CUT_UNKNOWN_MESSAGE
+                ),
+                outcome_unknown=not no_effect,
             )
         # The task copies the current context as it is created, so the limit
         # applies to this write alone and is gone before this coroutine
@@ -868,6 +885,7 @@ class PatternRuntime:
         invoke: Callable[[], Any],
         *,
         tool_call: dict[str, Any] | None = None,
+        tool: Any = None,
         stamp_tool_call: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         expected_wait_ms: int | None = None,
         wait_window_ms: tuple[int, int] | None = None,
@@ -879,6 +897,12 @@ class PatternRuntime:
         cancellation then goes on (see ``_record_stopped_tool_call``). A tool
         that swallows the cancellation and returns hands its result back as
         usual, and the pattern records it.
+
+        ``tool`` is the object being called; its declarations decide whether a
+        stop that lets tools finish waits for it (see ``stopped_tool_wait``).
+        While it waits, the stop does not cancel the tool, and a further
+        cancellation of this coroutine changes nothing. When the wait ends the
+        cancellation goes on, whatever the tool returned.
 
         ``stamp_tool_call`` returns ``tool_call`` with what the pattern adds
         to the end event of a call that is not stopped, such as ReAct's
@@ -907,9 +931,17 @@ class PatternRuntime:
 
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
+        tool_name = tool_call.get("name") if tool_call is not None else None
         wait_cancelled = False
         try:
             await self._sync_cache_phase(expected_wait_ms, wait_window_ms)
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done() or stopped_tool_wait(tool_name, tool) is not None:
+                    raise
+                # Hand the cancellation on, as awaiting the task itself would.
+                task.cancel()
             result = await task
             if sample:
                 sample.finish(result)
@@ -924,18 +956,29 @@ class PatternRuntime:
             raise
         finally:
             try:
+                if (over := stopped_tool_wait(tool_name, tool)) is not None:
+                    while not (task.done() or over.done()):
+                        try:
+                            await asyncio.wait(
+                                {task, over}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                        except asyncio.CancelledError:
+                            continue
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             finally:
                 if sample and not sample.done:
-                    sample.finish(status="cancelled" if task.cancelled() else "error")
+                    # A tool that a stop let finish has returned by now.
+                    failed = not task.cancelled() and task.exception() is not None
+                    ended = "error" if failed else "ok"
+                    sample.finish(status="cancelled" if task.cancelled() else ended)
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
                 if wait_cancelled:
                     if stamp_tool_call is not None and tool_call is not None:
                         tool_call = stamp_tool_call(tool_call)
-                    await self._record_stopped_tool_call(tool_call, task)
+                    await self._record_stopped_tool_call(tool_call, task, tool)
 
     async def stream_final_answer(
         self, llm: Any, *, preemptible: bool = False, **kwargs: Any
@@ -2055,7 +2098,11 @@ class PatternRuntime:
                 "tool_call_id": tool_call.get("id"),
                 **{
                     key: tool_call[key]
-                    for key in ("assistant_message_id", "tool_attempt_id")
+                    for key in (
+                        "assistant_message_id",
+                        "tool_attempt_id",
+                        "during_stop",
+                    )
                     if key in tool_call
                 },
                 "result": result,
@@ -2158,6 +2205,10 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
+        if tool_call.get("during_stop"):
+            # The next turn names the call by its arguments, as for a cut call.
+            data["during_stop"] = True
+            data["tool_params"] = tool_call.get("args", {})
         if result is not None:
             data["result"] = result
         failure_code = normalize_tool_failure_code(

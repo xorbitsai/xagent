@@ -18,6 +18,7 @@ from tests.core.agent.turn_stop_harness import (
     MODES,
     ToolCallingLLM,
     build_pattern,
+    let_run,
     run_pattern,
     start_turn,
     stop,
@@ -56,15 +57,24 @@ from xagent.web.api.v1._step_mapping import map_trace_events_to_public_steps
 from xagent.web.models.task import TaskStatus, TraceEvent
 from xagent.web.services import external_task_cancel
 from xagent.web.services import task_command_execution as command_execution_service
+from xagent.web.services import task_command_transport
 from xagent.web.services import task_execution as task_execution_service
 from xagent.web.services import task_orchestrator, trace_handlers
 from xagent.web.services.task_command_transport import (
+    COMMAND_COMPLETED,
     ClaimedTaskCommand,
     TaskCommandKind,
 )
 from xagent.web.services.task_event_display import load_event_display_snapshot
 from xagent.web.services.task_execution import BackgroundTaskManager
-from xagent.web.services.task_lease_service import bind_task_lease_context
+from xagent.web.services.task_execution_context_service import (
+    load_task_execution_context_messages,
+)
+from xagent.web.services.task_lease_service import (
+    TaskLease,
+    TaskLeaseHeartbeatOutcome,
+    bind_task_lease_context,
+)
 from xagent.web.services.task_orchestrator import TaskTurnPayload
 from xagent.web.services.trace_handlers import DatabaseTraceHandler
 from xagent.web.tracing import ExecutionEventTraceAdapter, create_task_tracer
@@ -106,18 +116,19 @@ class _Turn:
         self.llm = ToolCallingLLM(("book", "call-1"))
         self.run_ended_by: type[BaseException] | None = None
 
-        async def execute(**_kwargs: Any) -> None:
+        async def execute(*, task_lease: TaskLease, **_kwargs: Any) -> None:
             tracer = Tracer()
             tracer.add_handler(DatabaseTraceHandler(self.task_id))
             try:
-                await run_pattern(
-                    build_pattern(mode, ["book"]),
-                    tools=[self.tool],
-                    llm=self.llm,
-                    runtime=PatternRuntime(
-                        execution_id=str(self.task_id), tracer=tracer
-                    ),
-                )
+                with bind_task_lease_context(task_lease):
+                    await run_pattern(
+                        build_pattern(mode, ["book"]),
+                        tools=[self.tool],
+                        llm=self.llm,
+                        runtime=PatternRuntime(
+                            execution_id=str(self.task_id), tracer=tracer
+                        ),
+                    )
             except BaseException as exc:
                 self.run_ended_by = type(exc)
                 raise
@@ -140,7 +151,7 @@ class _Turn:
             context=None,
         )
 
-    async def cancel(self) -> None:
+    async def cancel(self, **payload: Any) -> None:
         target = _load_task(self.task_id)
         await command_execution_service._execute_durable_task_command(
             ClaimedTaskCommand(
@@ -153,6 +164,7 @@ class _Turn:
                     "agent_id": self.agent_id,
                     "target_state_version": target.state_version,
                     "scope": "external",
+                    **payload,
                 },
                 target_run_id=cast(str | None, target.run_id),
                 attempt_count=1,
@@ -542,15 +554,16 @@ async def test_the_default_store_keeps_its_late_outcome(
     )
 
 
-async def test_a_stop_on_a_v2_task_commits_the_cut_call_before_the_run_ends(
-    canonical: Any,
+@pytest.mark.parametrize("finishes", [False, True], ids=["cut", "finishes"])
+async def test_a_stop_on_a_v2_task_commits_the_call_before_the_run_ends(
+    canonical: Any, finishes: bool
 ) -> None:
     """With the conversation event store, under the run's lease.
 
     The END is committed by the time the run has unwound, before anything
     waiting on the run, such as settlement, resumes. It shares the START's
     run and tool attempt, and the public tool step is failed with the
-    uncertainty message.
+    uncertainty message, or completed for a tool the stop let finish.
     """
     factory, v2_task_id = canonical
     lease = _new_run(factory, v2_task_id)
@@ -588,7 +601,10 @@ async def test_a_stop_on_a_v2_task_commits_the_cut_call_before_the_run_ends(
 
     task.add_done_callback(read_when_the_run_ends)
     await wait_for(lambda: bool(tool.calls))
-    stop(signal, task)
+    stop(signal, task, tool_wait_seconds=10 if finishes else None)
+    if finishes:
+        assert tool._gate is not None
+        tool._gate.set()
     await asyncio.wait([task], timeout=10)
 
     assert task.cancelled()
@@ -603,7 +619,9 @@ async def test_a_stop_on_a_v2_task_commits_the_cut_call_before_the_run_ends(
         assert start.run_id == end.run_id == lease.run_id
         assert start.tool_attempt_id is not None
         assert start.tool_attempt_id == end.tool_attempt_id
-        assert end.payload["data"]["outcome_unknown"] is True
+        assert end.payload["data"].get("outcome_unknown") is (
+            None if finishes else True
+        )
         [step] = [
             step
             for step in map_trace_events_to_public_steps(
@@ -611,23 +629,34 @@ async def test_a_stop_on_a_v2_task_commits_the_cut_call_before_the_run_ends(
             )
             if step["type"] == "tool_call"
         ]
-    assert step["status"] == "failed"
-    assert step["data"]["error"] == STOP_CUT_UNKNOWN_MESSAGE
+    if finishes:
+        assert step["status"] == "completed"
+    else:
+        assert step["status"] == "failed"
+        assert step["data"]["error"] == STOP_CUT_UNKNOWN_MESSAGE
 
 
 @pytest.mark.usefixtures("_test_db")
-async def test_cancel_core_without_a_signal_is_the_plain_hard_cancel(
+@pytest.mark.parametrize(
+    ("signal", "mode"), [(None, "skipped"), (TurnStopSignal(), "record")]
+)
+async def test_the_cancel_core_waits_for_no_tool_unless_asked(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    signal: TurnStopSignal | None,
+    mode: str,
 ) -> None:
-    """A run that has no signal, such as a resumed one, is only cancelled."""
+    """A caller that does not name ``wait_for_tools`` gets the immediate cancel.
+
+    A run that has no signal, such as a resumed one, is only cancelled.
+    """
     agent_id, owner_user_id = _create_agent()
     task_id = _create_task(
         agent_id=agent_id, owner_user_id=owner_user_id, title="direct core call"
     )
     _broadcast_manager(monkeypatch)
     cancel_task = AsyncMock()
-    stop_signal = MagicMock(return_value=None)
+    stop_signal = MagicMock(return_value=signal)
     monkeypatch.setattr(manager, "cancel_task", cancel_task)
     monkeypatch.setattr(manager, "stop_signal", stop_signal)
 
@@ -640,7 +669,8 @@ async def test_cancel_core_without_a_signal_is_the_plain_hard_cancel(
         )
 
     [stop_line] = [r for r in caplog.messages if r.startswith("external stop ")]
-    assert "mode=skipped" in stop_line
+    assert f"mode={mode} " in stop_line
+    assert signal is None or signal.tool_wait_over is None
     stop_signal.assert_called_once_with(task_id)
     cancel_task.assert_awaited_once_with(
         task_id, timeout_seconds=external_task_cancel.EXTERNAL_CANCEL_WAIT_SECONDS
@@ -655,3 +685,335 @@ def test_an_ended_run_detaches_only_its_own_signal() -> None:
     registry.attach_stop_signal(7, newer)
     registry.detach_stop_signal(7, older)
     assert registry.stop_signal(7) is newer
+
+
+BOOKED = (
+    {"success": True, "booking": "B-1"},
+    'previously returned: {"success": true, "booking": "B-1"}',
+)
+REFUSED = (
+    {"success": False, "error": "request\ntimed out."},
+    r'did not succeed while the turn was being stopped: "request\ntimed out.". '
+    "Check before running it again.",
+)
+NEEDS_USER = (
+    {"status": "waiting_for_user", "message": "https://sign.in/x"},
+    "needed the user to act when the turn was stopped. Check before running it again.",
+)
+
+
+@pytest.mark.usefixtures("_test_db")
+@pytest.mark.parametrize(
+    ("mode", "outcome"),
+    [*((mode, BOOKED) for mode in MODES), ("react", REFUSED), ("react", NEEDS_USER)],
+    ids=[*MODES, "refused", "needs_user"],
+)
+async def test_a_command_can_let_the_running_tool_finish(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    outcome: tuple[dict[str, Any], str],
+) -> None:
+    """The outcome is stored, shown and told to the next turn; the turn is stopped.
+
+    The hard cancel's own wait runs out meanwhile and cancels the run again,
+    which does not reach the tool.
+    """
+    turn = _Turn(monkeypatch, mode)
+    turn.tool._result, line = outcome
+    cancel_task = manager.cancel_task
+
+    async def impatient_cancel(task_id: int, **_kwargs: Any) -> Any:
+        asyncio.get_running_loop().call_later(0.2, turn.tool._gate.set)
+        return await cancel_task(task_id, timeout_seconds=0.02)
+
+    monkeypatch.setattr(manager, "cancel_task", impatient_cancel)
+    await wait_for(lambda: bool(turn.tool.calls))
+    with caplog.at_level(logging.INFO):
+        await turn.cancel(wait_for_tools=True)
+
+    assert f"Cancellation timeout for task {turn.task_id}" in caplog.text
+    assert "mode=wait end_event_attempts=1 end_event_failures=0" in caplog.text
+    assert turn.llm.requests == 1
+    turn.assert_settled_once()
+    [step] = [
+        step
+        for step in map_trace_events_to_public_steps(_stored_events(turn.task_id))
+        if step["type"] == "tool_call"
+    ]
+    assert step["status"] == ("completed" if outcome is BOOKED else "failed")
+    db = _direct_db_session()
+    try:
+        [message] = load_task_execution_context_messages(db, turn.task_id)
+    finally:
+        db.close()
+    assert message["content"].splitlines()[2:] == [f"- Tool book {line}"]
+
+
+@pytest.mark.usefixtures("_test_db")
+@pytest.mark.parametrize(
+    ("wait_for_tools", "mode"),
+    [(True, "wait"), ("true", "record"), (1, "record"), (None, "record")],
+)
+async def test_a_tool_that_does_not_finish_is_cut(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wait_for_tools: Any,
+    mode: str,
+) -> None:
+    """After the time it is given, or at once unless the command says ``true``."""
+    monkeypatch.setattr(external_task_cancel, "EXTERNAL_STOP_TOOL_WAIT_SECONDS", 0.3)
+    turn = _Turn(monkeypatch, "react")
+    await wait_for(lambda: bool(turn.tool.calls))
+    signal = manager.stop_signal(turn.task_id)
+    assert signal is not None
+    with caplog.at_level(logging.INFO):
+        await turn.cancel(wait_for_tools=wait_for_tools)
+
+    assert f"mode={mode} " in caplog.text
+    assert (signal.tool_wait_over is not None) is (mode == "wait")
+    turn.assert_settled_once()
+    [end] = [
+        event
+        for event in _stored_events(turn.task_id)
+        if event.event_type == "tool_execution_end"
+    ]
+    assert end.data["outcome_unknown"] is True
+    assert "during_stop" not in end.data
+
+
+async def test_waiting_stops_leave_dispatch_workers_free(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stop past the limit cuts the tools at once; a finished one makes room."""
+    caplog.set_level(logging.INFO, logger=external_task_cancel.__name__)
+    limit = external_task_cancel.MAX_STOPS_WAITING_FOR_TOOLS
+    assert 0 < limit < task_command_transport.DISPATCHER_CONCURRENCY
+    # The chat client gives a stop 30 seconds, settling included.
+    assert external_task_cancel.EXTERNAL_STOP_TOOL_WAIT_SECONDS <= 20
+    registry, release = BackgroundTaskManager(), asyncio.Event()
+    signals = [TurnStopSignal() for _ in range(limit + 2)]
+    for task_id, signal in enumerate(signals):
+        registry.attach_stop_signal(task_id, signal)
+    cancel_waits: list[float] = []
+
+    async def cancel_task(_task_id: int, *, timeout_seconds: float) -> None:
+        cancel_waits.append(timeout_seconds)
+        await release.wait()
+
+    registry.cancel_task = cancel_task  # type: ignore[method-assign,assignment]
+
+    def stop_turn(task_id: int) -> asyncio.Task[None]:
+        return asyncio.create_task(
+            external_task_cancel._stop_and_cancel_running_turn(
+                registry, task_id, wait_for_tools=True
+            )
+        )
+
+    stops = [stop_turn(task_id) for task_id in range(limit + 1)]
+    await wait_for(lambda: all(signal.requested for signal in signals[: limit + 1]))
+    release.set()
+    await asyncio.gather(*stops)
+    await stop_turn(limit + 1)
+
+    waited = [*([True] * limit), False, True]
+    assert [signal.tool_wait_over is not None for signal in signals] == waited
+    assert f"task_id={limit} mode=wait_capped " in caplog.text
+    # The hard cancel's own wait covers the time the tools are given.
+    assert [seconds > 15 for seconds in cancel_waits] == waited
+
+
+@pytest.mark.usefixtures("_test_db")
+async def test_stopping_the_dispatcher_ends_the_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process that shuts down is not held by a tool; the stop still settles."""
+    turn = _Turn(monkeypatch, "react")
+    await wait_for(lambda: bool(turn.tool.calls))
+    signal, earlier = manager.stop_signal(turn.task_id), TurnStopSignal()
+    assert signal is not None
+    earlier.request(tool_wait_seconds=60)
+    monkeypatch.setattr(
+        manager, "_stop_signals", {-1: earlier, **manager._stop_signals, -2: earlier}
+    )
+    dispatch = asyncio.create_task(turn.cancel(wait_for_tools=True))
+    task_command_transport._prompt_dispatch_tasks.add(cast(Any, dispatch))
+    await wait_for(lambda: signal.requested)
+    await asyncio.sleep(0.05)
+    assert not turn.handle.done()
+
+    await asyncio.wait_for(
+        task_command_transport.stop_task_command_dispatcher(), timeout=10
+    )
+
+    assert dispatch.done()
+    turn.assert_settled_once()
+
+
+@pytest.mark.usefixtures("_test_db")
+@pytest.mark.parametrize(
+    ("wait_for_tools", "run_cancels"),
+    [(True, 1), (False, 1), (False, 2)],
+    ids=["waiting", "at_once", "cancel_timed_out"],
+)
+async def test_a_stopped_dispatcher_settles_a_turn_after_its_run(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wait_for_tools: bool,
+    run_cancels: int,
+) -> None:
+    """A cancelled stop command still leaves the cut call on record.
+
+    The dispatcher cancels the worker that applies the command twice as it
+    stops. Settled before the run has ended, the turn would refuse the run's
+    last event. The tool holds the run until both cancels are in, and then as
+    long as a settlement that has already begun. The hard cancel's own wait has
+    run out before the first of them if the run was cancelled twice.
+    """
+    if run_cancels == 2:
+        monkeypatch.setattr(external_task_cancel, "EXTERNAL_CANCEL_WAIT_SECONDS", 0.01)
+    db_work: list[asyncio.Event] = []
+    workers: list[asyncio.Task[Any]] = []
+    run_db_io = external_task_cancel.run_db_io_cancellation_safe
+    cancel_task = manager.cancel_task
+
+    async def tracked_db_io(operation: Any) -> Any:
+        db_work.append(asyncio.Event())
+        try:
+            return await run_db_io(operation)
+        finally:
+            db_work[-1].set()
+
+    async def tracked_cancel(task_id: int, **kwargs: Any) -> Any:
+        workers.append(cast(Any, asyncio.current_task()))
+        # ``asyncio.wait_for`` gives up on the run when its caller is cancelled
+        # a second time on Python 3.11, but not on 3.12. Returning early here
+        # puts every version in that position.
+        try:
+            return await asyncio.shield(cancel_task(task_id, **kwargs))
+        except asyncio.CancelledError:
+            return None
+
+    class HeldTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            try:
+                return await super().execute(**kwargs)
+            finally:
+                await wait_for(lambda: workers[0].cancelling() >= 2)
+                await let_run()
+                await db_work[-1].wait()
+
+    monkeypatch.setattr(
+        external_task_cancel, "run_db_io_cancellation_safe", tracked_db_io
+    )
+    monkeypatch.setattr(manager, "cancel_task", tracked_cancel)
+    turn = _Turn(monkeypatch, "react")
+    turn.tool = HeldTool("book", gate=asyncio.Event())
+    await wait_for(lambda: bool(turn.tool.calls))
+    target = _load_task(turn.task_id)
+    db = _direct_db_session()
+    try:
+        command_id = task_command_transport.enqueue_task_command(
+            db,
+            task_id=turn.task_id,
+            actor_user_id=None,
+            command_id="stop",
+            kind=TaskCommandKind.CANCEL,
+            payload={
+                "agent_id": turn.agent_id,
+                "target_state_version": target.state_version,
+                "scope": "external",
+                "wait_for_tools": wait_for_tools,
+            },
+        ).command_id
+    finally:
+        db.close()
+
+    with caplog.at_level(logging.INFO):
+        task_command_transport.start_task_command_dispatcher(
+            command_execution_service.execute_durable_task_command
+        )
+        await wait_for(lambda: turn.handle.cancelling() >= run_cancels)
+        await asyncio.wait_for(
+            task_command_transport.stop_task_command_dispatcher(), timeout=10
+        )
+
+    turn.assert_settled_once()
+    [end] = [
+        event
+        for event in _stored_events(turn.task_id)
+        if event.event_type == "tool_execution_end"
+    ]
+    assert end.data["outcome_unknown"] is True
+    assert "end_event_attempts=1 end_event_failures=0" in caplog.text
+    command = task_command_transport.load_task_command(command_id)
+    assert command is not None and command.status == COMMAND_COMPLETED
+    assert external_task_cancel._stops_waiting_for_tools == 0
+    assert not any(manager.release_counts().values())
+
+
+@pytest.mark.usefixtures("_test_db")
+async def test_a_stop_begun_while_the_dispatcher_drains_does_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker may start a stop after the first end of the waits; it ends too."""
+    turn = _Turn(monkeypatch, "react")
+    await wait_for(lambda: bool(turn.tool.calls))
+    signal = manager.stop_signal(turn.task_id)
+    assert signal is not None
+    draining, finish_draining = asyncio.Event(), asyncio.Event()
+
+    async def prompt_command() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            draining.set()
+            await finish_draining.wait()
+            raise
+
+    prompt = asyncio.create_task(prompt_command())
+    task_command_transport._prompt_dispatch_tasks.add(cast(Any, prompt))
+    monkeypatch.setattr(
+        task_command_transport,
+        "_dispatcher_task",
+        asyncio.create_task(asyncio.Event().wait()),
+    )
+    await asyncio.sleep(0)
+    shutdown = asyncio.create_task(
+        task_command_transport.stop_task_command_dispatcher()
+    )
+    await asyncio.wait_for(draining.wait(), timeout=10)
+    late_stop = asyncio.create_task(turn.cancel(wait_for_tools=True))
+    await wait_for(lambda: signal.tool_wait_over is not None)
+    assert signal.tool_wait_over is not None
+    assert not signal.tool_wait_over.done()
+
+    finish_draining.set()
+    await asyncio.wait_for(shutdown, timeout=10)
+    done, _ = await asyncio.wait({late_stop}, timeout=10)
+
+    assert done
+    turn.assert_settled_once()
+
+
+@pytest.mark.usefixtures("_test_db")
+async def test_a_run_that_loses_its_lease_ends_the_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another process may take the task over, so its tools do not go on here."""
+    lost = asyncio.Event()
+
+    async def heartbeat(*_args: Any) -> TaskLeaseHeartbeatOutcome:
+        await lost.wait()
+        return TaskLeaseHeartbeatOutcome(lease_lost=True)
+
+    monkeypatch.setattr(task_orchestrator, "run_task_lease_heartbeat", heartbeat)
+    turn = _Turn(monkeypatch, "react")
+    await wait_for(lambda: bool(turn.tool.calls))
+    stopping = asyncio.create_task(turn.cancel(wait_for_tools=True))
+    await asyncio.sleep(0.1)
+    assert turn.run_ended_by is None
+
+    lost.set()
+    done, _ = await asyncio.wait({stopping}, timeout=10)
+    assert done and turn.run_ended_by is asyncio.CancelledError

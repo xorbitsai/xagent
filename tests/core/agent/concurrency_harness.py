@@ -266,6 +266,7 @@ class FakeRuntime:
         invoke: Any,
         *,
         tool_call: dict[str, Any] | None = None,
+        tool: Any = None,
         stamp_tool_call: Any = None,
     ) -> Any:
         result = invoke()

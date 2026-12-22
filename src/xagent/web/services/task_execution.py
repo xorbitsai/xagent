@@ -6669,6 +6669,11 @@ class BackgroundTaskManager:
         """
         return self._stop_signals.get(task_id)
 
+    def end_stop_tool_waits(self) -> None:
+        """Let no stop in this process wait for running tools any longer."""
+        for signal in self._stop_signals.values():
+            signal.end_tool_wait()
+
     async def cancel_task(
         self,
         task_id: int,

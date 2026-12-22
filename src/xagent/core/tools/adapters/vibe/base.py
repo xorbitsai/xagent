@@ -111,7 +111,9 @@ class ToolMetadata(BaseModel):
     # with other concurrency-safe tools in the same turn (idempotent, no
     # process-global side effects, independent of other tools' results in the
     # same turn). ``read_only`` implies ``concurrency_safe`` (enforced where the
-    # metadata is constructed).
+    # metadata is constructed). A stop that lets running tools finish reads
+    # ``read_only`` too: it cuts such a call at once and records that the call
+    # produced nothing (``core.agent.turn_stop``).
     read_only: bool = False
     concurrency_safe: bool = False
     # What a *remote* MCP server's own annotations claimed about this tool's

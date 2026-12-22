@@ -7549,6 +7549,7 @@ class ReActPattern(AgentPattern):
                             tool_call, tools, context=context, timing=timing
                         ),
                         tool_call=tool_call,
+                        tool=self._match_tool(tool_call["name"], tools),
                         stamp_tool_call=timing.stamp,
                         **hint,
                     )

@@ -8,7 +8,12 @@ from ..retrieval_metering import (
     record_embedding_usage,
     reported_tokens,
 )
-from .base import BaseEmbedding
+from .base import (
+    BaseEmbedding,
+    EmbeddingTimeout,
+    normalize_embedding_timeout,
+    resolve_embedding_request_timeout,
+)
 
 
 class DashScopeEmbedding(BaseEmbedding):
@@ -25,6 +30,7 @@ class DashScopeEmbedding(BaseEmbedding):
         dimension: Optional[int] = None,
         instruct: Optional[str] = None,
         model_id: str = "",
+        timeout: Optional[EmbeddingTimeout] = None,
     ):
         """
         Initialize DashScope embedding client.
@@ -36,6 +42,8 @@ class DashScopeEmbedding(BaseEmbedding):
             dimension: Embedding dimension (default: None)
             instruct: Optional instruction for embedding context
             model_id: Configured model id recorded on usage rows
+            timeout: Optional HTTP request timeout in seconds as a scalar or
+                ``(connect, read)`` tuple (defaults to ``(10.0, 30.0)``)
         """
         self.model = model
         self.model_id = model_id
@@ -46,6 +54,7 @@ class DashScopeEmbedding(BaseEmbedding):
         )
         self.dimension = dimension
         self.instruct = instruct
+        self.timeout: tuple[float, float] = normalize_embedding_timeout(timeout)
         self._session: Optional[requests.Session] = None
 
     def _get_session(self) -> requests.Session:
@@ -117,7 +126,10 @@ class DashScopeEmbedding(BaseEmbedding):
                 payload["parameters"]["instruct"] = final_instruct
 
             try:
-                response = session.post(self.base_url, json=payload)
+                request_timeout = resolve_embedding_request_timeout(self.timeout)
+                response = session.post(
+                    self.base_url, json=payload, timeout=request_timeout
+                )
                 response.raise_for_status()
 
                 # Each sub-batch is its own billed call, so its own row.

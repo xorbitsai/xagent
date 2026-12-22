@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import MINYEAR, datetime, timezone
 from typing import Any, Collection, List, Mapping, Optional
 
@@ -12,6 +15,25 @@ from .scope_columns import (
     encode_scope_dims,
     scope_dim_element,
 )
+
+# Per-lookup cache of query embedding outcomes (including ``None`` after a
+# timeout or provider failure) shared across a multi-category lookup.
+_lookup_query_embedding_cache: ContextVar[
+    dict[tuple[int, str], Optional[list[float]]] | None
+] = ContextVar("memory_lookup_query_embedding_cache", default=None)
+
+
+@contextmanager
+def memory_lookup_embedding_cache() -> Iterator[None]:
+    """Reuse per-query embedding outcomes across one multi-category lookup."""
+    if _lookup_query_embedding_cache.get() is not None:
+        yield
+        return
+    token = _lookup_query_embedding_cache.set({})
+    try:
+        yield
+    finally:
+        _lookup_query_embedding_cache.reset(token)
 
 
 class MemoryScopeTooBroadError(ValueError):

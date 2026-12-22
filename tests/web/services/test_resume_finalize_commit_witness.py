@@ -19,6 +19,9 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from tests.web.services.interaction_rollout_policy_shared import (
+    legacy_rollout_policy as legacy_rollout_policy,
+)
 from tests.web.services.test_execution_event_signals import (
     metric_reader as metric_reader_fixture,
 )

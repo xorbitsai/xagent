@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import mimetypes
@@ -60,6 +61,19 @@ def test_read_labels_by_id_returns_the_label(monkeypatch):
 
     assert result == {"status": "success", "label": {"id": "L1", "name": "Receipts"}}
     users.labels.return_value.get.assert_called_once_with(userId="me", id="L1")
+
+
+def test_send_messages_description_states_actions_without_a_prompt():
+    tools = asyncio.run(gmail.mcp.list_tools())
+    tool = next(t for t in tools if t.name == "gmail_send_messages")
+    description = " ".join((tool.description or "").split())
+
+    # Assert whole phrases, so a weakened description cannot pass on a stray word.
+    assert "never asks for confirmation" in description
+    assert 'action="send" sends each message directly' in description
+    assert 'the default action="draft" saves' in description
+    assert "Follow the host's approval" in description
+    assert "interactive user confirmation" not in description
 
 
 def test_send_messages_without_attachments_still_works(monkeypatch):

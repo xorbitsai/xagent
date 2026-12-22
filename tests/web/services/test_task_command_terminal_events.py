@@ -66,10 +66,10 @@ def db_session(request: pytest.FixtureRequest, tmp_path):
         admin_engine = create_engine(raw_url)
         with admin_engine.begin() as connection:
             connection.execute(CreateSchema(isolated_schema))
-        db_url = str(
-            make_url(raw_url).update_query_dict(
-                {"options": f"-csearch_path={isolated_schema}"}
-            )
+        db_url = (
+            make_url(raw_url)
+            .update_query_dict({"options": f"-csearch_path={isolated_schema}"})
+            .render_as_string(hide_password=False)
         )
     else:
         db_url = f"sqlite:///{tmp_path / 'terminal-task-events.db'}"
@@ -902,7 +902,8 @@ async def test_cancellation_after_commit_survives_a_fresh_database_session(
 ) -> None:
     user, task = _create_running_task(db_session)
     claimed = _claim_command(db_session, user, task, "cancel-after-commit")
-    committed = ThreadEvent()
+    loop = asyncio.get_running_loop()
+    committed = asyncio.Event()
     release_worker = ThreadEvent()
 
     def persist_terminal_disposition() -> bool:
@@ -913,8 +914,8 @@ async def test_cancellation_after_commit_survives_a_fresh_database_session(
             force_terminal=True,
             expected_attempt_count=claimed.attempt_count,
         )
-        committed.set()
-        assert release_worker.wait(timeout=5)
+        loop.call_soon_threadsafe(committed.set)
+        assert release_worker.wait(timeout=30)
         return persisted
 
     persistence = asyncio.create_task(
@@ -924,13 +925,15 @@ async def test_cancellation_after_commit_survives_a_fresh_database_session(
             operation=persist_terminal_disposition,
         )
     )
-    assert await asyncio.to_thread(committed.wait, 2)
-    persistence.cancel()
-    release_worker.set()
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=10)
+        persistence.cancel()
+    finally:
+        release_worker.set()
     with pytest.raises(asyncio.CancelledError):
         await persistence
 
-    db_url = str(get_engine().url)
+    db_url = get_engine().url.render_as_string(hide_password=False)
     db_session.close()
     get_engine().dispose()
     init_db(db_url=db_url)

@@ -80,6 +80,8 @@ const ciSummaryFailurePropagationCommands = [
   "}",
   'check_flag "code" "${{ needs.changes.outputs.code }}"',
   'check_flag "frontend" "${{ needs.changes.outputs.frontend }}"',
+  'check_flag "e2e" "${{ needs.changes.outputs.e2e }}"',
+  'check_flag "milvus" "${{ needs.changes.outputs.milvus }}"',
   'check_flag "full" "${{ needs.changes.outputs.full }}"',
   'exit "$failed"',
 ] as const

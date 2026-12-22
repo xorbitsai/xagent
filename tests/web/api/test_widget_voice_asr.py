@@ -144,7 +144,7 @@ def asr_model(voice, monkeypatch):
 
 
 @pytest.fixture
-def asr(voice, asr_model, monkeypatch):
+def asr_session(voice, asr_model, monkeypatch):
     reset_share_rate_limiter()
     resolve = AsyncMock(wraps=widget_voice.resolve_widget_transcription_model)
     monkeypatch.setattr(widget_api, "resolve_widget_transcription_model", resolve)
@@ -155,9 +155,6 @@ def asr(voice, asr_model, monkeypatch):
     monkeypatch.setattr(speech_streams, "reserve_asr", reserve)
     clock = [0.0]
     monkeypatch.setattr(speech_streams, "_now", lambda: clock[0])
-    # A session the code under test fails to end must not wait the full
-    # first-frame and audio timeout before the test fails.
-    monkeypatch.setattr(speech_streams, "_IO_TIMEOUT", 2.0)
     scopes: list[tuple[Any, ...]] = []
     real_scope = speech_streams.usage_scope
 
@@ -186,6 +183,14 @@ def asr(voice, asr_model, monkeypatch):
     assert speech_streams._guest_sessions.by_entity == {}
     assert speech_streams._guest_sessions.by_visitor == {}
     assert release_hold.socket_write_count == 0
+
+
+@pytest.fixture
+def asr(asr_session, monkeypatch):
+    # Fail promptly on missing close frames. Tests that keep several sockets
+    # open across handshakes use asr_session with the normal idle timeout.
+    monkeypatch.setattr(speech_streams, "_IO_TIMEOUT", 2.0)
+    return asr_session
 
 
 def _untouched(asr) -> None:
@@ -439,7 +444,7 @@ def test_widget_voice_connect_gate_storage_errors_refuse(asr, monkeypatch, metho
 
 
 @pytest.mark.parametrize("cap", ["global", "per_entity", "per_visitor"])
-def test_widget_voice_concurrency_caps(asr, monkeypatch, cap):
+def test_widget_voice_concurrency_caps(asr_session, monkeypatch, cap):
     variables = {
         "global": "XAGENT_WIDGET_VOICE_MAX_SESSIONS",
         "per_entity": "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY",
@@ -448,11 +453,11 @@ def test_widget_voice_concurrency_caps(asr, monkeypatch, cap):
     for name in variables.values():
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(variables[cap], "2")
-    with _connect(asr.guest) as first, _connect(asr.guest) as second:
+    with _connect(asr_session.guest) as first, _connect(asr_session.guest) as second:
         _start(first)
         _start(second)
         assert speech_streams._guest_sessions.total == 2
-        with _connect(asr.guest) as third:
+        with _connect(asr_session.guest) as third:
             third.send_json(START)
             frames, closed = _until_closed(third)
         assert frames == [
@@ -460,10 +465,10 @@ def test_widget_voice_concurrency_caps(asr, monkeypatch, cap):
         ]
         assert closed == (1008, "Voice is busy")
         # The refused session reserved no budget.
-        assert asr.reserve.call_count == 2
+        assert asr_session.reserve.call_count == 2
         first.send_json({"type": "close"})
         _until_closed(first)
-        with _connect(asr.guest) as again:
+        with _connect(asr_session.guest) as again:
             _start(again)
             again.send_json({"type": "close"})
             _until_closed(again)
@@ -471,16 +476,16 @@ def test_widget_voice_concurrency_caps(asr, monkeypatch, cap):
         _until_closed(second)
 
 
-def test_voice_global_concurrency_counts_widget_entries_only(asr, monkeypatch):
+def test_voice_global_concurrency_counts_widget_entries_only(asr_session, monkeypatch):
     monkeypatch.setenv("XAGENT_WIDGET_VOICE_MAX_SESSIONS", "1")
-    login = _protocols(asr.voice.admin)
+    login = _protocols(asr_session.voice.admin)
     with both_client.websocket_connect(LOGIN_PATH, subprotocols=login) as signed_in:
         _start(signed_in, {"type": "start", "model_id": "live"})
         # A signed-in session takes no guest slot.
         assert speech_streams._guest_sessions.total == 0
-        with _connect(asr.guest, both_client) as guest:
+        with _connect(asr_session.guest, both_client) as guest:
             _start(guest)
-            with _connect(asr.guest, both_client) as refused:
+            with _connect(asr_session.guest, both_client) as refused:
                 refused.send_json(START)
                 _, closed = _until_closed(refused)
             assert closed == (1008, "Voice is busy")
@@ -672,12 +677,15 @@ def test_widget_voice_asr_budget_full_audio_settles_at_the_limit(asr):
         frame = b"\x00\x00" * 32000
         for _ in range(150):
             ws.send_bytes(frame)
-        ws.close()
-    assert asr.model.closed.wait(5)
-    for _ in range(500):
-        if set(_asr_counts().values()) == {600}:
-            break
-        asr.model.closed.wait(0.01)
+            # Let the fake provider finish each frame before the client
+            # closes, including the last one at the exact budget limit.
+            assert ws.receive_json()["type"] == "partial"
+            assert ws.receive_json()["type"] == "final"
+        ws.send_json({"type": "close"})
+        _, closed = _until_closed(ws)
+        assert closed[0] == 1000
+    assert asr.model.closed.is_set()
+    assert len(asr.model.sessions[0].audio) == 150
     # 150 frames of 64000 bytes at 8 kHz is exactly 600 seconds.
     assert set(_asr_counts().values()) == {600}
 

@@ -9,6 +9,9 @@ import pytest
 
 from tests.web.services.channel_delivery_shared import database_url as database_url
 from tests.web.services.channel_delivery_shared import selected as selected
+from tests.web.services.interaction_rollout_policy_shared import (
+    legacy_rollout_policy as legacy_rollout_policy,
+)
 from xagent.web.models.chat_message import TaskChatMessage
 from xagent.web.models.database import get_session_local
 from xagent.web.models.task import Task, TaskStatus

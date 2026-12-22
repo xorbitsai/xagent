@@ -342,6 +342,13 @@ def validate_interaction_rollout_at_startup() -> InteractionRolloutPolicy:
                     "error before assuming this configuration is wrong."
                 )
 
+        # ``native`` with a non-empty source list starts. Two cases of native
+        # publication are still open and must be resolved before any
+        # deployment enables it (#4389): a resumed run that waits again
+        # without a publishable question leaves the answered question's row
+        # active, so the read surface keeps showing it; and a resumed run
+        # that rests paused cannot be resumed while that row is active. See
+        # task_clarification_publication.py.
         if mode == "native" and not tokens:
             raise InteractionRolloutConfigError(
                 f"{INTERACTION_PROTOCOL_MODE}=native requires at least one "
@@ -573,8 +580,9 @@ def evaluate_native_publication(
 
     Never opens a transaction, writes a row, resolves a resume anchor, or
     takes a lock -- it only answers the yes/no question, never acts on the
-    answer. That boundary is what lets this gate exist with zero production
-    callers and full unit coverage.
+    answer. Its one production caller is ``publish_native_clarification_no_commit``,
+    which the three finalizers that settle a waiting run call; that caller acts on the
+    answer, and this boundary keeps the gate a yes/no question.
     """
     policy = _require_policy()
 

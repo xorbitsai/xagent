@@ -55,35 +55,30 @@ jobs:
       checks: read
       # paths-filter defaults its `token` input to github.token, and any
       # non-empty token sends it down the pulls.listFiles API path rather than
-      # git diff. Without this scope that call is a 403, the step throws, and
-      # every pull request fails here. Fail-closed, but total -- do not drop it.
+      # git diff. Without this scope every PR falls back to all suites.
       pull-requests: read
     outputs:
       # 'true' for a full run, 'false' for the quick run of a pull request
       # that is not approved yet. See "Decide what this run covers".
       full: ${{ steps.scope.outputs.full }}
-      # Non-pull_request events (merge_group, workflow_dispatch)
-      # never filter. The merge queue is the last gate before main and has to
-      # behave exactly as it did before this job existed, which also makes it
-      # the safety net for anything the pull-request filters get wrong.
-      #
-      # `!= 'false'` rather than `== 'true'` so that a missing or empty filter
-      # output lands on "run everything" instead of silently skipping. The
-      # literal-value assertion in ci-summary is the other half of that guard.
-      #
-      # The changed_files clauses are the third: pulls.listFiles caps at 3000
-      # files and paths-filter never checks the rows it got against that count.
-      # `== null` is not redundant -- an absent count compares as 0.
+      # Only a complete list for this PR revision can narrow the run.
+      # All other events, including the merge queue, always run every suite.
       code: >-
-        ${{ github.event_name != 'pull_request'
-        || github.event.pull_request.changed_files == null
-        || github.event.pull_request.changed_files > 3000
+        ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review')
+        || steps.verify.outputs.complete != 'true'
         || steps.filter.outputs.code != 'false' }}
       frontend: >-
-        ${{ github.event_name != 'pull_request'
-        || github.event.pull_request.changed_files == null
-        || github.event.pull_request.changed_files > 3000
+        ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review')
+        || steps.verify.outputs.complete != 'true'
         || steps.filter.outputs.frontend != 'false' }}
+      e2e: >-
+        ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review')
+        || steps.verify.outputs.complete != 'true'
+        || steps.filter.outputs.e2e != 'false' }}
+      milvus: >-
+        ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review')
+        || steps.verify.outputs.complete != 'true'
+        || steps.filter.outputs.milvus != 'false' }}
 
     steps:
       # The organization shares 60 standard runners across every repository,
@@ -162,11 +157,14 @@ jobs:
           echo "full=${full}" >> "$GITHUB_OUTPUT"
           echo "Full CI: ${full}"
 
-      # No checkout: on pull_request the action reads the changed file list from
+      # No checkout: on PRs and reviews the action reads the change list from
       # the API, so this job never materialises the branch's code.
       - name: Filter changed paths
         id: filter
-        if: github.event_name == 'pull_request'
+        if: >-
+          steps.scope.outputs.full == 'true' &&
+          (github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
+        continue-on-error: true
         # Pinned by commit rather than by tag. This action decides whether the
         # test suite runs at all, so a hijacked tag here would silently disable
         # the only required check on the repository.
@@ -177,6 +175,8 @@ jobs:
           # `some` quantifier does not mean that.
           predicate-quantifier: 'some-with-excludes'
           filters: |
+            all_paths:
+              - '**'
             code:
               - '**'
               - '!docs/**'
@@ -208,6 +208,73 @@ jobs:
               # never touching a rule above (PR #1848 review).
               - 'src/xagent/**'
               - '.github/workflows/ci.yml'
+            # Exclude only known unrelated paths. New/shared code, test
+            # helpers, lockfiles and CI changes default to both suites.
+            e2e:
+              - '**'
+              - '!docs/**'
+              - '!assets/**'
+              - '!*.md'
+              - '!frontend/**'
+              - '!tests/architecture/**'
+              - '!tests/alembic/**'
+              - '!tests/migrations/**'
+              - '!tests/web/services/**'
+              - '!tests/web/connector_checks/**'
+              - '!src/xagent/web/connector_checks/**'
+              - '!tests/web/tools/**'
+              - '!src/xagent/web/composio_apps.py'
+              - '!tests/web/api/**'
+              - '!tests/web_integration/**'
+              - '!tests/core/tools/core/RAG_tools/**'
+              - '!src/xagent/web/tools/mcp/jira*.py'
+              - '!src/xagent/web/tools/mcp/google_sheets.py'
+            milvus:
+              - '**'
+              - '!docs/**'
+              - '!assets/**'
+              - '!*.md'
+              - '!frontend/**'
+              - '!tests/architecture/**'
+              - '!tests/alembic/**'
+              - '!tests/migrations/**'
+              - '!tests/web/services/**'
+              - '!tests/web/connector_checks/**'
+              - '!src/xagent/web/connector_checks/**'
+              - '!tests/web/tools/**'
+              - '!src/xagent/web/composio_apps.py'
+              - '!tests/e2e/**'
+              - '!src/xagent/web/channels/**'
+              - '!src/xagent/web/tools/mcp/**'
+              - '!src/xagent/web/connector_probes.py'
+              - '!src/xagent/web/services/channel_*.py'
+              - '!src/xagent/web/services/*_channel_*.py'
+              - '!src/xagent/web/api/speech.py'
+              - '!src/xagent/web/api/admin_widget_voice.py'
+
+      - name: Verify the filtered pull request revision
+        id: verify
+        if: steps.filter.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LISTED: ${{ steps.filter.outputs.all_paths_count }}
+        run: |
+          # Review payloads can lack changed_files. Check the live revision
+          # after pagination. Renames count twice in paths-filter, so fall
+          # back to all suites on a mismatch instead of trusting a partial list.
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+             jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" --arg listed "$LISTED" '
+               .head.sha == $head and .base.sha == $base and
+               (.changed_files | type == "number" and . > 0 and . <= 3000) and
+               (.changed_files | tostring) == $listed' >/dev/null; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Cannot verify the changed files. Running all suites."
+          fi
 
   prepare-deepdoc-cache:
     name: Prepare Deepdoc Cache
@@ -412,6 +479,16 @@ jobs:
         working-directory: ./frontend
         run: npm ci
 
+      - name: Identify the pre-commit interpreter
+        id: python
+        run: echo "version=$(.venv/bin/python -VV | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pre-commit hook environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
       - name: Run pre-commit
         shell: bash
         run: |
@@ -426,14 +503,17 @@ jobs:
       # validating those outputs must not be skippable by them.
       - name: Run CI contract tests
         shell: bash
-        run: python3 -m uv run python -m pytest tests/test_ci_summary_contract.py tests/test_e2e_ci_shards_contract.py -q
+        run: >-
+          python3 -m uv run python -m pytest tests/test_ci_summary_contract.py
+          tests/test_e2e_ci_shards_contract.py tests/test_ci_quick_run_contract.py
+          tests/test_ci_optimization_contract.py tests/test_pr_label_policy.py -q
 
   pytest-fast:
     name: Pytest Fast (${{ matrix.name }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     runs-on: ubuntu-latest
     # Unsharded, the web leg's test step took 35-40 minutes and set the length
     # of the whole run, so it is split six ways by `--shard` (whole files,
-    # balanced on test count; see tests/shared/ci_shard_plugin.py). Hung tests
+    # balanced by estimated cost; see tests/shared/ci_shard_plugin.py). Hung tests
     # are cut by pytest-timeout (300 s per test), not by this limit.
     timeout-minutes: 30
     # Full runs only; see "Decide what this run covers".
@@ -552,10 +632,9 @@ jobs:
           set -e
           python3 -m uv run python -m pytest ${{ matrix.paths }} ${{ matrix.shard && format('--shard={0}', matrix.shard) || '' }} -m "not slow and not postgresql" -n 4 --dist=loadscope -v --durations=30
 
-      # On every web shard: two tests, seconds each, and keyed on the leg name
-      # so the CI contract can check the guard against a declared leg.
+      # These two node IDs are independent of the sharded selection.
       - name: Run privileged writable sandbox tests
-        if: needs.changes.outputs.code == 'true' && (matrix.name == 'web')
+        if: needs.changes.outputs.code == 'true' && (matrix.name == 'web' && matrix.shard == '1/6')
         shell: bash
         run: |
           set -e
@@ -921,41 +1000,47 @@ jobs:
       # gets its own Milvus. `rest` picks up any file not named elsewhere;
       # tests/test_e2e_ci_shards_contract.py checks each file runs exactly once.
       matrix:
-        include:
-          - shard: kb-handles
-            paths: >-
-              tests/core/tools/core/RAG_tools/kb/test_collection_handle_contract.py
-              tests/core/tools/core/RAG_tools/kb/test_milvus_analyzer.py
-              tests/core/tools/core/RAG_tools/kb/test_milvus_storage.py
-          - shard: kb-writes
-            paths: >-
-              tests/core/tools/core/RAG_tools/kb/test_milvus_commit.py
-              tests/core/tools/core/RAG_tools/kb/test_milvus_delete.py
-              tests/web/api/test_kb_milvus_rollback.py
-          - shard: rest
-            paths: >-
-              tests/core/tools/core/RAG_tools
-              tests/web_integration
-              --ignore=tests/core/tools/core/RAG_tools/kb/test_collection_handle_contract.py
-              --ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_analyzer.py
-              --ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_storage.py
-              --ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_commit.py
-              --ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_delete.py
+        # Keep a single reporting leg when this suite is out of scope.
+        include: >-
+          ${{ fromJSON(needs.changes.outputs.milvus == 'false' &&
+            '[{"shard":"skip"}]' ||
+            '[
+              {"shard": "kb-handles", "paths": [
+                "tests/core/tools/core/RAG_tools/kb/test_collection_handle_contract.py",
+                "tests/core/tools/core/RAG_tools/kb/test_milvus_analyzer.py",
+                "tests/core/tools/core/RAG_tools/kb/test_milvus_storage.py"
+              ]},
+              {"shard": "kb-writes", "paths": [
+                "tests/core/tools/core/RAG_tools/kb/test_milvus_commit.py",
+                "tests/core/tools/core/RAG_tools/kb/test_milvus_delete.py",
+                "tests/web/api/test_kb_milvus_rollback.py"
+              ]},
+              {"shard": "rest", "paths": [
+                "tests/core/tools/core/RAG_tools",
+                "tests/web_integration",
+                "--ignore=tests/core/tools/core/RAG_tools/kb/test_collection_handle_contract.py",
+                "--ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_analyzer.py",
+                "--ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_storage.py",
+                "--ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_commit.py",
+                "--ignore=tests/core/tools/core/RAG_tools/kb/test_milvus_delete.py"
+              ]}
+            ]') }}
+
     env:
       MILVUS_URI: http://localhost:19530
       XAGENT_REQUIRE_MILVUS: "1"
 
     steps:
       - name: Skip tests
-        if: needs.changes.outputs.code != 'true'
-        run: echo "Docs-only change; no code paths touched."
+        if: needs.changes.outputs.milvus != 'true'
+        run: echo "No changes affecting Milvus."
 
       - name: Checkout code
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         uses: actions/checkout@v7
 
       - name: Start Milvus standalone
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         shell: bash
         run: |
           set -e
@@ -969,7 +1054,7 @@ jobs:
           docker compose up -d --wait --wait-timeout 300 milvus
 
       - name: Ensure uv is available
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         shell: bash
         run: |
           set -e
@@ -981,28 +1066,28 @@ jobs:
           python3 -m uv --version || uv --version
 
       - name: Create virtual environment (if not exists)
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         shell: bash
         run: |
           set -e
           python3 -m uv venv --python 3.12
 
       - name: Install dependencies
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         shell: bash
         run: |
           set -e
           python3 -m uv sync --extra milvus
 
       - name: Run Milvus tests
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.milvus == 'true'
         shell: bash
         run: |
           set -e
-          python3 -m uv run python -m pytest ${{ matrix.paths }} -m milvus -v
+          python3 -m uv run python -m pytest ${{ join(matrix.paths, ' ') }} -m milvus -v
 
       - name: Show Milvus logs
-        if: needs.changes.outputs.code == 'true' && failure()
+        if: needs.changes.outputs.milvus == 'true' && failure()
         shell: bash
         run: |
           touch .env
@@ -1022,42 +1107,49 @@ jobs:
       # Every shared-execution test cold-starts its own web and worker hosts,
       # so the suite is split by file, balanced on recorded file durations.
       matrix:
-        include:
-          - shard: shared-execution
-            paths: tests/e2e/test_shared_execution.py
-          - shard: shared-happy-paths
-            paths: >-
-              tests/e2e/test_shared_happy_paths.py
-              tests/e2e/test_shared_gmail.py
-              tests/e2e/test_shared_network_recovery.py
-          - shard: auto-resume
-            paths: >-
-              tests/e2e/test_shared_auto_resume.py
-              tests/e2e/test_shared_sdk_auto_resume.py
-          - shard: outage
-            paths: >-
-              tests/e2e/test_shared_channel_auto_resume.py
-              tests/e2e/test_shared_provider_outage.py
-              tests/e2e/test_shared_database_outage.py
-          - shard: shared-channels
-            paths: tests/e2e/test_shared_channels.py
-          - shard: rest
-            paths: >-
-              tests/e2e
-              --ignore=tests/e2e/test_shared_channels.py
-              --ignore=tests/e2e/test_shared_execution.py
-              --ignore=tests/e2e/test_shared_happy_paths.py
-              --ignore=tests/e2e/test_shared_gmail.py
-              --ignore=tests/e2e/test_shared_network_recovery.py
-              --ignore=tests/e2e/test_shared_auto_resume.py
-              --ignore=tests/e2e/test_shared_channel_auto_resume.py
-              --ignore=tests/e2e/test_shared_provider_outage.py
-              --ignore=tests/e2e/test_shared_database_outage.py
-              --ignore=tests/e2e/test_shared_sdk_auto_resume.py
+        # Keep a single reporting leg when this suite is out of scope.
+        include: >-
+          ${{ fromJSON(needs.changes.outputs.e2e == 'false' &&
+            '[{"shard":"skip"}]' ||
+            '[
+              {"shard": "shared-execution", "paths": [
+                "tests/e2e/test_shared_execution.py"
+              ]},
+              {"shard": "shared-happy-paths", "paths": [
+                "tests/e2e/test_shared_happy_paths.py",
+                "tests/e2e/test_shared_gmail.py",
+                "tests/e2e/test_shared_network_recovery.py"
+              ]},
+              {"shard": "auto-resume", "paths": [
+                "tests/e2e/test_shared_auto_resume.py",
+                "tests/e2e/test_shared_sdk_auto_resume.py"
+              ]},
+              {"shard": "outage", "paths": [
+                "tests/e2e/test_shared_channel_auto_resume.py",
+                "tests/e2e/test_shared_provider_outage.py",
+                "tests/e2e/test_shared_database_outage.py"
+              ]},
+              {"shard": "shared-channels", "paths": [
+                "tests/e2e/test_shared_channels.py"
+              ]},
+              {"shard": "rest", "paths": [
+                "tests/e2e",
+                "--ignore=tests/e2e/test_shared_channels.py",
+                "--ignore=tests/e2e/test_shared_execution.py",
+                "--ignore=tests/e2e/test_shared_happy_paths.py",
+                "--ignore=tests/e2e/test_shared_gmail.py",
+                "--ignore=tests/e2e/test_shared_network_recovery.py",
+                "--ignore=tests/e2e/test_shared_auto_resume.py",
+                "--ignore=tests/e2e/test_shared_channel_auto_resume.py",
+                "--ignore=tests/e2e/test_shared_provider_outage.py",
+                "--ignore=tests/e2e/test_shared_database_outage.py",
+                "--ignore=tests/e2e/test_shared_sdk_auto_resume.py"
+              ]}
+            ]') }}
 
     services:
       redis:
-        image: redis:7-alpine
+        image: ${{ needs.changes.outputs.e2e == 'true' && 'redis:7-alpine' || '' }}
         ports:
           - 6379:6379
         options: >-
@@ -1071,15 +1163,15 @@ jobs:
 
     steps:
       - name: Skip tests
-        if: needs.changes.outputs.code != 'true'
-        run: echo "Docs-only change; no code paths touched."
+        if: needs.changes.outputs.e2e != 'true'
+        run: echo "No changes affecting E2E."
 
       - name: Checkout code
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         uses: actions/checkout@v7
 
       - name: Ensure uv is available
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         shell: bash
         run: |
           set -e
@@ -1091,7 +1183,7 @@ jobs:
           python3 -m uv --version || uv --version
 
       - name: Create virtual environment
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         shell: bash
         run: |
           set -e
@@ -1100,31 +1192,31 @@ jobs:
           $_UV venv --python 3.12
 
       - name: Install dependencies
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         shell: bash
         run: |
           set -e
           python3 -m uv sync --group test
 
       - name: Verify Docker
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         run: docker version
 
       - name: Pull e2e service images
         # Retry service images before pytest so registry failures surface here
         # instead of as confusing Docker daemon errors inside e2e fixtures.
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         shell: bash
         run: |
           set -e
           .github/scripts/docker-pull-retry.sh cgr.dev/chainguard/minio postgres:17-bookworm
 
       - name: Run e2e tests
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.e2e == 'true'
         shell: bash
         run: |
           set -e
-          python3 -m uv run python -m pytest ${{ matrix.paths }} --run-special -v --durations=20
+          python3 -m uv run python -m pytest ${{ join(matrix.paths, ' ') }} --run-special -v --durations=20
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -1371,6 +1463,8 @@ jobs:
 
           check_flag "code" "${{ needs.changes.outputs.code }}"
           check_flag "frontend" "${{ needs.changes.outputs.frontend }}"
+          check_flag "e2e" "${{ needs.changes.outputs.e2e }}"
+          check_flag "milvus" "${{ needs.changes.outputs.milvus }}"
           check_flag "full" "${{ needs.changes.outputs.full }}"
 
           exit "$failed"

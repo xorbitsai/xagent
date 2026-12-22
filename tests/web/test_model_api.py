@@ -3464,7 +3464,9 @@ class TestModelAPI:
 
         embed_body = {"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 1}}
         rerank_body = {"results": [{"index": 0}], "usage": {"total_tokens": 4}}
-        session = SimpleNamespace(headers={}, post=lambda url, json: ok(embed_body))
+        session = SimpleNamespace(
+            headers={}, post=lambda url, json, timeout=None: ok(embed_body)
+        )
         with (
             patch(
                 "xagent.core.model.embedding.openai.OpenAIEmbedding._get_session",
@@ -3508,7 +3510,7 @@ class TestModelAPI:
 
         release, delivered = threading.Event(), threading.Event()
 
-        def slow_ok(url, json):
+        def slow_ok(url, json, timeout=None):
             # The provider answers (and bills) after the probe gave up.
             release.wait(5)
             response = real_requests.Response()

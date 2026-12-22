@@ -21,6 +21,8 @@ worker may finish after the caller has timed out.
 Registered calls in scope require a complete execution identity and connector
 ref. A paused call that required dispatch policy also requires a host resolver
 on replay, even on a new worker with no request-local binding.
+The wrapper reports the target's metadata except for concurrency safety,
+which is disabled process-wide while any registration is installed.
 
 Hosts that need gating must therefore bind ``task_source`` at their own entry
 point. A host that registers a gate for ``"slack"`` but forgets to bind
@@ -75,16 +77,21 @@ if the durable marker was already acknowledged.
    ledger froze at approval time, and refuse on mismatch. Until it does, the
    "approved call == executed call" property is *not* enforced anywhere.
 
-3. **Treat missing adapter identity as non-reusable.** When present,
-   :attr:`GatedCall.adapter_operation_id` and
+3. **Treat missing adapter identity as non-reusable and verify it at resume.**
+   When present, :attr:`GatedCall.adapter_operation_id` and
    :attr:`GatedCall.adapter_connection_fingerprint` identify the raw operation
    and connection the adapter will dispatch. The gate forwards only evidence the
    adapter supplies; ``None`` means the host must use one-time approval rather
    than infer identity from the model-facing tool alias or stored configuration.
-   These values are observed before the decision: the resume callback receives
-   no raw identity for the selected replay target (resume may rebuild tools), so
-   a host cannot compare its frozen identity with the actual replay target
-   through the resume hook.
+   At resume, the gate re-observes the selected replay target's adapter identity
+   and exposes it on :class:`MCPApprovalReplayExecutor` (before dispatch) and on
+   :class:`MCPApprovalReplayContext` (during dispatch), alongside the separate
+   read-only :attr:`MCPApprovalReplayExecutor.dispatch_allowed` signal (which
+   is ``False`` when reading adapter identity raised). A host must reconcile
+   any prior durable outcome first, then verify both
+   :attr:`MCPApprovalReplayExecutor.dispatch_allowed` and any frozen identity
+   values before persisting or acknowledging a fresh dispatch marker, refusing
+   if either check fails.
 
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
@@ -121,10 +128,20 @@ Two consequences a host must plan for.
 that selects Slack/Telegram/Feishu without also selecting the web UI, because
 both are ``"internal"``. Registering ``"internal"`` gates the entire default
 surface of the deployment - every web chat turn as well as every channel turn.
-A host that wants to gate one tenant or one channel flow must therefore
-**stamp a distinct ``Task.source`` on the tasks it creates** and register that
-value. This is the supported way to scope the gate; there is no per-channel
-registration key.
+A host that wants to gate one tenant or one channel flow can either **stamp a
+distinct ``Task.source`` on the tasks it creates** and register that value, or
+(when a source such as ``"external"`` is shared across tenants or kept
+installed during a feature-flag rollback) supply a zero-argument ambient
+:data:`ActiveHook` via ``is_active`` on :func:`register_mcp_approval_gate`.
+Neither ``is_active`` nor ``applies_to`` is consulted by
+:meth:`MCPApprovalGateTool.resume_user_interaction`: once a call was paused
+under a gating source, its pending interaction stays resumable after a scope or
+feature-flag rollback as long as the matching source registration remains
+installed. Note that while any registration remains installed (even when
+``is_active()`` returns ``False``), :attr:`MCPApprovalGateTool.metadata`
+reports ``concurrency_safe=False`` globally for every wrapped MCP tool, so
+parallel MCP tool batching stays disabled for hosts with parallel tool
+execution enabled.
 
 **A nested sub-agent run is not covered by the parent's registration.** An
 ``AgentTool`` delegation builds a fresh execution context with no inherited
@@ -133,8 +150,12 @@ registration key.
 failure), so a child cannot pause for approval even in principle. Rather than
 let a delegated run dispatch governed connector writes outside the parent's
 approval scope, ``AgentTool`` refuses to materialize MCP tools for a child
-whose parent source has a registration, and reports them to the model as
-unavailable. A parent whose source is unregistered is unaffected.
+whose parent source has an active registration, and reports them to the model
+as unavailable. When the parent's source uses ``is_active``, nested delegation
+evaluates that zero-argument ambient predicate (never call-level
+``applies_to``), failing closed whenever it raises. A parent with no bound
+execution context, an unregistered source, or a source whose ``is_active()``
+returns ``False`` is unaffected.
 """
 
 from __future__ import annotations
@@ -231,10 +252,13 @@ class ToolCallExecutionContext:
     pattern: ExecutionPattern
     react_step_id: str | None = None
     dag_step_id: str | None = None
+    invocation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_call_id:
             raise ValueError("tool_call_id must not be empty")
+        if self.invocation_id is not None and not self.invocation_id.strip():
+            raise ValueError("invocation_id must not be blank when provided")
 
     def is_complete(self) -> bool:
         """Whether the host has every identity needed for a durable decision."""
@@ -249,6 +273,22 @@ class ToolCallExecutionContext:
                 or (self.pattern == "dag" and self.dag_step_id)
             )
         )
+
+
+def _validate_adapter_identity(
+    operation_id: str | None,
+    connection_fingerprint: str | None,
+) -> None:
+    validate_adapter_identity_value(
+        operation_id,
+        "adapter_operation_id",
+        MAX_ADAPTER_OPERATION_ID_LENGTH,
+    )
+    validate_adapter_identity_value(
+        connection_fingerprint,
+        "adapter_connection_fingerprint",
+        MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+    )
 
 
 def _undeclared_hint() -> MCPWriteHint:
@@ -269,8 +309,9 @@ class GatedCall:
     ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are optional
     evidence from the wrapped adapter about the call it will dispatch. They are
     ``None`` when the adapter cannot prove them; a host must then fall back to
-    one-time approval. They describe the pre-decision target and are not
-    re-observed at resume.
+    one-time approval. At resume, the gate re-observes these attributes on the
+    selected replay target and exposes them on
+    :class:`MCPApprovalReplayExecutor` and :class:`MCPApprovalReplayContext`.
     """
 
     connector_ref: ConnectorRef
@@ -284,15 +325,9 @@ class GatedCall:
     adapter_connection_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
-        validate_adapter_identity_value(
+        _validate_adapter_identity(
             self.adapter_operation_id,
-            "adapter_operation_id",
-            MAX_ADAPTER_OPERATION_ID_LENGTH,
-        )
-        validate_adapter_identity_value(
             self.adapter_connection_fingerprint,
-            "adapter_connection_fingerprint",
-            MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
         )
 
     @classmethod
@@ -376,6 +411,7 @@ class GateDecision:
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
 ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
+ActiveHook = Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -405,6 +441,14 @@ class MCPApprovalReplayContext:
     interaction_id: str
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
+    adapter_operation_id: str | None = None
+    adapter_connection_fingerprint: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_adapter_identity(
+            self.adapter_operation_id,
+            self.adapter_connection_fingerprint,
+        )
 
 
 # Host policy is independent of interactive approval. Read at dispatch, never
@@ -468,6 +512,9 @@ class MCPApprovalReplayExecutor:
     performs the acknowledgement immediately before connector dispatch. The
     capability is created for one resume interaction and becomes unusable when
     that resume finishes, so it cannot opt another interaction into dispatch.
+    Check :attr:`dispatch_allowed` before recording a fresh dispatch marker;
+    when ``False``, only reconciliation of prior durable outcomes is safe and
+    awaiting the executor is refused.
     """
 
     def __init__(
@@ -476,15 +523,43 @@ class MCPApprovalReplayExecutor:
         execute: Callable[[Mapping[str, Any]], Any],
         loop: asyncio.AbstractEventLoop,
         authorization: _ReplayAuthorization | None = None,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
+        dispatch_allowed: bool = True,
     ) -> None:
+        _validate_adapter_identity(
+            adapter_operation_id,
+            adapter_connection_fingerprint,
+        )
         self._authorization = authorization
         self._used = False
         self._execute = execute
         self._loop = loop
+        self._adapter_operation_id = adapter_operation_id
+        self._adapter_connection_fingerprint = adapter_connection_fingerprint
+        self._dispatch_allowed = bool(dispatch_allowed)
         self._dispatch_acknowledged = ThreadEvent()
         self._dispatch_notification = asyncio.Event()
         self._lifecycle_lock = RLock()
         self._active = True
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        """Raw adapter operation id observed on the selected replay target."""
+
+        return self._adapter_operation_id
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        """Adapter connection fingerprint observed on the selected replay target."""
+
+        return self._adapter_connection_fingerprint
+
+    @property
+    def dispatch_allowed(self) -> bool:
+        """Whether fresh connector dispatch is permitted on this executor."""
+
+        return self._dispatch_allowed
 
     def acknowledge_dispatch(self) -> None:
         """Mark the host's durable transition into non-retryable dispatch.
@@ -522,6 +597,10 @@ class MCPApprovalReplayExecutor:
         with self._lifecycle_lock:
             if not self._active or self._used:
                 raise RuntimeError("approval replay executor is no longer available")
+            if not self._dispatch_allowed:
+                raise RuntimeError(
+                    "MCP adapter identity is unavailable; fresh dispatch is refused"
+                )
             self._used = True
         return await _ensure_awaitable(self._execute(arguments))
 
@@ -539,6 +618,7 @@ class _RegisteredHooks:
     dispatch_observe_seconds: float
     applies_to: ScopeHook | None = None
     resolve_replay_policy: ReplayPolicyResolver | None = None
+    is_active: ActiveHook | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -560,8 +640,18 @@ def register_mcp_approval_gate(
     dispatch_observe_seconds: float | None = None,
     applies_to: ScopeHook | None = None,
     resolve_replay_policy: ReplayPolicyResolver | None = None,
+    is_active: ActiveHook | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
+
+    ``is_active()`` is an optional zero-argument synchronous predicate
+    reflecting stable ambient host scope (such as a process rollout flag or a
+    host-bound ``ContextVar`` spanning the entire run, never per-call or
+    per-step state). Both first-dispatch gating and nested delegation
+    (:func:`has_approval_gate_for_source`) consult it; returning exactly
+    ``False`` treats the registration as inactive for new calls and nested
+    delegation, while anything else, including an exception, fails closed and
+    keeps it active. Resume is never gated by ``is_active``.
 
     ``resolve_replay_policy(interaction_id, execution_context)`` restores a
     required policy from the original request (see Host contract). The
@@ -570,7 +660,7 @@ def register_mcp_approval_gate(
 
     ``applies_to(context, tool_name, connector_ref)`` is an optional
     synchronous scope predicate for interactive approval, evaluated after
-    dispatch policy. Exactly ``False`` skips interactive approval, as
+    dispatch policy and ``is_active``. Exactly ``False`` skips interactive approval, as
     if the source were unregistered; anything else, including an exception,
     keeps it in scope. Resume is never scoped: a paused interaction is already
     in scope.
@@ -604,6 +694,10 @@ def register_mcp_approval_gate(
         not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
     ):
         raise TypeError("applies_to must be a synchronous callable")
+    if is_active is not None and (
+        not callable(is_active) or inspect.iscoroutinefunction(is_active)
+    ):
+        raise TypeError("is_active must be a synchronous callable")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     if dispatch_observe_seconds is not None and (
@@ -629,6 +723,7 @@ def register_mcp_approval_gate(
             dispatch_observe_seconds=resolved_observe_seconds,
             applies_to=applies_to,
             resolve_replay_policy=resolve_replay_policy,
+            is_active=is_active,
         )
     return handle
 
@@ -649,6 +744,22 @@ def _registration_for(task_source: str | None) -> _RegisteredHooks | None:
         return _REGISTRATIONS.get(task_source) if task_source is not None else None
 
 
+def _registration_is_active(registration: _RegisteredHooks) -> bool:
+    if registration.is_active is None:
+        return True
+    try:
+        active = registration.is_active()
+    except Exception:
+        logger.warning(
+            "MCP approval gate is_active predicate failed for source=%r; "
+            "treating registration as active",
+            registration.handle.task_source,
+            exc_info=True,
+        )
+        return True
+    return active is not False
+
+
 def has_approval_gate_for_source(task_source: str | None) -> bool:
     """Whether calls bound to ``task_source`` are subject to an approval gate.
 
@@ -660,11 +771,15 @@ def has_approval_gate_for_source(task_source: str | None) -> bool:
     parent's scope. ``None`` is never gated, matching dispatch.
 
     Deliberately ignores ``applies_to``: the delegating call's tool identity
-    is unknown here, and a child cannot pause, so a scoped source stays
-    refused rather than risk an unapproved dispatch.
+    is unknown here, and a child cannot pause, so a call-scoped source stays
+    refused rather than risk an unapproved dispatch. Consults ``is_active``
+    when configured, failing closed on any exception.
     """
 
-    return _registration_for(task_source) is not None
+    registration = _registration_for(task_source)
+    if registration is None:
+        return False
+    return _registration_is_active(registration)
 
 
 def _has_registrations() -> bool:
@@ -1249,7 +1364,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         self, context: ToolCallExecutionContext | None
     ) -> _RegisteredHooks | None:
         registration = _registration_for(context.task_source if context else None)
-        if registration is None or registration.applies_to is None:
+        if registration is None:
+            return None
+        if not _registration_is_active(registration):
+            return None
+        if registration.applies_to is None:
             return registration
         try:
             in_scope = registration.applies_to(context, self.name, self._connector_ref)
@@ -1419,6 +1538,27 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if context is None or not context.is_complete() or self._connector_ref is None:
             return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
+        identity_unavailable = False
+        replay_operation_id: str | None = None
+        replay_connection_fingerprint: str | None = None
+        try:
+            replay_operation_id = self.adapter_operation_id
+            replay_connection_fingerprint = self.adapter_connection_fingerprint
+        except Exception:
+            identity_unavailable = True
+            replay_operation_id = None
+            replay_connection_fingerprint = None
+            logger.warning(
+                "MCP approval resume could not read adapter identity; consulting "
+                "host resume in reconcile-only mode for tool=%s task_id=%s "
+                "tool_call_id=%s interaction_id=%s",
+                self.name,
+                context.task_id,
+                context.tool_call_id,
+                interaction_id,
+                exc_info=True,
+            )
+
         connector_ref = self._connector_ref
         requires_policy = interaction_id.startswith(
             f"{_GATED_INTERACTION_PREFIX}:{_POLICY_TAG}"
@@ -1454,6 +1594,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 interaction_id=host_interaction_id,
                 arguments_sha256=canonical.arguments_sha256,
                 execution_context=context,
+                adapter_operation_id=replay_operation_id,
+                adapter_connection_fingerprint=replay_connection_fingerprint,
             )
             token = _CURRENT_REPLAY_CONTEXT.set(replay)
             try:
@@ -1476,6 +1618,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
             execute=execute,
             loop=asyncio.get_running_loop(),
             authorization=authorization,
+            adapter_operation_id=replay_operation_id,
+            adapter_connection_fingerprint=replay_connection_fingerprint,
+            dispatch_allowed=not identity_unavailable,
         )
 
         try:
@@ -1510,7 +1655,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 interaction_id,
                 exc_info=True,
             )
-            if executor.dispatch_acknowledged:
+            if executor.dispatch_acknowledged or identity_unavailable:
                 return ToolInteractionSettlement.dispatch_unknown(
                     error=(
                         "The connector call may have reached the external system. "

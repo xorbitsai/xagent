@@ -148,10 +148,127 @@ async def test_a_registered_source_stops_the_write_at_the_gate() -> None:
     assert execution.run_id == "run-1"
     assert execution.turn_id == "turn-1"
     assert execution.tool_call_id == "call-1"
+    assert execution.invocation_id is not None and len(execution.invocation_id) > 0
     assert seen[0].connector_ref.to_wire() == {
         "connector_type": "mcp",
         "connector_id": 41,
     }
+
+
+@pytest.mark.asyncio
+async def test_reused_provider_tool_call_id_gets_distinct_invocation_id_across_resume() -> (
+    None
+):
+    """Two distinct writes reusing a provider tool_call_id in one resumed run carry
+    distinct durable invocation_ids, while resume replays the first call's invocation_id
+    even across a full checkpoint rebuild."""
+    from xagent.core.agent.context import ExecutionContext
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.agent.runtime import PatternRuntime
+    from xagent.core.tools.user_interaction import ToolInteractionSettlement
+
+    gated_calls: list[GatedCall] = []
+    resumed_contexts: list[tuple[str, Any]] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        gated_calls.append(call)
+        return GateDecision.require_approval(f"iid-{len(gated_calls)}")
+
+    async def resume(
+        *,
+        interaction_id: str,
+        response: str,
+        connector_ref: Any,
+        tool_name: str,
+        execution_context: Any,
+        executor: Any,
+    ) -> ToolInteractionSettlement:
+        resumed_contexts.append((interaction_id, execution_context))
+        executor.acknowledge_dispatch()
+        result = await executor({"text": f"resumed-{interaction_id}"})
+        return ToolInteractionSettlement.succeeded(result)
+
+    handle = register_mcp_approval_gate(task_source="slack", gate=gate, resume=resume)
+    target = _ConnectorWrite()
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+    try:
+        first_context = ExecutionContext(
+            execution_id="task-248033",
+            metadata={"task_source": "slack", "run_id": "run-1"},
+        )
+        first_context.add_user_message("Publish twice.", metadata={"turn_id": "turn-1"})
+        first_pattern = ReActPattern(max_iterations=3)
+        first_runtime = PatternRuntime(execution_id="task-248033")
+        paused1 = await first_pattern.run(
+            context=first_context,
+            tools=[gated],
+            llm=_ScriptedLLM(
+                [
+                    {
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "function": {
+                                    "name": "mcp_LinkedIn_create_post",
+                                    "arguments": '{"text":"first"}',
+                                },
+                            }
+                        ]
+                    }
+                ]
+            ),
+            runtime=first_runtime,
+        )
+        assert paused1["status"] == "waiting_for_user"
+        assert len(gated_calls) == 1
+        inv1 = gated_calls[0].execution_context.invocation_id
+        assert inv1 is not None
+
+        checkpoint = next(
+            cp
+            for cp in reversed(first_runtime.checkpoints)
+            if cp["label"] == "waiting_for_user"
+        )
+        restored_context = ExecutionContext.from_dict(checkpoint["context"])
+        restored_context.add_user_message("approve", metadata={"turn_id": "turn-2"})
+        restored_pattern = ReActPattern(max_iterations=3)
+        restored_pattern.load_state(checkpoint["pattern_state"])
+        restored_runtime = PatternRuntime(execution_id="task-248033")
+
+        paused2 = await restored_pattern.run(
+            context=restored_context,
+            tools=[gated],
+            llm=_ScriptedLLM(
+                [
+                    {
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "function": {
+                                    "name": "mcp_LinkedIn_create_post",
+                                    "arguments": '{"text":"second"}',
+                                },
+                            }
+                        ]
+                    }
+                ]
+            ),
+            runtime=restored_runtime,
+        )
+        assert paused2["status"] == "waiting_for_user"
+        assert len(resumed_contexts) == 1
+        assert resumed_contexts[0][0] == "iid-1"
+        assert resumed_contexts[0][1].tool_call_id == "call-1"
+        assert resumed_contexts[0][1].invocation_id == inv1
+
+        assert len(gated_calls) == 2
+        inv2 = gated_calls[1].execution_context.invocation_id
+        assert inv2 is not None
+        assert gated_calls[1].execution_context.tool_call_id == "call-1"
+        assert inv2 != inv1
+        assert target.calls == [{"text": "resumed-iid-1"}]
+    finally:
+        unregister_mcp_approval_gate(handle)
 
 
 @pytest.mark.asyncio

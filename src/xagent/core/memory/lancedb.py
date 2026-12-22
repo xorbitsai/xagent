@@ -22,7 +22,12 @@ from ..model.public_requests import (
 )
 from ..tools.core.RAG_tools.LanceDB.schema_manager import _safe_close_table
 from ..utils.lancedb_sql import sql_and, sql_string_in, sql_string_literal
-from .base import MemoryStore, comparable_timestamp, validate_scope_delete
+from .base import (
+    MemoryStore,
+    _lookup_query_embedding_cache,
+    comparable_timestamp,
+    validate_scope_delete,
+)
 from .core import MemoryNote, MemoryResponse
 from .retrieval_compatibility import DEFAULT_STREAM_BATCH_SIZE, stream_lexical_top_k
 from .schema_migration import (
@@ -398,18 +403,24 @@ class LanceDBMemoryStore(MemoryStore):
         if not self._embedding_model or not text.strip():
             return None
 
+        cache = _lookup_query_embedding_cache.get()
+        cache_key = (id(self), text)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+
+        result_vector: Optional[list[float]] = None
         try:
             result = self._embedding_model.encode(text)
             # encode should return list[float] for single text input
             if isinstance(result, list):
                 if len(result) > 0 and isinstance(result[0], list):
                     # Got list[list[float]], return the first embedding
-                    return result[0]
+                    result_vector = result[0]
                 elif len(result) > 0 and isinstance(result[0], (int, float)):
                     # Got list[float], return as is
-                    return result  # type: ignore[return-value]
-            logger.warning(f"Unexpected embedding result format: {type(result)}")
-            return None
+                    result_vector = result  # type: ignore[assignment]
+            if result_vector is None:
+                logger.warning(f"Unexpected embedding result format: {type(result)}")
         except Exception as e:
             # A provider timeout must not put the user's query in the log, but
             # the failure keeps its safe category: a credentials failure and a
@@ -419,7 +430,9 @@ class LanceDBMemoryStore(MemoryStore):
                 type(e).__name__,
                 _embedding_failure_category(e),
             )
-            return None
+        if cache is not None:
+            cache[cache_key] = result_vector
+        return result_vector
 
     def _current_embedding_dim(self) -> Optional[int]:
         """Return the vector dimension the store currently produces, or None.

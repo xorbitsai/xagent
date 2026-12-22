@@ -40,7 +40,7 @@ progress_ws_router = APIRouter()
 # broadcaster = progress_broadcaster
 
 
-def _owned_task_progress(task_id: str, user_id: object) -> Optional[TaskProgress]:
+def _owned_task_progress(task_id: str, user_id: int) -> Optional[TaskProgress]:
     """Return the task only when it exists and belongs to ``user_id``.
 
     Task ids are derived from collection names and paths, so they are
@@ -50,7 +50,7 @@ def _owned_task_progress(task_id: str, user_id: object) -> Optional[TaskProgress
     task_progress = get_progress_manager().get_task_progress(task_id)
     if task_progress is None or task_progress.user_id is None:
         return None
-    if str(task_progress.user_id) != str(user_id):
+    if task_progress.user_id != user_id:
         return None
     return task_progress
 
@@ -173,7 +173,7 @@ async def get_task_progress(
     try:
         # One 404 for missing, ownerless and foreign tasks, so the reply does
         # not reveal whether an id exists.
-        task_progress = _owned_task_progress(task_id, user.id)
+        task_progress = _owned_task_progress(task_id, int(user.id))
         if task_progress is None:
             raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 

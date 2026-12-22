@@ -56,6 +56,7 @@ class EmbeddingModelAdapter(BaseEmbedding):
                 base_url=self.model_config.base_url,
                 dimension=self.model_config.dimension,
                 model_id=model_id,
+                timeout=self.model_config.timeout,
             )
         elif provider == "dashscope":
             return DashScopeEmbedding(
@@ -65,6 +66,7 @@ class EmbeddingModelAdapter(BaseEmbedding):
                 dimension=self.model_config.dimension,
                 instruct=self.model_config.instruct,
                 model_id=model_id,
+                timeout=self.model_config.timeout,
             )
         elif provider == "xinference":
             return XinferenceEmbedding(

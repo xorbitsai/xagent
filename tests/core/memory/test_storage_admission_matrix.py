@@ -3,6 +3,7 @@ import math
 import multiprocessing
 import multiprocessing.connection
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import lancedb  # type: ignore
@@ -89,33 +90,12 @@ def _admit(connection, **kwargs):
     )
 
 
-def _admit_after_lock_attempt(database_path, events):
-    original_lock = storage_admission.FileLock
-
-    class SignalingLock:
-        def __init__(self, *args, **kwargs):
-            self._lock = original_lock(*args, **kwargs)
-
-        def __enter__(self):
-            # Probe before blocking so the parent learns whether admission
-            # actually contends for the lock it holds, rather than inferring
-            # it from how long the child took to get here.
-            try:
-                self._lock.acquire(timeout=0)
-            except Timeout:
-                events.send("contended")
-                return self._lock.__enter__()
-            events.send("uncontended")
-            return self._lock
-
-        def __exit__(self, *args):
-            return self._lock.__exit__(*args)
-
-    storage_admission.FileLock = SignalingLock
-    # Generous enough that a loaded runner cannot exhaust it while the parent
-    # creates the table; the parent releases the lock on every path.
-    outcome = _admit(lancedb.connect(database_path), lock_timeout=300)
-    events.send(outcome.state.value)
+def _hold_admission_lock(path, events):
+    # Only the lock needs a second process. Keep all native LanceDB work
+    # in the pytest worker, including the table creation during contention.
+    with FileLock(path, timeout=300):
+        events.send("locked")
+        assert events.poll(300) and events.recv() == "release"
 
 
 def test_supported_version_atomic_null_vectors_marker_and_bounded_scan(
@@ -356,35 +336,44 @@ def test_absent_leaves_only_coordination_lock_and_pagination_finds_late_table(tm
     assert _admit(paged).state is StorageAdmissionState.ADMITTED
 
 
-def test_absent_admission_waits_for_lifecycle_lock(tmp_path):
-    database_path = tmp_path / "lifecycle-race"
-    connection = lancedb.connect(database_path)
+def test_absent_admission_waits_for_lifecycle_lock(tmp_path, monkeypatch):
+    connection = lancedb.connect(tmp_path / "lifecycle-race")
     admission_path = lancedb_lock_path(connection, "memories", "admission")
     context = multiprocessing.get_context("spawn")
-    events, child_events = context.Pipe(duplex=False)
+    events, child_events = context.Pipe()
     process = context.Process(
-        target=_admit_after_lock_attempt,
-        args=(str(database_path), child_events),
+        target=_hold_admission_lock, args=(admission_path, child_events)
     )
 
+    @contextmanager
+    def observe_contention(*args, **kwargs):
+        lock = FileLock(*args, **kwargs)
+        # Prove admission contends on the exact lock held by the child.
+        # Create the table before releasing it so an early absence check fails.
+        with pytest.raises(Timeout):
+            lock.acquire(timeout=0)
+        table = connection.create_table(
+            "memories",
+            pa.table({"id": ["created"], "text": ["text"], "metadata": ["{}"]}),
+        )
+        _safe_close_table(table)
+        events.send("release")
+        with lock:
+            yield
+
+    monkeypatch.setattr(storage_admission, "FileLock", observe_contention)
+    process.start()
+    child_events.close()
     try:
-        with FileLock(admission_path):
-            process.start()
-            child_events.close()
-            # Wake on the child's lock probe or on its exit, whichever comes
-            # first, so a slow spawn under parallel load only delays the test.
-            # The timeout is a hang guard, not a speed budget.
-            multiprocessing.connection.wait([events, process.sentinel], timeout=300)
-            assert events.poll() and events.recv() == "contended"
-            table = connection.create_table(
-                "memories",
-                pa.table({"id": ["created"], "text": ["text"], "metadata": ["{}"]}),
-            )
-            _safe_close_table(table)
+        multiprocessing.connection.wait([events, process.sentinel], timeout=300)
+        assert events.poll() and events.recv() == "locked"
+        assert (
+            _admit(connection, lock_timeout=300).state is StorageAdmissionState.ADMITTED
+        )
         process.join(300)
         assert process.exitcode == 0
-        assert events.recv() == StorageAdmissionState.ADMITTED.value
     finally:
+        events.close()
         if process.is_alive():
             process.terminate()
             process.join(5)

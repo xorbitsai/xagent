@@ -203,6 +203,15 @@ def _insufficient_quota_error() -> Exception:
     )
 
 
+def _rate_limit_with_body(body: dict[str, object]) -> Exception:
+    response = httpx.Response(429, request=REQUEST)
+    return openai.RateLimitError(
+        "Key limit exceeded",
+        response=response,
+        body=body,
+    )
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -212,10 +221,57 @@ def _insufficient_quota_error() -> Exception:
             RuntimeError("OpenAI rate limit exceeded: quota"),
             _insufficient_quota_error(),
         ),
+        _rate_limit_with_body(
+            {"code": "insufficient_balance", "type": "insufficient_balance"}
+        ),
+        _rate_limit_with_body(
+            {
+                "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                "type": "rate_limit_error",
+                "message": "Token budget exceeded",
+            }
+        ),
+        _rate_limit_with_body(
+            {
+                "code": "api_key_token_budget_exceeded",
+                "type": "rate_limit_error",
+                "message": "Token budget exceeded",
+            }
+        ),
+        _rate_limit_with_body(
+            {
+                "error": {
+                    "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                    "type": "rate_limit_error",
+                    "param": None,
+                    "message": "Token budget exceeded",
+                }
+            }
+        ),
+        _provider_error_from(
+            _rate_limit_with_body(
+                {
+                    "code": "API_KEY_TOKEN_BUDGET_EXCEEDED",
+                    "type": "rate_limit_error",
+                    "message": "Token budget exceeded",
+                }
+            ),
+            status=429,
+        ),
         _chained(RuntimeError("chat failed"), _status_error(402, "pay up")),
         _chained(RuntimeError("chat failed"), _status_error(401, "bad key")),
     ],
-    ids=["quota", "quota_wrapped", "payment_required", "credential_wrapped"],
+    ids=[
+        "quota",
+        "quota_wrapped",
+        "insufficient_balance",
+        "xinference_token_budget_uppercase",
+        "xinference_token_budget_lowercase",
+        "xinference_token_budget_nested",
+        "xinference_token_budget_provider_wrapped",
+        "payment_required",
+        "credential_wrapped",
+    ],
 )
 def test_quota_and_credential_refusals_are_terminal(error: BaseException) -> None:
     assert classify_run_failure(error) is None
@@ -229,6 +285,43 @@ def test_plain_rate_limit_stays_resumable() -> None:
         RuntimeError("OpenAI rate limit exceeded: slow down"), _rate_limit_error()
     )
     assert classify_run_failure(wrapped) is InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _rate_limit_with_body(
+            {
+                "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                "type": "rate_limit_error",
+                "message": "Rate limit exceeded",
+            }
+        ),
+        _rate_limit_with_body(
+            {
+                "error": {
+                    "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                    "type": "rate_limit_error",
+                    "param": None,
+                    "message": "Rate limit exceeded",
+                }
+            }
+        ),
+        _provider_error_from(
+            _rate_limit_with_body(
+                {
+                    "code": "API_KEY_RATE_LIMIT_EXCEEDED",
+                    "type": "rate_limit_error",
+                    "message": "Rate limit exceeded",
+                }
+            ),
+            status=429,
+        ),
+    ],
+    ids=["direct", "nested", "provider_wrapped"],
+)
+def test_xinference_api_key_rate_limit_stays_resumable(error: BaseException) -> None:
+    assert classify_run_failure(error) is InterruptionReason.LLM_UNAVAILABLE
 
 
 def test_classifier_walks_explicit_cause_chain() -> None:

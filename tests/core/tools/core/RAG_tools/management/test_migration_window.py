@@ -148,6 +148,16 @@ def _assert_one_winner_each(names: list[str], outcomes: list[list[Any]]) -> None
         assert rows[0]["owner"] == winners[0]
 
 
+def test_new_migration_table_is_created_with_its_insert_guard() -> None:
+    state_module._ensure_table(_conn())
+
+    # The first published version must be ready for concurrent claims.
+    guards = _rows(state_module._INSERT_GUARD)
+    assert len(guards) == 1
+    assert guards[0]["state"] == IDLE
+    assert guards[0]["owner"] is None
+
+
 def test_concurrent_first_claims_have_exactly_one_winner() -> None:
     names = [f"fresh{i}" for i in range(4)]
 

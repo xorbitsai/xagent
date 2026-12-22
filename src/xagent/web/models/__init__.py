@@ -1,5 +1,5 @@
 from .actor_mcp_connection import ActorMCPServerConnection
-from .actor_oauth_flow import ActorOAuthFlowState
+from .actor_oauth_flow import ActorOAuthFlowState, ActorScopeRequest
 from .agent import Agent
 from .agent_api_key import AgentApiKey
 from .agent_version import AgentVersion
@@ -70,6 +70,7 @@ __all__ = [
     "ExpiredTaskTombstone",
     "Base",
     "ActorOAuthFlowState",
+    "ActorScopeRequest",
     "ActorMCPServerConnection",
     "get_engine",
     "get_db",

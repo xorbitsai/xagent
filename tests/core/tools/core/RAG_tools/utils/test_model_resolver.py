@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from typing import Dict
+from unittest.mock import Mock, patch
 
 import pytest
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.exc import OperationalError as SAOperationalError
 
 from xagent.core.model.chat.basic.base import BaseLLM
-from xagent.core.model.embedding.base import BaseEmbedding
+from xagent.core.model.embedding.base import (
+    DEFAULT_EMBEDDING_READ_TIMEOUT,
+    DEFAULT_EMBEDDING_TIMEOUT,
+    BaseEmbedding,
+)
 from xagent.core.model.model import (
     ChatModelConfig,
     EmbeddingModelConfig,
@@ -292,6 +297,42 @@ class TestResolveEmbeddingAdapter:
         assert cfg.id == "env-model"
         assert cfg.dimension == 1536
         assert isinstance(adapter, BaseEmbedding)
+
+    def test_resolve_embedding_env_fallback_inherits_default_embedding_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Env fallback inherits the 30s embedding default unless explicitly overridden."""
+        monkeypatch.setattr(model_resolver, "_get_or_init_model_hub", lambda: None)
+        monkeypatch.setenv("DASHSCOPE_EMBEDDING_MODEL", "env-model")
+        monkeypatch.setenv("DASHSCOPE_API_KEY", "env-key")
+        monkeypatch.delenv("DASHSCOPE_EMBEDDING_TIMEOUT", raising=False)
+        monkeypatch.delenv("DASHSCOPE_TIMEOUT", raising=False)
+
+        cfg, adapter = model_resolver.resolve_embedding_adapter(model_id=None)
+        assert cfg.timeout == DEFAULT_EMBEDDING_READ_TIMEOUT
+
+        mock_response = Mock()
+        mock_response.raise_for_status.return_value = None
+        mock_response.json.return_value = {
+            "output": {"embeddings": [{"embedding": [0.1, 0.2]}]}
+        }
+        with patch("requests.Session.post", return_value=mock_response) as mock_post:
+            assert adapter.encode("Hello") == [0.1, 0.2]
+            assert mock_post.call_args.kwargs["timeout"] == DEFAULT_EMBEDDING_TIMEOUT
+
+        # Explicit overrides still take priority: timeout_sec > DASHSCOPE_EMBEDDING_TIMEOUT > DASHSCOPE_TIMEOUT.
+        monkeypatch.setenv("DASHSCOPE_TIMEOUT", "45")
+        cfg_generic, _ = model_resolver.resolve_embedding_adapter(model_id=None)
+        assert cfg_generic.timeout == 45.0
+
+        monkeypatch.setenv("DASHSCOPE_EMBEDDING_TIMEOUT", "20")
+        cfg_specific, _ = model_resolver.resolve_embedding_adapter(model_id=None)
+        assert cfg_specific.timeout == 20.0
+
+        cfg_explicit, _ = model_resolver.resolve_embedding_adapter(
+            model_id=None, timeout_sec=12.0
+        )
+        assert cfg_explicit.timeout == 12.0
 
     def test_resolve_embedding_env_fallback_when_hub_query_fails(
         self, monkeypatch: pytest.MonkeyPatch

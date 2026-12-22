@@ -573,9 +573,10 @@ def gmail_send_messages(
     messages: list[dict], action: str = "draft", account: str | None = None
 ) -> str:
     """
-    Send multiple Gmail messages or save them as drafts. Calling this tool triggers an interactive user confirmation in the UI to choose "Save to drafts" or "Send" before any message is sent.
+    Send multiple Gmail messages. action="send" sends each message directly
+    and the default action="draft" saves them as Gmail drafts. This tool
+    never asks for confirmation. Follow the host's approval instructions.
     messages should be a list of dicts with 'to', 'subject', 'body', and optionally 'cc', 'bcc', 'attachments'.
-    action can be "send" or "draft".
 
     'attachments' is a list of local file paths (e.g. a file exported to the
     task workspace) to attach to that message — each path must be inside an

@@ -388,6 +388,14 @@ class ClaudeLLM(BaseLLM):
                 msg.get("tool_calls") or []
             )
 
+            # OpenAI tool-only turns may omit content or set it to null.
+            # Keep the tool_use blocks so subsequent tool results have a match.
+            if content is None and tool_use_blocks:
+                anthropic_messages.append(
+                    {"role": anthropic_role, "content": tool_use_blocks}
+                )
+                continue
+
             # Handle content
             if isinstance(content, str):
                 if tool_use_blocks:

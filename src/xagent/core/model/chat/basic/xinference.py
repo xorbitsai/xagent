@@ -1,7 +1,9 @@
 """Xinference LLM provider implementation."""
 
 import asyncio
+import json
 import logging
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from ...public_http import is_model_network_policy_error
@@ -14,12 +16,89 @@ from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
 from ..xinference_compat import cache_lifecycle_host_allowed
 from .base import BaseLLM
+from .openai import _is_deepseek_model_name as is_deepseek_model_name
 
 logger = logging.getLogger(__name__)
 
 _MODEL_DISCOVERY_TIMEOUT_SECONDS = 30.0
 # Xinference schedules lower priority values first.
 _INTERACTIVE_PRIORITY_HINT = -1
+# DeepSeek models that always reason. Asking a server to turn their reasoning
+# off only stops it from separating the reasoning from the answer.
+_ALWAYS_REASONING_DEEPSEEK = re.compile(
+    r"(?<![a-z0-9])(?:r1(?!\d)|reasoner|prover)", re.IGNORECASE
+)
+
+
+def _is_switchable_deepseek(model_name: str) -> bool:
+    """Whether the name is a DeepSeek model whose reasoning can be turned off."""
+    return is_deepseek_model_name(model_name) and not (
+        _ALWAYS_REASONING_DEEPSEEK.search(model_name)
+    )
+
+
+_THINKING_SWITCHES = ("thinking", "enable_thinking")
+_THINKING_AMOUNTS = ("thinking_budget", "reasoning_effort")
+
+
+def _template_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The caller's chat-template settings, given as a dict or as JSON text."""
+    template_kwargs = config.get("chat_template_kwargs")
+    if isinstance(template_kwargs, str):
+        try:
+            template_kwargs = json.loads(template_kwargs)
+        except json.JSONDecodeError:
+            return {}
+    return template_kwargs if isinstance(template_kwargs, dict) else {}
+
+
+def _asks_to_think(name: str, value: Any) -> bool:
+    """Whether one request setting asks the model to think."""
+    if name in _THINKING_SWITCHES:
+        return bool(value)
+    if name == "thinking_budget":
+        return type(value) is int and value > 0
+    if name == "reasoning_effort":
+        return value is not None and value != "none"
+    return False
+
+
+def _caller_set_thinking(config: Dict[str, Any]) -> bool:
+    """Whether the caller switched thinking on or off, or asked for some of it."""
+    template_kwargs = _template_kwargs(config)
+    return any(name in template_kwargs for name in _THINKING_SWITCHES) or any(
+        _asks_to_think(name, settings.get(name))
+        for settings in (config, template_kwargs)
+        for name in _THINKING_AMOUNTS
+    )
+
+
+def _drop_thinking_requests(config: Dict[str, Any]) -> None:
+    """Remove every setting that asks for thinking; keep the ones turning it off."""
+    template_kwargs = _template_kwargs(config)
+    kept = {
+        name: value
+        for name, value in template_kwargs.items()
+        if not _asks_to_think(name, value)
+    }
+    if len(kept) != len(template_kwargs):
+        config["chat_template_kwargs"] = kept
+    for name in _THINKING_AMOUNTS:
+        if _asks_to_think(name, config.get(name)):
+            del config[name]
+
+
+def _has_reasoning_text(raw_chunk: Any) -> bool:
+    """Whether a stream chunk carries reasoning text."""
+    chunk = raw_chunk if isinstance(raw_chunk, dict) else dict(raw_chunk)
+    choices = chunk.get("choices")
+    if not choices:
+        return False
+    delta = choices[0].get("delta") or {}
+    return any(
+        isinstance(delta.get(field), str) and delta[field]
+        for field in ("reasoning_content", "reasoning")
+    )
 
 
 async def _await_with_timeout(
@@ -215,6 +294,48 @@ class XinferenceLLM(BaseLLM):
 
         return config
 
+    def _apply_tool_choice_and_thinking(
+        self,
+        config: dict[str, Any],
+        tools: Optional[List[Dict[str, Any]]],
+        tool_choice: Optional[Union[str, Dict[str, Any]]],
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[bool]:
+        """Put ``tool_choice`` in ``config`` and return the thinking switch.
+
+        ``tool_choice`` is sent only with tools: servers reject a forced choice
+        that has none to pick from. The returned switch is ``None`` when the
+        request should leave thinking to the server. A forced call on a DeepSeek
+        model that can switch thinking also removes the caller's own thinking
+        requests from ``config``.
+        """
+        if tools and tool_choice:
+            config["tool_choice"] = tool_choice
+        forces_tool = "tool_choice" in config and tool_choice not in ("auto", "none")
+        switchable_deepseek = _is_switchable_deepseek(self._model_name)
+        drops_thinking = forces_tool and switchable_deepseek
+        if drops_thinking:
+            # Not every Xinference release accepts DeepSeek thinking together
+            # with a forced tool call, so the forced call wins.
+            _drop_thinking_requests(config)
+
+        if thinking is not None:
+            wants_thinking = thinking.get("type") == "enabled" or bool(
+                thinking.get("enable", False)
+            )
+            if not wants_thinking:
+                return False
+        elif not self.supports_thinking_mode:
+            # DeepSeek servers may reason by default, which costs time and
+            # tokens on a model that was not set up for thinking.
+            if switchable_deepseek and not _caller_set_thinking(config):
+                return False
+            return None
+
+        if drops_thinking:
+            return None
+        return True
+
     def _apply_session_affinity(self, config: dict[str, Any]) -> None:
         key = xinference_routing_key.get()
         if self._supports_session_affinity and key is not None:
@@ -300,18 +421,9 @@ class XinferenceLLM(BaseLLM):
             **kwargs,
         )
 
-        # Handle thinking mode
-        enable_thinking = None
-        if thinking is not None:
-            if thinking.get("type") == "enabled" or thinking.get("enable", False):
-                enable_thinking = True
-            elif thinking.get("type") == "disabled" or not thinking.get(
-                "enable", False
-            ):
-                enable_thinking = False
-        elif self.supports_thinking_mode:
-            # Auto-enable thinking mode for models that support it
-            enable_thinking = True
+        enable_thinking = self._apply_tool_choice_and_thinking(
+            generate_config, tools, tool_choice, thinking
+        )
 
         async def call_model() -> Any:
             model_handle = await self._ensure_client()
@@ -535,17 +647,9 @@ class XinferenceLLM(BaseLLM):
             **kwargs,
         )
 
-        # Handle thinking mode
-        enable_thinking = None
-        if thinking is not None:
-            if thinking.get("type") == "enabled" or thinking.get("enable", False):
-                enable_thinking = True
-            elif thinking.get("type") == "disabled" or not thinking.get(
-                "enable", False
-            ):
-                enable_thinking = False
-        elif self.supports_thinking_mode:
-            enable_thinking = True
+        enable_thinking = self._apply_tool_choice_and_thinking(
+            generate_config, tools, tool_choice, thinking
+        )
 
         iterator: Optional[AsyncIterator[Any]] = None
         try:
@@ -623,6 +727,11 @@ class XinferenceLLM(BaseLLM):
                             loop.time() + self.timeout_config.token_interval_timeout
                         )
                     yield parsed_chunk
+                elif _has_reasoning_text(item):
+                    # Reasoning is progress, so it restarts the running limit.
+                    # Before the first payload that stays the first-token limit:
+                    # a server may go quiet while it builds the whole tool call.
+                    next_payload_deadline = loop.time() + timeout
 
             if last_usage and not usage_emitted:
                 self._record_stream_usage(last_usage)

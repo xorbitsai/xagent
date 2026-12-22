@@ -674,17 +674,21 @@ def test_merge_provider_default_scopes_is_idempotent(tmp_path):
 
 
 def test_migration_fields_match_registry():
-    from importlib import import_module
+    from xagent.web.builtin_mcp_registry import (
+        get_builtin_oauth_provider_rows,
+        get_builtin_public_mcp_app_rows,
+    )
 
-    from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
-
-    successor = import_module("xagent.migrations.versions.20261221_slack_user_scopes")
     migration = _load_migration_module()
     registry_row = next(
         r for r in get_builtin_public_mcp_app_rows() if r["app_id"] == "slack"
     )
-    assert migration.CURRENT_SCOPES == successor.PREVIOUS_SCOPES
+    assert migration.CURRENT_SCOPES == registry_row["oauth_scopes"]
     assert migration.CURRENT_DESCRIPTION == registry_row["description"]
+    registry_provider = next(
+        r for r in get_builtin_oauth_provider_rows() if r["provider_name"] == "slack"
+    )
+    assert migration.CURRENT_SCOPES == registry_provider["default_scopes"]
 
 
 def test_previous_fields_match_prior_migrations_current_fields():

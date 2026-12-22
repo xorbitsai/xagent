@@ -49,9 +49,15 @@ PUBLIC_MCP_APPS_TABLE = sa.table(
 
 APP_ID = "slack"
 
-# Freeze the seed at the pre-directory defaults. During Alembic replay the
-# 20261221 revision must apply and record the directory scopes itself, so it
-# can distinguish its own changes from an existing administrator grant.
+# Kept in sync with the current builtin_mcp_registry.py row (not just the
+# scopes present when this migration was first written) so
+# test_seed_rows_match_registry keeps catching drift — see the precedent set
+# by 20260720_seed_docs_slides_hubspot.py's own HubSpot row when its scopes
+# were later expanded in 20260810_add_hubspot_marketing_scopes.py. Existing
+# databases are unaffected (this migration only inserts when the row is
+# absent); the follow-up 20260812_add_slack_history_reactions_files_scopes and
+# 20260825_add_slack_channels_join_scope migrations are what actually upgrade
+# an already-seeded row.
 SLACK_SCOPES = [
     "chat:write",
     "chat:write.public",

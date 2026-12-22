@@ -15480,7 +15480,10 @@ describe("connector waiting occurrence identity", () => {
     },
   })
 
-  const reactTaskEnd = (eventId: string, interactionId: string) => deliver({
+  // Older backends included the full result payload (status, message and
+  // interactions). Current public projections keep only success/status for a
+  // waiting end, so this fixture covers those compatible frames only.
+  const compatReactTaskEnd = (eventId: string, interactionId: string) => deliver({
     event_type: "react_task_end",
     event_id: eventId,
     data: {
@@ -15490,6 +15493,16 @@ describe("connector waiting occurrence identity", () => {
         interactions: connectorInteractions(interactionId),
       },
     },
+  })
+
+  // The public websocket projection of a pattern end that pauses for the user
+  // carries only ``result.success``/``result.status`` (see
+  // public_trace_events.py), so waiting is a failure-shaped result with
+  // ``status: "waiting_for_user"``.
+  const publicWaitingReactTaskEnd = (eventId: string) => deliver({
+    event_type: "react_task_end",
+    event_id: eventId,
+    data: { result: { success: false, status: "waiting_for_user" } },
   })
 
   const taskWaitingForUser = (interactionId: string) => act(() => {
@@ -15543,25 +15556,54 @@ describe("connector waiting occurrence identity", () => {
     // pending state back to A. The end frame keeps its trace but must not
     // append its retired card, which would make the later replay look current.
     elapse(31_000)
-    reactTaskEnd("connect-react-end-a-replay", "interaction-a")
+    compatReactTaskEnd("connect-react-end-a-replay", "interaction-a")
     agentQuestion("connect-question-a-replay", "interaction-a")
     expect(waitingIds()).toEqual(["interaction-b"])
     expect(shownQuestions()).toHaveLength(2)
   })
 
-  it("renders one card for the three producers of the same connector occurrence", () => {
+  it("compatibility: renders one card for the three producers of a full-payload occurrence", () => {
     mount()
 
     agentQuestion("connect-question-a", "interaction-a")
     agentQuestion("connect-question-b", "interaction-b")
     expect(shownQuestions()).toHaveLength(2)
 
-    // All three producers describe occurrence B. Only the first one adds a
-    // bubble; the paired frames settle the same occurrence.
-    reactTaskEnd("connect-react-end-b", "interaction-b")
+    // The full-payload react_task_end and task frame both describe occurrence
+    // B. Only the first one adds a bubble; the paired frames settle the same
+    // occurrence.
+    compatReactTaskEnd("connect-react-end-b", "interaction-b")
     taskWaitingForUser("interaction-b")
     expect(shownQuestions()).toHaveLength(2)
     expect(waitingIds()).toEqual(["interaction-b"])
+  })
+
+  it("keeps a real public waiting react_task_end trace without adding a card", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /><SessionControlsProbe /></AppProvider>)
+
+    const beforeMessages = JSON.parse(screen.getByTestId("messages").textContent || "[]") as unknown[]
+    const beforeTrace = JSON.parse(screen.getByTestId("trace-events").textContent || "[]") as Array<{
+      event_type?: string
+    }>
+    expect(shownQuestions()).toHaveLength(0)
+
+    publicWaitingReactTaskEnd("connect-public-waiting")
+
+    expect(shownQuestions()).toHaveLength(0)
+    expect(waitingIds()).toEqual([])
+    expect(JSON.parse(screen.getByTestId("messages").textContent || "[]")).toHaveLength(
+      beforeMessages.length,
+    )
+    const afterTrace = JSON.parse(screen.getByTestId("trace-events").textContent || "[]") as Array<{
+      event_type?: string
+    }>
+    expect(afterTrace).toHaveLength(beforeTrace.length + 1)
+    expect(afterTrace.filter((event) => event.event_type === "react_task_end")).toHaveLength(1)
+    const { state } = getSessionControls()
+    const endEvent = state.traceEvents.find((event) => event.event_type === "react_task_end")
+    expect(endEvent?.data).toMatchObject({
+      result: { success: false, status: "waiting_for_user" },
+    })
   })
 
   it("distinguishes a batch by its connector ids, not by interaction order", () => {

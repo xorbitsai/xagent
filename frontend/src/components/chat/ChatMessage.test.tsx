@@ -269,6 +269,28 @@ describe("ChatMessage Session file capability", () => {
     expect(screen.getByText(instruction)).toBeInTheDocument()
   })
 
+  it("keeps text beside a fresh custom MCP card and a regular input after connected", () => {
+    const instruction = "Connect Acme"
+    const interactions = [
+      {
+        type: "connect_connector",
+        field: "connect_connector",
+        label: instruction,
+        interaction_id: "fresh-mcp-1",
+        connector: { route: "custom_mcp", name: "Acme", fields: [] },
+      },
+      { type: "text_input", field: "city", label: "City" },
+    ] as never
+    render(<ChatMessage role="assistant" content={instruction} interactions={interactions} />)
+
+    const props = clarificationFormMock.mock.calls.at(-1)?.[0] as {
+      onConnectorConnected?: (interactionId: string) => void
+    }
+    act(() => props.onConnectorConnected?.("fresh-mcp-1"))
+
+    expect(screen.getByText(instruction)).toBeInTheDocument()
+  })
+
   it("passes the resolved file capability to clarification interactions", () => {
     appContextMock.filesDisabled = true
 

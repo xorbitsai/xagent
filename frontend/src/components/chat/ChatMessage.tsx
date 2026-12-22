@@ -615,9 +615,8 @@ export function ChatMessage({
   const isProcessOnlyMessage =
     hasTraceEvents &&
     !isUser &&
-    !visibleContent &&
+    !content &&
     !resultCard &&
-    !hideStaleConnectorInstruction &&
     (
       hasSilencedInterruption ||
       (

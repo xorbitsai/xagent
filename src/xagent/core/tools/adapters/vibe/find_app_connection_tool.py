@@ -71,6 +71,15 @@ class FindAppConnectionResult(BaseModel):
 
 _CONTROL_KEYS = frozenset({"success", "status", "message", "is_error"})
 
+# The connect card is a host surface, so the model must not guess its state.
+# Keep the exact guidance in the successful settlement too: a forced
+# final-answer turn may retain only tool results, not this tool's schema.
+_CONNECTED_CARD_UI_GUIDANCE = (
+    "After a card succeeds, report the app as connected and do not infer "
+    "whether a card is visible, absent or stale."
+)
+_CONNECTED_SETTLEMENT_MESSAGE = f"The app is connected. {_CONNECTED_CARD_UI_GUIDANCE}"
+
 
 def _host_fields(data: Mapping[str, Any] | None) -> dict[str, Any]:
     """Host-supplied result data minus every key the tool result is judged by.
@@ -118,9 +127,8 @@ class FindAppConnectionTool(AbstractBaseTool):
             "If a card is pending and the user needs help, issue a fresh card "
             "when the app is not connected rather than pointing them at UI you "
             "cannot verify is visible or current. If the app is already "
-            "connected, report that instead of showing a card. After a card "
-            "succeeds, report the app as connected and do not infer whether a "
-            "card is visible, absent or stale. The connected app's tools then "
+            "connected, report that instead of showing a card. "
+            f"{_CONNECTED_CARD_UI_GUIDANCE} The connected app's tools then "
             "become available."
         )
 
@@ -242,7 +250,7 @@ class FindAppConnectionTool(AbstractBaseTool):
                     **_host_fields(state.result),
                     "success": True,
                     "status": "connected",
-                    "message": "The app is connected.",
+                    "message": _CONNECTED_SETTLEMENT_MESSAGE,
                 }
             )
         if state.status == "skipped":

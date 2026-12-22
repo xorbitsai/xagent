@@ -15289,3 +15289,228 @@ async def test_tool_call_observation_keeps_the_existing_execution_path(
         llm.calls[int(protocol_retry)]["tools"]
     )
     assert observations[1]["finding_count"] == 0
+
+
+def _control_batch(*calls: tuple[str, Any]) -> dict[str, Any]:
+    return {
+        "content": "",
+        "tool_calls": [
+            {
+                "id": f"call_{index}_{name}",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+            for index, (name, args) in enumerate(calls)
+        ],
+    }
+
+
+_LABELLED_FIELD = {
+    "type": "text_input",
+    "field": "country",
+    "label": "Which country?",
+}
+
+_EMPTY_QUESTIONS: list[dict[str, Any]] = [
+    {},
+    {"message": " \n", "interactions": []},
+    {"message": None},
+    # Interactions serialized as a string publish no field at all.
+    {"interactions": json.dumps([_LABELLED_FIELD])},
+    {"message": "", "interactions": [{"type": "text_input", "field": "country"}]},
+    # Text the user is never shown: an option without a value is dropped, a
+    # text field has no options, and an unknown type is not rendered.
+    {"interactions": [{"type": "select_one", "options": [{"label": "Approve"}]}]},
+    {
+        "interactions": [
+            {"type": "text_input", "options": [{"label": "Approve", "value": "yes"}]}
+        ]
+    },
+    {"interactions": [{**_LABELLED_FIELD, "type": "unknown"}]},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", _EMPTY_QUESTIONS)
+async def test_react_retries_a_question_without_text(args: dict[str, Any]) -> None:
+    pattern, context, runtime, outbound, tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM(
+        [
+            _control_batch(("ask_user_question", args)),
+            _control_batch(
+                ("ask_user_question", {"message": "Which city?", "interactions": []})
+            ),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == "waiting_for_user"
+    assert result["message"] == "Which city?"
+    # The user only ever sees the question that has text.
+    assert [event["message"] for event in outbound.events] == ["Which city?"]
+    retries = [
+        event["data"]
+        for event in tracer.events
+        if event["event_type"] == "action_start_llm"
+        and event["data"].get("phase") == "empty_question_recovery"
+    ]
+    assert [retry["recovery_reason"] for retry in retries] == ["empty_question"]
+
+
+@pytest.mark.asyncio
+async def test_react_fails_when_the_retried_question_is_still_empty() -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(("ask_user_question", {})) for _ in range(2)])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["success"] is False
+    assert result["status"] == "invalid_tool_protocol"
+    assert result["empty_final_answer"] is False
+    assert len(llm.calls) == 2
+    assert outbound.events == []
+    assert pattern.waiting_for_user_request is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"message": "", "interactions": [_LABELLED_FIELD]},
+        {
+            "interactions": [
+                {
+                    "type": "select_one",
+                    "field": "choice",
+                    "options": [{"label": "Approve refund", "value": "approve"}],
+                }
+            ]
+        },
+    ],
+)
+async def test_react_accepts_a_question_whose_text_is_in_its_fields(
+    args: dict[str, Any],
+) -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(("ask_user_question", args))])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == "waiting_for_user"
+    assert len(llm.calls) == 1
+    assert len(outbound.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_react_does_not_wait_on_an_empty_question_after_a_work_tool() -> None:
+    """The work call runs once; the empty question goes back to the model."""
+
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    tool = FakeTool()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("calculator", {"expression": "2+2"}), ("ask_user_question", {})
+            ),
+            final_answer_response("The result is 4."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert result["response"] == "The result is 4."
+    assert tool.calls == [{"expression": "2+2"}]
+    assert not [event for event in outbound.events if event.get("expect_response")]
+    record = pattern._record_for_tool_call_id("call_1_ask_user_question")
+    assert record.status == "failed"
+    assert "without any question text" in record.error
+
+
+@pytest.mark.asyncio
+async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
+    """Work meant to follow the user's reply must not run without one."""
+
+    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    tool = FakeTool()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("ask_user_question", {}), ("calculator", {"expression": "2+2"})
+            ),
+            final_answer_response("Nothing was calculated."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert tool.calls == []
+    assert pattern._record_for_tool_call_id("call_1_calculator").status == "cancelled"
+    assert pattern.pending_tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_react_refuses_an_empty_question_restored_from_a_checkpoint() -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    pattern.status = "acting"
+    pattern.pending_tool_calls = [
+        {"id": "call_resumed", "name": "ask_user_question", "args": {}}
+    ]
+    llm = FakeLLM([final_answer_response("Done.")])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert result["response"] == "Done."
+    assert not [event for event in outbound.events if event.get("expect_response")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_call, status",
+    [
+        (
+            (
+                "final_answer",
+                {
+                    "response_language": "English",
+                    "answer": "All done.",
+                    "outcome": "completed",
+                },
+            ),
+            "completed",
+        ),
+        (("ask_user_question", {"message": "Which city?"}), "waiting_for_user"),
+    ],
+)
+async def test_react_keeps_a_valid_call_ahead_of_an_empty_question(
+    first_call: tuple[str, Any], status: str
+) -> None:
+    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(first_call, ("ask_user_question", {}))])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == status
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_react_sends_a_message_ahead_of_an_empty_question_once() -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("send_message", {"message": "Working on it."}),
+                ("ask_user_question", {}),
+            ),
+            final_answer_response("Done."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["response"] == "Done."
+    assert [e["message"] for e in outbound.events].count("Working on it.") == 1
+    assert not [e for e in outbound.events if e.get("expect_response")]

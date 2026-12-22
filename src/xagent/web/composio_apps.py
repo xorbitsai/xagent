@@ -353,7 +353,7 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         auth_config_env=COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV,
         toolkit_slug=QUICKBOOKS_APP_ID,
         connect_guidance={
-            "before_connect": "QuickBooks Online can read records, run reports, create customers and invoices, and email invoices with confirmation. Reconnect a read-only account to enable these writes.",
+            "before_connect": "Xagent uses QuickBooks Online accounting access to read records, run reports, create customers and invoices, and email invoices with confirmation. Reconnect to enable writes if Xagent previously offered only reads.",
             "not_connected": "QuickBooks was not connected. Choose a QuickBooks Online company you can access and try again.",
         },
         web_start=True,

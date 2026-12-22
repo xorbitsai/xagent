@@ -297,7 +297,7 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
         partial = json.dumps(
             {
                 "status": "success",
-                "entity": entity,
+                **fields,
                 "rows": [summary],
                 "truncated": True,
                 "message": f"{entity} summary only. Advance STARTPOSITION by one. Open QuickBooks for details.",
@@ -647,6 +647,7 @@ def _managed_write(action: str, arguments: dict[str, Any], kind: str) -> str:
     """A lost reply can follow a committed write. Never retry it here."""
     if not _writes_enabled():
         return _error("Reconnect QuickBooks to enable writes.")
+    unknown = "Write outcome unknown. Do not retry before checking QuickBooks."
     try:
         result = composio_tools.execute_tool(
             action, arguments, toolkit="QuickBooks", version=QUICKBOOKS_TOOL_VERSION
@@ -655,6 +656,9 @@ def _managed_write(action: str, arguments: dict[str, Any], kind: str) -> str:
         if exc.status in (400, 401, 403, 404, 422):
             return _error(f"Composio refused the request. {exc}")
     else:
+        if not result.successful and result.error and result.error.strip():
+            # Keep the sanitized diagnostic without implying a retry is safe.
+            return _error(f"{unknown} {result.error.strip()}")
         document = quickbooks_document(result.data)
         record = document.get(kind, document)
         if result.successful and isinstance(record, dict):
@@ -667,7 +671,7 @@ def _managed_write(action: str, arguments: dict[str, Any], kind: str) -> str:
                 return success_with_capped_dict(
                     "result", record, critical_fields={"id": record_id}
                 )
-    return _error("Write outcome unknown. Do not retry before checking QuickBooks.")
+    return _error(unknown)
 
 
 def _managed_create(entity_type: str, fields: dict[str, Any]) -> str:

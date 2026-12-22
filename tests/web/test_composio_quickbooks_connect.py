@@ -52,13 +52,16 @@ class QuickBooksComposio(FakeComposio):
         super().__init__()
         # The connected account's ``state.val``; a test may replace it.
         self.quickbooks_state: Any = {"realmId": REALM}
+        self.company_status = 200
         self.company_info: Any = {"CompanyInfo": {"Id": "1", "CompanyName": "Acme"}}
 
     def request(self, *, method, url, headers, json, timeout):  # noqa: A002
         path = url[len(composio_auth.COMPOSIO_API_BASE_URL) :]
         if method == "POST" and path == "/tools/execute/QUICKBOOKS_GET_COMPANY_INFO":
             self.calls.append((method, path, json))
-            return _Response(200, {"successful": True, "data": self.company_info})
+            return _Response(
+                self.company_status, {"successful": True, "data": self.company_info}
+            )
         response = super().request(
             method=method, url=url, headers=headers, json=json, timeout=timeout
         )
@@ -477,4 +480,17 @@ def test_wrong_encryption_key_cannot_replace_a_legacy_grant(quickbooks, monkeypa
     (preserved,) = _grants(db)
     assert (preserved.provider_user_id, preserved.access_token) == (REALM, first)
     assert response.status_code == 409
+    assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
+
+
+def test_company_permission_refusal_preserves_the_previous_connection(quickbooks):
+    db, user, api = quickbooks
+    assert _connect_actor(db, user, api).status_code == 200
+    first = api.created[-1]
+    api.company_status = 403
+    response = _connect_actor(db, user, api)
+    assert response.status_code == 403
+    assert "company you can access" in response.body.decode()
+    (grant,) = _grants(db)
+    assert grant.access_token == first
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]

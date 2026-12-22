@@ -647,6 +647,7 @@ def test_managed_report_names_unsupported_filter(composio, monkeypatch):
     assert "secret" not in result["message"]
     assert not composio.calls
 
+
 @pytest.fixture
 def managed_writes(composio, monkeypatch):
     monkeypatch.delenv("QUICKBOOKS_REALM_ID")
@@ -776,3 +777,53 @@ def test_managed_write_keeps_created_id_when_output_is_capped(
     assert len(result) <= 400
     assert _parsed(result)["id"] == "42"
     assert len(managed_writes) == 1
+
+
+def test_managed_write_action_error_is_redacted_and_warns_about_retry(
+    managed_writes, composio
+):
+    composio.answers.append(
+        _Response(
+            200, {"successful": False, "error": f"Invalid tax code for {ACCOUNT_ID}"}
+        )
+    )
+    result = _parsed(quickbooks._managed_create("Customer", {"display_name": "Acme"}))
+    assert "Invalid tax code" in result["message"]
+    assert "Do not retry" in result["message"]
+    assert ACCOUNT_ID not in result["message"]
+    assert len(managed_writes) == 1
+
+
+def test_oversized_write_response_keeps_currency_and_id(
+    managed_writes, composio, monkeypatch
+):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    invoice = {
+        "Id": "9",
+        "TotalAmt": 200,
+        "CurrencyRef": {"value": "CAD"},
+        "Line": [{"Description": "x" * 2000}],
+    }
+    composio.answers.append(
+        _Response(200, {"successful": True, "data": {"Invoice": invoice}})
+    )
+    answer = quickbooks._managed_send("Invoice", "9", "ap@example.com")
+    assert len(answer) <= 500
+    result = _parsed(answer)
+    assert result["id"] == "9"
+    assert result["result"]["TotalAmt"] == 200
+    assert result["result"]["CurrencyRef"] == {"value": "CAD"}
+    assert result["truncated"]
+
+
+def test_later_page_summary_preserves_position(monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    page = {
+        "startPosition": 201,
+        "maxResults": 1,
+        "Bill": [{"Id": "99", "Line": ["x" * 2000]}],
+    }
+    result = _parsed(quickbooks._query_result({"QueryResponse": page}))
+    assert result["startPosition"] == 201
+    assert result["maxResults"] == 1
+    assert result["rows"] == [{"Id": "99"}]

@@ -767,6 +767,8 @@ def fetch_provider_user_id(
                 "version": composio_apps.QUICKBOOKS_TOOL_VERSION,
             },
         )
+        if status == 403:
+            raise ComposioError("quickbooks_access_denied", rejected=True)
         if (
             status != 200
             or not isinstance(result, dict)
@@ -2004,6 +2006,12 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
         delete_account(config.api_key, account_id)
         if exc.reason == "identity_host_invalid":
             response = _identity_host_invalid_page(app_id)
+        elif exc.reason == "quickbooks_access_denied":
+            response = _page(
+                "QuickBooks access denied",
+                "Check your permissions and choose a QuickBooks Online company you can access.",
+                status_code=403,
+            )
         elif exc.reason == "scope_missing":
             response = _scope_missing_page(app_id)
         elif exc.rejected:

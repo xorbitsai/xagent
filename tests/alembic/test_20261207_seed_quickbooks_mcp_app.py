@@ -137,6 +137,12 @@ def test_seed_row_matches_registry():
     assert "Create customers and invoices" in registry_row["description"]
     row = PublicMCPApp(**migration.ROW)
     assert _app_to_dict(row)["description"] == registry_row["description"]
+    row.description = (
+        "Connect to QuickBooks Online to view company details, query customers, "
+        "invoices and bills, and run reports such as a balance sheet or profit and loss. "
+        "New connections are read-only."
+    )
+    assert _app_to_dict(row)["description"] == registry_row["description"]
     row.description = "Custom company instructions"
     assert _app_to_dict(row)["description"] == row.description
 

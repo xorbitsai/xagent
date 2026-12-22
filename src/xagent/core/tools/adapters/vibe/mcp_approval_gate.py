@@ -15,7 +15,10 @@ reference, personal catalog app ID (either may be absent), and write hint.
 Return None to allow or a user-facing string to deny. Exceptions deny without
 exposing exception text. Synchronous calls run it inline, async calls on a
 worker thread. The callback must only check permission, never dispatch: a
-worker may finish after the caller has timed out.
+worker may finish after the caller has timed out. The initial async check and
+post-approval recheck each have a 10-second deadline, even without a registered
+approval hook. The callback must bound its own I/O: cancelling an await of
+``asyncio.to_thread`` cannot stop work already running in the worker.
 
 **An unregistered or absent task source skips interactive approval.**
 Registered calls in scope require a complete execution identity and connector
@@ -40,6 +43,19 @@ loses its source binding between pause and resume is refused instead of being
 replayed unauthorized. An interaction the gate never gated resumes through the
 legacy path untouched.
 
+Rollout and rollback
+--------------------
+Deploy readers that understand both legacy and policy-marked interaction IDs
+to every resume worker first. Include the requester resolver and denial
+settlement hooks. Only then bind ``mcp_dispatch_policy`` on new calls: older
+readers can consume a marked response without settling it. Unmarked approvals
+retain their original behavior, regardless of the approver's permissions.
+
+Before rollback, stop issuing marked approvals. Keep capable readers and the
+resolver installed until all outstanding marked calls have settled, or route
+those responses exclusively to capable workers. Never strip a marker or
+resubmit a write to drain the queue.
+
 Host contract
 -------------
 The host owns the durable ledger and requester identity. In particular, a
@@ -48,9 +64,21 @@ It receives the host interaction ID and execution context on a worker thread.
 Use the trusted ledger to verify the original request and return a synchronous
 policy for that requester, never the person approving the call. Returning
 None or raising refuses dispatch. After awaiting the executor check
-``executor.pre_dispatch_denial`` and persist that failure, if present, before
-interpreting any connector response. This is a definite no-send outcome even
-if the durable marker was already acknowledged.
+``executor.pre_dispatch_denial``. If present, persist and return that exact
+settlement before interpreting any connector response. This is a guarded
+rejection even if the durable marker was already acknowledged. ReAct may
+consume the response immediately and never call the resume hook again.
+
+Denial persistence has its own ``timeout_seconds`` budget. The gate cancels
+a stalled hook. Its database work may still complete. If the hook raises,
+is cancelled or fails to return the denial, the gate revokes the executor
+and tries ``reconcile_denial`` once with a fresh budget. Durable hosts should
+register this async hook. Verify the execution identity and idempotently
+settle only the matching marker, allowing for a racing original write.
+Never dispatch from reconciliation. If storage remains unavailable, retain
+the decision in a durable retry queue and retry only that settlement. The
+gate cannot guarantee persistence across host outages. Failure to persist
+never changes a known rejection into an uncertain write or a retryable error.
 
 1. **Persist and acknowledge a dispatch marker before awaiting the executor.**
    The resume hook receives a callable :class:`MCPApprovalReplayExecutor` under
@@ -410,6 +438,7 @@ class GateDecision:
 
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
+DenialReconciliationHook = Callable[..., Any]
 ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
 ActiveHook = Callable[[], bool]
 
@@ -466,6 +495,23 @@ def _policy_failure(
     return {"success": False, "status": "denied", "error": message}
 
 
+_POLICY_TIMEOUT_SECONDS = 10.0
+
+
+async def _bounded_policy_check(
+    check: Callable[[], dict[str, Any] | None], timeout: float
+) -> dict[str, Any] | None:
+    """The worker only checks permissions. A late answer can never send a call."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(check), timeout=timeout)
+    except TimeoutError:
+        return _policy_failure(
+            "Connector permission check timed out. The call was not sent."
+        )
+    except Exception:
+        return _policy_failure()
+
+
 @dataclass
 class _ReplayAuthorization:
     """A single bounded lookup. The worker has no capability to send the call."""
@@ -479,18 +525,11 @@ class _ReplayAuthorization:
     async def evaluate(self) -> dict[str, Any] | None:
         self.started.set()
         try:
-            try:
-                refused = await asyncio.wait_for(
-                    asyncio.to_thread(self.check), timeout=self.timeout
-                )
-            except TimeoutError:
-                refused = _policy_failure(
-                    "Connector permission check timed out. The call was not sent."
-                )
-            except Exception:
-                refused = _policy_failure()
+            refused = await _bounded_policy_check(self.check, self.timeout)
             if refused is not None:
-                self.denial = ToolInteractionSettlement.failed(
+                # ReAct guards the rest of this turn against another write
+                # after a rejection. An ordinary failure would invite a retry.
+                self.denial = ToolInteractionSettlement.rejected(
                     result=refused, error=refused["error"]
                 )
             return refused
@@ -617,6 +656,7 @@ class _RegisteredHooks:
     timeout_seconds: float
     dispatch_observe_seconds: float
     applies_to: ScopeHook | None = None
+    reconcile_denial: DenialReconciliationHook | None = None
     resolve_replay_policy: ReplayPolicyResolver | None = None
     is_active: ActiveHook | None = None
 
@@ -639,6 +679,7 @@ def register_mcp_approval_gate(
     timeout_seconds: float = 10.0,
     dispatch_observe_seconds: float | None = None,
     applies_to: ScopeHook | None = None,
+    reconcile_denial: DenialReconciliationHook | None = None,
     resolve_replay_policy: ReplayPolicyResolver | None = None,
     is_active: ActiveHook | None = None,
 ) -> MCPApprovalGateRegistration:
@@ -658,6 +699,10 @@ def register_mcp_approval_gate(
     resolver and permission lookup share a separate ``timeout_seconds`` budget
     at executor entry, before observing the potentially sent connector call.
 
+    ``reconcile_denial`` receives only keyword arguments ``interaction_id``,
+    ``execution_context``, ``connector_ref``, ``tool_name`` and ``denial`` for
+    settlement recovery (see Host contract). It has no executor.
+
     ``applies_to(context, tool_name, connector_ref)`` is an optional
     synchronous scope predicate for interactive approval, evaluated after
     dispatch policy and ``is_active``. Exactly ``False`` skips interactive approval, as
@@ -669,8 +714,8 @@ def register_mcp_approval_gate(
     a connector write *this registration* has already dispatched, once its
     resume hook enters the one-shot executor (see ``_DISPATCH_OBSERVE_SECONDS``
     and :func:`_call_resume_hook`). It is deliberately independent from
-    ``timeout_seconds``, which only bounds pre-dispatch approval *policy*
-    latency and is typically small. Leave it unset to use the module default;
+    ``timeout_seconds``, which bounds each host preparation, policy
+    and denial settlement phase. Leave it unset to use the module default;
     pass an explicit value when this task source's connectors are known to run
     longer (or shorter) than that default - for example to match a connector's
     own configured call timeout - so a valid in-flight write is not discarded
@@ -685,6 +730,8 @@ def register_mcp_approval_gate(
         raise ValueError("task_source must be a non-empty trimmed string")
     if not callable(gate) or not callable(resume):
         raise TypeError("gate and resume hooks must be callable")
+    if reconcile_denial is not None and not callable(reconcile_denial):
+        raise TypeError("reconcile_denial must be callable")
     if resolve_replay_policy is not None and (
         not callable(resolve_replay_policy)
         or inspect.iscoroutinefunction(resolve_replay_policy)
@@ -722,6 +769,7 @@ def register_mcp_approval_gate(
             timeout_seconds=float(timeout_seconds),
             dispatch_observe_seconds=resolved_observe_seconds,
             applies_to=applies_to,
+            reconcile_denial=reconcile_denial,
             resolve_replay_policy=resolve_replay_policy,
             is_active=is_active,
         )
@@ -932,6 +980,36 @@ def _connector_ref(connection: Mapping[str, Any]) -> ConnectorRef | None:
     return ConnectorRef("mcp", connector_id)
 
 
+async def _reconcile_denial(
+    registration: _RegisteredHooks, *, interaction_id: str, **kwargs: Any
+) -> None:
+    """Try settlement only, even when the original hook is still unwinding."""
+    hook = registration.reconcile_denial
+    if hook is not None:
+        try:
+            task = asyncio.ensure_future(
+                _ensure_awaitable(hook(interaction_id=interaction_id, **kwargs))
+            )
+            try:
+                done, _ = await asyncio.wait(
+                    {task}, timeout=registration.timeout_seconds
+                )
+                if task in done and not task.cancelled():
+                    task.result()
+                    return
+            finally:
+                if not task.done():
+                    _cancel_and_drain_hook(task)
+        except Exception:
+            # Preserve the original refusal and avoid logging host error details.
+            pass
+    logger.warning(
+        "MCP denial persistence unconfirmed for interaction_id=%r. "
+        "Reconcile the host marker without dispatching.",
+        interaction_id,
+    )
+
+
 async def _call_resume_hook(
     hook: Callable[..., Any],
     timeout_seconds: float,
@@ -1012,7 +1090,7 @@ async def _call_resume_hook(
                 done, _ = await asyncio.wait({hook_task}, timeout=timeout_seconds)
                 if hook_task in done:
                     return hook_task.result()
-                return executor.pre_dispatch_denial
+                raise TimeoutError("MCP denial persistence timed out")
         if executor.dispatch_acknowledged:
             # The host has durably surrendered retry authority. Connector
             # latency is no longer approval-policy latency and must not be
@@ -1343,7 +1421,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
         return (
             None
             if policy is None
-            else await asyncio.to_thread(self._policy_denial, policy)
+            else await _bounded_policy_check(
+                lambda: self._policy_denial(policy), _POLICY_TIMEOUT_SECONDS
+            )
         )
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
@@ -1486,6 +1566,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # What this wrapper itself recorded at pause time, carried durably in
         # the interaction id. ``None`` means the gate never gated this call.
         gated = gated_interaction_source(interaction_id)
+        requires_policy = interaction_id.startswith(
+            f"{_GATED_INTERACTION_PREFIX}:{_POLICY_TAG}"
+        )
+        refuse = (
+            ToolInteractionSettlement.rejected
+            if requires_policy
+            else ToolInteractionSettlement.failed
+        )
 
         if (
             registration is None
@@ -1497,8 +1585,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 # resume context does not present that source (it lost its
                 # binding, or arrived through a different entry point). Replaying
                 # the approved write here would dispatch it outside the policy
-                # that authorized it, so refuse. ``failed`` is correct rather
-                # than ``dispatch_unknown``: nothing was dispatched.
+                # that authorized it, so refuse. Governed calls must
+                # also prevent an ungoverned retry on this worker.
                 logger.warning(
                     "Refusing to resume a gated MCP interaction without its "
                     "gating source. tool=%s gated_source=%r resume_source=%r "
@@ -1508,7 +1596,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                     context.task_source if context else None,
                     interaction_id,
                 )
-                return ToolInteractionSettlement.failed(
+                return refuse(
                     result=dict(_GATE_FAILURE),
                     error=(
                         "This connector call was approved under a different "
@@ -1536,7 +1624,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # id it issued, not the wrapper's stamped one.
         host_interaction_id = gated[1]
         if context is None or not context.is_complete() or self._connector_ref is None:
-            return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
+            return refuse(result=dict(_GATE_FAILURE))
 
         identity_unavailable = False
         replay_operation_id: str | None = None
@@ -1560,26 +1648,21 @@ class MCPApprovalGateTool(AbstractBaseTool):
             )
 
         connector_ref = self._connector_ref
-        requires_policy = interaction_id.startswith(
-            f"{_GATED_INTERACTION_PREFIX}:{_POLICY_TAG}"
-        )
-        ambient = mcp_dispatch_policy.get()
 
         def check_policy() -> dict[str, Any] | None:
             # Never substitute the approver's ambient authority for the
             # original requester's policy on a rebuilt worker.
-            if requires_policy:
-                resolver = registration.resolve_replay_policy
-                policy = resolver(host_interaction_id, context) if resolver else None
-            else:
-                policy = ambient
+            resolver = registration.resolve_replay_policy
+            policy = resolver(host_interaction_id, context) if resolver else None
             if policy is None:
                 return _policy_failure()
             return self._policy_denial(policy)
 
+        # Legacy approvals predate requester policy. Never apply the
+        # approver's ambient binding to the original user's call.
         authorization = (
             _ReplayAuthorization(check_policy, registration.timeout_seconds)
-            if requires_policy or ambient is not None
+            if requires_policy
             else None
         )
 
@@ -1623,6 +1706,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
             dispatch_allowed=not identity_unavailable,
         )
 
+        denial_persisted = False
         try:
             result = await _call_resume_hook(
                 registration.resume,
@@ -1637,6 +1721,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 executor=executor,
             )
             if executor.pre_dispatch_denial is not None:
+                denial_persisted = result is executor.pre_dispatch_denial
                 return executor.pre_dispatch_denial
             if not isinstance(result, ToolInteractionSettlement):
                 raise TypeError(
@@ -1662,9 +1747,18 @@ class MCPApprovalGateTool(AbstractBaseTool):
                         "Automatic retry is disabled."
                     )
                 )
-            return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
+            return refuse(result=dict(_GATE_FAILURE))
         finally:
             executor._deactivate()
+            if executor.pre_dispatch_denial is not None and not denial_persisted:
+                await _reconcile_denial(
+                    registration,
+                    interaction_id=host_interaction_id,
+                    execution_context=context,
+                    connector_ref=connector_ref,
+                    tool_name=self.name,
+                    denial=executor.pre_dispatch_denial,
+                )
 
     async def setup(self, task_id: Optional[str] = None) -> None:
         await self._target.setup(task_id)

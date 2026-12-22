@@ -9867,6 +9867,9 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
     (gated,) = gate_mcp_tools([target], connection={"id": 41})
 
     async def gate(call: GatedCall) -> GateDecision:
+        if governed and mcp_dispatch_policy.get() is None:
+            # A fresh request on the rebuilt worker would be allowed.
+            return GateDecision.allow()
         return GateDecision.require_approval("host-1", message="Publish this?")
 
     async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
@@ -9925,7 +9928,7 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
         binding = mcp_dispatch_policy.set(None)
         # Rebuild every runtime-owned object from the durable checkpoint.
         restored_context = ExecutionContext.from_dict(checkpoint["context"])
-        restored_context.add_user_message("approve")
+        restored_context.add_user_message("approve", metadata={"turn_id": "turn-2"})
         restored_pattern = ReActPattern(max_iterations=3)
         restored_pattern.load_state(checkpoint["pattern_state"])
 
@@ -9934,28 +9937,31 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
         assert restored_record.result["interaction_id"] == stamped_id
         assert restored_record.step_id == paused_record.step_id
 
+        # Simulate a model that retries the write after a policy refusal,
+        # even when only the final answer should be available.
+        responses = [
+            final_answer_response("Access denied." if governed else "Published.")
+        ]
+        if governed:
+            responses.insert(
+                0,
+                {
+                    "tool_calls": [
+                        {
+                            "id": "retry-after-denial",
+                            "function": {
+                                "name": target.name,
+                                "arguments": '{"expression":"2+2"}',
+                            },
+                        }
+                    ]
+                },
+            )
+        continuation = FakeLLM(responses)
         resumed = await restored_pattern.run(
             context=restored_context,
             tools=[gated],
-            llm=FakeLLM(
-                [
-                    {
-                        "tool_calls": [
-                            {
-                                "id": "final-call",
-                                "function": {
-                                    "name": "final_answer",
-                                    "arguments": (
-                                        '{"response_language":"English",'
-                                        '"answer":"Published.",'
-                                        '"outcome":"completed"}'
-                                    ),
-                                },
-                            }
-                        ]
-                    }
-                ]
-            ),
+            llm=continuation,
             runtime=PatternRuntime(execution_id="gated-rebuild-task"),
         )
     finally:
@@ -9965,8 +9971,10 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
     assert resumed["success"] is True
     settled = restored_pattern._record_for_tool_call_id("gated-call-1")
     if governed:
+        assert continuation.calls
         assert target.calls == []
-        assert settled.settlement_status == "failed"
+        assert settled.settlement_status == "rejected"
+        assert "not sent" in settled.result["error"]
         assert restored_pattern.pending_tool_interaction_responses == []
         return
     assert target.calls == [{"expression": "2+2"}]

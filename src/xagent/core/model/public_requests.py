@@ -29,6 +29,19 @@ class _GeneratedTimeout(float):
     """
 
 
+class BudgetedTimeout(tuple[float, float]):
+    """An embedding ``(connect, read)`` timeout pair clamped to any recall budget.
+
+    Requests reuses the ``send`` kwargs for every redirect hop. Marking
+    embedding-derived pairs lets ``Session.send`` clamp both components to the
+    remaining ``model_request_budget`` on every hop while leaving unrelated
+    caller-supplied timeouts untouched.
+    """
+
+    def __new__(cls, connect: float, read: float) -> "BudgetedTimeout":
+        return super().__new__(cls, (connect, read))
+
+
 class Session(_requests.Session):
     def __init__(self) -> None:
         super().__init__(_policy=ModelNetworkPolicy())
@@ -46,6 +59,13 @@ class Session(_requests.Session):
                 # value once most of the budget has elapsed. An explicit
                 # caller timeout always wins.
                 kwargs["timeout"] = _GeneratedTimeout(remaining)
+            elif isinstance(timeout, BudgetedTimeout):
+                # Embedding clients pass a marked (connect, read) pair; clamp
+                # both components to the remaining budget on every redirect hop.
+                kwargs["timeout"] = BudgetedTimeout(
+                    min(timeout[0], remaining),
+                    min(timeout[1], remaining),
+                )
         return super().send(request, **kwargs)
 
 

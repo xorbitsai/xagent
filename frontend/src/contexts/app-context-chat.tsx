@@ -9149,7 +9149,7 @@ export function AppProvider({
   // Messages whose acknowledgement said they are already in the conversation,
   // until the executor has settled them.
   const sendNowAppliedRef = useRef(new Set<string>())
-  const scanSendNow = () => {
+  const scanSendNow = (now: number) => {
     if (!canSendNowFrom() || !isConnected) return
     const connection = sessionConnectionIdentityRef.current
     const wire = sendNowOnWireRef.current
@@ -9198,7 +9198,6 @@ export function AppProvider({
         })
       })
     }
-    const now = Date.now()
     const observed = readObservedTaskState()
     // Each message is picked at most once per pass: a retry that has come due,
     // else a request lost with its connection, else a message the server holds
@@ -9230,18 +9229,21 @@ export function AppProvider({
   // Runs the pass whenever the queue, the connection or its announced
   // capabilities change, and once more when the earliest retry falls due.
   useEffect(() => {
-    scanSendNowRef.current()
+    scanSendNowRef.current(Date.now())
     if (!canSendNowFrom()) return
     let timer: ReturnType<typeof setTimeout> | undefined
     const wakeAt = (due: number) => {
       timer = setTimeout(() => {
-        scanSendNowRef.current()
+        // Use the same instant for the scan and the re-arm decision. A retry
+        // that becomes due during the scan would otherwise miss both.
+        const now = Date.now()
+        scanSendNowRef.current(now)
         // A timer can fire before Date.now() reaches the time it was set for
         // (timers and Date.now() read different clocks). The pass then finds
         // the retry not yet due and nothing in the queue changes, so nothing
         // would run this effect again: wait out the rest instead.
         const next = nextSendNowRetryAt(stateRef.current.messageQueue.items)
-        if (next !== undefined && next > Date.now()) wakeAt(next)
+        if (next !== undefined && next > now) wakeAt(next)
       }, Math.max(0, due - Date.now()))
     }
     const due = nextSendNowRetryAt(stateRef.current.messageQueue.items)

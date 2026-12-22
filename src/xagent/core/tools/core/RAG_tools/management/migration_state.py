@@ -112,10 +112,20 @@ def _row_state(row: Dict[str, Any]) -> str:
     return FROZEN
 
 
+def _insert_guard() -> dict[str, Any]:
+    return {"name": _INSERT_GUARD, "state": IDLE, "updated_at": _next_stamp(None)}
+
+
 def _ensure_table(conn: Any) -> None:
     if MIGRATION_TABLE not in list_table_names(conn):
         try:
-            conn.create_table(MIGRATION_TABLE, schema=_SCHEMA)
+            # Publish the guard in the initial commit. Otherwise concurrent
+            # first claims can race a guard append against a merge_insert.
+            table = conn.create_table(
+                MIGRATION_TABLE,
+                data=pa.Table.from_pylist([_insert_guard()], schema=_SCHEMA),
+            )
+            _safe_close_table(table)
             return
         except Exception:
             if MIGRATION_TABLE not in list_table_names(conn):
@@ -241,9 +251,10 @@ def _insert_new_row(conn: Any, row: Dict[str, Any]) -> bool:
     LanceDB and the one it re-runs finds the other's row; plain inserts never
     conflict, so both would land.
     """
-    guard = {"name": _INSERT_GUARD, "state": IDLE, "updated_at": _next_stamp(None)}
+    guard = _insert_guard()
     table = conn.open_table(MIGRATION_TABLE)
     try:
+        # Tables created by older versions may still lack the guard.
         if not table.search().where(f"name = '{_INSERT_GUARD}'").to_arrow().num_rows:
             table.add(pa.Table.from_pylist([guard], schema=_SCHEMA))
         result = (

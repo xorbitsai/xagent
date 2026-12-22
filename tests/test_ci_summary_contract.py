@@ -77,8 +77,8 @@ GATED_JOBS = {
     "pytest-fast": "code",
     "pytest-fast-deepdoc": "code",
     "pytest-slow": "code",
-    "pytest-milvus": "code",
-    "e2e": "code",
+    "pytest-milvus": "milvus",
+    "e2e": "e2e",
     "frontend-build": "frontend",
 }
 
@@ -114,10 +114,6 @@ FRONTEND_FILTER_RULES = (
 # change.
 PATHS_FILTER_PIN = "dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d"
 
-# pulls.listFiles caps its response at this many files, and paths-filter does
-# not compare the rows it received against the pull request's changed_files.
-LIST_FILES_MAX = 3000
-
 # The step each gated job exists to run, and the command it must execute. Named
 # rather than searched: a substring scan over every step's text lets a decoy in
 # the sentinel stand in for a deleted workload. frontend-build is absent -- the
@@ -141,7 +137,7 @@ STEP_GUARD_EXTRAS = {
     ("pytest-fast", "Free GitHub-hosted runner disk space"): ("(matrix.name == 'web')"),
     ("pytest-fast", "Pre-pull the sandbox image"): "(matrix.name == 'web')",
     ("pytest-fast", "Run privileged writable sandbox tests"): (
-        "(matrix.name == 'web')"
+        "(matrix.name == 'web' && matrix.shard == '1/6')"
     ),
     ("pytest-fast-deepdoc", "Pre-pull the sandbox image"): "(matrix.name == 'core')",
     ("pytest-fast-deepdoc", "Restore Deepdoc cache"): _CACHE_HIT,
@@ -205,7 +201,7 @@ def _filter_step(jobs: dict) -> dict:
 
 def _matrix_leg_names(job: dict) -> list[str]:
     include = (job.get("strategy") or {}).get("matrix", {}).get("include") or []
-    return [leg["name"] for leg in include if "name" in leg]
+    return [leg["name"] for leg in include if isinstance(leg, dict) and "name" in leg]
 
 
 def _normalise(expression: str) -> str:
@@ -526,54 +522,31 @@ def test_frontend_filter_rules_are_exactly_as_declared(jobs: dict) -> None:
     )
 
 
-def test_non_pull_request_events_never_filter(jobs: dict) -> None:
-    """The merge queue must behave exactly as it did before this job existed."""
-    for output in GATED_JOBS.values():
-        expression = jobs["changes"]["outputs"][output]
-        assert "github.event_name != 'pull_request' ||" in expression, (
-            f"output '{output}' must short-circuit to true on non-pull_request "
-            "events so merge_group and workflow_dispatch run everything"
-        )
-        assert f"steps.filter.outputs.{output} != 'false'" in expression, (
-            f"output '{output}' must use != 'false' so a missing filter output "
-            "runs everything instead of silently skipping"
-        )
-
-
-def test_a_truncated_file_list_runs_everything(jobs: dict) -> None:
-    """paths-filter cannot see past the 3000th file, and does not notice.
-
-    It paginates pulls.listFiles without comparing the rows it got back to
-    changed_files, so a larger pull request whose visible portion is all
-    excluded paths yields a genuine `false` with code after the cutoff.
-    """
-    for output in sorted(set(GATED_JOBS.values())):
-        expression = _normalise(jobs["changes"]["outputs"][output])
-        assert (
-            f"github.event.pull_request.changed_files > {LIST_FILES_MAX}" in expression
-        ), (
-            f"output '{output}' must fall back to true once the pull request "
-            f"exceeds {LIST_FILES_MAX} files, which truncates the file list "
-            f"paths-filter reads; got {expression!r}"
-        )
-        assert "github.event.pull_request.changed_files == null" in expression, (
-            f"output '{output}' must also fall back to true when the file count "
-            "is unavailable -- an absent count compares as 0 and would pass the "
-            "size check silently"
-        )
+def test_privileged_sandbox_runs_on_exactly_one_web_shard(jobs: dict) -> None:
+    job = jobs["pytest-fast"]
+    legs = job["strategy"]["matrix"]["include"]
+    assert [leg["shard"] for leg in legs if leg["name"] == "web"] == [
+        f"{i}/6" for i in range(1, 7)
+    ]
+    step = _step(jobs, "pytest-fast", "Run privileged writable sandbox tests")
+    assert _normalise(step["if"]) == (
+        "needs.changes.outputs.code == 'true' && "
+        "(matrix.name == 'web' && matrix.shard == '1/6')"
+    )
+    assert "test_upload_download_with_volume" in step["run"]
+    assert "test_permission_migration_assigns_real_sandbox_gid" in step["run"]
 
 
 def _expected_output_expression(output: str) -> str:
     return (
-        "${{ github.event_name != 'pull_request'"
-        " || github.event.pull_request.changed_files == null"
-        f" || github.event.pull_request.changed_files > {LIST_FILES_MAX}"
+        "${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review')"
+        " || steps.verify.outputs.complete != 'true'"
         f" || steps.filter.outputs.{output} != 'false' }}}}"
     )
 
 
 def test_the_changes_outputs_are_exactly_as_declared(jobs: dict) -> None:
-    """The two tests above assert substrings, which precedence can defeat.
+    """Check the whole expression, since precedence can defeat substring checks.
 
     `&&` binds tighter than `||`, so a chain rewritten to use it keeps every
     substring they look for while forcing the output to false on an ordinary
@@ -689,14 +662,9 @@ def test_a_gated_job_stripped_to_its_sentinel_is_rejected(jobs: dict) -> None:
 def test_an_and_chained_output_expression_is_rejected(jobs: dict) -> None:
     """`&&` binds tighter than `||`, so this skips CI on every ordinary PR."""
     mutated = _mutated(jobs)
-    mutated["changes"]["outputs"]["code"] = (
-        _normalise(mutated["changes"]["outputs"]["code"])
-        .replace("== null ||", "== null &&")
-        .replace("> 3000 ||", "> 3000 &&")
-    )
-
-    test_non_pull_request_events_never_filter(mutated)
-    test_a_truncated_file_list_runs_everything(mutated)
+    mutated["changes"]["outputs"]["code"] = _normalise(
+        mutated["changes"]["outputs"]["code"]
+    ).replace("!= 'true' ||", "!= 'true' &&")
 
     with pytest.raises(AssertionError):
         test_the_changes_outputs_are_exactly_as_declared(mutated)
@@ -750,7 +718,7 @@ def test_a_matrix_leg_renamed_out_from_under_a_guard_is_rejected(
 def test_a_matrix_guard_on_a_job_without_a_matrix_is_rejected(jobs: dict) -> None:
     mutated = _mutated(jobs)
     _step(mutated, "e2e", "Run e2e tests")["if"] = (
-        "needs.changes.outputs.code == 'true' && (matrix.name == 'web')"
+        "needs.changes.outputs.e2e == 'true' && (matrix.name == 'web')"
     )
 
     with pytest.raises(AssertionError):

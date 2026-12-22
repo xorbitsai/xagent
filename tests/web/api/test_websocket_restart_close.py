@@ -246,9 +246,19 @@ async def test_command_handlers_hold_ingress_while_enqueueing(monkeypatch, name)
     ws = FakeSocket(log=log)
     gm = ws_module.manager
     gm.register_connection(ws, 1)
+    entered = asyncio.Event()
     release = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+    has_pending = gm._has_pending_command
+
+    def observe_pending(socket):
+        result = has_pending(socket)
+        if socket is ws and not pending.done():
+            pending.set_result(result)
+        return result
 
     async def blocked_enqueue(**_kwargs):
+        entered.set()
         await release.wait()
         raise ValueError("rejected")
 
@@ -257,19 +267,21 @@ async def test_command_handlers_hold_ingress_while_enqueueing(monkeypatch, name)
 
     monkeypatch.setattr(ws_module, "_enqueue_websocket_task_command", blocked_enqueue)
     monkeypatch.setattr(gm, "send_personal_message", reply)
+    monkeypatch.setattr(gm, "_has_pending_command", observe_pending)
     monkeypatch.setattr(ws_module, "send_message_delivery", _reply_delivery)
     handler = getattr(ws_module, name)
     work = asyncio.create_task(handler(ws, 1, {"command_id": "c1"}))
-    await asyncio.sleep(0.05)
     try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
         closing = asyncio.create_task(gm.close_for_restart(reply_deadline_seconds=5))
-        await asyncio.sleep(0.2)
+        assert await asyncio.wait_for(pending, timeout=10)
         assert log == []
         release.set()
-        await asyncio.wait_for(asyncio.gather(work, closing), timeout=2)
+        await asyncio.wait_for(asyncio.gather(work, closing), timeout=10)
         assert log[-1] == "close:1012"
         assert log.index("sent:reply") < log.index("close:1012")
     finally:
+        release.set()
         gm.end_restart_drain()
         gm.disconnect(ws)
 

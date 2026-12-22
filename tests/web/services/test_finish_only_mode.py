@@ -141,11 +141,16 @@ def test_dormant_generation_claims_only_its_live_lease(
     monkeypatch.setattr(transport, "get_shared_task_execution_enabled", lambda: shared)
     monkeypatch.setenv(generation.GENERATION_ENV, "green")
     record = {"value": "blue"}
-    monkeypatch.setattr(generation, "serving_generation", lambda: record["value"])
+    monkeypatch.setattr(
+        generation, "serving_generation", lambda db=None: record["value"]
+    )
     monkeypatch.setattr(generation, "_cached_at", float("-inf"))
     assert claimable(factory, NEW, finishing=False) == {ids["new_live"]}
     record["value"] = "green"
     assert asyncio.run(generation.refresh_serving())
+    # Exercise the database-backed read even on a fast runner where the
+    # refreshed cache would still be live.
+    monkeypatch.setattr(generation, "_cached_at", float("-inf"))
     expected = {
         ids["unowned"],
         ids["old_expired"],
@@ -163,7 +168,7 @@ def test_dormant_generation_read_error_fails_closed(factory, task_id, monkeypatc
     monkeypatch.setenv(generation.GENERATION_ENV, "green")
     monkeypatch.setattr(generation, "_cached_at", float("-inf"))
 
-    def unreadable():
+    def unreadable(db=None):
         raise RuntimeError("database down")
 
     monkeypatch.setattr(generation, "serving_generation", unreadable)
@@ -175,7 +180,7 @@ def test_dormant_generation_cannot_claim_unowned_command(factory, task_id, monke
     monkeypatch.setattr(transport, "consumes_task_commands", lambda: True)
     monkeypatch.setattr(transport, "get_shared_task_execution_enabled", lambda: False)
     monkeypatch.setenv(generation.GENERATION_ENV, "green")
-    monkeypatch.setattr(generation, "serving_generation", lambda: "blue")
+    monkeypatch.setattr(generation, "serving_generation", lambda db=None: "blue")
     monkeypatch.setattr(generation, "_cached_at", float("-inf"))
     with factory() as db:
         claimed = transport.claim_task_command(

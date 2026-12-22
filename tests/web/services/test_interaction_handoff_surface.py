@@ -26,6 +26,7 @@ from sqlalchemy.orm import sessionmaker
 
 from tests.web.services.interaction_static_scan_shared import _scan_root
 from tests.web.services.task_interaction_schema_shared import (
+    force_reclaim_to_match_nothing,
     make_task,
     make_trace_event,
     make_user,
@@ -172,7 +173,9 @@ def test_th2_zero_stage_calls_leaves_staged_none(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("case", ["slot-taken", "run-partition-mismatch"])
-def test_th3_degraded_stage_leaves_staged_none(tmp_path: Path, case: str) -> None:
+def test_th3_degraded_stage_leaves_staged_none(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two of the six swallowed types, not all six -- test_interaction_staging.py's
     T-CM-1 already parametrizes the full six-plus-replay matrix for
     degrade-vs-signal-vs-caller-write behavior; this only needs enough
@@ -203,6 +206,7 @@ def test_th3_degraded_stage_leaves_staged_none(tmp_path: Path, case: str) -> Non
             **_stage_kwargs(),
         )
         db.commit()
+        force_reclaim_to_match_nothing(monkeypatch)
     else:
         assert case == "run-partition-mismatch"
         anchor = _anchor(anchor_id, resume_run_partition="some-other-run")

@@ -2442,6 +2442,41 @@ def _finalize_task_execution_result_isolated(
                     task_updated,
                     task_updated.status,
                 )
+                if (
+                    task_lease is not None
+                    and next_control_state is TaskControlState.WAITING_FOR_USER
+                    and task_updated.conversation_storage_version != 2
+                ):
+                    # Native clarification publication. Not for an ownerless
+                    # legacy caller (no lease to stage under), a version-two
+                    # task, or a wait a resume is already requested for: that
+                    # resume keeps this run, and its close would not match a
+                    # row published now.
+                    from .task_clarification_publication import (
+                        NativeClarificationPublication,
+                        publish_native_clarification_no_commit,
+                    )
+
+                    if (
+                        publish_native_clarification_no_commit(
+                            finalize_db,
+                            task=task_updated,
+                            lease=task_lease,
+                            result=result,
+                        )
+                        is NativeClarificationPublication.DISCARD
+                    ):
+                        finalize_db.rollback()
+                        return _TaskExecutionFinalization(
+                            normalized_outputs=[],
+                            ai_response=ai_response,
+                            chat_response=chat_response,
+                            waiting_for_control=False,
+                            terminal_state_committed=False,
+                            final_task_status=pre_run_status.value,
+                            broadcast_meta={},
+                            late_result=True,
+                        )
                 terminal_state_committed = True
                 waiting_for_control = True
                 control_commit_pending = True
@@ -3713,6 +3748,8 @@ def _finalize_resumed_task(
                 else TaskStatus.FAILED
             )
 
+        # Read before the transition below rewrites it.
+        prior_control_state = task.control_state
         control_snapshot = apply_task_control_transition(
             task,
             {
@@ -3800,6 +3837,30 @@ def _finalize_resumed_task(
             # RUNNING by a user pause or a wait for the user ends with the
             # resumed run. A pause leaves it as is, or projects it above.
             sync_trigger_run_status(db, task, final_task_status)
+        if (
+            final_task_status == TaskStatus.WAITING_FOR_USER
+            and prior_control_state != TaskControlState.RESUME_REQUESTED.value
+            and task.conversation_storage_version != 2
+        ):
+            # Native clarification publication, before the lease release
+            # below. Not for a version-two task, or a wait a resume was
+            # already requested for before this transition: that resume
+            # keeps this run, and its close would not match a row published
+            # now.
+            from .task_clarification_publication import (
+                NativeClarificationPublication,
+                publish_native_clarification_no_commit,
+            )
+
+            if (
+                publish_native_clarification_no_commit(
+                    db, task=task, lease=task_lease, result=result
+                )
+                is NativeClarificationPublication.DISCARD
+            ):
+                db.rollback()
+                finalized["late_result"] = True
+                return finalized
         lease_released = release_task_lease_no_commit(
             db,
             task_lease,

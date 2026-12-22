@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,12 @@ from xagent.core.agent.language import (
     reset_output_language_to_request_context,
 )
 from xagent.core.agent.pattern.dag import dag as dag_module
-from xagent.core.agent.runner import AgentRunner, UserMessageInjectionOutcome
+from xagent.core.agent.runner import (
+    AgentRunner,
+    UserMessageInjectionOutcome,
+    apply_restored_prompt_transform,
+    restored_prompt_transform,
+)
 from xagent.core.agent.runtime import LLMCallInterrupted
 from xagent.core.execution_scope import ExecutionScope, ExecutionScopeContext
 from xagent.core.guardrails import input as input_review
@@ -2175,6 +2181,70 @@ async def test_runner_inject_user_message_updates_live_context_and_requests_inte
         message["role"] == "user" and message["content"] == "Use metric units."
         for message in checkpoint_messages
     )
+
+
+def test_nested_prompt_transform() -> None:
+    with restored_prompt_transform(lambda text: "outer"):
+        copied = copy_context()
+        with pytest.raises(ValueError):
+            with restored_prompt_transform(lambda text: "inner"):
+                assert apply_restored_prompt_transform("base") == "inner"
+                raise ValueError("inner")
+        assert apply_restored_prompt_transform("base") == "outer"
+    assert apply_restored_prompt_transform("base") == "base"
+    assert copied.run(apply_restored_prompt_transform, "base") == "base"
+
+
+class RecordingLLM:
+    def __init__(self) -> None:
+        self.chats: list[dict[str, Any]] = []
+
+    async def chat(self, **kwargs: Any) -> dict[str, Any]:
+        self.chats.append(kwargs)
+        return {"success": True, "response": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["new-host", ""])
+async def test_resume_restored_prompt_transform(
+    tmp_path: Path, replacement: str
+) -> None:
+    execution_id = "exec-1"
+    context = ExecutionContext(
+        execution_id=execution_id,
+        system_prompt="keep old-host tail",
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    llm = RecordingLLM()
+
+    class ModelPattern(FakePattern):
+        async def run(self, **kwargs: Any) -> dict[str, Any]:
+            await kwargs["llm"].chat(messages=kwargs["context"].get_messages_for_llm())
+            return await super().run(**kwargs)
+
+    pattern = ModelPattern({"success": True, "response": "ok"})
+    agent = Agent(name="a", patterns=[pattern], llm=llm)
+    runner = AgentRunner(
+        agent=agent, tracer=tracer, workspace_manager=FakeWorkspaceManager(tmp_path)
+    )
+    expected = f"keep {replacement} tail"
+
+    with restored_prompt_transform(
+        lambda prompt: (prompt or "").replace("old-host", replacement)
+    ):
+        await runner.resume(execution_id, task="continue")
+
+    first_content = llm.chats[0]["messages"][0]["content"]
+    assert expected in first_content
+    assert "old-host" not in first_content
+
+    tracer.by_execution_id["exec-2"] = {"context": context.to_dict()}
+    await runner.resume("exec-2", task="continue")
+
+    second_content = llm.chats[1]["messages"][0]["content"]
+    assert "keep old-host tail" in second_content
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ from __future__ import annotations
 import inspect
 import threading
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,12 @@ AgentServiceConfigurator = Callable[
     ["AgentService", int, ChannelTaskMode], Awaitable[None]
 ]
 
+ScopeFactory = Callable[[], AbstractAsyncContextManager[None]]
+LeasedAttemptScopeFactory = Callable[
+    [int, str, str],
+    AbstractAsyncContextManager[Callable[[], bool] | None],
+]
+
 
 @dataclass(frozen=True)
 class ActorResumeGrant:
@@ -80,17 +87,42 @@ class ActorResumeGrant:
     (the agent may already carry an earlier configuration, and a durable retry
     runs it again) and should extend the agent through its tool configuration
     or prompt contribution. Both hooks must be coroutine functions.
+
+    build_scope: Async CM wrapping agent lookup only.
+    leased_attempt_scope:
+        Entered before tool refresh/identity binding/pending message; exits same
+        task before lease cleanup (not during). Yields None or a sync predicate
+        true iff user stop alone caused cancellation, not concurrent shutdown.
+        Host must not suppress or translate cancellation and must undo own state
+        on entry failure.
     """
 
     policy: MCPActorAuthorizationPolicy
     prepare_task_setup: TaskSetupPreparer | None = None
     configure_agent: AgentServiceConfigurator | None = None
+    build_scope: ScopeFactory | None = None
+    leased_attempt_scope: LeasedAttemptScopeFactory | None = None
 
     def __post_init__(self) -> None:
         for name in ("prepare_task_setup", "configure_agent"):
             hook = getattr(self, name)
             if hook is not None and not _is_async_callable(hook):
                 raise TypeError(f"{name} must be an async callable")
+        if self.build_scope is not None and (
+            not callable(self.build_scope) or _is_async_callable(self.build_scope)
+        ):
+            raise TypeError(
+                "build_scope must be a synchronous callable returning an async "
+                "context manager"
+            )
+        if self.leased_attempt_scope is not None and (
+            not callable(self.leased_attempt_scope)
+            or _is_async_callable(self.leased_attempt_scope)
+        ):
+            raise TypeError(
+                "leased_attempt_scope must be a synchronous callable returning "
+                "an async context manager"
+            )
 
 
 def _is_async_callable(hook: object) -> bool:

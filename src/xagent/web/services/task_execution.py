@@ -44,6 +44,7 @@ import uuid
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -152,7 +153,7 @@ from .turn_settlement import (
 )
 
 if TYPE_CHECKING:
-    from .task_actor_resume import AgentServiceConfigurator
+    from .task_actor_resume import AgentServiceConfigurator, LeasedAttemptScopeFactory
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -3982,6 +3983,7 @@ def _settle_resumed_task_lease(
     report: SettlementReport | None = None,
     classify_unknown_tool_effect: bool = False,
     run_usage: TurnUsage | None = None,
+    host_stopped: bool = False,
 ) -> bool:
     """Delegate resume cleanup to the shared run/runner-fenced lifecycle.
 
@@ -3991,14 +3993,19 @@ def _settle_resumed_task_lease(
     row the settlement writes.
     """
     from .assistant_history_safety import CLIENT_SAFE_FAILURE_MESSAGE_TYPE
-    from .external_task_cancel import EXTERNAL_TURN_INTERRUPTED_MESSAGE
+    from .external_task_cancel import (
+        EXTERNAL_CANCEL_ERROR_MESSAGE,
+        EXTERNAL_TURN_INTERRUPTED_MESSAGE,
+    )
     from .task_orchestrator import settle_task_lease_isolated
 
     if error_message == EXTERNAL_TURN_INTERRUPTED_MESSAGE:
-        # Written for the external visitor, as a cancelled run writes it.
+        # host_stopped=True only on explicitly confirmed actor user stop;
+        # swap durable error text but preserve client-facing message.
+        durable_error = EXTERNAL_CANCEL_ERROR_MESSAGE if host_stopped else error_message
         return settle_task_lease_isolated(
             lease,
-            error_message=error_message,
+            error_message=durable_error,
             client_error_message=error_message,
             client_message_type=CLIENT_SAFE_FAILURE_MESSAGE_TYPE,
             turn_id=turn_id,
@@ -4200,6 +4207,7 @@ async def execute_resume_background(
     # Given, a claim refused for a changed run writes nothing and appends
     # ``True``: the delivery row stays PENDING for the caller to settle.
     run_mismatch_out: list[bool] | None = None,
+    actor_resume_attempt_scope: "LeasedAttemptScopeFactory | None" = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4235,6 +4243,10 @@ async def execute_resume_background(
     lease_released = False
     restore_reported_to_caller = False
     settlement_error: str | None = None
+    resume_resource_stack = AsyncExitStack()
+    resume_stop_requested: "Callable[[], bool] | None" = None
+    resume_caught_error: BaseException | None = None
+    host_stopped = False
     settlement_interruption: InterruptionReason | None = None
     # As for a new run that raised: a started tool attempt with no committed
     # outcome settles as an unknown tool effect, automatic resume on or off.
@@ -4713,6 +4725,26 @@ async def execute_resume_background(
             actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
                 lambda: _load_actor_resume_turn_id(task_id)
             )
+            if actor_resume_attempt_scope is not None:
+                if not lease.run_id or not lease.attempt_id:
+                    raise ActorResumeSetupFailed("lease missing run_id or attempt_id")
+                try:
+                    scope_value = await resume_resource_stack.enter_async_context(
+                        actor_resume_attempt_scope(
+                            task_id, lease.run_id, lease.attempt_id
+                        )
+                    )
+                except ActorResumeSetupFailed:
+                    raise
+                except Exception as exc:
+                    raise ActorResumeSetupFailed(
+                        "resume attempt scope entry failed"
+                    ) from exc
+                if scope_value is not None and not callable(scope_value):
+                    raise ActorResumeSetupFailed(
+                        "resume attempt scope must yield Callable[[], bool] | None"
+                    )
+                resume_stop_requested = scope_value
             _bind_actor_resume_execution_identity(
                 agent_service,
                 task_id=task_id,
@@ -5262,6 +5294,7 @@ async def execute_resume_background(
             task_id,
         )
     except TaskLeaseLostError as lease_lost:
+        resume_caught_error = lease_lost
         if outcome_out is not None:
             outcome_out.error = lease_lost
         if delivery_outcome_unknown:
@@ -5273,12 +5306,18 @@ async def execute_resume_background(
             task_id,
         )
         return
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
+        resume_caught_error = exc
+        if resume_stop_requested is not None:
+            try:
+                predicate_result = resume_stop_requested()
+                host_stopped = predicate_result is True
+            except Exception:
+                logger.exception("resume_stop_requested predicate failed")
         settlement_error = _resume_cancel_settlement_error(
             trusted_task_source,
-            explicit_cancel=background_task_manager.cancel_was_requested(
-                resume_owner_task
-            ),
+            explicit_cancel=host_stopped
+            or background_task_manager.cancel_was_requested(resume_owner_task),
         )
         logger.info(f"V2 resume background task {task_id} cancelled")
         await record_accepted_delivery()
@@ -5291,6 +5330,7 @@ async def execute_resume_background(
             )
         raise
     except Exception as e:
+        resume_caught_error = e
         error_message = str(e)
         if outcome_out is not None:
             outcome_out.error = e
@@ -5648,8 +5688,11 @@ async def execute_resume_background(
                     and not defer_db_cleanup_to_ttl_recovery
                 ):
                     try:
-                        explicit_cancel = background_task_manager.cancel_was_requested(
-                            resume_owner_task
+                        explicit_cancel = (
+                            host_stopped
+                            or background_task_manager.cancel_was_requested(
+                                resume_owner_task
+                            )
                         )
                         pause_for_input = (
                             delivery_outcome_unknown or pause_rejected_lease
@@ -5698,6 +5741,7 @@ async def execute_resume_background(
                                     ),
                                     report=settlement_report,
                                     run_usage=facts.usage,
+                                    **({"host_stopped": True} if host_stopped else {}),
                                 )
                             )
                         # Returned, not raised: no retention to record, even
@@ -5843,8 +5887,25 @@ async def execute_resume_background(
                         exc_info=True,
                     )
 
-        cleanup_task = asyncio.create_task(finalize_resume_resources())
-        await drain_async_task_cancellation_safe(cleanup_task)
+        try:
+            if resume_caught_error is None:
+                await resume_resource_stack.__aexit__(None, None, None)
+            else:
+                await resume_resource_stack.__aexit__(
+                    type(resume_caught_error),
+                    resume_caught_error,
+                    resume_caught_error.__traceback__,
+                )
+        except Exception:
+            if isinstance(resume_caught_error, asyncio.CancelledError):
+                logger.exception(
+                    "host __aexit__ failed during resume", extra={"task_id": task_id}
+                )
+                raise resume_caught_error from None
+            raise
+        finally:
+            cleanup_task = asyncio.create_task(finalize_resume_resources())
+            await drain_async_task_cancellation_safe(cleanup_task)
 
 
 def _read_resume_identity_sync(

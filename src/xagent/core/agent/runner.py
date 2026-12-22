@@ -8,12 +8,12 @@ import json
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Callable, cast
 from uuid import uuid4
 
 from ...config import (
@@ -121,6 +121,44 @@ from .runtime import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _PromptTransform:
+    __slots__ = ("fn",)
+
+    def __init__(self, fn: Callable[[str | None], str | None]) -> None:
+        self.fn: Callable[[str | None], str | None] | None = fn
+
+    def __call__(self, prompt: str | None) -> str | None:
+        return self.fn(prompt) if self.fn is not None else prompt
+
+
+_prompt_transform: ContextVar[_PromptTransform | None] = ContextVar(
+    "restored_prompt_transform", default=None
+)
+
+
+@contextmanager
+def restored_prompt_transform(
+    transform: Callable[[str | None], str | None],
+) -> Iterator[None]:
+    """Host-scoped within lease; receives checkpoint system_prompt after metadata
+    merge and before caching. Host retains unrelated text, replaces/removes only
+    its own; nested reset; never serialized.
+    """
+    wrapper = _PromptTransform(transform)
+    token: Token[_PromptTransform | None] = _prompt_transform.set(wrapper)
+    try:
+        yield
+    finally:
+        wrapper.fn = None  # shared invalidation: lingering children see disabled fn
+        _prompt_transform.reset(token)
+
+
+def apply_restored_prompt_transform(prompt: str | None) -> str | None:
+    wrapper = _prompt_transform.get()
+    return wrapper(prompt) if wrapper is not None else prompt
+
 
 # Longest an outside cancellation of a run is held back while one taken live
 # user message is being claimed, written and finished. Every outside
@@ -511,6 +549,9 @@ class AgentRunner:
                     context, getattr(self.agent, "llm", None)
                 )
                 self._merge_context_metadata(context, metadata, restored=True)
+                context.system_prompt = apply_restored_prompt_transform(
+                    context.system_prompt
+                )
                 self.context_manager.set_context(context)
                 execution_id = context.execution_id
                 workspace = None

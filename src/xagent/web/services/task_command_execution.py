@@ -5,7 +5,7 @@ import enum
 import logging
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -4507,15 +4507,25 @@ async def resume_task(
             }
 
         try:
-            agent_service = await get_agent_manager().get_agent_for_task(
-                task_id,
-                None,
-                user=task_setup_snapshot.runtime_user,
-                task_setup_snapshot=task_setup_snapshot,
-                task_owner_user_id=task_owner_user_id,
-                resolved_execution_scope=resolved_execution_scope,
-                **actor_resume_kwargs,
+            scope_cm = (
+                actor_resume_grant.build_scope()
+                if actor_resume_grant is not None
+                and actor_resume_grant.build_scope is not None
+                else nullcontext()
             )
+            agent_service = None
+            async with scope_cm:
+                agent_service = await get_agent_manager().get_agent_for_task(
+                    task_id,
+                    None,
+                    user=task_setup_snapshot.runtime_user,
+                    task_setup_snapshot=task_setup_snapshot,
+                    task_owner_user_id=task_owner_user_id,
+                    resolved_execution_scope=resolved_execution_scope,
+                    **actor_resume_kwargs,
+                )
+            if agent_service is None:
+                raise RuntimeError("agent service unavailable")
         except (
             MCPBuiltinOAuthActorPolicyRequiredError,
             MCPBuiltinOAuthActorPolicyMismatchError,
@@ -4685,6 +4695,9 @@ async def resume_task(
                                     if actor_resume_grant is not None
                                     else None
                                 ),
+                                "actor_resume_attempt_scope": actor_resume_grant.leased_attempt_scope
+                                if actor_resume_grant is not None
+                                else None,
                             }
                             if actor_resume_kwargs
                             else {}

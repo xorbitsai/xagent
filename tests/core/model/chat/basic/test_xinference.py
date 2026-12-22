@@ -3,6 +3,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from xinference_client.client.restful.async_restful_client import (
+    AsyncRESTfulChatModelHandle,
+)
 
 from xagent.core.model.chat.basic.xinference import XinferenceLLM, _create_async_client
 from xagent.core.model.chat.error import retry_on
@@ -899,6 +902,326 @@ class TestXinferenceLLM:
         assert isinstance(exc.value.__cause__, LLMTimeoutError)
         assert mock_client_factory.call_count == 3
         assert mock_client.close.await_count == 3
+
+
+_TOOLS = [{"type": "function", "function": {"name": "submit", "parameters": {}}}]
+_NAMED_TOOL = {"type": "function", "function": {"name": "submit"}}
+
+
+class TestXinferenceToolChoiceAndThinking:
+    """The request body the SDK posts for tool choice and thinking settings."""
+
+    async def _request_body(
+        self,
+        method: str = "stream_chat",
+        *,
+        model: str = "qwen3.8",
+        abilities: list[str] | None = None,
+        **call: object,
+    ) -> dict:
+        bodies: list[dict] = []
+
+        class Content:
+            async def __aiter__(self):
+                yield b'data: {"choices": [{"delta": {"content": "ok"}}]}'
+                yield b"data: [DONE]"
+
+        class Response:
+            status = 200
+            content = Content()
+
+            async def json(self) -> dict:
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+            def release(self) -> None:
+                pass
+
+            async def wait_for_close(self) -> None:
+                pass
+
+        class Session:
+            async def post(self, url: str, *, json: dict, headers: dict) -> Response:
+                bodies.append(json)
+                return Response()
+
+            async def close(self) -> None:
+                pass
+
+        handle = AsyncRESTfulChatModelHandle.__new__(AsyncRESTfulChatModelHandle)
+        handle._model_uid = model
+        handle._base_url = "http://xinference.test"
+        handle.auth_headers = {}
+        handle.session = Session()
+
+        llm = XinferenceLLM(model_name=model, abilities=abilities or ["chat", "vision"])
+        llm._client = MagicMock()
+        llm._model_handle = handle
+        messages = [{"role": "user", "content": "hello"}]
+        if method == "stream_chat":
+            async for _ in llm.stream_chat(messages=messages, **call):
+                pass
+        else:
+            await getattr(llm, method)(messages=messages, **call)
+        handle.session = None  # nothing left for its finalizer to close
+        assert len(bodies) == 1
+        return bodies[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
+    @pytest.mark.parametrize("choice", ["required", "auto", "none", _NAMED_TOOL])
+    async def test_tool_choice_is_sent_with_tools(
+        self, method: str, choice: object
+    ) -> None:
+        body = await self._request_body(method, tools=_TOOLS, tool_choice=choice)
+
+        assert body["tool_choice"] == choice
+        assert body["tools"] == _TOOLS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat"])
+    @pytest.mark.parametrize("tools", [None, []])
+    async def test_tool_choice_is_not_sent_without_tools(
+        self, method: str, tools: object
+    ) -> None:
+        body = await self._request_body(method, tools=tools, tool_choice="required")
+
+        assert "tool_choice" not in body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat"])
+    @pytest.mark.parametrize(
+        ("model", "expected"),
+        [
+            ("deepseek-v4.1-flash", False),
+            ("deepseek-ai/DeepSeek-V3", False),
+            ("deepseek-r1-0528", None),
+            ("deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", None),
+            ("tngtech/DeepSeek-R1T2-Chimera", None),
+            ("deepseek-reasoner", None),
+            ("deepseek-prover-v2", None),
+            ("glm-5.3", None),
+            ("qwen3.8", None),
+        ],
+    )
+    async def test_thinking_is_off_by_default_only_for_switchable_deepseek(
+        self, method: str, model: str, expected: bool | None
+    ) -> None:
+        body = await self._request_body(method, model=model)
+
+        switches = body.get("chat_template_kwargs", {})
+        assert switches.get("enable_thinking") is expected
+        assert switches.get("thinking") is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat"])
+    @pytest.mark.parametrize(
+        "wants_thinking",
+        [
+            {"abilities": ["chat", "thinking_mode"]},
+            {"thinking": {"type": "enabled"}},
+            {"thinking": {"enable": True}},
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("model", "choice", "expected"),
+        [
+            ("deepseek-v4.1-flash", "required", None),
+            ("deepseek-v4.1-flash", _NAMED_TOOL, None),
+            ("deepseek-v4.1-flash", "auto", True),
+            ("deepseek-v4.1-flash", "none", True),
+            ("deepseek-v4.1-flash", None, True),
+            ("qwen3.8", "required", True),
+            ("qwen3.8", _NAMED_TOOL, True),
+        ],
+    )
+    async def test_deepseek_never_gets_thinking_with_a_forced_tool(
+        self,
+        method: str,
+        wants_thinking: dict,
+        model: str,
+        choice: object,
+        expected: bool | None,
+    ) -> None:
+        body = await self._request_body(
+            method, model=model, tools=_TOOLS, tool_choice=choice, **wants_thinking
+        )
+
+        switches = body.get("chat_template_kwargs", {})
+        assert switches.get("enable_thinking") is expected
+
+    @pytest.mark.asyncio
+    async def test_required_without_tools_keeps_thinking_on(self) -> None:
+        body = await self._request_body(
+            model="deepseek-v4.1-flash",
+            abilities=["chat", "thinking_mode"],
+            tool_choice="required",
+        )
+
+        assert body["chat_template_kwargs"]["enable_thinking"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["deepseek-v4.1-flash", "qwen3.8"])
+    async def test_explicitly_disabled_thinking_is_sent(self, model: str) -> None:
+        body = await self._request_body(
+            model=model,
+            abilities=["chat", "thinking_mode"],
+            tools=_TOOLS,
+            tool_choice="required",
+            thinking={"type": "disabled", "enable": False},
+        )
+
+        assert body["chat_template_kwargs"]["enable_thinking"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("template_kwargs", "expected"),
+        [
+            ({"thinking": True}, {"thinking": True}),
+            ('{"enable_thinking": true}', '{"enable_thinking": true}'),
+            (
+                {"other": 1},
+                {"other": 1, "thinking": False, "enable_thinking": False},
+            ),
+            ("not json", {"thinking": False, "enable_thinking": False}),
+        ],
+    )
+    async def test_default_does_not_override_the_callers_template_switch(
+        self, template_kwargs: object, expected: object
+    ) -> None:
+        body = await self._request_body(
+            model="deepseek-v4.1-flash", chat_template_kwargs=template_kwargs
+        )
+
+        assert body["chat_template_kwargs"] == expected
+
+
+class TestXinferenceReasoningTimeouts:
+    """Reasoning-only stream chunks count as progress but are not emitted."""
+
+    @staticmethod
+    def _llm(
+        steps: list[tuple[float, dict]], *, first: float, interval: float
+    ) -> XinferenceLLM:
+        async def stream():
+            for delay, delta in steps:
+                await asyncio.sleep(delay)
+                yield {"choices": [{"delta": delta, "finish_reason": None}]}
+
+        class ModelHandle:
+            async def chat(self, **kwargs: object):
+                return stream()
+
+        llm = XinferenceLLM(
+            model_name="qwen3.8",
+            timeout_config=TimeoutConfig(
+                first_token_timeout=first, token_interval_timeout=interval
+            ),
+        )
+        llm._client = MagicMock()
+        llm._model_handle = ModelHandle()
+        return llm
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+    async def test_long_reasoning_does_not_hit_the_first_token_limit(
+        self, field: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # 1.8s of reasoning, then a gap over the interval limit before the answer.
+        steps = [(0.3, {field: "private thought"}) for _ in range(6)]
+        steps.append((0.3, {"content": "answer"}))
+        llm = self._llm(steps, first=1.5, interval=0.05)
+
+        with caplog.at_level("DEBUG"):
+            chunks = [
+                chunk
+                async for chunk in llm.stream_chat(
+                    messages=[{"role": "user", "content": "hello"}]
+                )
+            ]
+
+        assert [chunk.content for chunk in chunks] == ["answer"]
+        assert "private thought" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_silence_after_reasoning_times_out_from_the_last_reasoning(
+        self,
+    ) -> None:
+        llm = self._llm(
+            [(0.5, {"reasoning_content": "thought"}), (10, {"content": "late"})],
+            first=1.5,
+            interval=0.05,
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        with pytest.raises(LLMTimeoutError, match="First token timeout"):
+            async for _ in llm.stream_chat(
+                messages=[{"role": "user", "content": "hello"}]
+            ):
+                pass
+
+        assert 1.9 <= loop.time() - started < 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "delta",
+        [
+            {"role": "assistant"},
+            {"content": ""},
+            {"reasoning_content": ""},
+            {"reasoning_content": None},
+        ],
+    )
+    async def test_chunks_without_text_do_not_extend_the_first_token_limit(
+        self, delta: dict
+    ) -> None:
+        steps = [(0.1, delta) for _ in range(8)] + [(0.0, {"content": "late"})]
+        llm = self._llm(steps, first=0.3, interval=5)
+
+        with pytest.raises(LLMTimeoutError, match="First token timeout"):
+            async for _ in llm.stream_chat(
+                messages=[{"role": "user", "content": "hello"}]
+            ):
+                pass
+
+    @pytest.mark.asyncio
+    async def test_reasoning_after_the_first_payload_restarts_the_interval(
+        self,
+    ) -> None:
+        steps = [(0.0, {"content": "a"})]
+        steps += [(0.25, {"reasoning_content": "thought"}) for _ in range(5)]
+        steps.append((0.25, {"content": "b"}))
+        llm = self._llm(steps, first=10, interval=1)
+
+        chunks = [
+            chunk
+            async for chunk in llm.stream_chat(
+                messages=[{"role": "user", "content": "hello"}]
+            )
+        ]
+
+        assert [chunk.content for chunk in chunks] == ["a", "b"]
+
+    @pytest.mark.asyncio
+    async def test_silence_after_later_reasoning_hits_the_interval_limit(self) -> None:
+        llm = self._llm(
+            [
+                (0.0, {"content": "a"}),
+                (0.0, {"reasoning_content": "thought"}),
+                (10, {"content": "late"}),
+            ],
+            first=8,
+            interval=0.3,
+        )
+        started = asyncio.get_running_loop().time()
+
+        with pytest.raises(LLMTimeoutError, match="Token interval timeout"):
+            async for _ in llm.stream_chat(
+                messages=[{"role": "user", "content": "hello"}]
+            ):
+                pass
+
+        assert asyncio.get_running_loop().time() - started < 4
 
 
 class TestProcessChatResponse:

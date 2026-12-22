@@ -24,28 +24,6 @@ class ConnectorScopePolicy:
     base: Capability
     options: dict[str, dict[bool | str, Capability | None]]
 
-    def describe(self) -> dict[str, Any]:
-        options = []
-        for name, values in self.options.items():
-            if False in values:
-                options.append(
-                    {"id": name, "type": "boolean", "default": name == "mail_read"}
-                )
-            else:
-                options.append(
-                    {
-                        "id": name,
-                        "type": "enum",
-                        "values": list(values),
-                        "default": "none",
-                    }
-                )
-        return {
-            "policy_version": self.version,
-            "required": list(self.required),
-            "options": options,
-        }
-
 
 def toggle(scope: str, *tools: str) -> dict[bool | str, Capability | None]:
     return {False: None, True: Capability(scope, tools)}
@@ -97,9 +75,12 @@ _POLICIES = {
 }
 
 
-def policy_for(app_id: str, provider: str) -> dict[str, Any] | None:
+SUPPORTED_APPS = frozenset(_POLICIES)
+
+
+def policy_for(app_id: str, provider: str) -> ConnectorScopePolicy | None:
     policy = _POLICIES.get(app_id)
-    return policy.describe() if policy and policy.provider == provider else None
+    return policy if policy and policy.provider == provider else None
 
 
 def normalize(provider: str, raw: object) -> frozenset[str]:
@@ -139,10 +120,9 @@ class ScopeDecision:
 
 
 def resolve(app_id: str, provider: str, selection: object) -> ScopeDecision:
-    policy = _POLICIES.get(app_id)
+    policy = policy_for(app_id, provider)
     if (
         not policy
-        or provider != policy.provider
         or not isinstance(selection, dict)
         or set(selection) != {"policy_version", "choices"}
         or selection["policy_version"] != policy.version

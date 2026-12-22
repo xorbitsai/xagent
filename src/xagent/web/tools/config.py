@@ -5115,20 +5115,17 @@ class WebToolConfig(BaseToolConfig):
         provider_user_id = getattr(oauth_account, "provider_user_id", None)
         guard = None
         decision = saved_decision(oauth_account)
-        if (
+        scoped_actor = (
             isinstance(actor_app_id, str)
-            and resource_owner_key
-            and policy_for(actor_app_id, str(provider_name))
-        ):
-            if decision and actor_app_id != oauth_account.provider:
-                return _LegacyOAuthTokenResolution(
-                    access_token=None, refresh_failed=True
-                )
+            and bool(resource_owner_key)
+            and policy_for(actor_app_id, str(provider_name)) is not None
+        )
+        if decision and (not scoped_actor or actor_app_id != oauth_account.provider):
+            return _LegacyOAuthTokenResolution(access_token=None, refresh_failed=True)
+        if scoped_actor:
             guard = dispatch_guard(
                 self._legacy_oauth_session_factory(), oauth_account, decision
             )
-        elif decision:
-            return _LegacyOAuthTokenResolution(access_token=None, refresh_failed=True)
         oauth_db.commit()
         return _LegacyOAuthTokenResolution(
             access_token=access_token,

@@ -45,6 +45,13 @@ CLOSE_BUTTON = '<button type="button" onclick="window.close()">'
 AUTH_LOGGER = "xagent.web.api.auth"
 CALLBACK_LOG_PREFIX = "OAuth callback did not connect"
 APPS = {
+    "linear": {
+        "name": "Linear",
+        "transport": "oauth",
+        "provider_name": "linear",
+        "oauth_scopes": ["read", "write"],
+        "launch_config": {"command": "linear"},
+    },
     "outlook": {
         "name": "Outlook",
         "transport": "oauth",
@@ -207,7 +214,7 @@ def _db_provider(provider: str) -> SimpleNamespace:
         token_url="https://provider.example/token",
         userinfo_url="https://provider.example/me",
         redirect_uri="https://xagent.example/api/auth/custom/callback",
-        default_scopes=["profile.read"],
+        default_scopes=["read"] if provider == "linear" else ["profile.read"],
         user_id_path="id",
         email_path="mail",
     )
@@ -235,7 +242,7 @@ def _start(
         scope_selection=selection,
         require_saved_decision=paused,
     )
-    if selection:
+    if selection and app_id == "outlook":
         requested = parse_qs(urlparse(response.headers["location"]).query)["scope"][
             0
         ].split()
@@ -1305,7 +1312,10 @@ _READ_MAIL = {
 }
 
 
-@pytest.mark.parametrize("actual", ["User.Read", "User.Read Mail.Read Mail.Send", None])
+@pytest.mark.parametrize(
+    "actual",
+    ["User.Read", "User.Read Mail.Read Mail.Send", None, "", {}, ["User.Read", None]],
+)
 def test_selection_rejects_missing_or_extra_access(
     oauth_db, token_endpoint, actual, callback_logs
 ):
@@ -1347,18 +1357,140 @@ def test_legacy_callback_cannot_overwrite_selected_grant(oauth_db, token_endpoin
     assert db.query(UserOAuth).one().scope == "User.Read Mail.Read"
 
 
-def test_disconnect_during_authorization_cancels_pending_grant(
+def test_unmarked_callback_in_flight_cannot_replace_new_choice(
     oauth_db, token_endpoint
 ):
-    from xagent.web.services.actor_scope_requests import cancel_pending
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+
+    db, user = oauth_db
+    old = _start(db, user)
+    claims = _claims(old)
+    claims.pop("scope_request", None)
+    assert "scope_decision" not in claims
+    # A pre-deployment request has a browser nonce but no latest-request row.
+    db.query(ActorScopeRequest).delete()
+    db.commit()
+    completed = []
+
+    def exchange(*args, **kwargs):
+        # The old browser nonce was consumed before entering provider I/O.
+        assert _open_flows(db) == 0
+        token_endpoint.side_effect = None
+        with Session(db.get_bind()) as newer:
+            selected = _start(newer, newer.get(User, user.id), selection=_READ_MAIL)
+            token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+            completed.append(_callback(newer, selected).status_code)
+        return _ProviderResponse(
+            {
+                "access_token": "old-window",
+                "refresh_token": "refresh",
+                "scope": "User.Read Mail.Read Mail.Send",
+            }
+        )
+
+    token_endpoint.side_effect = exchange
+    response = _callback(db, old, state=_sign(claims))
+    assert completed == [200]
+    assert response.status_code == 400
+    assert "reconnect" in _body(response).lower()
+    db.expire_all()
+    row = db.query(UserOAuth).one()
+    assert row.scope_decision["selection"] == _READ_MAIL
+    assert row.scope == "User.Read Mail.Read"
+
+
+def test_unmarked_callback_without_any_saved_grant_must_restart(
+    oauth_db, token_endpoint
+):
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+
+    db, user = oauth_db
+    old = _start(db, user)
+    claims = _claims(old)
+    claims.pop("scope_request", None)
+    db.query(ActorScopeRequest).delete()
+    db.commit()
+    assert _callback(db, old, state=_sign(claims)).status_code == 400
+    assert token_endpoint.called
+    assert _actor_grants(db) == 0
+
+
+def test_linear_omitted_scope_does_not_infer_consent(
+    oauth_db, token_endpoint, callback_logs
+):
+    db, user = oauth_db
+    selection = {
+        "policy_version": "linear.v1",
+        "choices": {"issues_manage": False, "comments_create": True},
+    }
+    flow = _start(db, user, app_id="linear", selection=selection)
+    assert "scope" not in token_endpoint.return_value._data
+    assert _callback(db, flow).status_code == 400
+    (log,) = callback_logs()
+    assert "reason=scope_unconfirmed" in log
+    assert _actor_grants(db) == 0
+
+
+def test_outlook_omitted_scope_persists_requested_permissions(oauth_db, token_endpoint):
+    from xagent.web.services.personal_scope_guard import saved_decision
 
     db, user = oauth_db
     flow = _start(db, user, selection=_READ_MAIL)
-    cancel_pending(db, user.id, OWNER, "outlook")
-    db.commit()
-    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert "scope" not in token_endpoint.return_value._data
+    assert _callback(db, flow).status_code == 200
+    row = db.query(UserOAuth).one()
+    requested = token_endpoint.call_args.kwargs["data"]["scope"]
+    assert (
+        set(row.scope.split())
+        == set(requested.split())
+        == {"User.Read", "Mail.Read", "offline_access"}
+    )
+    assert saved_decision(row).selection == _READ_MAIL
+
+
+def test_outlook_omitted_scope_still_requires_refresh_token(oauth_db, token_endpoint):
+    db, user = oauth_db
+    flow = _start(db, user, selection=_READ_MAIL)
+    del token_endpoint.return_value._data["refresh_token"]
     assert _callback(db, flow).status_code == 400
     assert _actor_grants(db) == 0
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_explicit_disconnect_cancels_pending_grant(oauth_db, token_endpoint, existing):
+    from xagent.web.services.actor_scope_requests import disconnect
+
+    db, user = oauth_db
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    if existing:
+        assert _callback(db, _start(db, user, selection=_READ_MAIL)).status_code == 200
+    flow = _start(db, user, selection=_READ_MAIL)
+    assert disconnect(db, user_id=user.id, owner=OWNER, app_id="outlook") == int(
+        existing
+    )
+    db.commit()
+    assert _actor_grants(db) == 0
+    assert _callback(db, flow).status_code == 400
+    assert _actor_grants(db) == 0
+
+
+def test_explicit_disconnect_rollback_preserves_grant_and_pending(
+    oauth_db, token_endpoint
+):
+    from xagent.web.services.actor_scope_requests import disconnect
+
+    db, user = oauth_db
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, _start(db, user, selection=_READ_MAIL)).status_code == 200
+    flow = _start(db, user, selection=_READ_MAIL)
+    assert disconnect(db, user_id=user.id, owner=OWNER, app_id="outlook") == 1
+    db.rollback()
+    assert _actor_grants(db) == 1
+    assert disconnect(db, user_id=user.id, owner="actor:other", app_id="outlook") == 0
+    assert disconnect(db, user_id=user.id, owner=OWNER, app_id="linear") == 0
+    db.commit()
+    assert _actor_grants(db) == 1
+    assert _callback(db, flow).status_code == 200
 
 
 @pytest.mark.asyncio

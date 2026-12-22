@@ -3759,7 +3759,8 @@ def start_builtin_oauth_for_resource_owner(
         decision = scope_policy.resolve(app_id, provider, scope_selection)
     if not via_composio and scope_policy.policy_for(app_id, provider) is not None:
         # Fence starts with and without the picker under the same actor lock.
-        # Pre-deployment states lack this marker and must expire before rollout.
+        # A callback without a matching request must restart, including one
+        # that began before this version was deployed.
         actor_scope_requests.remember(
             db, int(user.id), owner_key, app_id, nonce_digest, expires_at
         )
@@ -4829,13 +4830,6 @@ def _generic_oauth_login(
         # Replace only this request's app scopes, never the shared catalog.
         app_scopes = sorted(scope_decision.requested)
         state_payload["scope_decision"] = scope_decision.snapshot()
-    if (
-        native_start
-        and actor_flow_nonce
-        and app_id
-        and scope_policy.policy_for(app_id, provider)
-    ):
-        state_payload["scope_request"] = True
     scopes, scope_str = _merged_oauth_scopes(default_scopes, app_scopes, provider)
     # Sent via the authorize request's own optional_scope parameter (see
     # get_builtin_execution_fields_and_optional_scopes) rather than merged
@@ -6232,6 +6226,18 @@ def _generic_oauth_callback(
                     "Cannot connect Shopify", html.escape(exc.message)
                 )
 
+        if (
+            decision is not None
+            and app_id == "outlook"
+            and provider == "microsoft"
+            and "scope" not in token_data
+        ):
+            # Microsoft v2 code redemption defines omission as the original
+            # request. Both legs use this signed selection. Explicit nulls
+            # and refresh responses never get this fallback.
+            # https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow#redeem-a-code-for-an-access-token
+            token_data["scope"] = " ".join(sorted(decision.requested))
+
         # The user (or an admin) can grant fewer scopes than the authorize
         # request asked for. Reject before anything is stored, so the
         # connector is not shown as connected with tools that would fail.
@@ -6800,8 +6806,11 @@ def _generic_oauth_callback(
             if is_actor_flow:
                 # Serialize replacement in the stable user namespace.
                 db.query(User.id).filter(User.id == user_id).with_for_update().one()
-                if decision is not None or payload.get("scope_request") is True:
-                    assert resource_owner_key and app_id and actor_flow_nonce
+                # Decide from the trusted actor/app pair at the final write.
+                # A pre-rollout callback may have consumed its browser nonce
+                # before a newer grant committed, and carries no scope claims.
+                if app_id and scope_policy.policy_for(app_id, provider) is not None:
+                    assert resource_owner_key and actor_flow_nonce
                     if not actor_scope_requests.consume(
                         db, user_id, resource_owner_key, app_id, actor_flow_nonce
                     ):

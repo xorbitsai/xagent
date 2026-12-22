@@ -76,7 +76,7 @@ def test_outlook_matrix():
 
 def test_unknown_policy_or_bad_input():
     assert policy_for("outlook", "google") is None
-    assert policy_for("linear", "linear")["required"] == ["read"]
+    assert policy_for("linear", "linear").required == ("read",)
     for bad in [
         None,
         {},
@@ -100,7 +100,13 @@ def test_unknown_policy_or_bad_input():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "returned", ["User.Read Mail.Read", "User.Read Mail.Read Mail.Send", None]
+    "returned",
+    [
+        {"scope": "User.Read Mail.Read"},
+        {"scope": "User.Read Mail.Read Mail.Send"},
+        {"scope": None},
+        {},  # The omission rule is specific to authorization-code responses.
+    ],
 )
 async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
     from datetime import datetime, timedelta
@@ -144,13 +150,13 @@ async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
             json=lambda: {
                 "access_token": "new",
                 "refresh_token": "new-refresh",
-                "scope": returned,
+                **returned,
                 "expires_in": 3600,
             },
         )
     )
     monkeypatch.setattr(config, "send_oauth_refresh_request", send)
-    if returned == "User.Read Mail.Read":
+    if returned.get("scope") == "User.Read Mail.Read":
         assert await config.refresh_oauth_token_if_needed(db, account, "microsoft")
         assert account.access_token == "new"
     else:

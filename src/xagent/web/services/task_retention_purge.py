@@ -125,6 +125,7 @@ from ..models.task import (
     TraceMessageBlob,
 )
 from ..models.task_interaction import TaskInteractionRequest
+from ..models.tool_call_duration import ToolCallDuration
 from .expired_tasks import record_task_expiry_no_commit
 from .generation import tick_allowed, wait_tick
 from .task_cleanup_obligations import (
@@ -421,7 +422,8 @@ def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
     Returns the number of rows it actually changed, so the caller can tell a
     real expiry from a task whose trace was already gone -- reporting the
     second as ``purged_traces`` made the counter claim work that never
-    happened.
+    happened. The task's tool call duration rows are deleted too and are not
+    part of this count.
 
     Statement order matches ``purge_task_rows`` where it overlaps, and for the
     same reason: ``tasks.last_checkpoint_trace_event_id`` is a foreign key
@@ -436,8 +438,8 @@ def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
     ``dag_executions`` is deliberately kept, which is the one place this
     diverges from ``purge_task_rows`` beyond keeping the task itself: a DAG
     execution is the task's own plan and progress, not a trace of how it ran,
-    and the task survives this path. Trace expiry removes ``trace_events`` and
-    the two blob tables, and nothing else.
+    and the task survives this path. Trace expiry removes ``trace_events``, the
+    two blob tables and the task's tool call durations, and nothing else.
 
     ``updated_at`` is pinned rather than allowed to fire its ``onupdate``.
     Expiring a trace is maintenance, not execution activity, and #2557's
@@ -502,6 +504,15 @@ def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
                 .execution_options(synchronize_session=False)
             )
         )
+    # Not counted in ``removed`` and not a reason to stamp ``traces_expired_at``:
+    # these rows carry no content, and a task with no trace has nothing to expire.
+    # The caller's lock on the task row orders this delete against a writer,
+    # whose trace event and duration row commit together.
+    db.execute(
+        delete(ToolCallDuration)
+        .where(ToolCallDuration.task_id == task_id)
+        .execution_options(synchronize_session=False)
+    )
     return removed
 
 

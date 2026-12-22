@@ -258,18 +258,18 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
     while len(response) > limit and kept:
         kept = kept[: len(kept) // 2]
         response = build(kept, True)
-    if (
-        not kept
-        and rows
-        and fields.get("entity") == "Invoice"
-        and isinstance(rows[0], dict)
-    ):
+    if not kept and rows and "entity" in fields:
+        entity = fields["entity"]
         # The paging note alone may have pushed a complete row over budget.
         first = build(rows[:1], False)
         if len(first) <= limit:
             return first
-        # A smaller page cannot shrink a single invoice. Consume exactly
-        # one record and identify it even when its lines do not fit.
+        # A smaller page cannot shrink a single record. Only advance past
+        # it when we can identify the record we are summarizing.
+        if not isinstance(rows[0], dict) or not rows[0].get("Id"):
+            return _error(
+                f"{entity} exceeds the output limit. Open QuickBooks for details."
+            )
         summary = {
             key: rows[0][key]
             for key in (
@@ -285,15 +285,17 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
         partial = json.dumps(
             {
                 "status": "success",
-                "entity": "Invoice",
+                "entity": entity,
                 "rows": [summary],
                 "truncated": True,
-                "message": "Invoice summary only. Advance STARTPOSITION by one. Open QuickBooks for line details.",
+                "message": f"{entity} summary only. Advance STARTPOSITION by one. Open QuickBooks for details.",
             }
         )
-        if summary and len(partial) <= limit:
+        if len(partial) <= limit:
             return partial
-        return _error("Invoice exceeds the output limit. Open QuickBooks for details.")
+        return _error(
+            f"{entity} exceeds the output limit. Open QuickBooks for details."
+        )
     if len(response) > limit:
         # Only the note itself is still over an operator's tiny limit.
         response = build(kept, False)
@@ -417,6 +419,9 @@ def quickbooks_get_report(
     {"start_date": "2026-01-01", "end_date": "2026-03-31",
     "accounting_method": "Accrual", "summarize_column_by": "Month"} or
     {"date_macro": "Last Fiscal Year"}, or {"customer": "<customer id>"}.
+    Managed connections accept start_date, end_date, report_date, date_macro,
+    customer, vendor, department, accounting_method, summarize_column_by,
+    sort_by, sort_order, group_by, cleared and columns.
     Use {"department": "12,34"} to select departments.
     Pass either start_date and end_date or a date_macro (Today, This Month,
     Last Month, This Fiscal Quarter, This Fiscal Year-to-date, Last Fiscal
@@ -434,7 +439,7 @@ def quickbooks_get_report(
         }
         if os.getenv(QUICKBOOKS_READ_ONLY_ENV) == "1":
             # Do not forward arbitrary auth, company or action overrides.
-            if query.keys() - {
+            unsupported = query.keys() - {
                 "start_date",
                 "end_date",
                 "report_date",
@@ -449,8 +454,11 @@ def quickbooks_get_report(
                 "cleared",
                 "columns",
                 "department",
-            }:
-                raise QuickBooksError("Unsupported QuickBooks report parameter.")
+            }
+            if unsupported:
+                raise QuickBooksError(
+                    f"Unsupported QuickBooks report parameter: {min(unsupported)!r}."
+                )
             if "department" in query:
                 ids = [item.strip() for item in query.pop("department").split(",")]
                 if not all(ids):

@@ -627,3 +627,25 @@ def test_managed_read_retains_redacted_action_error(composio, monkeypatch):
     result = _parsed(quickbooks.quickbooks_query("SELECT * FROM Invoice"))
     assert "Invalid filter" in result["message"]
     assert ACCOUNT_ID not in result["message"]
+
+
+def test_oversized_bill_does_not_hide_following_rows(monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "500")
+    rows = [{"Id": "17", "Line": [{"Description": "x" * 2000}]}, {"Id": "18"}]
+    result = _parsed(quickbooks._query_result({"QueryResponse": {"Bill": rows}}))
+    assert result["status"] == "success"
+    assert result["entity"] == "Bill"
+    assert result["rows"] == [{"Id": "17"}]
+    assert result["truncated"]
+    assert "STARTPOSITION by one" in result["message"]
+
+
+def test_managed_report_names_unsupported_filter(composio, monkeypatch):
+    monkeypatch.setenv("QUICKBOOKS_READ_ONLY", "1")
+    result = _parsed(
+        quickbooks.quickbooks_get_report("ProfitAndLoss", {"class": "secret"})
+    )
+    assert result["status"] == "error"
+    assert "class" in result["message"]
+    assert "secret" not in result["message"]
+    assert not composio.calls

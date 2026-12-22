@@ -29,6 +29,7 @@ export interface McpApp
   category: string
   is_connected?: boolean
   server_id?: number
+  connect_guidance?: { before_connect?: string }
   connected_account?: string
 }
 

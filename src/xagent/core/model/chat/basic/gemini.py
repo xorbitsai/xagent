@@ -404,33 +404,33 @@ class GeminiLLM(BaseLLM):
         # leak into the Gemini request. Switching any branch here to copy
         # ``msg`` wholesale would reopen that leak.
         gemini_messages = []
-        system_instruction = None
+        instructions: list[str] = []
 
         for msg in messages:
             role = msg.get("role")
             content = msg.get("content")
 
             if role == "system":
-                if isinstance(content, str):
-                    system_instruction = content
+                if isinstance(content, str) and content:
+                    instructions.append(content)
                 elif isinstance(content, list):
-                    text_parts = []
                     for part in content:
                         if isinstance(part, dict) and part.get("type") == "text":
-                            text_parts.append(part.get("text", ""))
-                    system_instruction = "\n".join(text_parts)
+                            text = part.get("text")
+                            if isinstance(text, str) and text:
+                                instructions.append(text)
                 continue
 
-            gemini_role = "user" if role == "user" else "model"
-
-            if isinstance(content, str):
-                gemini_messages.append({"role": gemini_role, "parts": [content]})
+            gemini_role = "model" if role == "assistant" else "user"
+            parts: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                parts.append({"text": content})
             elif isinstance(content, list):
-                parts = []
                 for item in content:
                     if isinstance(item, dict):
                         if item.get("type") == "text":
-                            parts.append(item.get("text", ""))
+                            if item.get("text"):
+                                parts.append({"text": item["text"]})
                         elif item.get("type") == "image_url":
                             image_url = item.get("image_url", {})
                             if isinstance(image_url, dict):
@@ -510,9 +510,10 @@ class GeminiLLM(BaseLLM):
                                 video_part["video_metadata"] = metadata
                             parts.append(video_part)
 
+            if parts:
                 gemini_messages.append({"role": gemini_role, "parts": parts})
 
-        return system_instruction, gemini_messages
+        return "\n".join(instructions) or None, gemini_messages
 
     def _convert_tools_to_gemini_format(
         self, tools: List[Dict[str, Any]]
@@ -582,6 +583,63 @@ class GeminiLLM(BaseLLM):
 
         return tool_config
 
+    def _build_chat_request(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        temperature: Optional[float],
+        max_tokens: Optional[int],
+        tools: Optional[List[Dict[str, Any]]],
+        tool_choice: Optional[Union[str, Dict[str, Any]]],
+        response_format: Optional[Dict[str, Any]],
+        output_config: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Keep each turn intact. The SDK groups a flat list of parts as user input."""
+        from google.genai import types
+
+        system_instruction, gemini_messages = self._convert_messages_to_gemini_format(
+            messages
+        )
+
+        config: Dict[str, Any] = {}
+        if temperature is not None:
+            config["temperature"] = temperature
+        elif self.default_temperature is not None:
+            config["temperature"] = self.default_temperature
+
+        if max_tokens is not None:
+            config["max_output_tokens"] = max_tokens
+        elif self.default_max_tokens is not None:
+            config["max_output_tokens"] = self.default_max_tokens
+
+        if response_format:
+            response_type: str = response_format.get("type", "")
+            if response_type == "json_object":
+                config["response_mime_type"] = "application/json"
+
+        if output_config is not None:
+            format_config = output_config.get("format", {})
+            if format_config.get("type") == "json_schema":
+                schema = format_config.get("schema") or format_config.get(
+                    "json_schema", {}
+                )
+                if schema:
+                    config["response_mime_type"] = "application/json"
+                    config["response_json_schema"] = schema
+
+        if system_instruction:
+            config["system_instruction"] = system_instruction
+        if tools:
+            config.update(self._build_gemini_tool_config(tools, tool_choice))
+
+        params: Dict[str, Any] = {
+            "model": self._model_name,
+            "contents": gemini_messages,
+        }
+        if config:
+            params["config"] = types.GenerateContentConfig(**config)
+        return params
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -599,67 +657,15 @@ class GeminiLLM(BaseLLM):
         assert self._client is not None
 
         try:
-            system_instruction, gemini_messages = (
-                self._convert_messages_to_gemini_format(messages)
+            api_params = self._build_chat_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                output_config=output_config,
             )
-
-            config: Dict[str, Any] = {}
-            if temperature is not None:
-                config["temperature"] = temperature
-            elif self.default_temperature is not None:
-                config["temperature"] = self.default_temperature
-
-            if max_tokens is not None:
-                config["max_output_tokens"] = max_tokens
-            elif self.default_max_tokens is not None:
-                config["max_output_tokens"] = self.default_max_tokens
-
-            if response_format:
-                response_type: str = response_format.get("type", "")
-                if response_type == "json_object":
-                    config["response_mime_type"] = "application/json"
-
-            if output_config is not None:
-                format_config = output_config.get("format", {})
-                if format_config.get("type") == "json_schema":
-                    schema = format_config.get("schema") or format_config.get(
-                        "json_schema", {}
-                    )
-                    if schema:
-                        config["response_mime_type"] = "application/json"
-                        config["response_json_schema"] = schema
-
-            # Combine all messages into contents for SDK
-            contents = []
-            if system_instruction:
-                contents.append(system_instruction)
-
-            for msg in gemini_messages:
-                parts = msg.get("parts", [])
-                if isinstance(parts, list):
-                    contents.extend(parts)
-                else:
-                    contents.append(parts)
-
-            # Make API call using SDK (async)
-            api_params: dict[str, Any] = {
-                "model": self._model_name,
-                "contents": contents,
-            }
-
-            # Prepare config
-            merged_config = config.copy() if config else {}
-
-            # Import types for config wrapping
-            from google.genai import types
-
-            # Add tools if available - wrap in types.Tool
-            if tools:
-                merged_config.update(self._build_gemini_tool_config(tools, tool_choice))
-
-            # Add config if present
-            if merged_config:
-                api_params["config"] = types.GenerateContentConfig(**merged_config)
 
             response = await self._client.aio.models.generate_content(**api_params)
 
@@ -793,69 +799,15 @@ class GeminiLLM(BaseLLM):
             self._ensure_client()  # ← 这是关键！
             assert self._client is not None
 
-            system_instruction, gemini_messages = (
-                self._convert_messages_to_gemini_format(messages)
+            api_params = self._build_chat_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                output_config=output_config,
             )
-
-            config: Dict[str, Any] = {}
-            if temperature is not None:
-                config["temperature"] = temperature
-            elif self.default_temperature is not None:
-                config["temperature"] = self.default_temperature
-
-            if max_tokens is not None:
-                config["max_output_tokens"] = max_tokens
-            elif self.default_max_tokens is not None:
-                config["max_output_tokens"] = self.default_max_tokens
-
-            if response_format:
-                response_type: str = response_format.get("type", "")
-                if response_type == "json_object":
-                    config["response_mime_type"] = "application/json"
-
-            if output_config is not None:
-                format_config = output_config.get("format", {})
-                if format_config.get("type") == "json_schema":
-                    schema = format_config.get("schema") or format_config.get(
-                        "json_schema", {}
-                    )
-                    if schema:
-                        config["response_mime_type"] = "application/json"
-                        config["response_json_schema"] = schema
-
-            # Combine all messages into contents for SDK
-            contents = []
-            if system_instruction:
-                contents.append(system_instruction)
-
-            for msg in gemini_messages:
-                parts = msg.get("parts", [])
-                if isinstance(parts, list):
-                    contents.extend(parts)
-                else:
-                    contents.append(parts)
-
-            # Make streaming API call using SDK (async)
-            # Note: Gemini streaming doesn't support tools directly
-            # Tools need to be passed through config
-            api_params: dict[str, Any] = {
-                "model": self._model_name,
-                "contents": contents,
-            }
-
-            # Prepare config
-            merged_config = config.copy() if config else {}
-
-            # Import types for config wrapping
-            from google.genai import types
-
-            # Add tools if available - wrap in types.Tool
-            if tools:
-                merged_config.update(self._build_gemini_tool_config(tools, tool_choice))
-
-            # Add config if present
-            if merged_config:
-                api_params["config"] = types.GenerateContentConfig(**merged_config)
 
             # Both limits are deadlines on the wait itself, not checks made
             # when a chunk arrives: a check on arrival never runs for a stream

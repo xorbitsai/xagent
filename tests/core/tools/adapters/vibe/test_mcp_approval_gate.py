@@ -2091,7 +2091,9 @@ async def test_dispatch_policy_applies_without_approval_and_resets() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dispatch_policy_stdio_identity_and_failure() -> None:
+async def test_dispatch_policy_stdio_identity_and_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     target = _Target()
     (tool,) = gate_mcp_tools([target], catalog_app_id="billing")
     seen = []
@@ -2106,6 +2108,12 @@ async def test_dispatch_policy_stdio_identity_and_failure() -> None:
         result = await tool.run_json_async({})
         assert result["status"] == "denied"
         assert "private detail" not in result["error"]
+        assert (
+            approval_gate_module.__name__,
+            logging.WARNING,
+            "Connector dispatch policy unavailable: RuntimeError",
+        ) in caplog.record_tuples
+        assert "private detail" not in caplog.text
         assert seen == [(None, "billing")]
         assert not target.calls
     finally:

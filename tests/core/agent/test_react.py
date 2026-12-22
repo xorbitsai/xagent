@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY
+from unittest.mock import ANY, Mock
 
 import pytest
 from langchain_core.tools import tool as langchain_tool
@@ -9846,9 +9846,17 @@ async def _never_called_gate(*_: Any, **__: Any) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("governed", [False, True])
+@pytest.mark.parametrize(
+    ("governed", "restore_policy"),
+    [
+        pytest.param(False, False, id="legacy"),
+        pytest.param(True, False, id="missing-resolver"),
+        pytest.param(True, True, id="restored-allow"),
+    ],
+)
 async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
     governed: bool,
+    restore_policy: bool,
 ) -> None:
     """The PR's core scenario, end to end, across a full runtime rebuild.
 
@@ -9877,8 +9885,14 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
             await executor({"expression": "2+2"})
         )
 
+    requester_policy = Mock(return_value=None)
+    resolver = Mock(return_value=requester_policy)
     registration = register_mcp_approval_gate(
-        task_source="slack", gate=gate, resume=resume, timeout_seconds=30
+        task_source="slack",
+        gate=gate,
+        resume=resume,
+        timeout_seconds=30,
+        resolve_replay_policy=resolver if restore_policy else None,
     )
     binding = mcp_dispatch_policy.set((lambda *_: None) if governed else None)
     try:
@@ -9923,7 +9937,7 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
             if checkpoint["label"] == "waiting_for_user"
         )
 
-        # No request-local binding or resolver survives in this worker.
+        # The rebuilt worker has no request-local policy binding.
         mcp_dispatch_policy.reset(binding)
         binding = mcp_dispatch_policy.set(None)
         # Rebuild every runtime-owned object from the durable checkpoint.
@@ -9939,10 +9953,11 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
 
         # Simulate a model that retries the write after a policy refusal,
         # even when only the final answer should be available.
+        denied = governed and not restore_policy
         responses = [
-            final_answer_response("Access denied." if governed else "Published.")
+            final_answer_response("Access denied." if denied else "Published.")
         ]
-        if governed:
+        if denied:
             responses.insert(
                 0,
                 {
@@ -9970,13 +9985,19 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
 
     assert resumed["success"] is True
     settled = restored_pattern._record_for_tool_call_id("gated-call-1")
-    if governed:
+    if denied:
         assert continuation.calls
         assert target.calls == []
         assert settled.settlement_status == "rejected"
         assert "not sent" in settled.result["error"]
         assert restored_pattern.pending_tool_interaction_responses == []
         return
+    if restore_policy:
+        resolver.assert_called_once_with("host-1", ANY)
+        replay_context = resolver.call_args.args[1]
+        assert replay_context.task_id == "gated-rebuild-task"
+        assert replay_context.tool_call_id == "gated-call-1"
+        requester_policy.assert_called_once()
     assert target.calls == [{"expression": "2+2"}]
     assert settled.status == "completed"
     assert settled.settlement_status == "succeeded"

@@ -1409,8 +1409,10 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 self._catalog_app_id,
                 _target_write_hint(self._target),
             )
-        except Exception:
-            logger.warning("Connector dispatch policy unavailable")
+        except Exception as exc:
+            logger.warning(
+                "Connector dispatch policy unavailable: %s", type(exc).__name__
+            )
             return _policy_failure()
         if reason is None:
             return None

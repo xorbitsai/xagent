@@ -37,17 +37,55 @@ def _is_switchable_deepseek(model_name: str) -> bool:
     )
 
 
-def _sets_template_thinking(config: Dict[str, Any]) -> bool:
-    """Whether the caller already set a chat-template thinking switch."""
+_THINKING_SWITCHES = ("thinking", "enable_thinking")
+_THINKING_AMOUNTS = ("thinking_budget", "reasoning_effort")
+
+
+def _template_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The caller's chat-template settings, given as a dict or as JSON text."""
     template_kwargs = config.get("chat_template_kwargs")
     if isinstance(template_kwargs, str):
         try:
             template_kwargs = json.loads(template_kwargs)
         except json.JSONDecodeError:
-            return False
-    return isinstance(template_kwargs, dict) and (
-        "thinking" in template_kwargs or "enable_thinking" in template_kwargs
+            return {}
+    return template_kwargs if isinstance(template_kwargs, dict) else {}
+
+
+def _asks_to_think(name: str, value: Any) -> bool:
+    """Whether one request setting asks the model to think."""
+    if name in _THINKING_SWITCHES:
+        return bool(value)
+    if name == "thinking_budget":
+        return type(value) is int and value > 0
+    if name == "reasoning_effort":
+        return value is not None and value != "none"
+    return False
+
+
+def _caller_set_thinking(config: Dict[str, Any]) -> bool:
+    """Whether the caller switched thinking on or off, or asked for some of it."""
+    template_kwargs = _template_kwargs(config)
+    return any(name in template_kwargs for name in _THINKING_SWITCHES) or any(
+        _asks_to_think(name, settings.get(name))
+        for settings in (config, template_kwargs)
+        for name in _THINKING_AMOUNTS
     )
+
+
+def _drop_thinking_requests(config: Dict[str, Any]) -> None:
+    """Remove every setting that asks for thinking; keep the ones turning it off."""
+    template_kwargs = _template_kwargs(config)
+    kept = {
+        name: value
+        for name, value in template_kwargs.items()
+        if not _asks_to_think(name, value)
+    }
+    if len(kept) != len(template_kwargs):
+        config["chat_template_kwargs"] = kept
+    for name in _THINKING_AMOUNTS:
+        if _asks_to_think(name, config.get(name)):
+            del config[name]
 
 
 def _has_reasoning_text(raw_chunk: Any) -> bool:
@@ -270,12 +308,19 @@ class XinferenceLLM(BaseLLM):
 
         ``tool_choice`` is sent only with tools: servers reject a forced choice
         that has none to pick from. The returned switch is ``None`` when the
-        request should leave thinking to the server.
+        request should leave thinking to the server. A forced call on a DeepSeek
+        model that can switch thinking also removes the caller's own thinking
+        requests from ``config``.
         """
         if tools and tool_choice:
             config["tool_choice"] = tool_choice
         forces_tool = "tool_choice" in config and tool_choice not in ("auto", "none")
         switchable_deepseek = _is_switchable_deepseek(self._model_name)
+        drops_thinking = forces_tool and switchable_deepseek
+        if drops_thinking:
+            # Not every Xinference release accepts DeepSeek thinking together
+            # with a forced tool call, so the forced call wins.
+            _drop_thinking_requests(config)
 
         if thinking is not None:
             wants_thinking = thinking.get("type") == "enabled" or bool(
@@ -286,13 +331,11 @@ class XinferenceLLM(BaseLLM):
         elif not self.supports_thinking_mode:
             # DeepSeek servers may reason by default, which costs time and
             # tokens on a model that was not set up for thinking.
-            if switchable_deepseek and not _sets_template_thinking(config):
+            if switchable_deepseek and not _caller_set_thinking(config):
                 return False
             return None
 
-        # Not every Xinference release accepts DeepSeek thinking together with a
-        # forced tool call, so the forced call wins.
-        if forces_tool and switchable_deepseek:
+        if drops_thinking:
             return None
         return True
 

@@ -491,3 +491,28 @@ def test_guarded_provider_failure_is_classified_by_its_code(code, transient, exp
     wrapped = RuntimeError("pattern failed")
     wrapped.__cause__ = error
     assert classify_run_failure(wrapped) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guards", [0, 1, 2])
+@pytest.mark.parametrize("message", ["slow down", "slow down; lower max_tokens"])
+async def test_a_vetoed_rate_limit_that_is_retried_still_resumes(guards, message):
+    """``retry_on`` accepts an OpenAI-protocol 429 despite the veto, so the run
+    resumes, with or without the call boundary."""
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, create_autospec
+
+    from xagent.core.model.chat.basic.base import BaseLLM
+    from xagent.core.model.chat.basic.call_boundary import guard_llm_calls
+
+    response = httpx.Response(429, request=REQUEST, headers={"x-should-retry": "false"})
+    error = openai.RateLimitError(message, response=response, body=None)
+    model = create_autospec(BaseLLM, instance=True)
+    model.chat = AsyncMock(side_effect=_chained(RuntimeError("call failed"), error))
+    for _ in range(guards):
+        model = guard_llm_calls(model, call_scope=nullcontext)
+
+    with pytest.raises(RuntimeError) as raised:
+        await model.chat([{"role": "user", "content": "hi"}])
+
+    assert classify_run_failure(raised.value) is InterruptionReason.LLM_UNAVAILABLE

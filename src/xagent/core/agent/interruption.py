@@ -38,7 +38,7 @@ from collections.abc import Iterator, Mapping
 from enum import Enum
 from typing import Any
 
-from ..model.chat.error import matches_context_length_error, retry_on
+from ..model.chat.error import matches_context_length_error, retry_on, retry_vetoed
 from ..model.chat.exceptions import (
     LLMEmptyContentError,
     LLMInvalidResponseError,
@@ -98,7 +98,7 @@ def _cause_chain(error: BaseException) -> Iterator[BaseException]:
     exception raised while another was being handled, so it can link an
     unrelated cleanup failure and misclassify the run.
 
-    Composed rules can still look further: ``retry_on`` (rule 5) starts with
+    Composed rules can still look further: ``retry_on`` (rule 6) starts with
     ``is_context_length_error``, which follows ``__context__`` too. That can
     only turn ``LLM_UNAVAILABLE`` into a terminal ``None``, never the reverse.
     """
@@ -143,7 +143,8 @@ def is_database_unavailable(error: BaseException) -> bool:
 def _is_llm_unavailable(error: BaseException) -> bool:
     if isinstance(error, Exception) and retry_on(error):
         return True
-    return is_capacity_error(error)
+    # Asking again is what a veto refuses, whatever the message says.
+    return is_capacity_error(error) and not retry_vetoed(error)
 
 
 def _is_provider_refusal(error: BaseException) -> bool:
@@ -175,9 +176,9 @@ def _guarded_provider_failure(
     with a ``ProviderCallError`` raised outside the handler, so it carries no
     cause for ``retry_on`` and no provider text for the refusal markers --
     the same blindness ``runtime._budget_cannot_help`` works around. Its
-    ``code`` and ``transient`` flag are exact and text-free, so they decide
-    instead. Returns ``(found, reason)``; imported lazily like
-    :func:`_is_provider_refusal`.
+    ``code`` and its ``transient`` and ``retry_vetoed`` flags are exact and
+    text-free, so they decide instead. Returns ``(found, reason)``; imported
+    lazily like :func:`_is_provider_refusal`.
     """
     from ..model.chat.basic.call_boundary import (
         CREDENTIAL_REJECTED,
@@ -193,11 +194,10 @@ def _guarded_provider_failure(
             continue
         if error.code in {PROVIDER_QUOTA, CREDENTIAL_REJECTED}:
             return True, None
-        if error.transient or error.code in {
-            RATE_LIMITED,
-            TIMEOUT,
-            PROVIDER_UNAVAILABLE,
-        }:
+        if error.transient or (
+            not error.retry_vetoed
+            and error.code in {RATE_LIMITED, TIMEOUT, PROVIDER_UNAVAILABLE}
+        ):
             return True, InterruptionReason.LLM_UNAVAILABLE
         return True, None
     return False, None
@@ -217,18 +217,20 @@ def classify_run_failure(exc: BaseException) -> InterruptionReason | None:
        ``retry_on`` refuses (``malformed_tool_arguments``,
        ``unavailable_tool_call``): that veto is about replaying the identical
        provider request, whereas a resumed run re-generates from its
-       checkpoint. Checked before rule 5 because these classes
+       checkpoint. Checked before rule 6 because these classes
        subclass ``LLMRetryableError``, which ``retry_on`` accepts, and a
        wrapper's ``retry_on`` looks one ``__cause__`` deep.
     5. A guarded model's ``ProviderCallError``, by its fixed code: an
        exhausted quota or a rejected credential is terminal; a rate limit,
        timeout, unavailable provider or a ``transient`` flag is
-       ``LLM_UNAVAILABLE``; any other code is terminal.
-    6. Transient provider failures (``retry_on``) and capacity refusals,
-       unless the provider-call boundary classifies the failure as an
-       exhausted quota or a rejected credential, which are terminal. That
-       text-based check is for unguarded models, whose raw provider errors
-       still carry the provider's code and message.
+       ``LLM_UNAVAILABLE``; any other code is terminal. A failure
+       flagged ``retry_vetoed`` is terminal too, unless it is ``transient``.
+    6. Transient provider failures (``retry_on``), and capacity refusals
+       whose response did not say not to retry, unless the provider-call
+       boundary classifies the failure as an exhausted quota or a rejected
+       credential, which are terminal. That text-based check is for unguarded
+       models, whose raw provider errors still carry the provider's code and
+       message.
 
     Anything else (configuration, authentication, bad requests, tool errors,
     iteration limits) is terminal and returns ``None``.

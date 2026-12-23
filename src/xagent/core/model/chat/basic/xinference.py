@@ -7,15 +7,26 @@ import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from ...public_http import is_model_network_policy_error
-from ...public_xinference import PublicAsyncXinferenceClient
+from ...public_xinference import (
+    PublicAsyncXinferenceClient,
+    XinferenceAPIError,
+    stream_event_error,
+)
 from ..cache_lifecycle import agent_cache_session
-from ..exceptions import LLMTimeoutError
+from ..error import provider_vetoed_retry
+from ..exceptions import LLMRetryableError, LLMTimeoutError
 from ..routing_context import xinference_interactive, xinference_routing_key
 from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
 from ..xinference_compat import cache_lifecycle_host_allowed
 from .base import BaseLLM
+from .call_boundary import (
+    PROVIDER_UNAVAILABLE,
+    RATE_LIMITED,
+    TIMEOUT,
+    classify_provider_failure,
+)
 from .reasoning_effort import is_deepseek_model_name, pop_agent_reasoning_effort
 
 logger = logging.getLogger(__name__)
@@ -134,6 +145,26 @@ async def _await_before_deadline(
         timeout=remaining,
         timeout_message=timeout_message,
     )
+
+
+# Server failures that the same request may get past later.
+_TRANSIENT_FAILURE_CODES = frozenset({RATE_LIMITED, TIMEOUT, PROVIDER_UNAVAILABLE})
+
+
+def _call_error(prefix: str, error: Exception) -> RuntimeError:
+    """The error to raise for a failed call, retryable when the server's was.
+
+    Raise it from ``error``, or from the :func:`stream_event_error` it stands
+    for, so the status and the server's code stay readable on the cause.
+    """
+    text = f"{prefix}: {error}"
+    if (
+        isinstance(error, XinferenceAPIError)
+        and classify_provider_failure(error) in _TRANSIENT_FAILURE_CODES
+        and not provider_vetoed_retry(error)
+    ):
+        return LLMRetryableError(text)
+    return RuntimeError(text)
 
 
 def _create_async_client(base_url: str, api_key: Optional[str]) -> Any:
@@ -408,7 +439,8 @@ class XinferenceLLM(BaseLLM):
             - If tool call triggered: return dict with type "tool_call" and tool_calls list
 
         Raises:
-            RuntimeError: If the API call fails
+            LLMRetryableError: If the server is rate limiting or unavailable
+            RuntimeError: If the API call fails otherwise
             LLMTimeoutError: If the request times out
         """
         # Sanitize messages
@@ -454,7 +486,7 @@ class XinferenceLLM(BaseLLM):
 
         except Exception as e:
             logger.error(f"Xinference chat failed: {e}")
-            raise RuntimeError(f"Xinference chat failed: {str(e)}") from e
+            raise _call_error("Xinference chat failed", e) from e
 
     def _process_chat_response(self, response: Any) -> Dict[str, Any]:
         """Process the chat response from Xinference.
@@ -631,7 +663,8 @@ class XinferenceLLM(BaseLLM):
             StreamChunk: Stream chunks
 
         Raises:
-            RuntimeError: If API call fails
+            LLMRetryableError: If the server is rate limiting or unavailable
+            RuntimeError: If API call fails otherwise
             LLMTimeoutError: If timeout occurs
         """
         # Sanitize messages
@@ -747,8 +780,9 @@ class XinferenceLLM(BaseLLM):
             raise
 
         except Exception as e:
-            logger.error(f"Xinference stream chat failed: {e}")
-            raise RuntimeError(f"Xinference stream chat failed: {str(e)}") from e
+            cause = stream_event_error(e) or e
+            logger.error(f"Xinference stream chat failed: {cause}")
+            raise _call_error("Xinference stream chat failed", cause) from cause
 
         finally:
             if iterator is not None:

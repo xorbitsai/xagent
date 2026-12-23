@@ -306,3 +306,28 @@ async def test_config_declared_unavailable_server_does_not_block_reuse(
     await mcp_tools.create_mcp_tools(config)
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_per_call_catalog_binding_is_forwarded_and_invalidates_reuse(monkeypatch):
+    config = _Config(
+        [{"name": "alias", "transport": "stdio", "config": {"command": "python"}}]
+    )
+    ids = {"alias": "posthog"}
+    monkeypatch.setattr(config, "get_max_output_length", lambda: 4096, raising=False)
+    monkeypatch.setattr(
+        config, "get_actor_mcp_stdio_catalog_ids", lambda: dict(ids), raising=False
+    )
+    seen = []
+
+    async def load(configs, **kwargs):
+        seen.append(kwargs.get("actor_stdio_catalog_ids"))
+        return [_LoadedTool()]
+
+    monkeypatch.setattr(
+        ToolFactory, "_create_mcp_tools_from_configs", staticmethod(load)
+    )
+    await mcp_tools.create_mcp_tools(config)
+    ids.clear()
+    await mcp_tools.create_mcp_tools(config)
+    assert seen == [{"alias": "posthog"}, None]

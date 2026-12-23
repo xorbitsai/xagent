@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY
+from unittest.mock import ANY, Mock
 
 import pytest
 from langchain_core.tools import tool as langchain_tool
@@ -56,6 +56,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     _gated_interaction_source,
     current_tool_call_execution_context,
     gate_mcp_tools,
+    mcp_dispatch_policy,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
@@ -9845,7 +9846,18 @@ async def _never_called_gate(*_: Any, **__: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> None:
+@pytest.mark.parametrize(
+    ("governed", "restore_policy"),
+    [
+        pytest.param(False, False, id="legacy"),
+        pytest.param(True, False, id="missing-resolver"),
+        pytest.param(True, True, id="restored-allow"),
+    ],
+)
+async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
+    governed: bool,
+    restore_policy: bool,
+) -> None:
     """The PR's core scenario, end to end, across a full runtime rebuild.
 
     gated call -> require_approval -> real checkpoint -> rebuild every
@@ -9863,6 +9875,9 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
     (gated,) = gate_mcp_tools([target], connection={"id": 41})
 
     async def gate(call: GatedCall) -> GateDecision:
+        if governed and mcp_dispatch_policy.get() is None:
+            # A fresh request on the rebuilt worker would be allowed.
+            return GateDecision.allow()
         return GateDecision.require_approval("host-1", message="Publish this?")
 
     async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
@@ -9870,9 +9885,16 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             await executor({"expression": "2+2"})
         )
 
+    requester_policy = Mock(return_value=None)
+    resolver = Mock(return_value=requester_policy)
     registration = register_mcp_approval_gate(
-        task_source="slack", gate=gate, resume=resume, timeout_seconds=30
+        task_source="slack",
+        gate=gate,
+        resume=resume,
+        timeout_seconds=30,
+        resolve_replay_policy=resolver if restore_policy else None,
     )
+    binding = mcp_dispatch_policy.set((lambda *_: None) if governed else None)
     try:
         first_context = ExecutionContext(
             execution_id="gated-rebuild-task",
@@ -9915,9 +9937,12 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             if checkpoint["label"] == "waiting_for_user"
         )
 
+        # The rebuilt worker has no request-local policy binding.
+        mcp_dispatch_policy.reset(binding)
+        binding = mcp_dispatch_policy.set(None)
         # Rebuild every runtime-owned object from the durable checkpoint.
         restored_context = ExecutionContext.from_dict(checkpoint["context"])
-        restored_context.add_user_message("approve")
+        restored_context.add_user_message("approve", metadata={"turn_id": "turn-2"})
         restored_pattern = ReActPattern(max_iterations=3)
         restored_pattern.load_state(checkpoint["pattern_state"])
 
@@ -9926,37 +9951,54 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
         assert restored_record.result["interaction_id"] == stamped_id
         assert restored_record.step_id == paused_record.step_id
 
+        # Simulate a model that retries the write after a policy refusal,
+        # even when only the final answer should be available.
+        denied = governed and not restore_policy
+        responses = [
+            final_answer_response("Access denied." if denied else "Published.")
+        ]
+        if denied:
+            responses.insert(
+                0,
+                {
+                    "tool_calls": [
+                        {
+                            "id": "retry-after-denial",
+                            "function": {
+                                "name": target.name,
+                                "arguments": '{"expression":"2+2"}',
+                            },
+                        }
+                    ]
+                },
+            )
+        continuation = FakeLLM(responses)
         resumed = await restored_pattern.run(
             context=restored_context,
             tools=[gated],
-            llm=FakeLLM(
-                [
-                    {
-                        "tool_calls": [
-                            {
-                                "id": "final-call",
-                                "function": {
-                                    "name": "final_answer",
-                                    "arguments": (
-                                        '{"response_language":"English",'
-                                        '"answer":"Published.",'
-                                        '"outcome":"completed"}'
-                                    ),
-                                },
-                            }
-                        ]
-                    }
-                ]
-            ),
+            llm=continuation,
             runtime=PatternRuntime(execution_id="gated-rebuild-task"),
         )
     finally:
+        mcp_dispatch_policy.reset(binding)
         unregister_mcp_approval_gate(registration)
 
     assert resumed["success"] is True
-    # The approved write ran exactly once, on the rebuilt runtime.
-    assert target.calls == [{"expression": "2+2"}]
     settled = restored_pattern._record_for_tool_call_id("gated-call-1")
+    if denied:
+        assert continuation.calls
+        assert target.calls == []
+        assert settled.settlement_status == "rejected"
+        assert "not sent" in settled.result["error"]
+        assert restored_pattern.pending_tool_interaction_responses == []
+        return
+    if restore_policy:
+        resolver.assert_called_once_with("host-1", ANY)
+        replay_context = resolver.call_args.args[1]
+        assert replay_context.task_id == "gated-rebuild-task"
+        assert replay_context.tool_call_id == "gated-call-1"
+        requester_policy.assert_called_once()
+    assert target.calls == [{"expression": "2+2"}]
     assert settled.status == "completed"
     assert settled.settlement_status == "succeeded"
     assert restored_pattern.pending_tool_interaction_responses == []

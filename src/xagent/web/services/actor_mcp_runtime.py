@@ -206,6 +206,8 @@ class ActorMCPStdioResolution:
     blocked_server_ids: frozenset[int]
     blocked_server_reasons: tuple[tuple[int, str], ...] = ()
     session_identities: tuple[tuple[str, ActorMCPStdioSessionIdentity], ...] = ()
+    # Host-only provenance for per-call tools, which have no session identity.
+    catalog_ids: tuple[tuple[str, str], ...] = ()
 
 
 @cache
@@ -429,6 +431,7 @@ def resolve_actor_mcp_stdio_configs(
         return ActorMCPStdioResolution((), blocked_server_ids, blocked_server_reasons)
     configs: list[dict[str, Any]] = []
     session_identities: list[tuple[str, ActorMCPStdioSessionIdentity]] = []
+    catalog_ids: list[tuple[str, str]] = []
     for identity in identities:
         if (
             not isinstance(identity, ActorMCPStdioConnectionIdentity)
@@ -519,6 +522,8 @@ def resolve_actor_mcp_stdio_configs(
             config["config"]["read_only_tools"] = launch["read_only_tools"]
         if session_identity is not None:
             session_identities.append((identity.app_id, session_identity))
+        else:
+            catalog_ids.append((config["name"], identity.app_id))
         configs.append(config)
 
     return ActorMCPStdioResolution(
@@ -526,4 +531,5 @@ def resolve_actor_mcp_stdio_configs(
         blocked_server_ids,
         blocked_server_reasons,
         tuple(session_identities),
+        tuple(catalog_ids),
     )

@@ -308,6 +308,7 @@ def _mcp_load_reuse_key(
     mcp_configs: List[dict[str, Any]],
     sandbox: Any,
     session_identities: Any,
+    catalog_ids: dict[str, str] | None = None,
 ) -> str | None:
     """Digest of everything the load depends on; never logged or persisted.
 
@@ -319,7 +320,9 @@ def _mcp_load_reuse_key(
             for name, identity in (session_identities or {}).items()
         )
         payload = json.dumps(
-            [mcp_configs, identities], sort_keys=True, default=_json_default
+            [mcp_configs, identities, catalog_ids],
+            sort_keys=True,
+            default=_json_default,
         )
     except Exception:
         return None
@@ -535,9 +538,13 @@ async def create_mcp_tools(config: "BaseToolConfig") -> List[Any]:
                 actor_stdio_session_identities=session_identities,
                 actor_stdio_session_consumer=session_consumer,
             )
+        catalog_getter = getattr(config, "get_actor_mcp_stdio_catalog_ids", None)
+        catalog_ids = catalog_getter() if callable(catalog_getter) else {}
+        if catalog_ids:
+            create_kwargs["actor_stdio_catalog_ids"] = catalog_ids
         reuse_generation = _reuse_generation(config)
         reuse_key = _mcp_load_reuse_key(
-            mcp_configs, create_kwargs["sandbox"], session_identities
+            mcp_configs, create_kwargs["sandbox"], session_identities, catalog_ids
         )
         reused = _reusable_mcp_load(config, reuse_key)
         if reused is not None:

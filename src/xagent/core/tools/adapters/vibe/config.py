@@ -369,6 +369,10 @@ class BaseToolConfig(ABC):
         """Get MCP server configurations."""
         pass
 
+    def get_actor_mcp_stdio_catalog_ids(self) -> Dict[str, str]:
+        """Host-only catalog IDs for personal per-call stdio connections."""
+        return {}
+
     def get_actor_mcp_stdio_session_identities(self) -> Dict[str, Any]:
         """Return host-only session identities keyed by exact MCP server name."""
 

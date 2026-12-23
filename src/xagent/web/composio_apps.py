@@ -359,6 +359,13 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
 
 AUTH_BACKEND = "composio"
 
+# The server-minted launch intent for the agent builder's Gmail connect. It is
+# never accepted from a caller: the dedicated builder endpoint mints it into a
+# signed ticket, and the ordinary redemption and the regional handoff read it
+# back only to select the approved web flow for this one app. Its absence is
+# the ordinary flow, so tickets minted before the field existed still work.
+BUILDER_GMAIL_LAUNCH_INTENT = "builder_gmail"
+
 
 def normalize_oauth_grant_key(value: object) -> str | None:
     """Case/whitespace-insensitive key, matching ``normalize_catalog_key``.
@@ -412,6 +419,29 @@ def composio_web_app(provider: str, app_id: str | None) -> ComposioApp | None:
     if app is None or not app.web_start:
         return None
     return app
+
+
+def composio_builder_gmail_app(
+    provider: str, app_id: str | None, launch_intent: object
+) -> ComposioApp | None:
+    """The Gmail app a builder launch intent selects, when the pair is exact.
+
+    The agent builder's approved Gmail connect is the one ordinary web start
+    that does not wait for ``web_start``: the signed intent minted by the
+    dedicated builder endpoint names it, and this function checks both the
+    intent and the exact provider/app pair. The Gmail environment backend
+    switch still decides whether the app goes through Composio at all, so
+    ``COMPOSIO_APPS["gmail"].web_start`` stays false and every other caller
+    keeps the ordinary decision. Unknown intents and other pairs select
+    nothing, which leaves the existing request untouched.
+    """
+    if launch_intent != BUILDER_GMAIL_LAUNCH_INTENT:
+        return None
+    if provider.lower() != GOOGLE_PROVIDER:
+        return None
+    if normalize_oauth_grant_key(app_id) != GMAIL_APP_ID:
+        return None
+    return composio_app(GOOGLE_PROVIDER, GMAIL_APP_ID)
 
 
 def _uses_composio(app: ComposioApp) -> bool:

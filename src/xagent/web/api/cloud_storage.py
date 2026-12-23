@@ -28,6 +28,7 @@ from ..services.google_picker import (
 )
 from ..services.user_oauth import (
     get_scoped_user_oauth_account,
+    is_native_gmail_credential,
     normalize_user_oauth_resource_owner_key,
     scoped_user_oauth_query,
 )
@@ -720,10 +721,19 @@ def _refresh_google_credentials(
 @cloud_router.get("/accounts")
 async def list_connected_accounts(
     provider: Optional[str] = Query(None),
+    purpose: Optional[str] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    """List connected cloud accounts"""
+    """List connected cloud accounts.
+
+    ``purpose=gmail_trigger`` is the explicit contract the Gmail trigger
+    picker asks for: only ordinary Gmail rows holding a native Google token,
+    because triggers cannot use a Composio-backed grant. Every other caller,
+    and every response shape, stays unchanged.
+    """
+    if purpose not in (None, "gmail_trigger"):
+        raise HTTPException(400, "Unsupported cloud account purpose")
     query = scoped_user_oauth_query(
         db,
         user_id=cast(int, user.id),
@@ -735,12 +745,18 @@ async def list_connected_accounts(
 
     if provider:
         query = query.filter(UserOAuth.provider == provider)
+    if purpose == "gmail_trigger":
+        query = query.filter(UserOAuth.provider == "gmail")
 
     # A token encrypted with a rotated key is exposed by the ORM as an empty
     # reconnect marker, while SQL still sees its ciphertext.  Keep this
     # presence check in Python so unreadable credentials are not advertised as
     # connected accounts.
     accounts = [account for account in query.all() if account.access_token]
+    if purpose == "gmail_trigger":
+        accounts = [
+            account for account in accounts if is_native_gmail_credential(account)
+        ]
 
     return [
         {

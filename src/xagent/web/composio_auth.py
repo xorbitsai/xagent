@@ -159,9 +159,8 @@ from .composio_apps import _SALESFORCE_SANDBOX as _SALESFORCE_SANDBOX
 from .composio_apps import _SALESFORCE_USER_ID_RE as _SALESFORCE_USER_ID_RE
 from .composio_apps import _VISIBLE_ASCII_RE as _VISIBLE_ASCII_RE
 from .composio_apps import _WARNED_BACKENDS as _WARNED_BACKENDS
-from .composio_apps import (  # noqa: F401  (re-exported: the switch lookup moved)
-    AUTH_BACKEND as AUTH_BACKEND,
-)
+from .composio_apps import AUTH_BACKEND as AUTH_BACKEND
+from .composio_apps import BUILDER_GMAIL_LAUNCH_INTENT as BUILDER_GMAIL_LAUNCH_INTENT
 from .composio_apps import COMPOSIO_API_KEY_ENV as COMPOSIO_API_KEY_ENV
 from .composio_apps import COMPOSIO_APPS as COMPOSIO_APPS
 from .composio_apps import COMPOSIO_CALLBACK_PATH as COMPOSIO_CALLBACK_PATH
@@ -209,6 +208,7 @@ from .composio_apps import _env as _env
 from .composio_apps import _salesforce_userinfo_url as _salesforce_userinfo_url
 from .composio_apps import _uses_composio as _uses_composio
 from .composio_apps import composio_app as composio_app
+from .composio_apps import composio_builder_gmail_app as composio_builder_gmail_app
 from .composio_apps import composio_web_app as composio_web_app
 from .composio_apps import is_multi_account_app as is_multi_account_app
 

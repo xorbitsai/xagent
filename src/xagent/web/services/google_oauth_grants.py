@@ -259,7 +259,7 @@ def _connected_google_apps_covered_by_bare_account(
     if oauth_account.resource_owner_key is not None:
         return ()
 
-    from ..mcp_apps import get_app_for_mcp_server
+    from ..mcp_apps import get_app_for_mcp_server, requires_app_scoped_oauth_grant
     from ..models.mcp import MCPServer, UserMCPServer
 
     granted_scopes = normalize_google_oauth_scopes(oauth_account.scope)
@@ -276,6 +276,12 @@ def _connected_google_apps_covered_by_bare_account(
     for server in servers:
         app = get_app_for_mcp_server(db, server)
         if app is None or str(app.get("provider") or "").lower() != "google":
+            continue
+        # An app that requires its own explicit grant (Gmail while Composio is
+        # its web flow) is not covered by the bare login's authority: adopting
+        # it here would overwrite its Composio grant with this native token.
+        # Drive and every switch-off native app keep the legacy adoption.
+        if requires_app_scoped_oauth_grant(app):
             continue
         app_id = app.get("id")
         required_scopes = _strict_google_app_scopes(app)

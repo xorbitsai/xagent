@@ -25,6 +25,7 @@ from sqlalchemy.orm import Query, Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..models.user_oauth import (
+    COMPOSIO_TOKEN_TYPE,
     USER_OAUTH_LABEL_MAX_LENGTH,
     USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH,
     UserOAuth,
@@ -76,6 +77,20 @@ def is_ordinary_gmail(account: UserOAuth) -> bool:
     """Return whether a loaded credential is an ordinary Gmail credential."""
     return bool(
         account.provider == GMAIL_OAUTH_PROVIDER and account.resource_owner_key is None
+    )
+
+
+def is_native_gmail_credential(account: UserOAuth) -> bool:
+    """Whether an ordinary Gmail row holds a token our own Google client issued.
+
+    A Composio-backed ordinary Gmail grant stores a Composio connected account
+    id in ``access_token`` and no Google token at all, so native Gmail callers
+    (triggers, watches, Google API clients) must not build credentials from it.
+    This is the one predicate those callers share; actor grants stay separate
+    through ``resource_owner_key``.
+    """
+    return bool(
+        is_ordinary_gmail(account) and account.token_type != COMPOSIO_TOKEN_TYPE
     )
 
 

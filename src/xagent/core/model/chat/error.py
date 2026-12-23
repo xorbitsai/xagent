@@ -85,6 +85,18 @@ def provider_vetoed_retry(error: BaseException) -> bool:
     return str(getter("x-should-retry") or "").strip().lower() == "false"
 
 
+def retry_vetoed(error: BaseException) -> bool:
+    """:func:`provider_vetoed_retry` for ``error`` or its ``__cause__`` chain."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if provider_vetoed_retry(current):
+            return True
+        current = current.__cause__
+    return False
+
+
 def retry_on(e: Exception) -> bool:
     if is_model_network_policy_error(e):
         return False

@@ -43,12 +43,11 @@ class XinferenceAPIError(RuntimeError):
         self.code = _text(body, "code")
         self.type = _text(body, "type")
         label = ", ".join(str(part) for part in (status_code, self.code) if part)
-        text = redact_sensitive_text(message)[:_ERROR_MESSAGE_LIMIT]
-        super().__init__(
-            f"Xinference API error ({label}): {text}"
-            if label
-            else f"Xinference API error: {text}"
-        )
+        prefix = f"Xinference API error ({label})" if label else "Xinference API error"
+        # The code is the server's text too. Redacted before it is cut, so a cut
+        # cannot hide a secret from the redactor.
+        text = redact_sensitive_text(f"{prefix}: {message}")
+        super().__init__(text[:_ERROR_MESSAGE_LIMIT])
 
 
 def _text(payload: Any, name: str) -> str | None:

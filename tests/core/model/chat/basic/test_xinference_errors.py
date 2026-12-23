@@ -4,6 +4,7 @@ A local HTTP server answers the SDK, so these tests also fail if an SDK release
 changes how it reports an error.
 """
 
+import contextlib
 import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -27,6 +28,7 @@ from xagent.core.model.chat.basic.call_boundary import (
     PROVIDER_UNAVAILABLE,
     RATE_LIMITED,
     classify_provider_failure,
+    guard_llm_calls,
 )
 from xagent.core.model.chat.basic.router import RouterLLM
 from xagent.core.model.chat.basic.xinference import XinferenceLLM
@@ -36,6 +38,7 @@ from xagent.core.model.public_xinference import PublicAsyncXinferenceClient
 from xagent.core.retry import strategy
 from xagent.core.retry.policy import retry_after_seconds
 from xagent.core.tools.core import media_errors
+from xagent.web.services.task_auto_recovery import settlement_interruption_for_failure
 
 MESSAGES = [{"role": "user", "content": "hi"}]
 DESCRIBE = "/v1/models/{uid}"
@@ -432,3 +435,57 @@ async def test_every_auto_candidate_rate_limited_interrupts_the_run(
     assert server.calls == ["describe"] * 5
     # This reason is what pauses the task for a later automatic resume.
     assert classify_run_failure(raised.value) is InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("guards", [0, 1, 2])
+@pytest.mark.parametrize("vetoed", [False, True])
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(429, "refused"), (503, "refused"), (503, "Model is overloaded")],
+)
+async def test_retry_veto_decides_whether_the_task_resumes(
+    server, llm, stream, guards, vetoed, status, message, monkeypatch
+) -> None:
+    monkeypatch.setattr(strategy.ExponentialBackoff, "get_delay", lambda *_: 0)
+    headers = {"x-should-retry": "false"} if vetoed else None
+    server.chat.extend([_refusal(status, headers=headers, message=message)] * 3)
+    model = attach_chat_retry_wrapper(llm, 2)
+    for _ in range(guards):
+        model = guard_llm_calls(model, call_scope=contextlib.nullcontext)
+
+    with pytest.raises(RuntimeError) as raised:
+        await _run(model, stream)
+
+    assert server.calls.count("chat") == (1 if vetoed else 2)
+    assert settlement_interruption_for_failure(raised.value) is (
+        None if vetoed else InterruptionReason.LLM_UNAVAILABLE
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [False, True])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "api_key=sk-abcdefghijklmnopqrstuvwxyz123456",
+        "x" * 3000 + " api_key=sk-abcdefghijklmnopqrstuvwxyz123456",
+        # The length limit falls inside the password.
+        "x" * 1945 + " https://user:abcdefghijklmnopqrstuvwxyz123456@host",
+    ],
+    ids=["short", "long", "cut_in_secret"],
+)
+async def test_error_code_is_redacted_and_capped(server, llm, event, code) -> None:
+    error = {"message": "bad", "type": "upstream_error", "code": code}
+    server.chat.append(
+        _events({"error": error}) if event else _refusal(400, code, message="bad")
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await _run(llm, event)
+
+    cause = raised.value.__cause__
+    assert cause.code == code
+    assert "abcdefgh" not in str(raised.value)
+    assert len(str(cause)) <= 2000

@@ -24,10 +24,12 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    FrozenSet,
     List,
     Literal,
     Mapping,
     Optional,
+    Tuple,
     TypeVar,
     cast,
 )
@@ -107,6 +109,7 @@ from ..services.slack_actor_runtime import (
 from ..services.tool_credentials import (
     TOOL_CREDENTIAL_SPECS,
     ToolCredentialUnreadableError,
+    get_disabled_builtin_mcp_operations,
     get_sql_connection_map,
     get_user_tool_allowlist,
     get_user_tool_overrides,
@@ -3500,6 +3503,9 @@ class WebToolConfig(BaseToolConfig):
             reason,
         )
 
+    def get_disabled_builtin_mcp_operations(self) -> FrozenSet[Tuple[str, str]]:
+        return get_disabled_builtin_mcp_operations()
+
     def get_user_tool_overrides(self) -> dict:
         """Return per-user tool overrides from the registered hook.
 
@@ -5859,6 +5865,13 @@ class WebToolConfig(BaseToolConfig):
             # Some oauth records might be saved with the app_id as provider instead of the general provider_name
             # For example, "google-drive" instead of "google"
             app_id = app_info.get("id") if app_info else None
+            # Host-only operation filter identity: builtin OAuth spans actor and ordinary grants.
+            if (
+                app_info.get("auth_type") == "builtin_oauth"
+                and isinstance(app_id, str)
+                and app_id
+            ):
+                config["builtin_app_id"] = app_id
 
             hook_token: _ResolvedHookToken | None = None
             if app_info and not actor_builtin:

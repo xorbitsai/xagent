@@ -2070,6 +2070,67 @@ async def test_actor_remote_oauth_row_storing_signed_uploads_is_unavailable(
     assert "actor-token" not in str(configs)
 
 
+@pytest.mark.asyncio
+async def test_disabled_gmail_operation_uses_the_loaded_connector(
+    db_session, monkeypatch
+) -> None:
+    """A disabled builtin operation follows the Gmail connector the runtime
+    actually loads: a connector added or renamed after the policy snapshot is
+    still filtered, and clearing the policy runs both operations."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter, mcp_tools
+    from xagent.web.services import tool_credentials
+
+    monkeypatch.setenv("XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED", "true")
+    monkeypatch.setenv("XAGENT_GMAIL_AUTH_BACKEND", "composio")
+    cfg = _config(db_session, policy=_policy())
+    monkeypatch.setattr(
+        tool_credentials,
+        "_get_disabled_builtin_mcp_operations_hook",
+        lambda: frozenset({("gmail", "gmail_send_messages")}),
+    )
+    assert cfg.get_disabled_builtin_mcp_operations()
+
+    _add_gmail_server_and_native_grant(db_session.db, db_session.user)
+
+    @asynccontextmanager
+    async def fake_session(connection):
+        yield SimpleNamespace(initialize=AsyncMock())
+
+    monkeypatch.setattr(mcp_adapter, "create_session", fake_session)
+    monkeypatch.setattr(
+        mcp_adapter,
+        "load_mcp_tools",
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    name=operation,
+                    description=operation,
+                    inputSchema={"type": "object", "properties": {}},
+                )
+                for operation in ("gmail_list_messages", "gmail_send_messages")
+            ]
+        ),
+    )
+
+    tools = await mcp_tools.create_mcp_tools(cfg)
+
+    assert [tool.adapter_operation_id for tool in tools] == ["gmail_list_messages"]
+
+    monkeypatch.setattr(
+        tool_credentials, "_get_disabled_builtin_mcp_operations_hook", None
+    )
+    tools = await mcp_tools.create_mcp_tools(cfg)
+
+    assert sorted(tool.adapter_operation_id for tool in tools) == [
+        "gmail_list_messages",
+        "gmail_send_messages",
+    ]
+
+
 def _add_gmail_server_and_native_grant(db: Session, user: User) -> None:
     """Toby's Gmail connector with a native (non-Composio) actor grant, the
     catalog row seeded as the current environment seeds it."""
@@ -2134,6 +2195,8 @@ async def test_a_native_actor_gmail_grant_runs_while_the_gate_is_open(
 
     assert len(configs) == 1
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "native-gmail-token"
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio
@@ -2166,6 +2229,8 @@ async def test_a_composio_actor_gmail_grant_is_not_held_back_by_the_gate(
     env = configs[0]["config"]["env"]
     assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_gmail"
     assert "GOOGLE_ACCESS_TOKEN" not in env
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio
@@ -2220,6 +2285,8 @@ async def test_a_web_gmail_grant_is_left_as_on_main(db_session, monkeypatch, swi
 
     assert len(configs) == 1
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "native-gmail-token"
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio

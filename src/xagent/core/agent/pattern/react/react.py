@@ -20,8 +20,12 @@ flag never changes observable results, only latency:
     * final_answer with an empty answer is rejected instead - the call gets a
       failure result, every sibling still queued is cancelled with a result of
       its own, and the next turn is forced back to final_answer;
-    * ask_user_question, and send_message with expect_response=True, suspend
-      for the user and discard the rest of the plan;
+    * ask_user_question with question text, and send_message with
+      expect_response=True, suspend for the user and discard the rest of the
+      plan;
+    * ask_user_question with no question text is refused instead - the call
+      gets a failure result, every sibling still queued is cancelled with a
+      result of its own, and the run continues without forcing final_answer;
     * send_message with expect_response=False returns "message_sent" and
       execution continues with the next segment.
   So every branch except the last ends the turn's tool execution. The reject,
@@ -96,6 +100,7 @@ from ....tools.adapters.vibe.interaction_types import (
     INTERACTION_TYPES,
     OPTIONS_REQUIRED_GUIDANCE,
     SUGGESTED_VALUE_GUIDANCE,
+    TYPES_REQUIRING_OPTIONS,
     degrade_options_less_pickers,
     is_live_widget,
     lacks_required_options,
@@ -123,7 +128,7 @@ from ....tools.user_interaction import (
 )
 from ....utils.timezones import weekday_name
 from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceError
-from ...clarification import draft_from_waiting_request
+from ...clarification import _marker_clean, draft_from_waiting_request
 from ...context import ExecutionContext
 from ...context.components import LoadedToolsComponent
 from ...context.enrichment import (
@@ -568,22 +573,53 @@ _normalize_interaction_text = normalize_interaction_text
 
 
 def _is_non_blank_str(value: Any) -> bool:
-    """True when value is a string that stays non-empty after
-    _normalize_interaction_text -- the blankness judgment shared by option
-    label/value filtering and field-name fallback. Takes Any (not str) so
-    the isinstance check and the trim happen together, on the same value:
-    calling _normalize_interaction_text directly on a fresh dict.get(...)
-    expression defeats type-narrowing across the two calls.
+    """True when value is a string that stays non-empty after _marker_clean
+    removes its control characters and _normalize_interaction_text trims it
+    -- the blankness judgment shared by option label/value filtering, field
+    labels and the ask_user_question message. The structured interaction row
+    drops the same characters from the message
+    (``build_clarification_payload``) before it is checked for being blank.
+    The order matters: trimming first would leave behind a space that sat
+    between two control characters. Takes Any (not str) so the isinstance
+    check and the cleanup happen together, on the same value: cleaning a
+    fresh dict.get(...) expression directly defeats type-narrowing across the
+    two calls.
     """
-    return isinstance(value, str) and bool(_normalize_interaction_text(value))
+    return isinstance(value, str) and bool(
+        _normalize_interaction_text(_marker_clean(value))
+    )
+
+
+def _shows_question_text(interaction: dict[str, Any]) -> bool:
+    """Whether a normalized interaction shows the user what is being asked.
+
+    Takes an entry from ``_normalize_ask_user_interactions``, so only options
+    that will be published are left. A label counts, and so do the options of
+    a type that displays them; a placeholder or a field name does not. A type
+    outside ``INTERACTION_TYPES`` is not offered to the model, so its label does
+    not count as question text; the chat frontend also renders some cards of
+    its own, but those are not questions.
+    """
+    interaction_type = interaction.get("type")
+    if (
+        not isinstance(interaction_type, str)
+        or interaction_type not in INTERACTION_TYPES
+    ):
+        return False
+    if _is_non_blank_str(interaction.get("label")):
+        return True
+    return interaction_type in TYPES_REQUIRING_OPTIONS and not lacks_required_options(
+        interaction
+    )
 
 
 def _normalize_ask_user_interactions(interactions: Any) -> list[dict[str, Any]]:
     """Normalize common model variants into the frontend interaction contract.
 
-    A label or value that is blank after ``_normalize_interaction_text`` is
-    treated the same as missing: the option is dropped. A field name that is
-    blank after normalization falls back to ``response_{index}``; a
+    A label or value that is blank once control characters are removed and the
+    ends are trimmed (``_is_non_blank_str``) is treated the same as missing:
+    the option is dropped. A field name that is blank after
+    ``_normalize_interaction_text`` falls back to ``response_{index}``; a
     well-formed field name is normalized and written back so the frontend's
     own ``trim()`` is a no-op on it. A ``type`` listed in
     ``INTERACTION_TYPE_ALIASES`` is rewritten to the canonical name the
@@ -1743,6 +1779,17 @@ class ReActPattern(AgentPattern):
                         iteration,
                         sorted(self._tool_call_args_dict(empty_final_answer), key=str),
                     )
+                empty_question = (
+                    None if truncated else self._empty_question_call(normalized)
+                )
+                if empty_question is not None:
+                    logger.warning(
+                        "ReAct ask_user_question carried no question text; "
+                        "discarding the response and retrying. "
+                        "iteration=%s arg_keys=%s",
+                        iteration,
+                        sorted(self._tool_call_args_dict(empty_question), key=str),
+                    )
                 protocol_error = get_tool_protocol_error(response)
                 if (
                     recover_full_tool_set
@@ -1773,6 +1820,8 @@ class ReActPattern(AgentPattern):
                         if protocol_error.get("code") == "malformed_tool_arguments"
                         else None
                     )
+                elif empty_question is not None:
+                    recovery_reason = "empty_question"
                 elif empty_plain_text:
                     recovery_reason = "empty_plain_text"
                 elif require_structured_final_answer and not normalized.get(
@@ -2665,6 +2714,17 @@ class ReActPattern(AgentPattern):
                 "whitespace-only answer."
             )
             retry_phase = "empty_final_answer_recovery"
+        elif recovery_reason == "empty_question":
+            retry_instruction = (
+                "The previous response asked the user a question without any "
+                "question text, so the user would have seen an empty prompt. "
+                "Retry this turn: if you need input from the user, ask again "
+                "with the complete question in the message field; otherwise "
+                "call the appropriate available tool instead. Never ask the "
+                "user a question with an omitted, empty, or whitespace-only "
+                "message."
+            )
+            retry_phase = "empty_question_recovery"
         elif recovery_reason == "empty_plain_text":
             retry_instruction = (
                 "The previous response returned no answer text and made no tool "
@@ -2837,11 +2897,15 @@ class ReActPattern(AgentPattern):
             # be a reason to discard the whole response. Discarding here would
             # take the work calls with it - the exact behavior this guard is
             # not allowed to reintroduce. The empty-answer repair owns
-            # responses whose only calls are control tools.
+            # responses whose only calls are control tools. An empty question
+            # in such a batch is refused when it is reached
+            # (_reject_empty_question), after the work calls ahead of it ran.
             return False
-        return self._empty_final_answer_call(
-            normalized
-        ) is not None or self._empty_plain_text_response(normalized)
+        return (
+            self._empty_final_answer_call(normalized) is not None
+            or self._empty_question_call(normalized) is not None
+            or self._empty_plain_text_response(normalized)
+        )
 
     @staticmethod
     def _structured_final_answer_plain_text_fallback(
@@ -2908,6 +2972,49 @@ class ReActPattern(AgentPattern):
                 continue
             if not self._final_answer_text(tool_call.get("args")).strip():
                 return tool_call
+        return None
+
+    def _is_empty_question(self, tool_call: dict[str, Any]) -> bool:
+        """Whether a call would suspend the run on a question with no text.
+
+        Such a call publishes a bare input box, so the user is left waiting on
+        a question they cannot see. The text may be in ``message`` or in the
+        interactions. Only ``ask_user_question`` is judged: a blank
+        ``send_message`` with ``expect_response`` still suspends the run. With
+        user interaction disabled the call publishes nothing, and
+        ``_handle_control_tool`` owns the refusal.
+        """
+
+        if (
+            not self.user_interaction_enabled
+            or tool_call.get("name") != "ask_user_question"
+        ):
+            return False
+        args = self._tool_call_args_dict(tool_call)
+        message = args.get("message")
+        if message is not None and _is_non_blank_str(str(message)):
+            return False
+        return not any(
+            _shows_question_text(item)
+            for item in _normalize_ask_user_interactions(args.get("interactions"))
+        )
+
+    def _empty_question_call(self, normalized: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the response's first call if it is a question with no text.
+
+        Only the first call: discarding the response for a later one would
+        take a valid answer, question or message ahead of it along. Those run
+        first, and ``_reject_empty_question`` handles the empty question if
+        the run reaches it.
+        """
+
+        tool_calls = normalized.get("tool_calls") or []
+        if (
+            tool_calls
+            and isinstance(tool_calls[0], dict)
+            and self._is_empty_question(tool_calls[0])
+        ):
+            return tool_calls[0]
         return None
 
     def _batch_carries_work_tool(self, tool_calls: list[dict[str, Any]]) -> bool:
@@ -2981,8 +3088,10 @@ class ReActPattern(AgentPattern):
     def _control_call_waits_for_user(call: dict[str, Any]) -> bool:
         """Whether running this call pauses the run for the user.
 
-        Mirrors ``_handle_control_tool``: ``ask_user_question`` always waits,
-        and ``send_message`` waits when ``bool(expect_response)`` is true.
+        Mirrors ``_handle_control_tool``: ``ask_user_question`` waits unless it
+        is refused for having no question text. That refusal also cancels every
+        call behind it, so it counts as waiting here. ``send_message`` waits
+        when ``bool(expect_response)`` is true.
         """
         name = call.get("name")
         if name == "ask_user_question":
@@ -4642,9 +4751,9 @@ class ReActPattern(AgentPattern):
         would silently strip ``answer`` and finalize the run with nothing to
         show; empty args instead let
         ``_response_requires_tool_protocol_retry`` reject the call and spend the
-        pattern's one repair retry on it. ``send_message`` and
-        ``ask_user_question`` have no such guard - they degrade to an empty
-        message either way, exactly as they did before this branch existed.
+        pattern's one repair retry on it. ``ask_user_question`` is guarded
+        the same way (``_is_empty_question``). ``send_message`` has no such
+        guard: it degrades to an empty message either way.
         """
 
         if tool_name in self._control_tool_names():
@@ -5512,6 +5621,10 @@ class ReActPattern(AgentPattern):
             self.force_final_answer_next = True
             return None
 
+        if self._is_empty_question(tool_call):
+            self._reject_empty_question(tool_call, context)
+            return None
+
         if name == "final_answer":
             answer = self._final_answer_text(args)
             if not answer.strip():
@@ -5892,6 +6005,60 @@ class ReActPattern(AgentPattern):
         )
         self.status = "thinking"
         self.force_final_answer_next = True
+
+    def _reject_empty_question(self, tool_call: dict[str, Any], context: Any) -> None:
+        """Refuse to suspend the run on a question that has no text.
+
+        ``_response_requires_tool_protocol_retry`` discards such a response
+        when the question comes first and its only calls are control tools.
+        This covers the calls it lets through: a question sharing its batch
+        with a work tool or queued behind another control call, and a
+        checkpoint resume that restores ``pending_tool_calls``.
+
+        Calls queued behind the question are cancelled: they were meant to run
+        after the user's reply, and there is no reply. Unlike
+        ``_reject_empty_final_answer`` this does not force the next turn to
+        answer, so the model can ask again or continue; if it returns only
+        another empty question, the protocol guard bounds it.
+        """
+
+        logger.warning(
+            "ReAct refusing to wait on ask_user_question with no question text. "
+            "tool_call_id=%s arg_keys=%s",
+            tool_call.get("id"),
+            sorted(self._tool_call_args_dict(tool_call), key=str),
+        )
+        error = (
+            "ask_user_question was called without any question text, so nothing "
+            "was sent to the user. If you still need input from the user, ask again with "
+            "the complete question in the message field; otherwise continue "
+            "the task."
+        )
+        failure = {"success": False, "status": "error", "error": error}
+        self._record_tool_call(tool_call, status="failed", result=failure, error=error)
+        context.add_tool_result(
+            tool_name="ask_user_question",
+            result=failure,
+            tool_call_id=tool_call.get("id"),
+            invocation_id=self._normalized_invocation_id(
+                tool_call.get("invocation_id")
+            ),
+        )
+        # Selected by identity, as in _reject_empty_final_answer.
+        remaining = [
+            pending for pending in self.pending_tool_calls if pending is not tool_call
+        ]
+        self.pending_tool_calls = [tool_call]
+        self._cancel_tool_calls(
+            remaining,
+            context,
+            reason=(
+                "Discarded because ask_user_question was called without any "
+                "question text before this call; call the tool again if it is "
+                "still needed."
+            ),
+        )
+        self.status = "thinking"
 
     def _tool_is_concurrency_safe(self, name: str, tools: list[Any]) -> bool:
         """Whether ``name`` may run concurrently with other safe tools.

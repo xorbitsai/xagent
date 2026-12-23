@@ -30,6 +30,7 @@ from xagent.core.workspace import TaskWorkspace
 from xagent.web.services.trace_handlers import DatabaseTraceHandler
 
 from ..agent.test_react import FakeLLM, final_answer_response
+from ..agent.test_runtime import CheckpointTracer
 
 _PYTHON_TOOL_NAMES = ("python_executor", "execute_python_code")
 
@@ -411,6 +412,77 @@ async def _assert_restored_rejection(restored, call_id, sentinel, tools=None):
     assert "\x19" not in content
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepend", [False, True])
+@pytest.mark.parametrize("case", ["dict", "json", "raw", "script", "input", "nested"])
+async def test_rejected_raw_python_controls_restore(case, prepend):
+    SECRET = "TRACE_SECRET1\x197"
+    if case == "dict":
+        arguments = {"code": SECRET}
+    elif case == "json":
+        arguments = json.dumps({"code": SECRET})
+    elif case == "raw":
+        arguments = json.dumps({"code": SECRET}).replace("\\u0019", "\x19")
+    elif case == "script":
+        arguments = {"script": SECRET}
+    elif case == "input":
+        arguments = {"input": SECRET}
+    else:
+        arguments = {"code": [{"nested": SECRET}]}
+    response = _tool_call_response("python_executor", arguments, "call_bad")
+    llm = FakeLLM(
+        ([final_answer_response("")] if prepend else [])
+        + [response, final_answer_response("done")]
+    )
+    tracer = CheckpointTracer()
+    runtime = PatternRuntime(tracer=tracer, execution_id="t")
+    context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
+    context.add_user_message("Run.")
+    with reject_raw_python_controls():
+        result = await ReActPattern(max_iterations=4).run(
+            context=context, tools=[PythonExecutorTool()], llm=llm, runtime=runtime
+        )
+    assert result["success"] is True
+    bad = [
+        e
+        for e in tracer.events
+        if e.get("event_type") == "action_end_llm"
+        and any(
+            t.get("id") == "call_bad"
+            for t in (e.get("data", {}).get("response", {}).get("tool_calls") or [])
+        )
+    ]
+    assert len(bad) == 1
+    event = bad[0]
+    args = event["data"]["response"]["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(args, str)
+    assert json.loads(args) == {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
+    if prepend:
+        assert event["data"].get("phase") == "empty_final_answer_recovery"
+    serialize = DatabaseTraceHandler(1)._serialize_data_for_json
+    for data in (tracer.events, tracer.checkpoints):
+        assert "TRACE_SECRET" not in json.dumps(data, default=str)
+        assert "TRACE_SECRET" not in json.dumps(serialize(data), default=str)
+    messages = json.dumps(llm.calls[-1]["messages"], default=str)
+    assert "raw C0 control character" in messages
+    assert "TRACE_SECRET" not in messages
+    assert "input_value" not in messages
+    serialized_checkpoints = serialize(tracer.checkpoints)
+    checkpoint = next(
+        item
+        for item in serialized_checkpoints
+        if isinstance(item, dict) and item.get("label") == "after_llm"
+    )
+    state = json.loads(json.dumps(checkpoint["pattern_state"], default=str))
+    restored = ReActPattern()
+    restored.load_state(state)
+    [call] = restored.pending_tool_calls
+    assert isinstance(call, dict)
+    assert call["args"] == {}
+    assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+    await _assert_restored_rejection(restored, "call_bad", "TRACE_SECRET", tools=[])
+
+
 async def _factory_python_tools(sandboxed):
     tools = [PythonExecutorToolForBasic()]
     if sandboxed:
@@ -538,13 +610,15 @@ class TestReActSnapshotAndExecution:
         )
         pattern = ReActPattern()
         pattern.last_response = response
+        original_last_response = pattern.last_response
 
         with reject_raw_python_controls():
             normalized = pattern._normalize_llm_response(
                 response, tools=[PythonExecutorTool()]
             )
 
-        snapshot = json.dumps(pattern.last_response)
+        assert pattern.last_response is original_last_response
+        snapshot = json.dumps(normalized["raw"])
         assert payload not in snapshot
         assert "\x19" not in snapshot
         assert "print('clean', 7)" in snapshot
@@ -559,11 +633,11 @@ class TestReActSnapshotAndExecution:
         pattern = ReActPattern()
 
         with reject_raw_python_controls():
-            pattern.pending_tool_calls = list(
-                pattern._normalize_llm_response(response, tools=[PythonExecutorTool()])[
-                    "tool_calls"
-                ]
+            normalized = pattern._normalize_llm_response(
+                response, tools=[PythonExecutorTool()]
             )
+            pattern.pending_tool_calls = list(normalized["tool_calls"])
+            pattern.last_response = normalized["raw"]
 
         state = json.loads(json.dumps(pattern.get_state()))
         serialized = DatabaseTraceHandler(1)._serialize_data_for_json(state)
@@ -573,6 +647,8 @@ class TestReActSnapshotAndExecution:
 
         restored = ReActPattern()
         restored.load_state(json.loads(persisted))
+        assert restored.pending_tool_calls == pattern.pending_tool_calls
+        assert restored.last_response == normalized["raw"]
         [call] = restored.pending_tool_calls
         assert call["args"] == {}
         assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
@@ -682,12 +758,12 @@ class TestReActSnapshotAndExecution:
         )
         assert bool(result.get("stream_fallback")) == fallback
         pattern = ReActPattern()
-        pattern.last_response = result
         with reject_raw_python_controls():
             normalized = pattern._normalize_llm_response(
                 result, tools=[PythonExecutorTool()]
             )
             pattern.pending_tool_calls = normalized["tool_calls"]
+            pattern.last_response = normalized["raw"]
         sentinel = "UNIQUE_REJECT_4333"
         assert sentinel in json.dumps(result["raw"])
         assert sentinel in json.dumps(result["tool_calls"])

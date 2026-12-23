@@ -1574,7 +1574,7 @@ class ReActPattern(AgentPattern):
                         unavailable_tool_call and not settlement_fence
                     )
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=auto_load_allowed,
@@ -1586,6 +1586,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not restore_full_tool_set
                         ),
@@ -1613,9 +1614,11 @@ class ReActPattern(AgentPattern):
                 if answer_streamer is not None:
                     await answer_streamer.fail(str(exc))
                 raise
+            else:
+                normalized = self._normalize_llm_response(response, tools=tools)
             self.repeated_tool_decision = None
+            response = normalized["raw"]
             self.last_response = response
-            normalized = self._normalize_llm_response(response, tools=tools)
             requires_protocol_retry = self._response_requires_tool_protocol_retry(
                 normalized,
                 force_final_answer=force_final_answer_now,
@@ -1756,7 +1759,7 @@ class ReActPattern(AgentPattern):
                     recovery_reason = None
                 try:
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=recover_full_tool_set,
@@ -1768,6 +1771,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not recover_full_tool_set
                         ),
@@ -1790,8 +1794,8 @@ class ReActPattern(AgentPattern):
                 if recover_full_tool_set:
                     self._release_forced_answer()
                     force_final_answer_now = False
+                response = normalized["raw"]
                 self.last_response = response
-                normalized = self._normalize_llm_response(response, tools=tools)
                 if self._response_requires_tool_protocol_retry(
                     normalized,
                     force_final_answer=force_final_answer_now,
@@ -2482,7 +2486,7 @@ class ReActPattern(AgentPattern):
         context: Any,
         tool_schemas: list[dict[str, Any]],
         **retry: Any,
-    ) -> tuple[Any, Any]:
+    ) -> tuple[dict[str, Any], Any]:
         """The protocol retry, repeated while the provider refuses deferred tools.
 
         A provider that checks calls against the schemas it sent reports one
@@ -2496,7 +2500,7 @@ class ReActPattern(AgentPattern):
         while True:
             refused: frozenset[str] | None = None
             try:
-                response, streamer = await self._retry_tool_protocol_response(
+                normalized, streamer = await self._retry_tool_protocol_response(
                     context=context, tool_schemas=tool_schemas, **retry
                 )
             except LLMToolProtocolError as exc:
@@ -2506,7 +2510,7 @@ class ReActPattern(AgentPattern):
                 error: LLMToolProtocolError | None = exc
             else:
                 error = None
-                protocol_error = get_tool_protocol_error(response)
+                protocol_error = get_tool_protocol_error(normalized["raw"])
                 if (
                     auto_load
                     and isinstance(protocol_error, dict)
@@ -2520,7 +2524,7 @@ class ReActPattern(AgentPattern):
             ):
                 if error is not None:
                     raise error
-                return response, streamer
+                return normalized, streamer
             attempts += 1
             tool_schemas = rebuild()
 
@@ -2532,11 +2536,12 @@ class ReActPattern(AgentPattern):
         runtime: PatternRuntime,
         iteration: int,
         tool_schemas: list[dict[str, Any]],
+        executable_tools: list[Any],
         force_final_answer: bool,
         recovery_reason: str | None = None,
         empty_final_answer: bool = False,
         require_structured_final_answer: bool = False,
-    ) -> tuple[Any, ReActFinalAnswerStreamer]:
+    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer]:
         # tool_schemas is the repaired turn's ordinary surface. Whether that
         # turn, if forced, offered reads was decided when it was built
         # (_forced_answer_read_open), so the retry sends exactly the tools the
@@ -2723,7 +2728,8 @@ class ReActPattern(AgentPattern):
                 metadata=metadata,
             )
             raise
-        normalized = self._normalize_llm_response(response)
+        normalized = self._normalize_llm_response(response, tools=executable_tools)
+        response = normalized["raw"]
         retry_is_invalid = self._response_requires_tool_protocol_retry(
             normalized,
             force_final_answer=force_final_answer,
@@ -2757,7 +2763,7 @@ class ReActPattern(AgentPattern):
             response=response,
             metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
-        return response, answer_streamer
+        return normalized, answer_streamer
 
     def _response_requires_tool_protocol_retry(
         self,
@@ -4505,7 +4511,6 @@ class ReActPattern(AgentPattern):
                 raw_tool_calls[index] = replacement
             response = {**response, "tool_calls": raw_tool_calls}
             response.pop("raw", None)
-            self.last_response = response
         content_value: Any = response.get("content")
         if content_value is None:
             content_value = (
@@ -4554,6 +4559,7 @@ class ReActPattern(AgentPattern):
             RAW_PYTHON_CONTROLS_REJECTED_KEY,
             has_rejected_python_source,
             is_python_executor_tool,
+            should_reject_raw_python_controls,
         )
 
         normalized: list[dict[str, Any]] = []
@@ -4566,10 +4572,15 @@ class ReActPattern(AgentPattern):
             coerced_args = self._coerce_arguments(arguments, tool_name=name)
             # Decide before NUL stripping: stripping hides the evidence and
             # could hand the executor a control-free rewrite of the source.
-            rejected = has_rejected_python_source(coerced_args)
-            if rejected and tools is not None and isinstance(name, str):
-                tool = self._match_tool(name, tools)
-                rejected = tool is not None and is_python_executor_tool(tool)
+            if not should_reject_raw_python_controls():
+                rejected = False
+            elif tools is not None and isinstance(name, str):
+                matched_tool = self._match_tool(name, tools)
+                rejected = (
+                    matched_tool is not None
+                    and is_python_executor_tool(matched_tool)
+                    and has_rejected_python_source(coerced_args)
+                )
             else:
                 rejected = False
             if rejected:

@@ -93,18 +93,40 @@ def is_python_executor_tool(tool: object) -> bool:
     return isinstance(tool, (PythonExecutorTool, PythonExecutorFunctionTool))
 
 
+def should_reject_raw_python_controls() -> bool:
+    return bool(_REJECT_RAW_PYTHON_CONTROLS.get(False))
+
+
 def has_rejected_python_source(arguments: Mapping[str, object]) -> bool:
-    if not _REJECT_RAW_PYTHON_CONTROLS.get():
+    if not should_reject_raw_python_controls():
         return False
-    # NUL stripping cleans keys too, so ``co\x00de`` becomes ``code``. Mirror
-    # ``_without_nul`` exactly: walk the mapping in order and let the last key
-    # that cleans to ``code`` win, so a check cannot diverge from which value
-    # the executor would actually receive.
-    code: object = None
-    for key, value in arguments.items():
-        if isinstance(key, str) and key.replace("\x00", "") == "code":
-            code = value
-    return isinstance(code, str) and _has_raw_control_character(code)
+
+    stack: list[object] = [arguments]
+    seen: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_raw_control_character(current):
+                return True
+            continue
+        if isinstance(current, (Mapping, list, tuple)):
+            marker = id(current)
+            if marker in seen:
+                continue
+            seen.add(marker)
+
+            if isinstance(current, Mapping):
+                # NUL-stripped keys can collide, so keep the last value to match normalization.
+                effective = {
+                    key.replace("\x00", "") if isinstance(key, str) else key: value
+                    for key, value in current.items()
+                }
+                stack.extend(effective.values())
+            else:
+                stack.extend(current)
+
+    return False
 
 
 def raise_if_python_tool_call_rejected(tool_call: Mapping[str, object]) -> None:

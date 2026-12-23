@@ -17,8 +17,9 @@ exposing exception text. Synchronous calls run it inline, async calls on a
 worker thread. The callback must only check permission, never dispatch: a
 worker may finish after the caller has timed out. The initial async check and
 post-approval recheck each have a 10-second deadline, even without a registered
-approval hook. The callback must bound its own I/O: cancelling an await of
-``asyncio.to_thread`` cannot stop work already running in the worker.
+approval hook. Async checks use ``run_blocking`` so the host can track workers
+in its tracking scopes. The callback must bound its own I/O because cancelling
+the wait cannot stop a running worker.
 
 **An unregistered or absent task source skips interactive approval.**
 Registered calls in scope require a complete execution identity and connector
@@ -205,6 +206,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from ....utils.blocking import run_blocking
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
 from .connector_runtime import (
@@ -503,7 +505,7 @@ async def _bounded_policy_check(
 ) -> dict[str, Any] | None:
     """The worker only checks permissions. A late answer can never send a call."""
     try:
-        return await asyncio.wait_for(asyncio.to_thread(check), timeout=timeout)
+        return await asyncio.wait_for(run_blocking(check), timeout=timeout)
     except TimeoutError:
         return _policy_failure(
             "Connector permission check timed out. The call was not sent."
@@ -1261,8 +1263,8 @@ async def _drain(awaitable: Any, *, timeout: float | None = None) -> None:
             await awaitable
         else:
             await asyncio.wait_for(awaitable, timeout=timeout)
-    except (Exception, asyncio.CancelledError):
-        logger.debug("drained MCP approval resume hook task", exc_info=True)
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.debug("drained MCP approval resume hook task: %s", type(exc).__name__)
 
 
 class MCPApprovalGateTool(AbstractBaseTool):

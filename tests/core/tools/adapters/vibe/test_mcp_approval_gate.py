@@ -2515,6 +2515,9 @@ async def test_missing_registration_cannot_enable_a_governed_retry(source):
 async def test_unfinished_denial_only_reconciles_settlement(
     registrations, mode, caplog
 ):
+    if mode == "retry_stalled":
+        caplog.set_level(logging.DEBUG, logger=approval_gate_module.__name__)
+        prior_cleanups = approval_gate_module._ORPHANED_DISPATCH_CLEANUPS.copy()
     seen = []
     writing = asyncio.Event()
 
@@ -2578,7 +2581,12 @@ async def test_unfinished_denial_only_reconciles_settlement(
             connector_ref=ConnectorRef("mcp", 41),
         )
     if mode == "retry_stalled":
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert "RuntimeError" in caplog.text
+        # Both the warning and the background drain must omit host details.
+        await asyncio.gather(
+            *(approval_gate_module._ORPHANED_DISPATCH_CLEANUPS - prior_cleanups)
+        )
+        assert any(
+            record.levelno == logging.WARNING and "RuntimeError" in record.message
+            for record in caplog.records
+        )
         assert "private host details" not in caplog.text

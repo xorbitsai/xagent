@@ -136,6 +136,7 @@ from ...context.enrichment import (
     settled_interaction_id,
 )
 from ...context.execution import (
+    CLOCK_TIMEZONE_METADATA_KEY,
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
@@ -7715,6 +7716,12 @@ class ReActPattern(AgentPattern):
         dag_step_id = metadata.get("dag_step_id")
         task_source = metadata.get("task_source")
         run_id = metadata.get("run_id")
+        raw_timezone = metadata.get(CLOCK_TIMEZONE_METADATA_KEY)
+        requester_timezone = (
+            raw_timezone.strip()
+            if isinstance(raw_timezone, str) and raw_timezone.strip()
+            else None
+        )
         raw_invocation_id = tool_call.get("invocation_id")
         invocation_id = (
             raw_invocation_id.strip()
@@ -7738,6 +7745,7 @@ class ReActPattern(AgentPattern):
             ),
             dag_step_id=str(dag_step_id) if dag_step_id else None,
             invocation_id=invocation_id,
+            requester_timezone=requester_timezone,
         )
 
     def _tool_connector(

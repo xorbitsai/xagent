@@ -484,9 +484,14 @@ class XinferenceLLM(BaseLLM):
         choices = response_dict.get("choices", [])
         if choices:
             choice = choices[0]
-            message = choice.get("message", {})
+            message = choice.get("message") or {}
             reasoning_content = message.get("reasoning_content") or ""
             finish_reason = choice.get("finish_reason")
+            finish_entry = (
+                {"finish_reason": finish_reason}
+                if isinstance(finish_reason, str) and finish_reason
+                else {}
+            )
 
             # Check for tool calls
             tool_calls = message.get("tool_calls")
@@ -495,6 +500,7 @@ class XinferenceLLM(BaseLLM):
                     "type": "tool_call",
                     "tool_calls": tool_calls,
                     "raw": response_dict,
+                    **finish_entry,
                 }
                 if reasoning_content:
                     result["reasoning_content"] = reasoning_content
@@ -508,6 +514,7 @@ class XinferenceLLM(BaseLLM):
                     "type": "text",
                     "content": content,
                     "raw": response_dict,
+                    **finish_entry,
                 }
                 if reasoning_content:
                     result["reasoning_content"] = reasoning_content
@@ -538,6 +545,7 @@ class XinferenceLLM(BaseLLM):
                     "reasoning_content": reasoning_content,
                     "reasoning": reasoning_content,
                     "raw": response_dict,
+                    **finish_entry,
                 }
 
         # Fallback: try to get content directly from response
@@ -691,16 +699,16 @@ class XinferenceLLM(BaseLLM):
             first_payload_seen = False
             next_payload_deadline = first_deadline
 
-            def parse_item(item: Any) -> Optional[StreamChunk]:
+            def parse_item(item: Any) -> List[StreamChunk]:
                 nonlocal last_usage, usage_emitted
                 item_dict = dict(item) if not isinstance(item, dict) else item
                 usage = item_dict.get("usage")
                 if usage:
                     last_usage = dict(usage)
-                chunk = self._parse_stream_chunk(item_dict, accumulated_tool_calls)
-                if chunk is not None and chunk.is_usage():
+                chunks = self._parse_stream_chunks(item_dict, accumulated_tool_calls)
+                if any(chunk.is_usage() for chunk in chunks):
                     usage_emitted = True
-                return chunk
+                return chunks
 
             while True:
                 if first_payload_seen:
@@ -718,8 +726,8 @@ class XinferenceLLM(BaseLLM):
                 except StopAsyncIteration:
                     break
 
-                parsed_chunk = parse_item(item)
-                if parsed_chunk:
+                parsed_chunks = parse_item(item)
+                for parsed_chunk in parsed_chunks:
                     if parsed_chunk.type in {
                         ChunkType.TOKEN,
                         ChunkType.TOOL_CALL,
@@ -730,7 +738,7 @@ class XinferenceLLM(BaseLLM):
                             loop.time() + self.timeout_config.token_interval_timeout
                         )
                     yield parsed_chunk
-                elif _has_reasoning_text(item):
+                if not parsed_chunks and _has_reasoning_text(item):
                     # Reasoning is progress, so it restarts the running limit.
                     # Before the first payload that stays the first-token limit:
                     # a server may go quiet while it builds the whole tool call.
@@ -756,9 +764,9 @@ class XinferenceLLM(BaseLLM):
                 if callable(close_stream):
                     await close_stream()
 
-    def _parse_stream_chunk(
+    def _parse_stream_chunks(
         self, raw_chunk: Any, accumulated_tool_calls: Dict
-    ) -> Optional[StreamChunk]:
+    ) -> List[StreamChunk]:
         """
         Parse a Xinference stream chunk.
 
@@ -767,7 +775,10 @@ class XinferenceLLM(BaseLLM):
             accumulated_tool_calls: Accumulated tool calls across chunks
 
         Returns:
-            StreamChunk or None
+            The chunks this one expands to, in emission order, empty when there
+            is nothing to emit. Text and tool-call fragments in the same delta
+            become a TOKEN and then a TOOL_CALL, and a finish reason sent with
+            them is carried by the last of the two.
         """
         chunk_dict = dict(raw_chunk) if not isinstance(raw_chunk, dict) else raw_chunk
 
@@ -775,30 +786,35 @@ class XinferenceLLM(BaseLLM):
         usage = chunk_dict.get("usage")
 
         # Check choices
-        choices = chunk_dict.get("choices", [])
+        choices = chunk_dict.get("choices") or []
         if not choices:
             if usage:
                 self._record_stream_usage(usage)
-                return StreamChunk(
-                    type=ChunkType.USAGE,
-                    usage=dict(usage),
-                    raw=chunk_dict,
-                )
+                return [
+                    StreamChunk(
+                        type=ChunkType.USAGE,
+                        usage=dict(usage),
+                        raw=chunk_dict,
+                    )
+                ]
             # No choices, might be a metadata chunk
-            return None
+            return []
 
         choice = choices[0]
-        delta = choice.get("delta", {})
+        delta = choice.get("delta") or {}
         finish_reason = choice.get("finish_reason")
+        chunks: List[StreamChunk] = []
 
         # Handle token content
         content = delta.get("content", "")
         if content:
-            return StreamChunk(
-                type=ChunkType.TOKEN,
-                content=content,
-                delta=content,
-                raw=chunk_dict,
+            chunks.append(
+                StreamChunk(
+                    type=ChunkType.TOKEN,
+                    content=content,
+                    delta=content,
+                    raw=chunk_dict,
+                )
             )
 
         # Handle tool calls
@@ -824,10 +840,15 @@ class XinferenceLLM(BaseLLM):
                         isinstance(existing_index, int) and existing_index == index
                     ):
                         call_id = existing_id
+                function = tool_call.get("function") or {}
+                if not call_id and isinstance(index, int) and function.get("name"):
+                    # A named fragment on an unused index starts a call the
+                    # server gave no id.
+                    call_id = f"tool_call_{index}"
                 if not call_id:
                     continue
 
-                if call_id and call_id not in accumulated_tool_calls:
+                if call_id not in accumulated_tool_calls:
                     accumulated_tool_calls[call_id] = {
                         "index": index if isinstance(index, int) else None,
                         "id": call_id,
@@ -842,7 +863,6 @@ class XinferenceLLM(BaseLLM):
 
                 if tool_call.get("type"):
                     accumulated_tool_calls[call_id]["type"] = tool_call["type"]
-                function = tool_call.get("function") or {}
                 if function.get("name"):
                     accumulated_tool_calls[call_id]["function"]["name"] = function[
                         "name"
@@ -855,29 +875,37 @@ class XinferenceLLM(BaseLLM):
             # Return accumulated tool calls
             tool_calls_list = list(accumulated_tool_calls.values())
             if tool_calls_list:
-                return StreamChunk(
-                    type=ChunkType.TOOL_CALL,
-                    tool_calls=tool_calls_list,
-                    raw=chunk_dict,
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.TOOL_CALL,
+                        tool_calls=tool_calls_list,
+                        raw=chunk_dict,
+                    )
                 )
 
         # Handle finish reason
         if finish_reason:
-            if accumulated_tool_calls:
-                return StreamChunk(
-                    type=ChunkType.TOOL_CALL,
-                    tool_calls=list(accumulated_tool_calls.values()),
-                    finish_reason=finish_reason,
-                    raw=chunk_dict,
+            if chunks:
+                chunks[-1].finish_reason = finish_reason
+            elif accumulated_tool_calls:
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.TOOL_CALL,
+                        tool_calls=list(accumulated_tool_calls.values()),
+                        finish_reason=finish_reason,
+                        raw=chunk_dict,
+                    )
+                )
+            else:
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.END,
+                        finish_reason=finish_reason,
+                        raw=chunk_dict,
+                    )
                 )
 
-            return StreamChunk(
-                type=ChunkType.END,
-                finish_reason=finish_reason,
-                raw=chunk_dict,
-            )
-
-        return None
+        return chunks
 
     def _record_stream_usage(self, usage: Dict[str, Any]) -> None:
         add_token_usage(

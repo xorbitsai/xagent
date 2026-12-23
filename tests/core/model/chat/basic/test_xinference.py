@@ -235,6 +235,44 @@ class TestXinferenceLLM:
         )
 
     @pytest.mark.asyncio
+    async def test_stream_chat_yields_every_part_of_one_chunk(self) -> None:
+        function = {"name": "save", "arguments": "{}"}
+
+        class ModelHandle:
+            async def chat(self, **kwargs: object):
+                async def generate():
+                    yield {"choices": [{"delta": None, "finish_reason": None}]}
+                    yield {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "content": "Saving.",
+                                    "tool_calls": [{"index": 0, "function": function}],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+
+                return generate()
+
+        llm = XinferenceLLM(model_name="qwen3.8")
+        llm._client = MagicMock()
+        llm._model_handle = ModelHandle()
+
+        text, call = [
+            chunk
+            async for chunk in llm.stream_chat(
+                messages=[{"role": "user", "content": "hello"}]
+            )
+        ]
+
+        assert (text.type, text.content) == (ChunkType.TOKEN, "Saving.")
+        assert call.type == ChunkType.TOOL_CALL
+        assert call.tool_calls[0]["function"] == function
+        assert call.finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
     async def test_stream_chat_enforces_timeout_while_waiting_for_first_token(
         self,
     ) -> None:
@@ -527,11 +565,11 @@ class TestXinferenceLLM:
         finally:
             await client.close()
 
-    def test_parse_stream_chunk_accumulates_tool_arguments_by_index(self) -> None:
+    def test_parse_stream_chunks_accumulates_tool_arguments_by_index(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
         accumulated_tool_calls: dict[str, dict] = {}
 
-        first_chunk = llm._parse_stream_chunk(
+        [first_chunk] = llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -554,7 +592,7 @@ class TestXinferenceLLM:
             },
             accumulated_tool_calls,
         )
-        second_chunk = llm._parse_stream_chunk(
+        [second_chunk] = llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -574,7 +612,7 @@ class TestXinferenceLLM:
             },
             accumulated_tool_calls,
         )
-        final_chunk = llm._parse_stream_chunk(
+        [final_chunk] = llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -586,13 +624,10 @@ class TestXinferenceLLM:
             accumulated_tool_calls,
         )
 
-        assert first_chunk is not None
         assert first_chunk.type == ChunkType.TOOL_CALL
-        assert second_chunk is not None
         assert second_chunk.tool_calls[0]["function"]["arguments"] == (
             '{"action":"react"}'
         )
-        assert final_chunk is not None
         assert final_chunk.finish_reason == "tool_calls"
         assert final_chunk.tool_calls == [
             {
@@ -606,13 +641,13 @@ class TestXinferenceLLM:
             }
         ]
 
-    def test_parse_stream_chunk_does_not_merge_mismatched_tool_call_index(
+    def test_parse_stream_chunks_does_not_merge_mismatched_tool_call_index(
         self,
     ) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
         accumulated_tool_calls: dict[str, dict] = {}
 
-        llm._parse_stream_chunk(
+        llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -636,7 +671,7 @@ class TestXinferenceLLM:
             accumulated_tool_calls,
         )
 
-        chunk = llm._parse_stream_chunk(
+        [chunk] = llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -657,7 +692,6 @@ class TestXinferenceLLM:
             accumulated_tool_calls,
         )
 
-        assert chunk is not None
         assert chunk.tool_calls == [
             {
                 "index": 0,
@@ -670,11 +704,11 @@ class TestXinferenceLLM:
             }
         ]
 
-    def test_parse_stream_chunk_handles_null_tool_call_function(self) -> None:
+    def test_parse_stream_chunks_handles_null_tool_call_function(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
         accumulated_tool_calls: dict[str, dict] = {}
 
-        chunk = llm._parse_stream_chunk(
+        [chunk] = llm._parse_stream_chunks(
             {
                 "choices": [
                     {
@@ -695,7 +729,6 @@ class TestXinferenceLLM:
             accumulated_tool_calls,
         )
 
-        assert chunk is not None
         assert chunk.tool_calls == [
             {
                 "index": 0,
@@ -706,6 +739,91 @@ class TestXinferenceLLM:
                     "arguments": "",
                 },
             }
+        ]
+
+    @pytest.mark.parametrize("finish_reason", [None, "tool_calls"])
+    def test_parse_stream_chunks_keeps_a_tool_call_sent_with_text(
+        self, finish_reason: str | None
+    ) -> None:
+        tool_call = {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "save", "arguments": "{}"},
+        }
+
+        text, call = XinferenceLLM(model_name="qwen3.5")._parse_stream_chunks(
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "Saving.", "tool_calls": [tool_call]},
+                        "finish_reason": finish_reason,
+                    }
+                ]
+            },
+            {},
+        )
+
+        assert (text.type, text.content) == (ChunkType.TOKEN, "Saving.")
+        assert not text.finish_reason
+        assert (call.type, call.tool_calls) == (ChunkType.TOOL_CALL, [tool_call])
+        assert (call.finish_reason or None) == finish_reason
+
+    @pytest.mark.parametrize(
+        ("delta", "chunk_type"),
+        [
+            ({"content": "half an"}, ChunkType.TOKEN),
+            (
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "function": {"name": "save", "arguments": '{"te'},
+                        }
+                    ]
+                },
+                ChunkType.TOOL_CALL,
+            ),
+            (None, ChunkType.END),
+        ],
+    )
+    def test_parse_stream_chunks_keeps_the_finish_reason(
+        self, delta: dict | None, chunk_type: ChunkType
+    ) -> None:
+        [chunk] = XinferenceLLM(model_name="qwen3.5")._parse_stream_chunks(
+            {"choices": [{"delta": delta, "finish_reason": "length"}]}, {}
+        )
+
+        assert (chunk.type, chunk.finish_reason) == (chunk_type, "length")
+
+    def test_parse_stream_chunks_keeps_tool_calls_without_ids(self) -> None:
+        llm = XinferenceLLM(model_name="qwen3.5")
+        accumulated_tool_calls: dict[str, dict] = {}
+
+        for fragments in (
+            [(0, {"name": "read", "arguments": '{"a"'})],
+            [(0, {"arguments": ":1}"}), (1, {"name": "save", "arguments": "{}"})],
+        ):
+            [chunk] = llm._parse_stream_chunks(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": index, "id": None, "function": function}
+                                    for index, function in fragments
+                                ]
+                            }
+                        }
+                    ]
+                },
+                accumulated_tool_calls,
+            )
+
+        assert [(c["id"], c["function"]) for c in chunk.tool_calls] == [
+            ("tool_call_0", {"name": "read", "arguments": '{"a":1}'}),
+            ("tool_call_1", {"name": "save", "arguments": "{}"}),
         ]
 
     @pytest.mark.asyncio
@@ -1545,6 +1663,29 @@ class TestProcessChatResponse:
         assert result["tool_calls"] == tool_calls
         assert result["reasoning_content"] == "I should call do_thing"
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            {"content": "half an"},
+            {"content": "", "reasoning_content": "Here"},
+            {
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "save", "arguments": '{"te'},
+                    }
+                ]
+            },
+        ],
+    )
+    def test_finish_reason_is_kept(self, message: dict) -> None:
+        result = self._make_llm()._process_chat_response(
+            {"choices": [{"message": message, "finish_reason": "length"}]}
+        )
+
+        assert result["finish_reason"] == "length"
+
     def test_empty_response_without_reasoning_still_raises(self) -> None:
         """If the response has neither ``content``, ``tool_calls`` nor
         ``reasoning_content``, the adapter must keep raising so callers
@@ -1562,6 +1703,12 @@ class TestProcessChatResponse:
                         }
                     ]
                 }
+            )
+
+    def test_null_message_raises_the_same_error(self) -> None:
+        with pytest.raises(RuntimeError, match="Invalid Xinference response"):
+            self._make_llm()._process_chat_response(
+                {"choices": [{"message": None, "finish_reason": "stop"}]}
             )
 
     def test_finish_reason_stop_with_only_reasoning_still_raises(self) -> None:

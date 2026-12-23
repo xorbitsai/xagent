@@ -4,7 +4,8 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from ...public_http import is_model_network_policy_error
@@ -166,6 +167,27 @@ def _normalize_model_list_response(
         return normalized
 
     return []
+
+
+@dataclass(eq=False)
+class _StreamedToolCall:
+    """A tool call being received, with the index the server uses for it.
+
+    ``repeated`` is set when a fragment names the function again after the
+    arguments are complete. More arguments then belong to another call. It holds
+    the id this call had before that fragment, and the fragment's own.
+    """
+
+    server_index: Optional[int]
+    payload: Dict[str, Any]
+    repeated: Optional[Tuple[str, Optional[str]]] = None
+
+
+def _unused_id(call_id: Optional[str], calls: List[_StreamedToolCall]) -> str:
+    """Return ``call_id``, or a random id if it is missing or another call has it."""
+    if call_id and all(c.payload["id"] != call_id for c in calls):
+        return call_id
+    return f"call_{uuid4().hex}"
 
 
 def _is_json(text: str) -> bool:
@@ -702,7 +724,7 @@ class XinferenceLLM(BaseLLM):
             iterator = stream.__aiter__()
 
             # Accumulated tool calls across chunks
-            accumulated_tool_calls: Dict[int, Dict] = {}
+            accumulated_tool_calls: List[_StreamedToolCall] = []
             last_usage: Optional[Dict[str, Any]] = None
             usage_emitted = False
             first_payload_seen = False
@@ -774,7 +796,7 @@ class XinferenceLLM(BaseLLM):
                     await close_stream()
 
     def _parse_stream_chunks(
-        self, raw_chunk: Any, accumulated_tool_calls: Dict
+        self, raw_chunk: Any, accumulated_tool_calls: List[_StreamedToolCall]
     ) -> List[StreamChunk]:
         """
         Parse a Xinference stream chunk.
@@ -841,7 +863,7 @@ class XinferenceLLM(BaseLLM):
                 call["function"]["arguments"] += function.get("arguments") or ""
 
             # Return accumulated tool calls
-            tool_calls_list = list(accumulated_tool_calls.values())
+            tool_calls_list = [c.payload for c in accumulated_tool_calls]
             if tool_calls_list:
                 chunks.append(
                     StreamChunk(
@@ -859,7 +881,7 @@ class XinferenceLLM(BaseLLM):
                 chunks.append(
                     StreamChunk(
                         type=ChunkType.TOOL_CALL,
-                        tool_calls=list(accumulated_tool_calls.values()),
+                        tool_calls=[c.payload for c in accumulated_tool_calls],
                         finish_reason=finish_reason,
                         raw=chunk_dict,
                     )
@@ -877,17 +899,24 @@ class XinferenceLLM(BaseLLM):
 
     @staticmethod
     def _stream_tool_call_entry(
-        tool_call: Dict[str, Any], accumulated_tool_calls: Dict[int, Dict[str, Any]]
+        tool_call: Dict[str, Any], calls: List[_StreamedToolCall]
     ) -> Optional[Dict[str, Any]]:
         """Return the accumulated call a fragment belongs to, creating it if new.
 
-        The index identifies a call. The id does so only when the index is
-        missing on either side, or is new on a fragment without a function name.
-        A fragment with neither belongs to the only call there is.
+        A fragment continues the call with its id at its index, or else the
+        latest call there. Some servers restart the index in every chunk, so a
+        fragment that names a function without a known id may start another call:
 
-        Some servers send whole calls and restart the index in every chunk. A
-        named fragment with a new id and arguments is therefore another call when
-        the arguments at its index are already complete, and gets a free index.
+        - If the function differs, it does. A longer name without an id does not
+          differ while the arguments are incomplete: it may be the rest of the
+          same name.
+        - If the function is the same and the call's arguments are complete, it
+          does once more arguments arrive, in that fragment or a later one.
+          Whitespace alone stays with the call.
+
+        An id is used across indexes only when the index is missing on either
+        side, or is new on a fragment without a function name. A fragment with
+        neither belongs to the only call there is.
 
         A fragment that matches nothing starts a call when it has an id, or an
         index and a name; otherwise there is nothing to run and None is returned.
@@ -898,47 +927,75 @@ class XinferenceLLM(BaseLLM):
             index = None
         function = tool_call.get("function") or {}
         name = function.get("name")
-        calls = list(accumulated_tool_calls.values())
-        same_id = next((c for c in calls if call_id and c["id"] == call_id), None)
-        call = next(
-            (c for c in calls if index is not None and c["index"] == index), None
+        arguments = function.get("arguments") or ""
+        same_id = next(
+            (c for c in calls if call_id and c.payload["id"] == call_id), None
         )
-        if (
-            call is not None
-            and call_id
-            and same_id is None
-            and name
-            and function.get("arguments")
-            and _is_json(call["function"]["arguments"])
+        latest = next(
+            (
+                c
+                for c in reversed(calls)
+                if index is not None and c.server_index == index
+            ),
+            None,
+        )
+        call = None
+        if same_id is not None and (
+            index is None
+            or same_id.server_index in (None, index)
+            or (latest is None and not name)
         ):
-            call = None
-            index = 1 + max(c["index"] for c in calls if c["index"] is not None)
-        if call is None and same_id is not None:
-            if index is None or same_id["index"] is None or not name:
-                call = same_id
-        if call is None and index is None and not call_id and len(calls) == 1:
+            call = same_id
+        elif latest is not None:
+            received = latest.payload["function"]
+            known_name = received["name"]
+            # Without an id, a longer name may be the rest of the same name,
+            # unless the arguments are already complete.
+            if (
+                not name
+                or not known_name
+                or name == known_name
+                or (
+                    not call_id
+                    and name.startswith(known_name)
+                    and not _is_json(received["arguments"])
+                )
+            ):
+                call = latest
+                if name and _is_json(received["arguments"]):
+                    call.repeated = (call.payload["id"], call_id)
+        elif index is None and not call_id and len(calls) == 1:
             call = calls[0]
+
+        if call is not None and call.repeated and arguments.strip():
+            # The repeated name started another call. Give each its own id.
+            previous_id, call_id = call.repeated
+            call.repeated = None
+            call.payload["id"] = ""
+            call.payload["id"] = _unused_id(previous_id, calls)
+            name = name or call.payload["function"]["name"]
+            index = call.server_index
+            call = None
 
         if call is not None:
             if call_id and same_id is None:
                 # An id may arrive after the call's first fragment.
-                call["id"] = call_id
-            if call["index"] is None:
-                call["index"] = index
-            return call
+                call.payload["id"] = call_id
+            if call.server_index is None:
+                call.server_index = index
+            return call.payload
 
         if not call_id and (index is None or not name):
             return None
-        call = {
-            "index": index,
-            # Random, so it cannot equal an id the server sends for another call.
-            "id": call_id if call_id and same_id is None else f"call_{uuid4().hex}",
+        payload = {
+            # Numbered as they start, because the server may restart its index.
+            "index": len(calls),
+            "id": _unused_id(call_id, calls),
             "type": "function",
-            "function": {"name": "", "arguments": ""},
+            "function": {"name": name or "", "arguments": ""},
         }
-        # The key only keeps insertion order; calls are matched on their fields.
-        accumulated_tool_calls[len(accumulated_tool_calls)] = call
-        return call
+        calls.append(_StreamedToolCall(index, payload))
+        return payload
 
     def _record_stream_usage(self, usage: Dict[str, Any]) -> None:
         add_token_usage(

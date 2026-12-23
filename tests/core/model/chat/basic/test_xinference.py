@@ -569,7 +569,7 @@ class TestXinferenceLLM:
 
     def test_parse_stream_chunks_accumulates_tool_arguments_by_index(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[int, dict] = {}
+        accumulated_tool_calls: list = []
 
         [first_chunk] = llm._parse_stream_chunks(
             {
@@ -647,7 +647,7 @@ class TestXinferenceLLM:
         self,
     ) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[int, dict] = {}
+        accumulated_tool_calls: list = []
 
         llm._parse_stream_chunks(
             {
@@ -708,7 +708,7 @@ class TestXinferenceLLM:
 
     def test_parse_stream_chunks_handles_null_tool_call_function(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[int, dict] = {}
+        accumulated_tool_calls: list = []
 
         [chunk] = llm._parse_stream_chunks(
             {
@@ -763,7 +763,7 @@ class TestXinferenceLLM:
                     }
                 ]
             },
-            {},
+            [],
         )
 
         assert (text.type, text.content) == (ChunkType.TOKEN, "Saving.")
@@ -794,14 +794,14 @@ class TestXinferenceLLM:
         self, delta: dict | None, chunk_type: ChunkType
     ) -> None:
         [chunk] = XinferenceLLM(model_name="qwen3.5")._parse_stream_chunks(
-            {"choices": [{"delta": delta, "finish_reason": "length"}]}, {}
+            {"choices": [{"delta": delta, "finish_reason": "length"}]}, []
         )
 
         assert (chunk.type, chunk.finish_reason) == (chunk_type, "length")
 
     def test_parse_stream_chunks_keeps_tool_calls_without_ids(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[int, dict] = {}
+        accumulated_tool_calls: list = []
 
         for fragments in (
             [(0, {"name": "read", "arguments": '{"a"'})],
@@ -829,6 +829,13 @@ class TestXinferenceLLM:
         ]
         first_id, second_id = (c["id"] for c in chunk.tool_calls)
         assert first_id and second_id and first_id != second_id
+
+    def test_parse_stream_chunks_skips_a_call_without_id_and_index(self) -> None:
+        tool_call = {"function": {"name": "read", "arguments": "{}"}}
+
+        assert not XinferenceLLM(model_name="qwen3.5")._parse_stream_chunks(
+            {"choices": [{"delta": {"tool_calls": [tool_call]}}]}, []
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -947,6 +954,232 @@ class TestXinferenceLLM:
                 [("call_1", "read", '{"x":1}\n')],
                 id="late_id_without_a_name",
             ),
+            pytest.param(
+                [
+                    (0, None, "read", '{"x":1}'),
+                    (0, "call_2", "save", '{"y":'),
+                    (0, "call_2", None, "2}"),
+                ],
+                [(None, "read", '{"x":1}'), ("call_2", "save", '{"y":2}')],
+                id="index_restarts_before_split_arguments",
+            ),
+            pytest.param(
+                [
+                    (0, None, "read", '{"x":1}'),
+                    (0, "call_2", "save", ""),
+                    (0, "call_2", None, '{"y":2}'),
+                ],
+                [(None, "read", '{"x":1}'), ("call_2", "save", '{"y":2}')],
+                id="index_restarts_before_an_empty_first_fragment",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", '{"x":'),
+                    (0, None, None, "2}"),
+                ],
+                [("call_1", "read", '{"x":1}'), ("call_2", "read", '{"x":2}')],
+                id="index_restarts_before_fragments_without_ids",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", ""), (0, "call_2", "save", '{"y":2}')],
+                [("call_1", "read", ""), ("call_2", "save", '{"y":2}')],
+                id="index_restarts_after_a_call_without_arguments",
+            ),
+            pytest.param(
+                [(0, None, "read", '{"x":1}'), (0, None, "read", '{"x":2}')],
+                [(None, "read", '{"x":1}'), (None, "read", '{"x":2}')],
+                id="index_restarts_without_ids",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "save", '{"y":'),
+                    (0, "call_1", None, "\n"),
+                    (0, "call_2", None, "2}"),
+                ],
+                [("call_1", "read", '{"x":1}\n'), ("call_2", "save", '{"y":2}')],
+                id="known_id_after_the_index_restarts",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "save", '{"y":2}'),
+                    (1, "call_3", "read", '{"x":'),
+                    (1, None, None, "3}"),
+                ],
+                [
+                    ("call_1", "read", '{"x":1}'),
+                    ("call_2", "save", '{"y":2}'),
+                    ("call_3", "read", '{"x":3}'),
+                ],
+                id="next_index_after_the_index_restarts",
+            ),
+            pytest.param(
+                [(None, "call_1", "read", '{"x":1}'), (0, "call_2", "save", '{"y":2}')],
+                [("call_1", "read", '{"x":1}'), ("call_2", "save", '{"y":2}')],
+                id="index_missing_on_the_first_call_only",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", '{"x":1}'), (0, "call_2", "read", "\n")],
+                [("call_2", "read", '{"x":1}\n')],
+                id="whitespace_with_a_changed_id",
+            ),
+            pytest.param(
+                [(0, None, "read", '{"x":1}'), (0, "call_1", "read", "\n")],
+                [("call_1", "read", '{"x":1}\n')],
+                id="whitespace_with_a_late_id",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", ""), (0, "call_1", "read_file", '{"x":1}')],
+                [("call_1", "read_file", '{"x":1}')],
+                id="name_grows_within_a_call",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", ""), (0, None, "read_file", '{"x":1}')],
+                [("call_1", "read_file", '{"x":1}')],
+                id="name_grows_without_an_id",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, None, "read_file", ""),
+                    (0, None, None, '{"y":2}'),
+                ],
+                [("call_1", "read", '{"x":1}'), (None, "read_file", '{"y":2}')],
+                id="longer_name_after_complete_arguments",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", ""), (0, "call_2", "read_file", "{}")],
+                [("call_1", "read", ""), ("call_2", "read_file", "{}")],
+                id="longer_name_with_a_new_id",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", ""), (0, None, "save", "{}")],
+                [("call_1", "read", ""), (None, "save", "{}")],
+                id="other_name_without_an_id",
+            ),
+            pytest.param(
+                [(None, "call_1", "read", '{"x":1}'), (None, "call_2", "read", "{}")],
+                [("call_1", "read", '{"x":1}'), ("call_2", "read", "{}")],
+                id="whole_calls_without_indexes",
+            ),
+            pytest.param(
+                [(0, "call_1", None, ""), (0, "call_2", "read", '{"x":1}')],
+                [("call_2", "read", '{"x":1}')],
+                id="late_name",
+            ),
+            pytest.param(
+                [(None, "call_1", "read", '{"x"'), (0, "call_1", "read", ":1}")],
+                [("call_1", "read", '{"x":1}')],
+                id="late_index_with_a_name",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", ""),
+                    (0, "call_2", None, '{"x":'),
+                    (0, None, None, "2}"),
+                ],
+                [
+                    ("call_1", "read", '{"x":1}'),
+                    ("call_2", "read", '{"x":2}'),
+                ],
+                id="same_name_and_an_empty_first_fragment",
+            ),
+            pytest.param(
+                [
+                    (0, None, "read", "{}"),
+                    (0, "call_2", "read", ""),
+                    (0, None, None, "{}"),
+                ],
+                [
+                    (None, "read", "{}"),
+                    ("call_2", "read", "{}"),
+                ],
+                id="same_name_and_an_empty_first_fragment_after_a_missing_id",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, None, "read", ""),
+                    (0, None, None, '{"x":2}'),
+                ],
+                [
+                    ("call_1", "read", '{"x":1}'),
+                    (None, "read", '{"x":2}'),
+                ],
+                id="same_name_and_an_empty_first_fragment_without_an_id",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", "\n"),
+                    (0, "call_2", None, " "),
+                ],
+                [
+                    ("call_2", "read", '{"x":1}\n '),
+                ],
+                id="whitespace_twice_with_a_changed_id",
+            ),
+            pytest.param(
+                [
+                    (1, "call_2", "save", "{}"),
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", ""),
+                    (0, None, None, '{"x":2}'),
+                ],
+                [
+                    ("call_2", "save", "{}"),
+                    ("call_1", "read", '{"x":1}'),
+                    (None, "read", '{"x":2}'),
+                ],
+                id="empty_first_fragment_with_the_id_of_another_call",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", ""),
+                    (1, "call_1", "save", "{}"),
+                    (0, "call_2", None, '{"x":2}'),
+                ],
+                [
+                    (None, "read", '{"x":1}'),
+                    ("call_1", "save", "{}"),
+                    ("call_2", "read", '{"x":2}'),
+                ],
+                id="replaced_id_is_used_by_another_call",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", ""),
+                    (None, "call_2", None, '{"x":'),
+                    (0, None, None, "2}"),
+                ],
+                [("call_1", "read", '{"x":1}'), ("call_2", "read", '{"x":2}')],
+                id="same_name_and_later_arguments_without_an_index",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (0, "call_2", "read", ""),
+                    (0, "call_2", None, '{"x":2}'),
+                    (0, "call_1", None, "}"),
+                ],
+                [("call_1", "read", '{"x":1}}'), ("call_2", "read", '{"x":2}')],
+                id="a_repeated_name_starts_one_call_only",
+            ),
+            pytest.param(
+                [(0, "call_1", None, "{}"), (0, None, "read", '{"x":1}')],
+                [("call_1", "", "{}"), (None, "read", '{"x":1}')],
+                id="late_name_after_complete_arguments",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", '{"x"'), (None, "call_1", "read", ":1}")],
+                [("call_1", "read", '{"x":1}')],
+                id="index_missing_on_a_later_fragment",
+            ),
         ],
     )
     async def test_streamed_tool_calls_are_rebuilt_as_sent(
@@ -975,7 +1208,7 @@ class TestXinferenceLLM:
         assert [
             (
                 call["id"] if call["id"] in sent_ids else None,
-                call["function"]["name"],
+                call["function"].get("name", ""),
                 call["function"]["arguments"],
             )
             for call in calls

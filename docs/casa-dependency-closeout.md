@@ -17,7 +17,8 @@ clean vulnerability scan or certification of a deployed image.
   Updating that pin requires the malformed/streamed tool-argument regressions,
   not just a successful dependency resolution.
 - OpenAI 2.x and SQLAlchemy 2.0 contracts remain supported. The minimum
-  `xinference-client` version is 5.1.0.
+  `xinference-client` version is 5.1.0.post1. The 5.1.0 wheel omitted
+  `request_priority`, which `xinference_client.types` imports.
 
 ### Larger version transitions
 

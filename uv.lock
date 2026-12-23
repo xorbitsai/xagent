@@ -8809,7 +8809,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.35.0" },
     { name = "volcengine-python-sdk", extras = ["ark"], specifier = ">=5.0.37" },
     { name = "websockets", specifier = ">=15.0.1" },
-    { name = "xinference-client", specifier = ">=5.1.0" },
+    { name = "xinference-client", specifier = ">=5.1.0.post1" },
     { name = "xrouter-llm", marker = "extra == 'all'", specifier = ">=0.3.7" },
     { name = "xrouter-llm", marker = "extra == 'router'", specifier = ">=0.3.7" },
     { name = "yarl", specifier = ">=1.22.0,<2.0.0" },
@@ -8930,17 +8930,18 @@ wheels = [
 
 [[package]]
 name = "xinference-client"
-version = "5.1.0"
+version = "5.1.0.post1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
+    { name = "openai" },
     { name = "pydantic" },
     { name = "requests" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/26/a4/2952caf66a22c95c085860802b560c68575165c798c3d624d09d2729e507/xinference_client-5.1.0.tar.gz", hash = "sha256:911ee559bcc9ffd67eb4661d3b1a91b6804d4b190e71cfbef9d8d4209f787506", size = 70847, upload-time = "2026-12-20T08:58:42.902Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/d0/bd5f0e4d3c45c757661dcda3445c8690919772b43ec347df2e7b6de52d22/xinference_client-5.1.0.post1.tar.gz", hash = "sha256:0372bf0e5d69005a56f23bfaeb6f182e60c37b76c875c281f67e4b6a64dd0c00", size = 72476, upload-time = "2026-12-23T09:49:24.925Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/0a/10660476b149b00e21776254df7dbfc212467a3104490c26fe3df0ca555c/xinference_client-5.1.0-py3-none-any.whl", hash = "sha256:46ddd533a049fb1d6473b2f77705b933d886988fe0d0b69ab3c295f511852465", size = 51462, upload-time = "2026-12-20T08:58:41.98Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/20/ca8efbf2618348ec55a7ed2d2c79a0cad19ff8529c8a0141e50bef9116cc/xinference_client-5.1.0.post1-py3-none-any.whl", hash = "sha256:055891c8407d6a01416249e1921aaccea51aa74ce8f583bfb3dc3a2ae3a8f8a6", size = 53438, upload-time = "2026-12-23T09:49:24.04Z" },
 ]
 
 [[package]]

@@ -162,6 +162,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from ...artifact_ref import ArtifactRefError, artifact_refs_expanded
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
 from .connector_runtime import (
@@ -1225,12 +1226,33 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return registration
         return None if in_scope is False else registration
 
+    def requires_approval_for_call(self) -> bool:
+        """Whether the current call would be evaluated by this gate's policy.
+
+        Read-only: runs the same registration and ``applies_to`` lookup
+        ``run_json_async`` makes before it asks the hook, without asking it.
+        False means the gate passes the call through, so callers may treat
+        the call like the unwrapped tool.
+        """
+
+        return (
+            self._gating_registration(current_tool_call_execution_context()) is not None
+        )
+
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
         registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: transparent pass-through.
             return await self._target.run_json_async(args)
+        if artifact_refs_expanded():
+            # Scope can widen during asynchronous expansion; the reviewer must
+            # never see expanded content in place of the submitted reference.
+            raise ArtifactRefError(
+                "xagent-artifact:// references are not supported on "
+                "approval-gated tools; pass literal arguments so reviewers "
+                "see exact content"
+            )
         # From here the call's own source is registered, so every remaining
         # exit fails closed.
         if context is None or not context.is_complete() or self._connector_ref is None:

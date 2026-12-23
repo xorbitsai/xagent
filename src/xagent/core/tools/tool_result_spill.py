@@ -174,6 +174,16 @@ SPILL_ENVELOPE_KEYS = (
 _SPILL_FILENAME_RE = re.compile(r"[A-Za-z0-9_-]{1,112}\.(json|txt)\Z")
 
 
+def is_valid_spill_filename(name: Any) -> bool:
+    """Whether ``name`` is a bare file name the spill writer can emit.
+
+    The one grammar the writer, the stored-result reader and the artifact
+    reference parser share, so every published name round-trips.
+    """
+
+    return isinstance(name, str) and _SPILL_FILENAME_RE.fullmatch(name) is not None
+
+
 @dataclass(frozen=True)
 class SpillTarget:
     """Where oversized tool-result values get written.
@@ -414,6 +424,81 @@ def spill_dir_for_workspace(workspace_dir: str | Path) -> str:
             "happens to be running"
         )
     return str(path / SPILL_WORKSPACE_OUTPUT_DIR_NAME / SPILL_DIR_NAME)
+
+
+def _open_directory_nofollow(path: str | Path) -> int:
+    """Open an absolute directory without following any path component."""
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    absolute = Path(path).absolute()
+    current_fd = os.open(os.path.sep, flags)
+    try:
+        for component in absolute.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+    except OSError:
+        os.close(current_fd)
+        raise
+    return current_fd
+
+
+def read_spill_for_artifact_ref(
+    spill_root: str | Path, spill_id: str, *, max_bytes: int
+) -> bytes:
+    """Read one spill file for an ``xagent-artifact://spill/`` reference.
+
+    ``spill_id`` is a bare file name in the reserved spill directory: no
+    separator, no traversal. Every component from the filesystem root down to
+    the entry is opened without following a symlink, so an intermediate
+    directory swapped for a link cannot escape the workspace. The size and
+    regular-file check come from the entry's own descriptor, and the bytes
+    must hash to the digest in the requested name exactly as
+    :func:`read_tool_result` requires.
+    """
+
+    if not is_valid_spill_filename(spill_id):
+        raise ValueError("Spill reference unavailable")
+    try:
+        directory_fd = _open_directory_nofollow(spill_root)
+    except OSError as exc:
+        raise FileNotFoundError("Spill reference unavailable") from exc
+    try:
+        try:
+            descriptor = os.open(
+                spill_id,
+                os.O_RDONLY
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise FileNotFoundError("Spill reference unavailable") from exc
+    finally:
+        os.close(directory_fd)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise FileNotFoundError("Spill reference unavailable")
+        if metadata.st_size > max_bytes:
+            raise ValueError("Spill reference exceeds the artifact byte limit")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read(max_bytes + 1)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(raw) > max_bytes:
+        raise ValueError("Spill reference exceeds the artifact byte limit")
+    # Same identity check as read_tool_result: the digest is taken from the
+    # name the caller asked for, so changed bytes are never returned under a
+    # published spill id.
+    stem = spill_id.rsplit(".", 1)[0]
+    _, separator, stored_digest = stem.rpartition("-")
+    actual_digest = hashlib.sha256(raw).hexdigest()[:SPILL_DIGEST_HEX_CHARS]
+    if not separator or stored_digest != actual_digest:
+        raise FileNotFoundError("Spill reference unavailable")
+    return raw
 
 
 def _spill_json_default(value: Any) -> str:

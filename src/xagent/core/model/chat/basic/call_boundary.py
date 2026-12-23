@@ -14,7 +14,7 @@ step of a ``stream_chat`` iteration, and the stream's ``aclose`` -- runs
 inside a context manager the caller supplies (a log-redaction scope, say),
 and ordinary provider exceptions are caught inside that context and replaced by a
 :class:`ProviderCallError` that carries only a fixed failure code, a fixed
-message and a text-free ``transient`` flag, without the provider's cause or
+message and text-free flags, without the provider's cause or
 context chain. Stream ``ERROR`` chunks, whose
 ``content``/``raw`` hold the same provider text, are treated as the error
 they report. The caller learns each failure code through ``on_failure``.
@@ -62,7 +62,7 @@ from typing import Any, List, NamedTuple, TypeGuard
 
 import httpx
 
-from ..error import is_context_length_error, retry_on
+from ..error import is_context_length_error, retry_on, retry_vetoed
 from ..exceptions import LLMContextLengthError, LLMToolProtocolError
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM, ChatRequestIdentity
@@ -188,14 +188,24 @@ class ProviderCallError(RuntimeError):
     ``budget_sensitive`` is a text-free flag: the provider named the output
     budget (for example OpenRouter's 402 "fewer max_tokens"), so the same
     request with a smaller budget may succeed. See :func:`names_output_budget`.
+
+    ``retry_vetoed`` is a text-free flag: the provider answered with
+    ``x-should-retry: false`` and the retry predicate does not accept the
+    failure, so ``code`` alone does not make it one to resume from later.
     """
 
     def __init__(
-        self, code: str, *, transient: bool = False, budget_sensitive: bool = False
+        self,
+        code: str,
+        *,
+        transient: bool = False,
+        budget_sensitive: bool = False,
+        retry_vetoed: bool = False,
     ) -> None:
         self.code = code if code in PROVIDER_CALL_FAILURE_CODES else PROVIDER_ERROR
         self.transient = bool(transient)
         self.budget_sensitive = bool(budget_sensitive)
+        self.retry_vetoed = bool(retry_vetoed)
         super().__init__(_SAFE_MESSAGES[self.code])
 
 
@@ -411,10 +421,22 @@ def _retried_as_transient(exc: BaseException) -> bool:
         return False
 
 
+def _retry_refused(exc: BaseException) -> bool:
+    """Whether the provider said not to retry ``exc``.
+
+    A failure the retry predicate accepts anyway keeps its behaviour.
+    """
+    try:
+        return retry_vetoed(exc) and not (isinstance(exc, Exception) and retry_on(exc))
+    except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure
+        return False
+
+
 class _Failure(NamedTuple):
     code: str
     transient: bool = False
     budget_sensitive: bool = False
+    retry_vetoed: bool = False
 
 
 def _safe_error(failure: _Failure) -> Exception:
@@ -424,6 +446,7 @@ def _safe_error(failure: _Failure) -> Exception:
         failure.code,
         transient=failure.transient,
         budget_sensitive=failure.budget_sensitive,
+        retry_vetoed=failure.retry_vetoed,
     )
 
 
@@ -558,6 +581,7 @@ class BoundaryLLM(BaseLLM):
                     code if code in PROVIDER_CALL_FAILURE_CODES else PROVIDER_ERROR,
                     getattr(exc, "transient", False) is True,
                     getattr(exc, "budget_sensitive", False) is True,
+                    getattr(exc, "retry_vetoed", False) is True,
                 )
             elif isinstance(exc, ProviderContextLengthError):
                 failure = _Failure(CONTEXT_LENGTH)
@@ -566,6 +590,7 @@ class BoundaryLLM(BaseLLM):
                     _classify_safely(exc),
                     _retried_as_transient(exc),
                     names_output_budget(exc),
+                    _retry_refused(exc),
                 )
         except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure
             pass

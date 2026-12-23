@@ -317,39 +317,54 @@ def _merge_units_by_token_limit(
         return []
 
     # Greedy merge with overlap
+    expanded_tokens = [num_tokens_fn(rec["text"]) for rec in expanded]
     windows: List[Dict[str, Any]] = []
-    current_units: List[Dict[str, Any]] = []
+    current_units: List[tuple[Dict[str, Any], int]] = []
     current_tokens = 0
     i = 0
     while i < len(expanded):
         rec = expanded[i]
-        t = num_tokens_fn(rec["text"])
+        t = expanded_tokens[i]
         if current_tokens + t <= chunk_token_size:
-            current_units.append(rec)
+            current_units.append((rec, t))
             current_tokens += t
             i += 1
             continue
+        if not current_units:
+            # A single segment can still exceed chunk_token_size if the token
+            # counter disagrees with split_text_by_tokens (for example under the
+            # offline char//4 fallback). Emit it once so the loop advances.
+            windows.append(
+                {
+                    "text": rec["text"],
+                    "source_paragraph": rec.get("source_paragraph"),
+                }
+            )
+            i += 1
+            continue
         # Emit current chunk
-        if current_units:
-            chunk_text = "".join(u["text"] for u in current_units)
-            first_para = current_units[0].get("source_paragraph")
-            windows.append({"text": chunk_text, "source_paragraph": first_para})
-        # Overlap: take trailing units that fit in chunk_token_overlap
-        overlap_units: List[Dict[str, Any]] = []
+        chunk_text = "".join(u["text"] for u, _ in current_units)
+        first_para = current_units[0][0].get("source_paragraph")
+        windows.append({"text": chunk_text, "source_paragraph": first_para})
+        # Overlap: take trailing units that fit in chunk_token_overlap, then
+        # drop from the front until the next unit fits so we always advance.
+        overlap_units: List[tuple[Dict[str, Any], int]] = []
         overlap_tokens = 0
-        for u in reversed(current_units):
-            ut = num_tokens_fn(u["text"])
+        for unit, ut in reversed(current_units):
             if overlap_tokens + ut <= chunk_token_overlap:
-                overlap_units.insert(0, u)
+                overlap_units.insert(0, (unit, ut))
                 overlap_tokens += ut
             else:
                 break
+        while overlap_units and overlap_tokens + t > chunk_token_size:
+            _, dropped_tokens = overlap_units.pop(0)
+            overlap_tokens -= dropped_tokens
         current_units = overlap_units
         current_tokens = overlap_tokens
         # Do not advance i so we re-process rec in next iteration
     if current_units:
-        chunk_text = "".join(u["text"] for u in current_units)
-        first_para = current_units[0].get("source_paragraph")
+        chunk_text = "".join(u["text"] for u, _ in current_units)
+        first_para = current_units[0][0].get("source_paragraph")
         windows.append({"text": chunk_text, "source_paragraph": first_para})
 
     return windows

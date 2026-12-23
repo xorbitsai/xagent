@@ -106,6 +106,13 @@ def split_text_by_tokens(
         return []
     if max_tokens <= 0:
         raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+    if overlap_tokens < 0:
+        raise ValueError(f"overlap_tokens must be non-negative, got {overlap_tokens}")
+    if overlap_tokens >= max_tokens:
+        raise ValueError(
+            f"overlap_tokens must be less than max_tokens "
+            f"(got overlap_tokens={overlap_tokens}, max_tokens={max_tokens})"
+        )
     try:
         import tiktoken
 

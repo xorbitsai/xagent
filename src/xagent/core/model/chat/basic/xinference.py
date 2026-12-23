@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from uuid import uuid4
 
 from ...public_http import is_model_network_policy_error
 from ...public_xinference import PublicAsyncXinferenceClient
@@ -165,6 +166,14 @@ def _normalize_model_list_response(
         return normalized
 
     return []
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 class XinferenceLLM(BaseLLM):
@@ -693,7 +702,7 @@ class XinferenceLLM(BaseLLM):
             iterator = stream.__aiter__()
 
             # Accumulated tool calls across chunks
-            accumulated_tool_calls: Dict[str, Dict] = {}
+            accumulated_tool_calls: Dict[int, Dict] = {}
             last_usage: Optional[Dict[str, Any]] = None
             usage_emitted = False
             first_payload_seen = False
@@ -821,56 +830,15 @@ class XinferenceLLM(BaseLLM):
         tool_calls = delta.get("tool_calls")
         if tool_calls:
             for tool_call in tool_calls:
-                call_id = tool_call.get("id")
-                index = tool_call.get("index")
-                if not call_id and isinstance(index, int):
-                    for (
-                        existing_id,
-                        existing_tool_call,
-                    ) in accumulated_tool_calls.items():
-                        if existing_tool_call.get("index") == index:
-                            call_id = existing_id
-                            break
-                if not call_id and len(accumulated_tool_calls) == 1:
-                    existing_id, existing_tool_call = next(
-                        iter(accumulated_tool_calls.items())
-                    )
-                    existing_index = existing_tool_call.get("index")
-                    if not isinstance(index, int) or (
-                        isinstance(existing_index, int) and existing_index == index
-                    ):
-                        call_id = existing_id
-                function = tool_call.get("function") or {}
-                if not call_id and isinstance(index, int) and function.get("name"):
-                    # A named fragment on an unused index starts a call the
-                    # server gave no id.
-                    call_id = f"tool_call_{index}"
-                if not call_id:
+                call = self._stream_tool_call_entry(tool_call, accumulated_tool_calls)
+                if call is None:
                     continue
-
-                if call_id not in accumulated_tool_calls:
-                    accumulated_tool_calls[call_id] = {
-                        "index": index if isinstance(index, int) else None,
-                        "id": call_id,
-                        "type": tool_call.get("type", "function"),
-                        "function": {
-                            "name": "",
-                            "arguments": "",
-                        },
-                    }
-                elif isinstance(index, int):
-                    accumulated_tool_calls[call_id]["index"] = index
-
                 if tool_call.get("type"):
-                    accumulated_tool_calls[call_id]["type"] = tool_call["type"]
+                    call["type"] = tool_call["type"]
+                function = tool_call.get("function") or {}
                 if function.get("name"):
-                    accumulated_tool_calls[call_id]["function"]["name"] = function[
-                        "name"
-                    ]
-                if "arguments" in function:
-                    accumulated_tool_calls[call_id]["function"]["arguments"] += (
-                        function.get("arguments") or ""
-                    )
+                    call["function"]["name"] = function["name"]
+                call["function"]["arguments"] += function.get("arguments") or ""
 
             # Return accumulated tool calls
             tool_calls_list = list(accumulated_tool_calls.values())
@@ -906,6 +874,71 @@ class XinferenceLLM(BaseLLM):
                 )
 
         return chunks
+
+    @staticmethod
+    def _stream_tool_call_entry(
+        tool_call: Dict[str, Any], accumulated_tool_calls: Dict[int, Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Return the accumulated call a fragment belongs to, creating it if new.
+
+        The index identifies a call. The id does so only when the index is
+        missing on either side, or is new on a fragment without a function name.
+        A fragment with neither belongs to the only call there is.
+
+        Some servers send whole calls and restart the index in every chunk. A
+        named fragment with a new id and arguments is therefore another call when
+        the arguments at its index are already complete, and gets a free index.
+
+        A fragment that matches nothing starts a call when it has an id, or an
+        index and a name; otherwise there is nothing to run and None is returned.
+        """
+        call_id = tool_call.get("id")
+        index = tool_call.get("index")
+        if not isinstance(index, int):
+            index = None
+        function = tool_call.get("function") or {}
+        name = function.get("name")
+        calls = list(accumulated_tool_calls.values())
+        same_id = next((c for c in calls if call_id and c["id"] == call_id), None)
+        call = next(
+            (c for c in calls if index is not None and c["index"] == index), None
+        )
+        if (
+            call is not None
+            and call_id
+            and same_id is None
+            and name
+            and function.get("arguments")
+            and _is_json(call["function"]["arguments"])
+        ):
+            call = None
+            index = 1 + max(c["index"] for c in calls if c["index"] is not None)
+        if call is None and same_id is not None:
+            if index is None or same_id["index"] is None or not name:
+                call = same_id
+        if call is None and index is None and not call_id and len(calls) == 1:
+            call = calls[0]
+
+        if call is not None:
+            if call_id and same_id is None:
+                # An id may arrive after the call's first fragment.
+                call["id"] = call_id
+            if call["index"] is None:
+                call["index"] = index
+            return call
+
+        if not call_id and (index is None or not name):
+            return None
+        call = {
+            "index": index,
+            # Random, so it cannot equal an id the server sends for another call.
+            "id": call_id if call_id and same_id is None else f"call_{uuid4().hex}",
+            "type": "function",
+            "function": {"name": "", "arguments": ""},
+        }
+        # The key only keeps insertion order; calls are matched on their fields.
+        accumulated_tool_calls[len(accumulated_tool_calls)] = call
+        return call
 
     def _record_stream_usage(self, usage: Dict[str, Any]) -> None:
         add_token_usage(

@@ -1106,8 +1106,9 @@ class PatternRuntime:
                 # ``usage_missing`` is stamped here, not inferred from an absent
                 # ``usage`` key downstream, because non-streaming envelopes
                 # never carry top-level usage and must not be counted as
-                # truncated streams. Every dict return is stamped; the
-                # bare-string return at the end cannot carry either key.
+                # truncated streams. Every dict return is stamped. Text cut
+                # off at the output limit is always returned as a dict; the
+                # bare-string return at the end is for other plain text.
                 if finish_reason:
                     response["finish_reason"] = finish_reason
                 if not usage_payload:
@@ -1162,7 +1163,7 @@ class PatternRuntime:
                 if provider_payload:
                     response.update(provider_payload)
                 return stamp_stream_markers(response)
-            if provider_payload:
+            if provider_payload or finish_reason in {"length", "max_tokens"}:
                 return stamp_stream_markers({"content": content, **provider_payload})
             return content
 

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -9,6 +10,7 @@ from xinference_client.client.restful.async_restful_client import (
     AsyncRESTfulChatModelHandle,
 )
 
+from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.model.chat.basic.xinference import XinferenceLLM, _create_async_client
 from xagent.core.model.chat.error import retry_on
 from xagent.core.model.chat.exceptions import LLMTimeoutError
@@ -567,7 +569,7 @@ class TestXinferenceLLM:
 
     def test_parse_stream_chunks_accumulates_tool_arguments_by_index(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[str, dict] = {}
+        accumulated_tool_calls: dict[int, dict] = {}
 
         [first_chunk] = llm._parse_stream_chunks(
             {
@@ -645,7 +647,7 @@ class TestXinferenceLLM:
         self,
     ) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[str, dict] = {}
+        accumulated_tool_calls: dict[int, dict] = {}
 
         llm._parse_stream_chunks(
             {
@@ -706,7 +708,7 @@ class TestXinferenceLLM:
 
     def test_parse_stream_chunks_handles_null_tool_call_function(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[str, dict] = {}
+        accumulated_tool_calls: dict[int, dict] = {}
 
         [chunk] = llm._parse_stream_chunks(
             {
@@ -799,7 +801,7 @@ class TestXinferenceLLM:
 
     def test_parse_stream_chunks_keeps_tool_calls_without_ids(self) -> None:
         llm = XinferenceLLM(model_name="qwen3.5")
-        accumulated_tool_calls: dict[str, dict] = {}
+        accumulated_tool_calls: dict[int, dict] = {}
 
         for fragments in (
             [(0, {"name": "read", "arguments": '{"a"'})],
@@ -821,10 +823,165 @@ class TestXinferenceLLM:
                 accumulated_tool_calls,
             )
 
-        assert [(c["id"], c["function"]) for c in chunk.tool_calls] == [
-            ("tool_call_0", {"name": "read", "arguments": '{"a":1}'}),
-            ("tool_call_1", {"name": "save", "arguments": "{}"}),
+        assert [c["function"] for c in chunk.tool_calls] == [
+            {"name": "read", "arguments": '{"a":1}'},
+            {"name": "save", "arguments": "{}"},
         ]
+        first_id, second_id = (c["id"] for c in chunk.tool_calls)
+        assert first_id and second_id and first_id != second_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fragments", "expected"),
+        [
+            pytest.param(
+                [
+                    (0, None, "read", '{"x":1}'),
+                    (1, "tool_call_0", "save", '{"y":2}'),
+                ],
+                [(None, "read", '{"x":1}'), ("tool_call_0", "save", '{"y":2}')],
+                id="missing_id_then_provider_id",
+            ),
+            pytest.param(
+                [
+                    (0, "tool_call_1", "read", '{"x":1}'),
+                    (1, None, "save", '{"y":2}'),
+                ],
+                [("tool_call_1", "read", '{"x":1}'), (None, "save", '{"y":2}')],
+                id="provider_id_then_missing_id",
+            ),
+            pytest.param(
+                [
+                    (0, None, "read", '{"x"'),
+                    (0, "call_real", None, ":1"),
+                    (0, None, None, "}"),
+                ],
+                [("call_real", "read", '{"x":1}')],
+                id="late_provider_id",
+            ),
+            pytest.param(
+                [(0, "same", "read", '{"x":1}'), (1, "same", "save", '{"y":2}')],
+                [("same", "read", '{"x":1}'), (None, "save", '{"y":2}')],
+                id="one_provider_id_on_two_indexes",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", '{"x"'), (1, "call_1", None, ":1}")],
+                [("call_1", "read", '{"x":1}')],
+                id="index_changes_within_a_call",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", '{"x":1}'),
+                    (1, None, "save", '{"y"'),
+                    (1, "call_1", None, ":2}"),
+                ],
+                [("call_1", "read", '{"x":1}'), (None, "save", '{"y":2}')],
+                id="late_id_of_another_call",
+            ),
+            pytest.param(
+                [(None, "call_1", "read", '{"x"'), (None, None, None, ":1}")],
+                [("call_1", "read", '{"x":1}')],
+                id="no_index_and_no_id_on_the_only_call",
+            ),
+            pytest.param(
+                [
+                    (None, "call_1", "read", '{"x"'),
+                    (0, "call_1", None, ":1"),
+                    (0, None, None, "}"),
+                ],
+                [("call_1", "read", '{"x":1}')],
+                id="late_index",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", "{}"),
+                    (0, "call_2", "read", "{}"),
+                    (1, "call_3", "save", '{"y":2}'),
+                ],
+                [
+                    ("call_1", "read", "{}"),
+                    ("call_2", "read", "{}"),
+                    ("call_3", "save", '{"y":2}'),
+                ],
+                id="index_restarts_for_whole_calls",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", ""),
+                    (0, "call_2", "read", '{"x"'),
+                    (0, "call_3", "read", ":1}"),
+                ],
+                [("call_3", "read", '{"x":1}')],
+                id="new_id_on_every_fragment",
+            ),
+            pytest.param(
+                [(0, "call_1", "read", '{"x":1}'), (0, "call_1", "read", "\n")],
+                [("call_1", "read", '{"x":1}\n')],
+                id="id_and_name_on_every_fragment",
+            ),
+            pytest.param(
+                [(0, None, "read", '{"x":1}'), (0, None, "read", "\n")],
+                [(None, "read", '{"x":1}\n')],
+                id="name_on_every_fragment",
+            ),
+            pytest.param(
+                [
+                    (0, "call_1", "read", "{}"),
+                    (1, "call_2", "read", "{}"),
+                    (0, "call_3", "save", "{}"),
+                ],
+                [
+                    ("call_1", "read", "{}"),
+                    ("call_2", "read", "{}"),
+                    ("call_3", "save", "{}"),
+                ],
+                id="index_restarts_after_two_calls",
+            ),
+            pytest.param(
+                [(0, None, "read", '{"x":1}'), (0, "call_1", "read", "")],
+                [("call_1", "read", '{"x":1}')],
+                id="late_id_without_arguments",
+            ),
+            pytest.param(
+                [(0, None, "read", '{"x":1}'), (0, "call_1", None, "\n")],
+                [("call_1", "read", '{"x":1}\n')],
+                id="late_id_without_a_name",
+            ),
+        ],
+    )
+    async def test_streamed_tool_calls_are_rebuilt_as_sent(
+        self,
+        fragments: list[tuple[int | None, str | None, str | None, str]],
+        expected: list[tuple[str | None, str, str]],
+    ) -> None:
+        """``None`` as an expected id stands for a generated one."""
+
+        async def stream():
+            for index, call_id, name, arguments in fragments:
+                function = {"name": name, "arguments": arguments}
+                tool_call = {"index": index, "id": call_id, "function": function}
+                yield {"choices": [{"delta": {"tool_calls": [tool_call]}}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+
+        llm = XinferenceLLM(model_name="qwen3.5")
+        llm._ensure_client = AsyncMock(
+            return_value=SimpleNamespace(chat=AsyncMock(return_value=stream()))
+        )
+
+        response = await PatternRuntime().run_streaming_llm_call(llm, messages=[])
+
+        calls = response["tool_calls"]
+        sent_ids = {call_id for _, call_id, _, _ in fragments}
+        assert [
+            (
+                call["id"] if call["id"] in sent_ids else None,
+                call["function"]["name"],
+                call["function"]["arguments"],
+            )
+            for call in calls
+        ] == expected
+        assert all(call["id"] for call in calls)
+        assert len({call["id"] for call in calls}) == len(calls)
 
     @pytest.mark.asyncio
     @patch("xagent.core.model.chat.basic.xinference._create_async_client")

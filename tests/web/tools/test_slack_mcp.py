@@ -4486,11 +4486,12 @@ def _lookup(monkeypatch, query, *responses):
     return json.loads(slack.slack_lookup_user(query)), request
 
 
-def test_lookup_email_and_post_mention(monkeypatch):
+@pytest.mark.parametrize("prefix", ["", "@"])
+def test_lookup_email_and_post_mention(monkeypatch, prefix):
     email = "private@example.test"
     result, request = _lookup(
         monkeypatch,
-        f" {email} ",
+        f" {prefix}{email} ",
         MockResponse({"ok": True, "user": _MEMBER}),
         MockResponse({"ok": True}),
     )
@@ -4588,6 +4589,33 @@ def test_lookup_no_exact_match(monkeypatch, query, response):
     assert "not found" in result["message"].lower()
 
 
+@pytest.mark.parametrize(
+    ("query", "display_name"),
+    [
+        (" @cHeLsEa ", "@Chelsea"),
+        ("@Chelsea", "Chelsea"),
+        ("team@west", "Team@West"),
+    ],
+)
+def test_lookup_at_sign_in_name(monkeypatch, query, display_name):
+    member = dict(_MEMBER, profile={"display_name": display_name})
+    result, request = _lookup(monkeypatch, query, _page(member))
+    assert request.call_args.kwargs["url"].endswith("/users.list")
+    assert result["mention"] == "<@U123ABC>"
+
+
+def test_lookup_at_sign_across_pages(monkeypatch):
+    literal = dict(_MEMBER, id="U222222", profile={"display_name": "@Chelsea"})
+    result, _ = _lookup(
+        monkeypatch, "@Chelsea", _page(_MEMBER, cursor="next"), _page(literal)
+    )
+    assert result["status"] == "error"
+    assert "multiple" in result["message"].lower()
+    assert "Do not send" in result["message"]
+    assert "exact email" in result["message"]
+    assert "mention" not in result
+
+
 def test_lookup_duplicate_on_later_page(monkeypatch):
     result, _ = _lookup(
         monkeypatch,
@@ -4641,8 +4669,33 @@ def test_lookup_errors_do_not_leak_email(monkeypatch, caplog):
     assert "users:read.email" in result["message"]
 
 
-def test_lookup_blank_does_not_read_directory(monkeypatch):
-    result, request = _lookup(monkeypatch, "  ")
+@pytest.mark.parametrize("code", ["no_permission", "internal_error", "unknown_error"])
+def test_lookup_api_error_guidance(monkeypatch, caplog, code):
+    email = "private@example.test"
+    result, _ = _lookup(monkeypatch, email, MockResponse({"ok": False, "error": code}))
+    assert result["status"] == "error"
+    assert "Do not send" in result["message"]
+    assert code in result["message"] and code in caplog.text
+    assert email not in str(result) + caplog.text
+    assert ("retry later" in result["message"]) == (code == "internal_error")
+    if code == "no_permission":
+        assert "reconnect" in result["message"]
+
+
+def test_lookup_api_error_hides_unexpected_text(monkeypatch, caplog):
+    email = "private@example.test"
+    result, _ = _lookup(
+        monkeypatch,
+        email,
+        MockResponse({"ok": False, "error": f"lookup failed: {email}"}),
+    )
+    assert result["status"] == "error"
+    assert email not in str(result) + caplog.text
+
+
+@pytest.mark.parametrize("query", ["  ", " @ "])
+def test_lookup_blank_does_not_read_directory(monkeypatch, query):
+    result, request = _lookup(monkeypatch, query)
     assert result["status"] == "error"
     request.assert_not_called()
 

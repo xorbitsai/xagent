@@ -996,9 +996,8 @@ def _mention_target(user: dict[str, Any]) -> dict[str, str] | None:
     }
 
 
-def _lookup_by_name(query: str, deadline: float) -> str:
+def _lookup_by_name(names: set[str], deadline: float) -> str:
     # Another page can always contain a namesake. Never return a partial hit.
-    needle = query.casefold()
     match = None
     params: dict[str, Any] = {"limit": 200}
     for _ in range(MAX_PAGES):
@@ -1008,9 +1007,9 @@ def _lookup_by_name(query: str, deadline: float) -> str:
             raise ValueError("Invalid Slack member list")
         for member in members:
             target = _mention_target(member)
-            if target is None or needle not in (
-                target["name"].strip().casefold(),
-                target["display_name"].strip().casefold(),
+            if target is None or (
+                target["name"].strip().casefold() not in names
+                and target["display_name"].strip().casefold() not in names
             ):
                 continue
             if match and match["id"] != target["id"]:
@@ -1046,13 +1045,16 @@ def slack_lookup_user(query: str) -> str:
     # A channel grant does not authorize reading the workspace directory.
     if _runtime_policy_installed():
         return _error("Slack channel access policy does not allow this operation")
-    query = query.strip().removeprefix("@").strip()
+    raw = query.strip()
+    query = raw.removeprefix("@").strip()
     if not query:
         return _error("Provide a Slack member's name or email.")
     deadline = time.monotonic() + SEARCH_BUDGET_SECONDS
     try:
-        if "@" not in query:
-            return _lookup_by_name(query, deadline)
+        if not re.fullmatch(r"[^@\s]+@[^@.\s]+(?:\.[^@.\s]+)+", query):
+            # A leading @ may be literal or mention syntax. Neither spelling
+            # takes precedence if they identify different people.
+            return _lookup_by_name({raw.casefold(), query.casefold()}, deadline)
         result = _request(
             "GET", "users.lookupByEmail", params={"email": query}, deadline=deadline
         )
@@ -1065,9 +1067,13 @@ def slack_lookup_user(query: str) -> str:
     except _SlackRateLimitError as exc:
         return _error(f"Do not send. {exc}")
     except _SlackAPIError as exc:
-        if exc.code == "users_not_found":
+        # Slack's error field is remote input. Never echo arbitrary text.
+        code = exc.code
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+            code = "unknown_error"
+        if code == "users_not_found":
             return _error(_MEMBER_NOT_FOUND)
-        if exc.code in {
+        if code in {
             "invalid_auth",
             "token_revoked",
             "token_expired",
@@ -1077,6 +1083,14 @@ def slack_lookup_user(query: str) -> str:
             return _error(
                 "Slack authorization failed. Do not send. Ask the user to reconnect Slack."
             )
+        logger.warning("Slack member lookup failed: %s", code)
+        if code == "no_permission":
+            advice = "Ask the user to reconnect Slack and check directory permissions with an administrator."
+        elif code in {"internal_error", "service_unavailable", "request_timeout"}:
+            advice = "Please retry later."
+        else:
+            advice = "Ask an administrator to check the Slack error."
+        return _error(f"Slack member lookup failed ({code}). Do not send. {advice}")
     except Exception:
         # Transport errors may contain the full request URL, including email.
         logger.warning("Slack member lookup failed")

@@ -391,6 +391,7 @@ describe("ChatMessage with a held generic step", () => {
       />,
     )
     expect(screen.getByText("common.thinking")).toBeInTheDocument()
+    expect(screen.getByText("pricing").tagName).toBe("CODE")
 
     rerender(
       <ChatMessage
@@ -406,8 +407,9 @@ describe("ChatMessage with a held generic step", () => {
     expect(screen.getByText("Here is the final recommendation.")).toBeInTheDocument()
     expect(screen.queryByText("common.thinking")).toBeNull()
     await waitFor(() => {
-      expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
+      expect(screen.queryByText("pricing")).toBeNull()
     })
+    expect(screen.queryByText(FORMATTED_PROGRESS)).toBeNull()
     expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toHaveAttribute(
       "aria-expanded",
       "false",

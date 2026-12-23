@@ -1,5 +1,6 @@
 """Real SDK discovery/model handles must retain guarded sessions."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -78,21 +79,46 @@ async def test_async_sdk_never_probes_sync_and_all_handles_use_public_connectors
     )
     response.release = lambda: None
     response.wait_for_close = AsyncMock()
-    monkeypatch.setattr(aiohttp.ClientSession, "get", AsyncMock(return_value=response))
+    get = AsyncMock(return_value=response)
+    monkeypatch.setattr(aiohttp.ClientSession, "get", get)
     client = PublicAsyncXinferenceClient(
-        "https://xinference.example", api_key="test-key"
+        "https://xinference.example/", api_key="test-key"
     )
     assert isinstance(client.session.connector, PublicTCPConnector)
     assert client._headers == {"Authorization": "Bearer test-key"}
     try:
         handle = await client.get_model("model-id")
         try:
+            get.assert_awaited_once_with(
+                "https://xinference.example/v1/models/model-id",
+                headers={"Authorization": "Bearer test-key"},
+            )
             assert isinstance(handle.session.connector, PublicTCPConnector)
             assert handle.auth_headers == {"Authorization": "Bearer test-key"}
         finally:
             await handle.close()
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_finalizer_closes_guarded_session(monkeypatch):
+    client = PublicAsyncXinferenceClient("https://xinference.example")
+    session = client.session
+    closed = asyncio.Event()
+    close = client.close
+
+    async def record_close():
+        await close()
+        closed.set()
+
+    monkeypatch.setattr(client, "close", record_close)
+    try:
+        client.__del__()
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        assert session.closed
+    finally:
+        await close()
 
 
 @pytest.mark.asyncio

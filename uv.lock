@@ -8809,7 +8809,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.35.0" },
     { name = "volcengine-python-sdk", extras = ["ark"], specifier = ">=5.0.37" },
     { name = "websockets", specifier = ">=15.0.1" },
-    { name = "xinference-client", specifier = ">=2.3.0,<3" },
+    { name = "xinference-client", specifier = ">=5.1.0,<6" },
     { name = "xrouter-llm", marker = "extra == 'all'", specifier = ">=0.3.7" },
     { name = "xrouter-llm", marker = "extra == 'router'", specifier = ">=0.3.7" },
     { name = "yarl", specifier = ">=1.22.0,<2.0.0" },
@@ -8930,7 +8930,7 @@ wheels = [
 
 [[package]]
 name = "xinference-client"
-version = "2.3.1"
+version = "5.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -8938,9 +8938,9 @@ dependencies = [
     { name = "requests" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/7a/33aeef9cffdc331de0046c25412622c5a16226d1b4e0cca9ed512ad00b9a/xinference_client-2.3.1.tar.gz", hash = "sha256:23ae225f47ff9adf4c6f7718c54993d1be8c704d727509f6e5cb670de3e02c4d", size = 58414, upload-time = "2026-03-15T05:53:23.994Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/26/a4/2952caf66a22c95c085860802b560c68575165c798c3d624d09d2729e507/xinference_client-5.1.0.tar.gz", hash = "sha256:911ee559bcc9ffd67eb4661d3b1a91b6804d4b190e71cfbef9d8d4209f787506", size = 70847, upload-time = "2026-12-20T08:58:42.902Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/74/8d/d9ab0a457718050a279b9bb6515b7245d114118dc5e275f190ef2628dd16/xinference_client-2.3.1-py3-none-any.whl", hash = "sha256:f7c4f0b56635b46be9cfd9b2affa8e15275491597ac9b958e14b13da5745133e", size = 40012, upload-time = "2026-03-15T05:53:22.797Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/0a/10660476b149b00e21776254df7dbfc212467a3104490c26fe3df0ca555c/xinference_client-5.1.0-py3-none-any.whl", hash = "sha256:46ddd533a049fb1d6473b2f77705b933d886988fe0d0b69ab3c295f511852465", size = 51462, upload-time = "2026-12-20T08:58:41.98Z" },
 ]
 
 [[package]]

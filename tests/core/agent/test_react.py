@@ -15292,16 +15292,12 @@ async def test_tool_call_observation_keeps_the_existing_execution_path(
 
 
 def _control_batch(*calls: tuple[str, Any]) -> dict[str, Any]:
-    return {
-        "content": "",
-        "tool_calls": [
-            {
-                "id": f"call_{index}_{name}",
-                "function": {"name": name, "arguments": json.dumps(args)},
-            }
+    return _batch_response(
+        *(
+            (f"call_{index}_{name}", name, args)
             for index, (name, args) in enumerate(calls)
-        ],
-    }
+        )
+    )
 
 
 _LABELLED_FIELD = {
@@ -15314,6 +15310,14 @@ _EMPTY_QUESTIONS: list[dict[str, Any]] = [
     {},
     {"message": " \n", "interactions": []},
     {"message": None},
+    # Control characters show the user nothing.
+    {"message": "\x07 \x07"},
+    {"message": "", "interactions": [{**_LABELLED_FIELD, "label": "\x07"}]},
+    {
+        "interactions": [
+            {"type": "select_one", "options": [{"label": "\x07", "value": "a"}]}
+        ]
+    },
     # Interactions serialized as a string publish no field at all.
     {"interactions": json.dumps([_LABELLED_FIELD])},
     {"message": "", "interactions": [{"type": "text_input", "field": "country"}]},
@@ -15377,6 +15381,8 @@ async def test_react_fails_when_the_retried_question_is_still_empty() -> None:
     "args",
     [
         {"message": "", "interactions": [_LABELLED_FIELD]},
+        # A stray control character does not make readable text empty.
+        {"message": "\x07Which city?"},
         {
             "interactions": [
                 {
@@ -15388,7 +15394,7 @@ async def test_react_fails_when_the_retried_question_is_still_empty() -> None:
         },
     ],
 )
-async def test_react_accepts_a_question_whose_text_is_in_its_fields(
+async def test_react_accepts_a_question_that_shows_text(
     args: dict[str, Any],
 ) -> None:
     pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
@@ -15452,18 +15458,42 @@ async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
 
 @pytest.mark.asyncio
 async def test_react_refuses_an_empty_question_restored_from_a_checkpoint() -> None:
-    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
-    pattern.status = "acting"
-    pattern.pending_tool_calls = [
-        {"id": "call_resumed", "name": "ask_user_question", "args": {}}
+    saved, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    saved.status = "acting"
+    saved.pending_tool_calls = [
+        {"id": "call_resumed", "name": "ask_user_question", "args": {}},
+        {"id": "call_work", "name": "calculator", "args": {"expression": "2+2"}},
     ]
+    pattern = ReActPattern(max_iterations=3)
+    pattern.load_state(json.loads(json.dumps(saved.get_state())))
+    assert pattern.pending_tool_calls == saved.pending_tool_calls
+    tool = FakeTool()
     llm = FakeLLM([final_answer_response("Done.")])
 
-    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
 
     assert result["success"] is True
     assert result["response"] == "Done."
     assert not [event for event in outbound.events if event.get("expect_response")]
+    assert tool.calls == []
+    # The next turn may use any tool, unlike after a refused empty answer.
+    assert "calculator" in _schema_names(llm.calls[0])
+    assert pattern.pending_tool_calls == []
+    # Both calls are answered in the context, so the model learns why.
+    tool_results = {
+        message.tool_call_id: message.content
+        for message in context.messages
+        if message.role == "tool"
+    }
+    assert {"call_resumed", "call_work"} <= set(tool_results)
+    assert "without any question text" in tool_results["call_resumed"]
+
+    carried = ReActPattern()
+    carried.load_state(pattern.get_state())
+    record = carried._record_for_tool_call_id("call_resumed")
+    assert record.status == "failed"
+    assert "without any question text" in record.error
+    assert carried._record_for_tool_call_id("call_work").status == "cancelled"
 
 
 @pytest.mark.asyncio

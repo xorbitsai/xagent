@@ -20,8 +20,12 @@ flag never changes observable results, only latency:
     * final_answer with an empty answer is rejected instead - the call gets a
       failure result, every sibling still queued is cancelled with a result of
       its own, and the next turn is forced back to final_answer;
-    * ask_user_question, and send_message with expect_response=True, suspend
-      for the user and discard the rest of the plan;
+    * ask_user_question with question text, and send_message with
+      expect_response=True, suspend for the user and discard the rest of the
+      plan;
+    * ask_user_question with no question text is refused instead - the call
+      gets a failure result, every sibling still queued is cancelled with a
+      result of its own, and the run continues without forcing final_answer;
     * send_message with expect_response=False returns "message_sent" and
       execution continues with the next segment.
   So every branch except the last ends the turn's tool execution. The reject,
@@ -124,7 +128,7 @@ from ....tools.user_interaction import (
 )
 from ....utils.timezones import weekday_name
 from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceError
-from ...clarification import draft_from_waiting_request
+from ...clarification import _marker_clean, draft_from_waiting_request
 from ...context import ExecutionContext
 from ...context.components import LoadedToolsComponent
 from ...context.enrichment import (
@@ -569,14 +573,21 @@ _normalize_interaction_text = normalize_interaction_text
 
 
 def _is_non_blank_str(value: Any) -> bool:
-    """True when value is a string that stays non-empty after
-    _normalize_interaction_text -- the blankness judgment shared by option
-    label/value filtering and field-name fallback. Takes Any (not str) so
-    the isinstance check and the trim happen together, on the same value:
-    calling _normalize_interaction_text directly on a fresh dict.get(...)
-    expression defeats type-narrowing across the two calls.
+    """True when value is a string that stays non-empty after _marker_clean
+    removes its control characters and _normalize_interaction_text trims it
+    -- the blankness judgment shared by option label/value filtering, field
+    labels and the ask_user_question message. The structured interaction row
+    drops the same characters from the message
+    (``build_clarification_payload``) before it is checked for being blank.
+    The order matters: trimming first would leave behind a space that sat
+    between two control characters. Takes Any (not str) so the isinstance
+    check and the cleanup happen together, on the same value: cleaning a
+    fresh dict.get(...) expression directly defeats type-narrowing across the
+    two calls.
     """
-    return isinstance(value, str) and bool(_normalize_interaction_text(value))
+    return isinstance(value, str) and bool(
+        _normalize_interaction_text(_marker_clean(value))
+    )
 
 
 def _shows_question_text(interaction: dict[str, Any]) -> bool:
@@ -585,8 +596,9 @@ def _shows_question_text(interaction: dict[str, Any]) -> bool:
     Takes an entry from ``_normalize_ask_user_interactions``, so only options
     that will be published are left. A label counts, and so do the options of
     a type that displays them; a placeholder or a field name does not. A type
-    outside ``INTERACTION_TYPES`` is not offered to the model and never counts:
-    the chat frontend drops an unknown one, label included.
+    outside ``INTERACTION_TYPES`` is not offered to the model, so its label does
+    not count as question text; the chat frontend also renders some cards of
+    its own, but those are not questions.
     """
     interaction_type = interaction.get("type")
     if (
@@ -604,9 +616,10 @@ def _shows_question_text(interaction: dict[str, Any]) -> bool:
 def _normalize_ask_user_interactions(interactions: Any) -> list[dict[str, Any]]:
     """Normalize common model variants into the frontend interaction contract.
 
-    A label or value that is blank after ``_normalize_interaction_text`` is
-    treated the same as missing: the option is dropped. A field name that is
-    blank after normalization falls back to ``response_{index}``; a
+    A label or value that is blank once control characters are removed and the
+    ends are trimmed (``_is_non_blank_str``) is treated the same as missing:
+    the option is dropped. A field name that is blank after
+    ``_normalize_interaction_text`` falls back to ``response_{index}``; a
     well-formed field name is normalized and written back so the frontend's
     own ``trim()`` is a no-op on it. A ``type`` listed in
     ``INTERACTION_TYPE_ALIASES`` is rewritten to the canonical name the
@@ -2979,7 +2992,7 @@ class ReActPattern(AgentPattern):
             return False
         args = self._tool_call_args_dict(tool_call)
         message = args.get("message")
-        if message is not None and normalize_interaction_text(str(message)):
+        if message is not None and _is_non_blank_str(str(message)):
             return False
         return not any(
             _shows_question_text(item)
@@ -3075,8 +3088,10 @@ class ReActPattern(AgentPattern):
     def _control_call_waits_for_user(call: dict[str, Any]) -> bool:
         """Whether running this call pauses the run for the user.
 
-        Mirrors ``_handle_control_tool``: ``ask_user_question`` always waits,
-        and ``send_message`` waits when ``bool(expect_response)`` is true.
+        Mirrors ``_handle_control_tool``: ``ask_user_question`` waits unless it
+        is refused for having no question text. That refusal also cancels every
+        call behind it, so it counts as waiting here. ``send_message`` waits
+        when ``bool(expect_response)`` is true.
         """
         name = call.get("name")
         if name == "ask_user_question":

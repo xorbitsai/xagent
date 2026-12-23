@@ -5,7 +5,7 @@ import enum
 import logging
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import AsyncExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -4507,14 +4507,36 @@ async def resume_task(
             }
 
         try:
-            scope_cm = (
-                actor_resume_grant.build_scope()
-                if actor_resume_grant is not None
-                and actor_resume_grant.build_scope is not None
-                else nullcontext()
-            )
-            agent_service = None
-            async with scope_cm:
+
+            async def _handle_setup_failure(exc: Exception) -> ResumeCommandResult:
+                setup_result = _actor_resume_setup_failure(
+                    exc, task_id, message_data, "build scope"
+                )
+                if setup_result.outcome is not ResumeCommandOutcome.DEFERRED:
+                    await reply(
+                        {
+                            "type": "error",
+                            "message": (
+                                "This task cannot be resumed. "
+                                "Please send your message again."
+                            ),
+                        }
+                    )
+                return setup_result
+
+            stack = AsyncExitStack()
+            try:
+                build_scope = (
+                    actor_resume_grant.build_scope
+                    if actor_resume_grant is not None
+                    else None
+                )
+                if build_scope is not None:
+                    await stack.enter_async_context(build_scope())
+            except Exception as exc:
+                return await _handle_setup_failure(exc)
+
+            try:
                 agent_service = await get_agent_manager().get_agent_for_task(
                     task_id,
                     None,
@@ -4524,8 +4546,19 @@ async def resume_task(
                     resolved_execution_scope=resolved_execution_scope,
                     **actor_resume_kwargs,
                 )
-            if agent_service is None:
-                raise RuntimeError("agent service unavailable")
+            except BaseException as exc:
+                try:
+                    await stack.__aexit__(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    logger.exception(
+                        "Failed to exit actor resume scope after lookup failure"
+                    )
+                raise
+
+            try:
+                await stack.__aexit__(None, None, None)
+            except Exception as exc:
+                return await _handle_setup_failure(exc)
         except (
             MCPBuiltinOAuthActorPolicyRequiredError,
             MCPBuiltinOAuthActorPolicyMismatchError,

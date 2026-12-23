@@ -142,9 +142,13 @@ _prompt_transform: ContextVar[_PromptTransform | None] = ContextVar(
 def restored_prompt_transform(
     transform: Callable[[str | None], str | None],
 ) -> Iterator[None]:
-    """Host-scoped within lease; receives checkpoint system_prompt after metadata
-    merge and before caching. Host retains unrelated text, replaces/removes only
-    its own; nested reset; never serialized.
+    """Apply a transform to the restored prompt.
+
+    The callable receives the restored prompt after metadata merge and before
+    context caching. It is never serialized, but its output is cached and
+    checkpointed, so later restores see prior output. A host transform must
+    idempotently replace or remove its own anchored section.
+    Nested scopes reset the previous transform, not the previous prompt.
     """
     wrapper = _PromptTransform(transform)
     token: Token[_PromptTransform | None] = _prompt_transform.set(wrapper)

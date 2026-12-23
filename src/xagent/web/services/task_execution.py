@@ -3991,6 +3991,8 @@ def _settle_resumed_task_lease(
     for a new run (see ``settle_task_lease_isolated``). ``run_usage`` is the
     usage of the resumed run being cleaned up; it is stored on the failure
     row the settlement writes.
+    host_stopped changes durable external interruption to user cancellation
+    iff the host confirms user stop; preserves client-facing interruption.
     """
     from .assistant_history_safety import CLIENT_SAFE_FAILURE_MESSAGE_TYPE
     from .external_task_cancel import (
@@ -4207,6 +4209,9 @@ async def execute_resume_background(
     # Given, a claim refused for a changed run writes nothing and appends
     # ``True``: the delivery row stays PENDING for the caller to settle.
     run_mismatch_out: list[bool] | None = None,
+    # Set only when actor_resume_policy is configured.
+    # Entered before identity binding on the resume task.
+    # Exits in the same task before resource cleanup.
     actor_resume_attempt_scope: "LeasedAttemptScopeFactory | None" = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
@@ -4246,6 +4251,7 @@ async def execute_resume_background(
     resume_resource_stack = AsyncExitStack()
     resume_stop_requested: "Callable[[], bool] | None" = None
     resume_caught_error: BaseException | None = None
+    resume_committed_success = False
     host_stopped = False
     settlement_interruption: InterruptionReason | None = None
     # As for a new run that raised: a started tool attempt with no committed
@@ -5223,6 +5229,9 @@ async def execute_resume_background(
         agent_logo_url = finalized["agent_logo_url"]
         final_status = finalized["final_status"]
         lease_released = bool(finalized["lease_released"])
+        resume_committed_success = (
+            lease_released and final_status == TaskStatus.COMPLETED.value
+        )
         report = finalized["report"]
 
         if delivery_turn_id is not None:
@@ -5902,7 +5911,13 @@ async def execute_resume_background(
                     "host __aexit__ failed during resume", extra={"task_id": task_id}
                 )
                 raise resume_caught_error from None
-            raise
+            if resume_committed_success and resume_caught_error is None:
+                logger.exception(
+                    "host __aexit__ failed after committed resume",
+                    extra={"task_id": task_id},
+                )
+            else:
+                raise
         finally:
             cleanup_task = asyncio.create_task(finalize_resume_resources())
             await drain_async_task_cancellation_safe(cleanup_task)

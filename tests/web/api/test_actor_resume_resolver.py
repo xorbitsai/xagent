@@ -764,6 +764,7 @@ async def _run_unpreacquired_actor_resume(
     agent_service: Any,
     configurator: Any = None,
     attempt_scope: Any = None,
+    late_result: bool = False,
 ) -> dict[str, Any]:
     """The real ``execute_resume_background`` on the path ``resume_task`` takes:
     no preacquired lease and no delivery turn, with the real turn lookup."""
@@ -829,8 +830,12 @@ async def _run_unpreacquired_actor_resume(
                     "report": task_execution_service.SettlementReport(),
                     "normalized_outputs": [],
                     "output": "ok",
-                    "late_result": False,
+                    "late_result": late_result,
                 },
+            ),
+            patch(
+                "xagent.web.services.task_event_display.publish_task_result",
+                side_effect=_publish,
             ),
             patch(
                 "xagent.web.api.websocket.manager",
@@ -1149,6 +1154,137 @@ async def _async_factory(req: Any) -> Any: ...
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "exc_type", "transient", "lookup_count", "exit_count"),
+    [
+        ("factory", ActorResumeUnavailable, True, 0, 0),
+        ("factory", sa_exc.TimeoutError, True, 0, 0),
+        ("factory", TypeError, False, 0, 0),
+        ("enter", ActorResumeUnavailable, True, 0, 0),
+        ("enter", sa_exc.TimeoutError, True, 0, 0),
+        ("enter", TypeError, False, 0, 0),
+        ("exit", ActorResumeUnavailable, True, 1, 1),
+        ("exit", sa_exc.TimeoutError, True, 1, 1),
+        ("exit", TypeError, False, 1, 1),
+        ("sync_exit_stack", None, False, 0, 0),
+    ],
+)
+async def test_resume_task_actor_resume_setup_failures(
+    phase: str,
+    exc_type: type[BaseException] | None,
+    transient: bool,
+    lookup_count: int,
+    exit_count: int,
+) -> None:
+    exit_mock: AsyncMock | None = None
+    if phase == "sync_exit_stack":
+        factory: Any = MagicMock(return_value=ExitStack())
+    else:
+        assert exc_type is not None
+        error = exc_type("failure")
+        if phase == "factory":
+            factory = MagicMock(side_effect=error)
+        else:
+            cm = MagicMock()
+            if phase == "enter":
+                cm.__aenter__ = AsyncMock(side_effect=error)
+                cm.__aexit__ = AsyncMock()
+            else:
+                cm.__aenter__ = AsyncMock(return_value=MagicMock())
+                cm.__aexit__ = AsyncMock(side_effect=error)
+            exit_mock = cm.__aexit__
+            factory = MagicMock(return_value=cm)
+
+    register_actor_resume_resolver(lambda _: _grant(build_scope=factory))
+    harness = _Harness(_snapshot())
+    with patch.object(
+        harness.manager,
+        "get_agent_for_task",
+        new=AsyncMock(return_value=MagicMock()),
+    ) as lookup:
+        result = await harness.run()
+
+    assert not harness.scheduled.is_set()
+    assert lookup.await_count == lookup_count
+    if exit_mock is not None:
+        assert exit_mock.await_count == exit_count
+    else:
+        assert exit_count == 0
+
+    if transient:
+        assert result.outcome is ResumeCommandOutcome.DEFERRED
+        assert harness.replies == []
+    else:
+        assert result.outcome is ResumeCommandOutcome.REJECTED
+        assert result.reason_code == "actor_resume_setup_failed"
+        assert harness.replies == [
+            {
+                "type": "error",
+                "message": "This task cannot be resumed. Please send your message again.",
+            }
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_behavior", ["suppress", "raise"])
+@pytest.mark.parametrize("error_kind", ["policy", "runtime", "cancel"])
+async def test_resume_task_lookup_exception_identity(
+    error_kind: str,
+    exit_behavior: str,
+) -> None:
+    observed_exits: list[tuple[Any, Any, Any]] = []
+
+    class ContextManager:
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(
+            self,
+            exc_type: Any,
+            exc: Any,
+            tb: Any,
+        ) -> bool:
+            observed_exits.append((exc_type, exc, tb))
+            if exit_behavior == "suppress":
+                return True
+            raise ActorResumeUnavailable("cleanup")
+
+    factory = ContextManager
+
+    register_actor_resume_resolver(lambda _: _grant(build_scope=factory))
+    harness = _Harness(_snapshot())
+    if error_kind == "policy":
+        original: BaseException = MCPBuiltinOAuthActorPolicyMismatchError("binding")
+    elif error_kind == "runtime":
+        original = RuntimeError("lookup")
+    else:
+        original = asyncio.CancelledError()
+
+    with patch.object(
+        harness.manager,
+        "get_agent_for_task",
+        new=AsyncMock(side_effect=original),
+    ) as lookup:
+        if error_kind == "policy":
+            result = await harness.run()
+            assert result.outcome is ResumeCommandOutcome.REJECTED
+            assert result.reason_code == "actor_policy_mismatch"
+        else:
+            with pytest.raises(type(original)) as exc_info:
+                await harness.run()
+            assert exc_info.type is type(original)
+            assert exc_info.value is original
+
+    assert not harness.scheduled.is_set()
+    lookup.assert_awaited_once()
+    assert len(observed_exits) == 1
+    exc_type, exc, tb = observed_exits[0]
+    assert exc_type is type(original)
+    assert exc is original
+    assert tb is not None
+
+
+@pytest.mark.asyncio
 async def test_scope_wraps_lookup() -> None:
     scope: ContextVar[bool] = ContextVar("scope", default=False)
 
@@ -1197,7 +1333,7 @@ async def test_scope_wraps_lookup() -> None:
     ],
 )
 def test_rejects_invalid_factory(name: str, value: Any) -> None:
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(TypeError, match=name):
         _grant(**{name: value})
 
 
@@ -1272,6 +1408,151 @@ async def test_unpreacquired_actor_resume_scope(
             assert isinstance(exits[0], task_execution_service.ActorResumeSetupFailed)
         else:
             assert not seen and not inv and not cfg and exits == []
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_restores_checkpoint_before_first_model_call(
+    tmp_path: Any,
+) -> None:
+    from tests.core.agent.test_runner import (
+        FakePattern,
+        FakeWorkspaceManager,
+        RecordingLLM,
+        TracerCheckpointStore,
+    )
+    from xagent.core.agent.agent import Agent
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.runner import (
+        AgentRunner,
+        apply_restored_prompt_transform,
+        restored_prompt_transform,
+    )
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+
+    execution_id = str(TASK_ID)
+    context = ExecutionContext(
+        execution_id=execution_id, system_prompt="keep old-host tail"
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    llm = RecordingLLM()
+
+    class ModelPattern(FakePattern):
+        async def run(self, **kwargs: Any) -> dict[str, Any]:
+            await kwargs["llm"].chat(messages=kwargs["context"].get_messages_for_llm())
+            return await super().run(**kwargs)
+
+    pattern = ModelPattern(
+        {"success": True, "response": "ok", "status": "completed", "output": "ok"}
+    )
+    runner = AgentRunner(
+        agent=Agent(name="a", patterns=[pattern], llm=llm),
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+
+    async def resume_execution(execution_id_arg: Any, **kwargs: Any) -> Any:
+        return await runner.resume(
+            str(execution_id_arg),
+            task="continue",
+            metadata=kwargs.get("metadata", {}),
+        )
+
+    agent.resume_execution_by_id = AsyncMock(side_effect=resume_execution)
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[None]:
+        with restored_prompt_transform(
+            lambda value: (
+                None if value is None else value.replace("old-host", "new-host")
+            )
+        ):
+            yield
+
+    with patch.object(
+        agent_runtime_service, "get_agent_manager", return_value=AgentServiceManager()
+    ):
+        result = await _run_unpreacquired_actor_resume(agent, attempt_scope=scope)
+
+    assert result["error"] is None
+    call = agent.resume_execution_by_id.await_args
+    assert call is not None
+    assert call.args == (execution_id,)
+    assert isinstance(call.kwargs.get("metadata"), dict)
+    assert apply_restored_prompt_transform("old-host") == "old-host"
+    content = llm.chats[0]["messages"][0]["content"]
+    assert "keep new-host tail" in content
+    assert "old-host" not in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_result", [False, True])
+async def test_unpreacquired_actor_resume_scope_exit_failure(
+    tmp_path: Any,
+    late_result: bool,
+) -> None:
+    events: list[tuple[str, Any]] = []
+    scope_owner_tasks: list[Any] = []
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[None]:
+        scope_owner_tasks.append(asyncio.current_task())
+        try:
+            yield None
+        finally:
+            events.append(("exit", asyncio.current_task()))
+            raise RuntimeError("exit failed")
+
+    def cleanup_task(*args: Any, **kwargs: Any) -> None:
+        events.append(("cleanup", asyncio.current_task()))
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent.resume_execution_by_id = AsyncMock(
+        return_value={"status": "completed", "success": True, "output": "ok"}
+    )
+
+    with (
+        patch.object(
+            agent_runtime_service,
+            "get_agent_manager",
+            return_value=AgentServiceManager(),
+        ),
+        patch.object(
+            task_execution_service.background_task_manager,
+            "cleanup_task",
+            side_effect=cleanup_task,
+        ),
+        patch.object(task_execution_service.logger, "exception") as log_exception,
+    ):
+        result = await _run_unpreacquired_actor_resume(
+            agent,
+            attempt_scope=scope,
+            late_result=late_result,
+        )
+
+    assert [name for name, _ in events] == ["exit", "cleanup"]
+    assert events[0][1] is scope_owner_tasks[0]
+
+    if late_result:
+        assert isinstance(result["error"], RuntimeError)
+        assert str(result["error"]) == "exit failed"
+        assert "task_completed" not in result["published"]
+        assert not log_exception.called
+    else:
+        assert result["error"] is None
+        assert "task_completed" in result["published"]
+        assert log_exception.call_count == 1
+        assert (
+            log_exception.call_args.args[0]
+            == "host __aexit__ failed after committed resume"
+        )
 
 
 @pytest.mark.asyncio

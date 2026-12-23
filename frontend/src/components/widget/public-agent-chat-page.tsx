@@ -201,6 +201,7 @@ function PublicConversationContent({
     dispatch,
     sendMessage,
     requestStatus,
+    runningSnapshotCount,
     setTaskId,
     connectionError,
     connectionPhase,
@@ -481,8 +482,11 @@ function PublicConversationContent({
     if (runningTurn === null || awaitingCompletion || newResult) setAnsweredTurn(runningTurn)
   }, [awaitingCompletion, resultId, runningTurn, state.isHistoryLoading])
 
+  // Bound silence, not settlement time. Each accepted running snapshot starts
+  // a fresh probe window even if it confirms exactly the same task version.
+  // A reconnect alone does not. requestStatus uses only the current open socket.
   const waitingSeq = openRequest?.continueConversation && runningTurn !== null
-    && answeredTurn === runningTurn && isConnected && !state.isHistoryLoading
+    && answeredTurn === runningTurn
     ? openRequest.seq : null
   useEffect(() => {
     if (waitingSeq === null) return
@@ -505,7 +509,7 @@ function PublicConversationContent({
       window.clearTimeout(retry)
       window.clearTimeout(deadline)
     }
-  }, [failAllWaiting, requestStatus, t, waitingSeq])
+  }, [failAllWaiting, requestStatus, runningSnapshotCount, t, waitingSeq])
 
   // XagentWidget.open(message) from the host page starts a new conversation,
   // one message at a time. A message waits in the hook while any send is in

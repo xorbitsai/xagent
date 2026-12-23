@@ -16,7 +16,7 @@ from typing import Any, Callable, Protocol, TypeGuard, TypeVar
 from fastapi import Depends, HTTPException, UploadFile, WebSocket
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from ...core.task_runtime import (
     FILE_OPERATION_ACCESS_VERSION,
@@ -54,7 +54,7 @@ from ..services.share_rate_limit import (
     get_share_rate_limiter,
     remote_ip_from_request,
 )
-from ..services.task_execution_controller import task_execution_controller
+from ..services.task_execution_controller import task_control_snapshot
 from ..services.task_interaction_service import (
     InteractionPrincipal,
     public_chat_identity_matches,
@@ -1816,6 +1816,29 @@ async def _accept_public_chat_websocket(
     return None
 
 
+def _load_widget_status_snapshot(task_id: int) -> dict[str, Any] | None:
+    """Read control and attempt metadata together without loading answer text."""
+    fields: tuple[Any, ...] = (
+        Task.status,
+        Task.control_state,
+        Task.state_version,
+        Task.run_id,
+        Task.lease_attempt_id,
+        Task.completion_outcome,
+    )
+    with get_session_local()() as db:
+        task = db.get(Task, task_id, options=[load_only(*fields, raiseload=True)])
+        if task is None:
+            return None
+        return {
+            "type": "task_stream_snapshot",
+            "task_id": task_id,
+            **task_control_snapshot(task).as_dict(),
+            "lease_attempt_id": task.lease_attempt_id,
+            "completion_outcome": task.completion_outcome,
+        }
+
+
 async def public_chat_websocket_endpoint(
     *,
     websocket: WebSocket,
@@ -1918,16 +1941,17 @@ async def public_chat_websocket_endpoint(
             elif message_type == "status_request":
                 # Reconcile only the reauthorized socket task. Replaying history
                 # here would also resend answers already visible to the guest.
-                snapshot = await task_execution_controller.snapshot(task_id)
-                if snapshot is not None:
-                    await manager.send_personal_message(
-                        {
-                            "type": "task_stream_snapshot",
-                            "task_id": task_id,
-                            **snapshot.as_dict(),
-                        },
-                        websocket,
+                try:
+                    snapshot = await run_db_io_cancellation_safe(
+                        lambda: _load_widget_status_snapshot(task_id)
                     )
+                except Exception:
+                    logger.warning(
+                        "Widget status read failed for task %s", task_id, exc_info=True
+                    )
+                    continue
+                if snapshot is not None:
+                    await manager.send_personal_message(snapshot, websocket)
     except Exception as exc:
         from fastapi import WebSocketDisconnect
 

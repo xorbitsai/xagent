@@ -27,6 +27,7 @@ class GuestSocket {
   readyState = 0
   protocol = "xagent-auth-v1"
   onopen?: () => void
+  onclose?: (event: CloseEvent) => void
   onmessage?: (event: MessageEvent) => void
   chats: { message: string; client_message_id: string }[] = []
 
@@ -100,8 +101,7 @@ afterEach(() => {
   localStorage.removeItem(storageKey)
 })
 
-async function mountGuest() {
-  const sockets: GuestSocket[] = []
+async function mountGuest(sockets: GuestSocket[] = []) {
   vi.stubGlobal("WebSocket", class extends GuestSocket {
     constructor() {
       super()
@@ -110,7 +110,10 @@ async function mountGuest() {
   })
   render(<PublicAgentChatPage authMode="widget" routeToken="default" guestId="guest-1" searchAgentId={17} widgetKey="test" />)
   await waitFor(() => expect(sockets).toHaveLength(1))
-  const [socket] = sockets
+  return restoreRunningTask(sockets[0])
+}
+
+async function restoreRunningTask(socket: GuestSocket) {
   await act(async () => {
     socket.readyState = GuestSocket.OPEN
     socket.onopen?.()
@@ -134,6 +137,7 @@ it.each([
   { order: "before", replies: ["A", "B"] },
   { order: "after", replies: ["A", "B"] },
   { order: "before", replies: ["A", "B", "C", "D", "E", "F"] },
+  { order: "after", replies: ["A", "B", "C", "D", "E", "F"] },
 ])("waits for each of $replies when the ack arrives $order task_started", async ({ order, replies }) => {
   const socket = await mountGuest()
   const questions = replies.map(letter => `Question ${letter}`)
@@ -240,6 +244,77 @@ it("rechecks a missing completion and releases just one question on a terminal s
   expect(toastError).not.toHaveBeenCalled()
 })
 
+it.each(["broadcast", "snapshot"])("keeps the batch while running probes succeed until a late %s", async (settlement) => {
+  const socket = await mountGuest()
+  vi.useFakeTimers()
+  await ask("Question A")
+  await ask("Question B")
+  await socket.answer("Long answer")
+  const running = {
+    type: "task_stream_snapshot", status: "running", control_state: "running", state_version: 1,
+    run_id: "current", lease_attempt_id: "active", completion_outcome: null,
+  }
+  for (const count of [1, 2]) {
+    await advance(5_000)
+    expect(socket.statusRequests).toHaveLength(count)
+    await socket.receive(running)
+    expect(socket.chats).toHaveLength(0)
+  }
+  await socket.receive({
+    type: "final_answer_end", message_id: "final_answer_old", content: "Superseded answer",
+    stream_run_id: "current", stream_attempt_id: "superseded", execution_sequence: 10,
+  })
+  expect(screen.queryByText("Superseded answer")).not.toBeInTheDocument()
+  await advance(5_000)
+  expect(toastError).not.toHaveBeenCalled()
+  expect(socket.statusRequests).toEqual([taskId, taskId, taskId])
+  if (settlement === "broadcast") {
+    await socket.receive(running)
+    await advance(3_000)
+    expect(socket.chats).toHaveLength(0)
+    await socket.complete(2)
+  } else {
+    // The task committed after the second probe and the broadcast never arrived.
+    await socket.receive({
+      type: "task_stream_snapshot", status: "completed", control_state: "completed", state_version: 2,
+    })
+  }
+  expect(socket.sentMessages()).toEqual(["Question A"])
+  await socket.accept(0)
+  await socket.start(3)
+  await socket.answer("Answer A")
+  await socket.complete(4)
+  expect(socket.sentMessages()).toEqual(["Question A", "Question B"])
+  await socket.accept(1)
+  await advance(20_000)
+  expect(toastError).not.toHaveBeenCalled()
+})
+
+it("does not restart the unanswered probe deadline on repeated reconnects", async () => {
+  const sockets: GuestSocket[] = []
+  let socket = await mountGuest(sockets)
+  vi.useFakeTimers()
+  await ask("Question A")
+  await socket.answer("Long answer")
+  // Drop at 6s and 12s. Replaying the task does not answer either probe.
+  for (const delay of [6_000, 4_000]) {
+    await advance(delay)
+    expect(socket.statusRequests).toEqual([taskId])
+    await act(async () => {
+      socket.close()
+      socket.onclose?.(new CloseEvent("close", { code: 1006 }))
+    })
+    await advance(2_000)
+    socket = await restoreRunningTask(sockets.at(-1)!)
+  }
+  expect(sockets).toHaveLength(3)
+  expect(toastError).not.toHaveBeenCalled()
+  await advance(1_000)
+  expect(toastError).toHaveBeenCalledTimes(1)
+  await socket.complete(2)
+  expect(sockets.flatMap(connection => connection.sentMessages())).toEqual([])
+})
+
 it("reports an unrecoverable hold and never sends failed questions on a late completion", async () => {
   const socket = await mountGuest()
   vi.useFakeTimers()
@@ -267,11 +342,17 @@ it("can reconcile a retry after the previous probe reported a running turn", asy
     type: "task_stream_snapshot", status: "running", control_state: "running", state_version: 1,
   })
   await advance(10_000)
+  // A stale running snapshot cannot renew the current turn's deadline.
+  await socket.receive({
+    type: "task_stream_snapshot", status: "running", control_state: "running", state_version: 0,
+  })
+  expect(toastError).not.toHaveBeenCalled()
+  await advance(5_000)
   expect(socket.chats).toHaveLength(0)
   expect(toastError).toHaveBeenCalledTimes(1)
   await ask("Retry")
   await advance(5_000)
-  expect(socket.statusRequests).toEqual([taskId, taskId, taskId])
+  expect(socket.statusRequests).toEqual([taskId, taskId, taskId, taskId])
   await socket.complete(2)
   expect(socket.sentMessages()).toEqual(["Retry"])
   await socket.accept(0)
@@ -316,7 +397,7 @@ it("reconciles a V2 streamed answer when completion facts are timeline-only", as
   await socket.accept(2)
 })
 
-it("keeps waiting through a completed V2 tool message in a healthy long turn", async () => {
+it("does not start final-answer recovery for an intermediate V2 tool message", async () => {
   const socket = await mountGuest()
   vi.useFakeTimers()
   await ask("Question A")

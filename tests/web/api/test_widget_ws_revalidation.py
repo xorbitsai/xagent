@@ -484,25 +484,52 @@ def test_widget_guest_token_with_bool_entity_id_claim_is_rejected() -> None:
 
 @pytest.mark.timeout(60)
 def test_widget_status_request_reads_only_the_authorized_socket_task() -> None:
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import TimeoutError as DatabaseTimeout
+
     from xagent.web.models.task import Task, TaskStatus
 
     guest = _agent_widget_guest()
     url = f"/api/widget/chat/ws/{guest.task_id}"
     with client.websocket_connect(url, subprotocols=_guest_protocols(guest)) as ws:
-        ws.send_json({"type": "intervention", "action": "noop"})
+        marker = {"type": "intervention", "action": "noop"}
+        ws.send_json(marker)
         assert _receive_until(ws, "intervention_processed")
+
+        # Fail one snapshot read after authorization, then retry on this socket.
+        with patch(
+            "xagent.web.api.public_chat_access._load_widget_status_snapshot",
+            side_effect=DatabaseTimeout("database unavailable"),
+        ) as read_snapshot:
+            ws.send_json({"type": "status_request"})
+            ws.send_json(marker)
+            assert ws.receive_json()["type"] == "intervention_processed"
+            read_snapshot.assert_called_once_with(guest.task_id)
+
         # Commit without broadcasting a terminal frame on this connection.
         with _direct_db_session() as db:
-            task = db.query(Task).filter(Task.id == guest.task_id).one()
-            task.status = TaskStatus.COMPLETED
-            task.control_state = "completed"
-            task.state_version = 7
-            task.run_id = "guest-run"
+            updated = (
+                db.query(Task)
+                .filter(Task.id == guest.task_id)
+                .update(
+                    {
+                        Task.status: TaskStatus.COMPLETED,
+                        Task.control_state: "completed",
+                        Task.state_version: 7,
+                        Task.run_id: "guest-run",
+                        Task.lease_attempt_id: "guest-attempt",
+                        Task.completion_outcome: "partial",
+                        Task.output: "Already rendered",
+                    }
+                )
+            )
+            assert updated == 1
             db.commit()
 
         ws.send_json({"type": "status_request", "task_id": guest.task_id + 1})
         # A marker makes an ignored request fail without waiting for a timeout.
-        ws.send_json({"type": "intervention", "action": "noop"})
+        ws.send_json(marker)
         assert ws.receive_json() == {
             "type": "task_stream_snapshot",
             "task_id": guest.task_id,
@@ -510,8 +537,10 @@ def test_widget_status_request_reads_only_the_authorized_socket_task() -> None:
             "control_state": "completed",
             "state_version": 7,
             "run_id": "guest-run",
+            "lease_attempt_id": "guest-attempt",
+            "completion_outcome": "partial",
         }
-        assert _receive_until(ws, "intervention_processed")
+        assert ws.receive_json()["type"] == "intervention_processed"
         guest.disable()
         ws.send_json({"type": "status_request"})
         with pytest.raises(WebSocketDisconnect) as denied:

@@ -2891,6 +2891,8 @@ interface AppContextType {
   // Counts onConnect's same-task branch: the socket reopened for the task it
   // was last connected to. The first connect for a task does not count.
   sameTaskReconnects: number
+  // A fresh running snapshot can confirm the same task version repeatedly.
+  runningSnapshotCount: number
   connectionError: Error | null
   connectionNotice: ConnectionNotice
   // The chat socket's lifecycle as use-websocket derives it. "lost" means no
@@ -3246,6 +3248,7 @@ export function AppProvider({
   const router = useRouter()
   const lastConnectedTaskId = useRef<number | null>(null)
   const [sameTaskReconnects, setSameTaskReconnects] = useState(0)
+  const [runningSnapshotCount, setRunningSnapshotCount] = useState(0)
   const sharedStreamRef = useRef<{
     taskId?: number
     runId?: string | null
@@ -4153,6 +4156,9 @@ export function AppProvider({
         // stream.interrupted as carried over from those instead of deriving
         // a new value from status alone.
         const active = envelope.status === "running"
+        if (active && envelope.controlState === "running" && envelope.stateVersion !== undefined) {
+          setRunningSnapshotCount(count => count + 1)
+        }
         if (envelope.status) {
           dispatch({ type: "UPDATE_TASK_STATUS", payload: {
             status: envelope.status, runId: envelope.runId,
@@ -9278,6 +9284,7 @@ export function AppProvider({
           clearMessages,
           isConnected,
           sameTaskReconnects,
+          runningSnapshotCount,
           connectionError,
           connectionNotice,
           connectionPhase,

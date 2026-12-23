@@ -242,6 +242,20 @@ def _start(
         scope_selection=selection,
         require_saved_decision=paused,
     )
+    if selection and app_id == "linear":
+        expected = {"read"}
+        if selection["choices"]["issues_manage"]:
+            expected.add("issues:create")
+        if selection["choices"]["comments_create"]:
+            expected.add("comments:create")
+        assert (
+            set(
+                parse_qs(urlparse(response.headers["location"]).query)["scope"][
+                    0
+                ].split(",")
+            )
+            == expected
+        )
     if selection and app_id == "outlook":
         requested = parse_qs(urlparse(response.headers["location"]).query)["scope"][
             0
@@ -1415,6 +1429,28 @@ def test_unmarked_callback_without_any_saved_grant_must_restart(
     assert _actor_grants(db) == 0
 
 
+@pytest.mark.parametrize("returned", ["read,issues:create", ["read", "issues:create"]])
+def test_linear_selected_scope_round_trip(oauth_db, token_endpoint, returned):
+    from xagent.web.services.personal_scope_guard import saved_decision
+
+    db, user = oauth_db
+    selection = {
+        "policy_version": "linear.v1",
+        "choices": {"issues_manage": True, "comments_create": False},
+    }
+    flow = _start(db, user, app_id="linear", selection=selection)
+    token_endpoint.return_value._data["scope"] = returned
+    token_endpoint.side_effect = [
+        token_endpoint.return_value,
+        _ProviderResponse({"data": {"viewer": {"id": "account", "email": "a@x.test"}}}),
+    ]
+    assert _callback(db, flow).status_code == 200
+    db.expire_all()
+    row = db.query(UserOAuth).one()
+    assert saved_decision(row).selection == selection
+    assert saved_decision(row).requested == {"read", "issues:create"}
+
+
 def test_linear_omitted_scope_does_not_infer_consent(
     oauth_db, token_endpoint, callback_logs
 ):
@@ -1465,7 +1501,7 @@ def test_explicit_disconnect_cancels_pending_grant(oauth_db, token_endpoint, exi
     if existing:
         assert _callback(db, _start(db, user, selection=_READ_MAIL)).status_code == 200
     flow = _start(db, user, selection=_READ_MAIL)
-    assert disconnect(db, user_id=user.id, owner=OWNER, app_id="outlook") == int(
+    assert disconnect(db, user_id=user.id, owner=OWNER, app_id=" Outlook ") == int(
         existing
     )
     db.commit()
@@ -1494,14 +1530,17 @@ def test_explicit_disconnect_rollback_preserves_grant_and_pending(
 
 
 @pytest.mark.asyncio
-async def test_selected_grant_limits_tools_and_disconnect_invalidates_cached_adapter(
-    oauth_db, token_endpoint
+@pytest.mark.parametrize("selection", [_READ_MAIL, None], ids=["selected", "legacy"])
+async def test_disconnect_invalidates_cached_adapter(
+    oauth_db, token_endpoint, selection
 ):
+    from xagent.web.services.actor_scope_requests import disconnect
     from xagent.web.tools.config import WebToolConfig
 
     db, user = oauth_db
-    flow = _start(db, user, selection=_READ_MAIL)
-    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    flow = _start(db, user, selection=selection)
+    if selection:
+        token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
     assert _callback(db, flow).status_code == 200
     factory = sessionmaker(bind=db.get_bind(), autoflush=False)
     config = WebToolConfig(
@@ -1510,15 +1549,36 @@ async def test_selected_grant_limits_tools_and_disconnect_invalidates_cached_ada
     result = await config._resolve_legacy_oauth_access_token(
         provider_name="microsoft", app_id="outlook", resource_owner_key=OWNER
     )
-    assert result.scope_tools == {
-        "outlook_get_message",
-        "outlook_list_messages",
-        "outlook_get_profile",
-    }
     assert result.scope_guard("outlook_get_message")
-    assert not result.scope_guard("outlook_send_message")
-    db.query(UserOAuth).delete()
+    if selection:
+        assert result.scope_tools == {
+            "outlook_get_message",
+            "outlook_list_messages",
+            "outlook_get_profile",
+        }
+        assert not result.scope_guard("outlook_send_message")
+    else:
+        assert result.scope_tools is None
+        with factory() as sibling:
+            row = sibling.query(UserOAuth).one()
+            assert row.scope_decision is None
+            row.access_token = "rotated"
+            sibling.commit()
+        assert result.scope_guard("outlook_get_message")
+
+    previous_id, created_at = db.query(UserOAuth.id, UserOAuth.created_at).one()
+    assert disconnect(db, user_id=user.id, owner=OWNER, app_id="outlook") == 1
     db.commit()
+    assert not result.scope_guard("outlook_get_message")
+    # SQLite reuses the highest deleted id. Even the same account, scopes
+    # and provider token must not reactivate a previously cached tool.
+    assert _callback(db, _start(db, user, selection=selection)).status_code == 200
+    replacement = db.query(UserOAuth).one()
+    assert replacement.id == previous_id
+    if selection:
+        # The per-grant marker also distinguishes identical timestamps.
+        replacement.created_at = created_at
+        db.commit()
     assert not result.scope_guard("outlook_get_message")
 
 

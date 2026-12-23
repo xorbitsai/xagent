@@ -20,6 +20,8 @@ def test_linear_matrix():
             {"issues:create"} if issues else set()
         ) | ({"comments:create"} if comments else set())
         assert decision.accepts(list(decision.requested))
+        assert decision.accepts(", ".join(sorted(decision.requested)))
+        assert not decision.accepts(",".join([*decision.requested, "write"]))
         assert not decision.accepts(["read", "write"])
         assert ("linear_add_comment" in decision.tools) == comments
         assert ("linear_update_issue" in decision.tools) == issues
@@ -100,15 +102,20 @@ def test_unknown_policy_or_bad_input():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "returned",
+    ("app", "returned", "valid"),
     [
-        {"scope": "User.Read Mail.Read"},
-        {"scope": "User.Read Mail.Read Mail.Send"},
-        {"scope": None},
-        {},  # The omission rule is specific to authorization-code responses.
+        ("outlook", {"scope": "User.Read Mail.Read"}, True),
+        ("outlook", {"scope": "User.Read Mail.Read Mail.Send"}, False),
+        ("outlook", {"scope": None}, False),
+        ("outlook", {}, False),
+        ("linear", {"scope": "read,issues:create"}, True),
+        ("linear", {"scope": ["read", "issues:create"]}, True),
+        ("linear", {"scope": "read,issues:create,write"}, False),
+        ("linear", {"scope": "read"}, False),
+        ("linear", {}, False),
     ],
 )
-async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
+async def test_refresh_keeps_the_selected_ceiling(monkeypatch, app, returned, valid):
     from datetime import datetime, timedelta
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -125,12 +132,18 @@ async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
             "contacts_read": False,
         },
     }
-    decision = resolve("outlook", "microsoft", selection)
+    if app == "linear":
+        selection = {
+            "policy_version": "linear.v1",
+            "choices": {"issues_manage": True, "comments_create": False},
+        }
+    provider = "linear" if app == "linear" else "microsoft"
+    decision = resolve(app, provider, selection)
     account = SimpleNamespace(
-        provider="outlook",
-        oauth_provider="microsoft",
+        provider=app,
+        oauth_provider=provider,
         resource_owner_key="actor:alice",
-        scope="User.Read Mail.Read",
+        scope="User.Read Mail.Read" if app == "outlook" else "read,issues:create",
         scope_decision=decision.snapshot(),
         access_token="old",
         refresh_token="old-refresh",
@@ -156,17 +169,21 @@ async def test_refresh_keeps_the_outlook_ceiling(monkeypatch, returned):
         )
     )
     monkeypatch.setattr(config, "send_oauth_refresh_request", send)
-    if returned.get("scope") == "User.Read Mail.Read":
-        assert await config.refresh_oauth_token_if_needed(db, account, "microsoft")
+    original_scope = account.scope
+    if valid:
+        assert await config.refresh_oauth_token_if_needed(db, account, provider)
         assert account.access_token == "new"
+        assert decision.accepts(account.scope)
+        assert account.scope == original_scope
     else:
         with pytest.raises(config._OAuthRefreshPermanentlyInvalid):
-            await config.refresh_oauth_token_if_needed(db, account, "microsoft")
+            await config.refresh_oauth_token_if_needed(db, account, provider)
         assert account.access_token == "old"
-    assert (
-        set(send.call_args.args[1].kwargs["data"]["scope"].split())
-        == decision.requested
-    )
+    if app == "outlook":
+        assert (
+            set(send.call_args.args[1].kwargs["data"]["scope"].split())
+            == decision.requested
+        )
 
 
 @pytest.mark.asyncio
@@ -229,3 +246,100 @@ async def test_revoked_during_setup_never_dispatched(monkeypatch, named):
         )
     assert result["is_error"]
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_denial_precedes_staging_and_logs_only_exception_type(
+    monkeypatch, caplog
+):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import Tool
+
+    from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
+
+    def unavailable(name):
+        raise RuntimeError("private diagnostic")
+
+    adapter = MCPToolAdapter(
+        Tool(
+            name="outlook_send_message",
+            inputSchema={"type": "object", "properties": {}},
+        ),
+        {
+            "transport": "stdio",
+            "command": "fixture",
+            "_personal_scope_guard": unavailable,
+        },
+    )
+    media = AsyncMock(return_value=({}, {}))
+    staging = AsyncMock(return_value=({}, [], {}))
+    monkeypatch.setattr(adapter, "_substitute_external_media_args", media)
+    monkeypatch.setattr(adapter, "_stage_external_upload_args", staging)
+    result = await adapter.run_json_async({})
+    assert result["is_error"]
+    media.assert_not_awaited()
+    staging.assert_not_awaited()
+    assert any(
+        "outlook_send_message" in r.getMessage() and "RuntimeError" in r.getMessage()
+        for r in caplog.records
+    )
+    assert "private diagnostic" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("continuous", [False, True])
+async def test_rotation_during_setup_never_dispatches_a_stale_session(
+    monkeypatch, named, continuous
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from mcp.types import CallToolResult, Tool
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter as mcp
+
+    started = []
+    sent = []
+    token = "first"
+
+    def guard(_, env=None):
+        if env is not None:
+            env["AUTH_TOKEN"] = token
+        return True
+
+    @asynccontextmanager
+    async def session(connection):
+        current = connection["env"]["AUTH_TOKEN"]
+        started.append(current)
+
+        async def initialize():
+            nonlocal token
+            token = "second" if len(started) == 1 or not continuous else "third"
+
+        async def send(*args, **kwargs):
+            sent.append(current)
+            return CallToolResult(content=[])
+
+        yield SimpleNamespace(initialize=initialize, call_tool=send)
+
+    monkeypatch.setattr(mcp, "create_session", session)
+    connection = {
+        "transport": "stdio",
+        "command": "fixture",
+        "_personal_scope_guard": guard,
+        "env": {"AUTH_TOKEN": "first"},
+    }
+    tool = Tool(
+        name="outlook_get_message", inputSchema={"type": "object", "properties": {}}
+    )
+    adapter = mcp.MCPToolAdapter(tool, connection)
+    result = (
+        await adapter._execute_named_mcp_call(connection, tool.name, {}, {})
+        if named
+        else await adapter.run_json_async({})
+    )
+    assert started == ["first", "second"]
+    assert sent == ([] if continuous else ["second"])
+    assert result["is_error"] is continuous

@@ -763,7 +763,7 @@ async def test_mcp_revoked_during_sandbox_upload_never_runs():
             "transport": "stdio",
             "command": "npx",
             "args": [],
-            "_personal_scope_guard": lambda _: connected,
+            "_personal_scope_guard": lambda _, env=None: connected,
         },
     )
     set_instance_sandbox_config(adapter, SandboxConfig())
@@ -778,3 +778,59 @@ async def test_mcp_revoked_during_sandbox_upload_never_runs():
     assert result["isError"]
     sandbox.write_file.assert_awaited_once()
     sandbox.exec.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mcp_rotation_during_upload_rebuilds_only_unsent_request():
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    token = "first"
+    uploads = []
+    calls = []
+
+    def guard(_, env=None):
+        if env is not None:
+            env["AUTH_TOKEN"] = token
+        return True
+
+    async def upload(content, *args, **kwargs):
+        nonlocal token
+        uploads.append(json.loads(content)["connection"]["env"]["AUTH_TOKEN"])
+        token = "second"
+
+    async def execute(command, *args, **kwargs):
+        if command not in ("rm", "cat"):
+            calls.append(uploads[-1])
+        return SimpleNamespace(exit_code=0, stdout='{"content": [], "isError": false}')
+
+    sandbox = SimpleNamespace(
+        write_file=AsyncMock(side_effect=upload), exec=AsyncMock(side_effect=execute)
+    )
+
+    @asynccontextmanager
+    async def lease():
+        yield sandbox
+
+    adapter = MCPToolAdapter(
+        MCPTool(name="echo", inputSchema={"type": "object", "properties": {}}),
+        {
+            "transport": "stdio",
+            "command": "fixture",
+            "args": [],
+            "env": {"AUTH_TOKEN": "first"},
+            "_personal_scope_guard": guard,
+        },
+    )
+    set_instance_sandbox_config(adapter, SandboxConfig())
+    wrapper = SandboxedToolWrapper(adapter, object())
+    adapter._sandbox_transport = wrapper._execute_mcp_in_sandbox
+    with (
+        patch.object(wrapper, "_lease_sandbox", lease),
+        patch.object(wrapper, "_ensure_dependencies", AsyncMock()),
+    ):
+        result = await adapter.run_json_async({})
+    assert not result["is_error"]
+    assert uploads == ["first", "second"]
+    assert calls == ["second"]
+    assert sum(call.args[0] == "rm" for call in sandbox.exec.await_args_list) == 2

@@ -44,7 +44,7 @@ def disconnect(db: Session, *, user_id: int, owner: str, app_id: str) -> int:
         raise ValueError("Expected a personal connector with selectable scopes")
     _lock_and_cancel(db, user_id, owner_key, key)
     return delete_scoped_user_oauth_accounts(
-        db, user_id=user_id, resource_owner_key=owner_key, providers=[app_id]
+        db, user_id=user_id, resource_owner_key=owner_key, providers=[key]
     )
 
 

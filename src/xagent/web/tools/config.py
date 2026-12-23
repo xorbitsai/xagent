@@ -96,7 +96,11 @@ from ..services.mcp_runtime import (
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
-from ..services.personal_scope_guard import dispatch_guard, saved_decision
+from ..services.personal_scope_guard import (
+    DispatchGuard,
+    dispatch_guard,
+    saved_decision,
+)
 from ..services.shopify_store_locks import shopify_store_of
 from ..services.slack_actor_runtime import (
     SLACK_ACTOR_RUNTIME_REFRESH_KEY,
@@ -289,7 +293,7 @@ class _LegacyOAuthTokenResolution:
     # The grant's UserOAuth.provider_user_id: the identity its connect
     # verified (QuickBooks' realm, which its subprocess needs).
     provider_user_id: str | None = None
-    scope_guard: Callable[[str], bool] | None = None
+    scope_guard: DispatchGuard | None = None
     scope_tools: frozenset[str] | None = None
 
 
@@ -1638,13 +1642,11 @@ async def refresh_oauth_token_if_needed(
         if response.status_code == 200:
             data = response.json()
             if "access_token" in data:
-                if decision is not None:
-                    if not decision.accepts(data.get("scope")):
-                        raise _OAuthRefreshPermanentlyInvalid()
-                    raw = data["scope"]
-                    oauth_account.scope = (
-                        " ".join(raw) if isinstance(raw, list) else raw
-                    )
+                # A refresh must prove the same grant. Preserve its original
+                # scope text: equivalent orderings or separators must not
+                # change the binding of a pending approval.
+                if decision is not None and not decision.accepts(data.get("scope")):
+                    raise _OAuthRefreshPermanentlyInvalid()
                 oauth_account.access_token = data["access_token"]
                 if "refresh_token" in data:
                     oauth_account.refresh_token = data["refresh_token"]
@@ -6050,8 +6052,18 @@ class WebToolConfig(BaseToolConfig):
                                 canonical_builtin_app_id
                             )
                     if legacy_token.scope_guard is not None:
-                        transport_config["_personal_scope_guard"] = (
-                            legacy_token.scope_guard
+                        env_mapping = _oauth_launch_config_env_mapping(
+                            _oauth_launch_config_mapping(app_info.get("launch_config"))
+                            or {}
+                        )
+                        token_keys = tuple(
+                            key
+                            for key, value in env_mapping.items()
+                            if value == "access_token"
+                            and not transport_config.get("composio")
+                        )
+                        transport_config["_personal_scope_guard"] = partial(
+                            legacy_token.scope_guard, token_keys=token_keys
                         )
                         scope_tools = legacy_token.scope_tools
                     if serialized_slack_policy is not None:

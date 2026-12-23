@@ -85,6 +85,8 @@ def policy_for(app_id: str, provider: str) -> ConnectorScopePolicy | None:
 
 def normalize(provider: str, raw: object) -> frozenset[str]:
     if isinstance(raw, str):
+        if provider == "linear":
+            raw = raw.replace(",", " ")
         raw = raw.split()
     if not isinstance(raw, list) or not all(
         isinstance(v, str) and v.strip() for v in raw

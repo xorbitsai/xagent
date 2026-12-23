@@ -7091,7 +7091,19 @@ def _generic_oauth_callback(
                 )
             setattr(oauth_account, "scope", token_scope)
             if decision is not None:
-                setattr(oauth_account, "scope_decision", decision.snapshot())
+                # This id belongs to the saved grant, never to the browser's
+                # selection. Refresh preserves it. A new callback replaces it
+                # even when SQLite reuses a deleted row id and scopes match.
+                setattr(
+                    oauth_account,
+                    "scope_decision",
+                    {**decision.snapshot(), "grant_id": secrets.token_hex(16)},
+                )
+            elif is_actor_flow and app_id and scope_policy.policy_for(app_id, provider):
+                # Unselected grants keep a NULL decision. Preserve sub-second
+                # creation time on SQLite, whose default is second-granular.
+                if db.get_bind().dialect.name == "sqlite":
+                    setattr(oauth_account, "created_at", datetime.now(timezone.utc))
             setattr(oauth_account, "email", email)
             # The grant remembers the exact callback its authorization sent.
             # Deputy's refresh repeats this value, so a later configuration

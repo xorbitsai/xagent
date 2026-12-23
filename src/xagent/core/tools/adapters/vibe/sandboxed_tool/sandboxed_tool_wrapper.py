@@ -753,10 +753,14 @@ class SandboxedToolWrapper(AbstractBaseTool):
                         request.get("kind") == "mcp_call"
                         and self._mcp_target is not None
                     ):
-                        from ..mcp_adapter import _scope_denial
+                        from ..mcp_adapter import (
+                            _SCOPE_CHANGED_BEFORE_SEND,
+                            _checked_scope_connection,
+                        )
 
-                        denial = await _scope_denial(
-                            self._mcp_target.connection, request["tool_name"]
+                        prepared = request["connection"]
+                        checked, denial = await _checked_scope_connection(
+                            self._mcp_target.connection, prepared, request["tool_name"]
                         )
                         if denial is not None:
                             return {
@@ -768,6 +772,10 @@ class SandboxedToolWrapper(AbstractBaseTool):
                                     }
                                 ],
                             }
+                        if checked is not prepared:
+                            # The private file contains an old token. Cleanup
+                            # runs before the host prepares another request.
+                            return _SCOPE_CHANGED_BEFORE_SEND
                     started = time.monotonic()
                     result = await sandbox.exec(
                         command[0], *command[1:], env=self._build_execution_env()

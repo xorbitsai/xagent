@@ -2452,23 +2452,98 @@ def _format_unavailable_mcp_tool_name(server_name: str, server_id: Any | None) -
     return name if name != "mcp_unavailable" else "mcp_server_unavailable"
 
 
+async def _checked_scope_connection(
+    original: Connection, connection: Connection, tool_name: str
+) -> tuple[Connection, dict[str, Any] | None]:
+    """Check the original grant, refreshing only the invocation's stdio env."""
+    if "_personal_scope_guard" not in original:
+        return connection, None
+    if "transport" not in connection or connection["transport"] != "stdio":
+        return connection, await _scope_denial(original, tool_name)
+    env = dict(connection.get("env") or {})
+    denial = await _scope_denial(original, tool_name, env)
+    if env != (connection.get("env") or {}):
+        connection = {**connection, "env": env}
+    return connection, denial
+
+
 async def _scope_denial(
-    connection: Connection, tool_name: str
+    connection: Connection, tool_name: str, env: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
     if "_personal_scope_guard" not in connection:
         return None
     guard = connection.get("_personal_scope_guard")
     try:
-        if callable(guard) and await asyncio.to_thread(guard, tool_name) is True:
-            return None
-    except Exception:
-        logger.warning("Could not verify personal OAuth access")
+        if callable(guard):
+            allowed = (
+                await asyncio.to_thread(guard, tool_name)
+                if env is None
+                else await asyncio.to_thread(guard, tool_name, env)
+            )
+            if allowed is True:
+                return None
+    except Exception as exc:
+        logger.warning(
+            "Could not verify personal OAuth access for %s (%s)",
+            tool_name,
+            type(exc).__name__,
+        )
     return {
         "is_error": True,
         "success": False,
         "content": [
             {
                 "text": "This connection cannot perform that action. Check its permissions or reconnect."
+            }
+        ],
+    }
+
+
+# Host-only sentinel. A guest result can never ask the host to repeat a call.
+_SCOPE_CHANGED_BEFORE_SEND = object()
+
+
+async def _dispatch_with_live_scope(
+    original: Connection,
+    connection: Connection,
+    tool_name: str,
+    tool_args: Mapping[str, Any],
+    tool_meta: Mapping[str, Any],
+    sandbox_transport: Any = None,
+) -> tuple[CallToolResult | None, dict[str, Any] | None]:
+    """Rebuild stale setup at most once. Never replay a dispatched call."""
+    for _ in range(2):
+        connection, denial = await _checked_scope_connection(
+            original, connection, tool_name
+        )
+        if denial is not None:
+            return None, denial
+        if sandbox_transport is not None:
+            payload = await sandbox_transport(
+                connection, tool_name, tool_args, tool_meta
+            )
+            if payload is _SCOPE_CHANGED_BEFORE_SEND:
+                continue
+            return CallToolResult.model_validate(payload), None
+        async with create_session(connection) as session:
+            await session.initialize()
+            checked, denial = await _checked_scope_connection(
+                original, connection, tool_name
+            )
+            if denial is not None:
+                return None, denial
+            if checked is not connection:
+                connection = checked
+                continue
+            return await session.call_tool(
+                tool_name, dict(tool_args), meta=dict(tool_meta) or None
+            ), None
+    return None, {
+        "is_error": True,
+        "success": False,
+        "content": [
+            {
+                "text": "The connection changed during setup. No action was sent. Please try again."
             }
         ],
     }
@@ -3879,6 +3954,10 @@ class MCPToolAdapter(AbstractBaseTool):
                 redact_sensitive=True, log_skipped=False
             )
             tool_meta = self._runtime_mcp_meta()
+            # A denied call must not stage files or start signed uploads.
+            denial = await _scope_denial(self.connection, self.mcp_tool.name)
+            if denial is not None:
+                return denial
             # External media first: when it takes the file argument, there is
             # nothing left to stage; when it falls back, staging runs as usual.
             try:
@@ -4128,27 +4207,16 @@ class MCPToolAdapter(AbstractBaseTool):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        denial = await _scope_denial(self.connection, self.mcp_tool.name)
+        result, denial = await _dispatch_with_live_scope(
+            self.connection,
+            connection,
+            self.mcp_tool.name,
+            tool_args,
+            tool_meta,
+            self._sandbox_transport,
+        )
         if denial is not None:
             return denial
-        if self._sandbox_transport is not None:
-            from mcp.types import CallToolResult
-
-            payload = await self._sandbox_transport(
-                connection, self.mcp_tool.name, tool_args, tool_meta
-            )
-            result = CallToolResult.model_validate(payload)
-        else:
-            async with create_session(connection) as session:
-                await session.initialize()
-                denial = await _scope_denial(self.connection, self.mcp_tool.name)
-                if denial is not None:
-                    return denial
-                result = await session.call_tool(
-                    self.mcp_tool.name,
-                    dict(tool_args),
-                    meta=dict(tool_meta) or None,
-                )
         normalized = _normalized_mcp_call_result(
             result,
             detect_legacy_plain_text_error=self._detect_legacy_plain_text_error,
@@ -4320,20 +4388,12 @@ class MCPToolAdapter(AbstractBaseTool):
         for.  It is the counterpart of ``_execute_mcp_call`` without the
         tool-specific post-processing, and does not replace it.
         """
-        denial = await _scope_denial(self.connection, tool_name)
+        result, denial = await _dispatch_with_live_scope(
+            self.connection, connection, tool_name, tool_args, tool_meta
+        )
         if denial is not None:
             return denial
-        async with create_session(connection) as session:
-            await session.initialize()
-            denial = await _scope_denial(self.connection, tool_name)
-            if denial is not None:
-                return denial
-            result = await session.call_tool(
-                tool_name,
-                dict(tool_args),
-                meta=dict(tool_meta) or None,
-            )
-            return _normalized_mcp_call_result(result)
+        return _normalized_mcp_call_result(result)
 
     async def _call_issuing_tool_with_authorization_retry(
         self,

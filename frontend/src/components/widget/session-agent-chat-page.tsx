@@ -608,6 +608,8 @@ function SessionConversationContent({
           disabled={voiceDisabled}
           onSend={sendSpoken}
           onInterrupt={interruptSpoken}
+          hostStart={status === "active" && isConnected && sessionConversationAttachment !== "pending" && view.kind === "chat"
+            ? openVoiceCall : undefined}
           open={voiceOpen}
           onOpenChange={setVoiceOpen}
         />

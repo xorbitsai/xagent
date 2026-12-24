@@ -297,7 +297,7 @@ describe("XagentWidget.open", () => {
     it("knows exactly the options these rows cover", () => {
       const declared = widgetScript.match(/var OPEN_OPTION_KEYS = (\[[^\]]*\]);/)
       expect(declared).not.toBeNull()
-      expect(JSON.parse(declared![1].replace(/'/g, '"'))).toEqual(["message", "expanded", "continueConversation"])
+      expect(JSON.parse(declared![1].replace(/'/g, '"'))).toEqual(["message", "expanded", "continueConversation", "startVoice"])
     })
   })
 

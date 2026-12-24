@@ -313,8 +313,10 @@ async def test_only_the_latest_waiting_message_counts(dispatched) -> None:
     assert task_waits_on_interaction_sync(task_id, "new-question")
 
 
-async def test_a_waiting_question_behind_many_result_cards_is_still_found(
+@pytest.mark.parametrize("message_type", ["result_card", "visualization"])
+async def test_a_waiting_question_behind_many_result_cards_and_visualizations_is_still_found(
     dispatched,
+    message_type,
 ) -> None:
     """Cards are agent messages that ask nothing; they must not push the
     waiting question out of the lookup (concurrent DAG steps can emit many)."""
@@ -329,9 +331,9 @@ async def test_a_waiting_question_behind_many_result_cards_is_still_found(
                     timestamp=STAMP,
                     data={
                         "message": f"Card {n}",
-                        "message_type": "result_card",
+                        "message_type": message_type,
                         "expect_response": False,
-                        "metadata": {"display": "result_card"},
+                        "metadata": {"display": message_type},
                     },
                 )
             )

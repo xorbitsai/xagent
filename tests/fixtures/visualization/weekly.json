@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "id": "viz_example_01",
+  "title": "Shifts filled per day",
+  "columns": [
+    {
+      "key": "date",
+      "type": "date",
+      "label": "Date"
+    },
+    {
+      "key": "filled",
+      "type": "integer",
+      "label": "Filled shifts"
+    }
+  ],
+  "rows": [
+    ["2026-12-15", 5],
+    ["2026-12-16", 8],
+    ["2026-12-17", 0],
+    ["2026-12-18", 7],
+    ["2026-12-19", 6],
+    ["2026-12-20", 3],
+    ["2026-12-21", 9]
+  ],
+  "views": [
+    {
+      "type": "bar",
+      "x": "date",
+      "y": "filled"
+    },
+    {
+      "type": "table"
+    }
+  ]
+}

@@ -6,6 +6,11 @@ from typing import Any
 
 from sqlalchemy import or_
 
+from ...core.agent.visualization import (
+    VISUALIZATION_DISPLAY,
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ...core.tools.adapters.vibe.connector_runtime import (
     redact_runtime_sensitive_payload,
 )
@@ -207,6 +212,40 @@ def normalize_public_trace_event(
     # contain a trusted host resolver's arbitrary diagnostic nested inside the
     # snapshot, so fold it recursively before applying event-specific shaping.
     data = caller_facing_trace_data(data)
+
+    if event_type == "agent_message" and isinstance(data, dict):
+        if data.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
+            source = data
+            hidden = source.get("visible", True) is not True
+            metadata = {} if hidden else (visualization_metadata(source) or {})
+            data = {
+                key: source[key]
+                for key in (
+                    "event_id",
+                    "step_id",
+                    "execution_id",
+                    "message_id",
+                    "message_type",
+                    "message",
+                    "display",
+                )
+                if isinstance(source.get(key), str)
+                and not (hidden and key == "message")
+            }
+            data["visible"] = not hidden
+            data["expect_response"] = False
+            data["metadata"] = metadata
+        else:
+            ordinary_metadata = data.get("metadata")
+            if isinstance(ordinary_metadata, dict) and (
+                ordinary_metadata.get("display") == VISUALIZATION_DISPLAY
+                or "visualization" in ordinary_metadata
+            ):
+                public_metadata = dict(ordinary_metadata)
+                if public_metadata.get("display") == VISUALIZATION_DISPLAY:
+                    public_metadata.pop("display", None)
+                public_metadata.pop("visualization", None)
+                data = {**data, "metadata": public_metadata}
 
     if event_type in TOOL_EVENT_TYPES:
         data = redact_runtime_sensitive_payload(data)

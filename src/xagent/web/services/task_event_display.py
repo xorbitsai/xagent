@@ -15,6 +15,10 @@ from sqlalchemy.orm import Session
 
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE, result_card_metadata
 from ...core.agent.trace import normalize_llm_trace_payload
+from ...core.agent.visualization import (
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ..models.task import Task
 from ..models.task_execution_event import TaskExecutionEvent
 from ..utils.db_timezone import safe_timestamp_to_unix
@@ -236,6 +240,23 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
         interactions = data.get("interactions") if safe else None
     elif (
         event.kind == "agent_message"
+        and data.get("message_type") == VISUALIZATION_MESSAGE_TYPE
+    ):
+        message = data.get("message")
+        if (
+            data.get("visible") is False
+            or data.get("expect_response")
+            or not isinstance(message, str)
+            or not message
+        ):
+            return None
+        role, message_type = "assistant", VISUALIZATION_MESSAGE_TYPE
+        content = message
+        interactions = None
+        attachments = None
+        card_metadata = visualization_metadata(data) or {}
+    elif (
+        event.kind == "agent_message"
         and data.get("expect_response")
         and data.get("visible") is not False
         and data.get("message")
@@ -360,7 +381,7 @@ def convert_display_event(
             if message is None:
                 project_event_message(event)
             data["message_id"] = f"execution_message_{event.event_id}"
-            if replay:
+            if replay and data.get("message_type") != VISUALIZATION_MESSAGE_TYPE:
                 # Replay must not re-arm the client's wait state, but the
                 # step projection still needs to know this message asked.
                 if data.get("expect_response") is True:

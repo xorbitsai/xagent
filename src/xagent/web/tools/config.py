@@ -6457,6 +6457,15 @@ class WebToolConfig(BaseToolConfig):
         )
         try:
             catalog_app = self._resolve_catalog_app(server, resolved_catalog_app)
+            if not user_owned_remote:
+                builtin_app_id = self._builtin_catalog_app_id(
+                    server,
+                    catalog_app,
+                    actor_private=actor_private,
+                    custom_stdio=custom_stdio,
+                )
+                if builtin_app_id is not None:
+                    config["builtin_app_id"] = builtin_app_id
             catalog_allowlist = (
                 self._catalog_read_only_tools(server, catalog_app)
                 if catalog_app is not None
@@ -6472,15 +6481,6 @@ class WebToolConfig(BaseToolConfig):
                 owner_allowed_tools is not None
             ):
                 transport_config["read_only_tools"] = owner_allowed_tools
-            if not user_owned_remote:
-                builtin_app_id = self._builtin_catalog_app_id(
-                    server,
-                    catalog_app,
-                    actor_private=actor_private,
-                    custom_stdio=custom_stdio,
-                )
-                if builtin_app_id is not None:
-                    config["builtin_app_id"] = builtin_app_id
         except _CatalogIdentityUnresolved:
             logger.warning(
                 "MCP server '%s' claims a catalog identity that does not resolve",

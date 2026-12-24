@@ -333,6 +333,7 @@ export default defineConfig({
       "src/components/widget/widget-open.test.ts",
       "src/components/widget/widget-host-controls.test.ts",
       "src/components/widget/widget-launcher-appearance.test.ts",
+      "src/components/widget/guest-turn-order.integration.test.tsx",
       "src/components/widget/public-agent-chat-page.integration.test.tsx",
       "src/components/widget/public-agent-chat-page.test.tsx",
       "src/components/widget/public-agent-chat-page.voice.test.tsx",

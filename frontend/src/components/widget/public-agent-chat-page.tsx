@@ -23,6 +23,7 @@ import { uploadPublicChatFile } from "@/lib/public-chat-file-upload"
 import { normalizeUploadFileIds } from "@/lib/upload-file-ids"
 import { clientErrorTranslationKey } from "@/lib/client-errors"
 import { notifySendFailure } from "@/lib/send-failure-notice"
+import { isStreamingFinalAnswerMessage } from "@/lib/streaming-final-answer"
 import { pageMayUseMicrophone } from "@/lib/widget-microphone"
 import { normalizeTaskStatus } from "@/lib/task-status"
 import { requestPromptContext } from "@/lib/widget-parent-message"
@@ -199,6 +200,8 @@ function PublicConversationContent({
     state,
     dispatch,
     sendMessage,
+    requestStatus,
+    runningSnapshotCount,
     setTaskId,
     connectionError,
     connectionPhase,
@@ -447,7 +450,7 @@ function PublicConversationContent({
     },
   })
 
-  const { request: openRequest, take: takeOpenRequest } = useWidgetOpenMessage({
+  const { request: openRequest, take: takeOpenRequest, failAllWaiting } = useWidgetOpenMessage({
     enabled: authMode === "widget",
   })
   // The conversation this driver last ended for an open message, so a taskId
@@ -460,6 +463,53 @@ function PublicConversationContent({
     ? isBootstrappingTask || isSendInFlight
     : state.isProcessing || isMessageDeliveryPending || !isConnected || isSendInFlight
       || WIDGET_BUSY_TASK_STATUSES.includes(taskStatus)
+
+  // A running snapshot can restore "running" after the answer rendered.
+  // Remember that turn across probes and retries, never across a new turn.
+  const runningTurn = state.taskId !== null && state.currentTask?.controlState === "running"
+    ? `${state.taskId}:${state.currentTask.stateVersion}` : null
+  const awaitingCompletion = taskStatus === "completed" && runningTurn !== null
+  // V2 completes the streamed bubble without changing the task status.
+  // A result already present during replay or a prior turn is not a new answer.
+  // Live guidance can follow the stream bubble before it finishes in place.
+  const latestAnswer = state.messages?.findLast(isStreamingFinalAnswerMessage)
+  const resultId = latestAnswer?.status === "completed" ? latestAnswer.id : null
+  const previousResultId = useRef(resultId)
+  const [answeredTurn, setAnsweredTurn] = useState<string | null>(null)
+  useEffect(() => {
+    const newResult = resultId !== null && resultId !== previousResultId.current && !state.isHistoryLoading
+    previousResultId.current = resultId
+    if (runningTurn === null || awaitingCompletion || newResult) setAnsweredTurn(runningTurn)
+  }, [awaitingCompletion, resultId, runningTurn, state.isHistoryLoading])
+
+  // Bound silence, not settlement time. Each accepted running snapshot starts
+  // a fresh probe window even if it confirms exactly the same task version.
+  // A reconnect alone does not. requestStatus uses only the current open socket.
+  const waitingSeq = openRequest?.continueConversation && runningTurn !== null
+    && answeredTurn === runningTurn
+    ? openRequest.seq : null
+  useEffect(() => {
+    if (waitingSeq === null) return
+    const probe = () => {
+      try {
+        requestStatus()
+      } catch {
+        // A socket can close between the ready check and send. Keep the deadline.
+      }
+    }
+    const first = window.setTimeout(probe, 5_000)
+    const retry = window.setTimeout(probe, 10_000)
+    const deadline = window.setTimeout(() => {
+      if (!failAllWaiting(waitingSeq)) return
+      console.warn(W_SEND_FAILED)
+      notifySendFailure(null, t, { suppressConnectionLost: false })
+    }, 15_000)
+    return () => {
+      window.clearTimeout(first)
+      window.clearTimeout(retry)
+      window.clearTimeout(deadline)
+    }
+  }, [failAllWaiting, requestStatus, runningSnapshotCount, t, waitingSeq])
 
   // XagentWidget.open(message) from the host page starts a new conversation,
   // one message at a time. A message waits in the hook while any send is in
@@ -480,7 +530,12 @@ function PublicConversationContent({
     if (!openRequest) return
     if (!hasResolvedStoredTask || isBootstrappingTask || isSendInFlight) return
     const continued = openRequest.continueConversation && state.taskId !== null
-    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || state.isHistoryLoading)) return
+    if (continued && connectionPhase !== "lost") {
+      if (turnBusy || isTurnStarting || state.isHistoryLoading) return
+      // ai_message can finish the visible answer before task_completed advances
+      // the version. Sending now would let that old version change release the next question.
+      if (awaitingCompletion) return
+    }
     if (!continued && state.taskId !== null) {
       if (resetIssuedForTaskIdRef.current !== state.taskId) {
         resetIssuedForTaskIdRef.current = state.taskId
@@ -502,6 +557,7 @@ function PublicConversationContent({
       notifySendFailure(error, t, { suppressConnectionLost: openingTaskCreatedRef.current })
     })
   }, [
+    awaitingCompletion,
     connectionPhase,
     handleNewConversation,
     handleSend,

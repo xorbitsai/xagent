@@ -81,6 +81,20 @@ describe("useWidgetOpenMessage", () => {
     expect(result.current.request).toBeNull()
   })
 
+  it("ignores a late failure from the conversation a new message replaced", () => {
+    stubParent()
+    const { result } = renderOpenMessage(true)
+    deliver("1", "A", { continueConversation: true })
+    const held = result.current
+    deliver("2", "New conversation")
+    deliver("3", "Follow-up", { continueConversation: true })
+
+    act(() => { expect(held.failAllWaiting(1)).toBe(false) })
+    expect(result.current.request).toEqual({ seq: 2, message: "New conversation" })
+    act(() => result.current.take(2))
+    expect(result.current.request).toEqual({ seq: 3, message: "Follow-up", continueConversation: true })
+  })
+
   it("lets a request be taken only once", () => {
     stubParent()
     const { result } = renderOpenMessage(true)

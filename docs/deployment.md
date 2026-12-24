@@ -1,5 +1,24 @@
 # Deployment changes
 
+## Guest widget turn recovery (#4394)
+
+Upgrade every API replica serving `/api/widget/chat/ws/{task_id}` before
+publishing the new widget iframe bundle. Drain connections to older replicas
+or switch both tiers together. Older servers silently ignore `status_request`.
+A new iframe connected to one of those servers can report a send failure if
+an answer is visible and the terminal event is missing or delayed.
+
+Before switching the frontend, use an authorized test Guest connection on
+each backend pool. After history replay, send `{"type":"status_request"}`.
+Verify a `task_stream_snapshot` for the connected task with `state_version`,
+`lease_attempt_id` and `completion_outcome`, without another history replay.
+A running snapshot keeps queued questions waiting and renews the 15-second
+response window. If neither probe (at 5 and 10 seconds) gets a valid response
+and the turn has not settled, the widget reports failure.
+
+For rollback, revert the iframe first and keep compatible API replicas serving
+existing connections until the new clients have drained.
+
 ## 2026-10-17 — PyJWT migration and DeepDoc 0.2.4
 
 This authentication update uses `PyJWT[crypto]>=2.15.1,<3` and pins the released

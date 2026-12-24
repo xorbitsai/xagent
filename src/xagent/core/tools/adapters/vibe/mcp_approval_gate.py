@@ -1339,11 +1339,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # ToolMetadata (base.py:83-86), "the only field the scheduler reads".
         #
         # ``read_only`` is deliberately left as the wrapped tool declares it.
-        # Nothing in the agent or scheduler layer reads ``metadata.read_only``
-        # (only base.py:190-194 consumes it, to derive ``concurrency_safe``
-        # when a tool declares no explicit value) so forcing it to False buys
-        # no safety, while lying about a read-only tool's nature would
-        # mis-describe every wrapped MCP tool to any future consumer.
+        # The scheduler does not read ``metadata.read_only``, so forcing it to
+        # False buys no safety, and a stop reads it (``turn_stop``) to decide
+        # that a running call can be cut without losing anything.
         return metadata.model_copy(update={**update, "concurrency_safe": False})
 
     @property

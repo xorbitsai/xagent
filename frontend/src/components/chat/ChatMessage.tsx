@@ -9,6 +9,7 @@ import {
   getRawToolName,
   isAgentProgressEvent,
   getProgressNarrationText,
+  getTraceEventOccurrenceId,
   type AgentExecutionSummary,
 } from "./TraceEventRenderer";
 import { useI18n } from "@/contexts/i18n-context";
@@ -89,6 +90,8 @@ interface TraceEvent {
 }
 
 const NO_TRACE_EVENTS: TraceEvent[] = [];
+
+const MemoizedTraceEventRenderer = React.memo(TraceEventRenderer);
 
 function publicToolEvents(events: TraceEvent[] | undefined): TraceEvent[] {
   if (!Array.isArray(events)) return [];
@@ -415,6 +418,11 @@ export function ChatMessage({
   const router = useRouter();
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
+  const [visibleProgressNarrationCount, setVisibleProgressNarrationCount] = useState(0);
+  const registerVisibleProgressNarration = useCallback(() => {
+    setVisibleProgressNarrationCount((count) => count + 1);
+    return () => setVisibleProgressNarrationCount((count) => Math.max(0, count - 1));
+  }, []);
   // Memoized: the trace is processed both here (to tell whether it draws
   // anything) and in TraceEventRenderer, each keyed on this array.
   const traceEvents = useMemo(
@@ -469,20 +477,22 @@ export function ChatMessage({
   // that long — but expires once a second one starts: without a cutoff a
   // narration from early in a long turn would keep naming a step the
   // trace has long since moved past.
-  const latestProgressNarration = (): string => {
+  const latestProgressNarration = (): { text: string; occurrence: string } | null => {
     let toolStartsSinceNarration = 0;
     for (let i = sanitizedTraceEvents.length - 1; i >= 0; i--) {
       const event = sanitizedTraceEvents[i];
       if (isAgentProgressEvent(event)) {
         const message = getProgressNarrationText(event);
         if (!message) continue;
-        return toolStartsSinceNarration <= 1 ? message : "";
+        return toolStartsSinceNarration <= 1
+          ? { text: message, occurrence: getTraceEventOccurrenceId(event, i) }
+          : null;
       }
       if (event.event_type === "tool_execution_start") {
         toolStartsSinceNarration += 1;
       }
     }
-    return "";
+    return null;
   };
 
   // Map event/action to i18n key
@@ -530,8 +540,10 @@ export function ChatMessage({
   // answer text (an empty final response) could keep showing "Searching
   // the web" indefinitely, since narration has no other way to know the
   // turn is over.
+  const progressNarration =
+    resolvedProcessStatus === "completed" ? null : latestProgressNarration();
   const latestTitle =
-    (resolvedProcessStatus === "completed" ? "" : latestProgressNarration()) ||
+    progressNarration?.text ||
     getEventTitle(sanitizedTraceEvents.at(-1));
 
   // A turn that stopped without an answer — failed, paused, or waiting for
@@ -630,7 +642,9 @@ export function ChatMessage({
   // the trace: with the trace hidden it would leak the very detail the status
   // line replaces.
   const statusTitle = showProcessView
-    ? latestTitle
+    ? progressNarration && visibleProgressNarrationCount > 0
+      ? t("common.thinking")
+      : latestTitle
     : resolvedProcessStatus === "completed"
       ? t("common.statusDone")
       : t("common.thinking");
@@ -647,7 +661,7 @@ export function ChatMessage({
   return (
     <div className="w-full space-y-2 animate-fade-in group">
       {shouldShowProcess && !isUser && (
-        <TraceEventRenderer
+        <MemoizedTraceEventRenderer
           events={traceEvents}
           taskStatus={resolvedProcessStatus}
           toolCallsOnly={toolCallsOnly}
@@ -655,6 +669,8 @@ export function ChatMessage({
           holdGenericStep
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}
+          statusProgressNarrationOccurrence={progressNarration?.occurrence ?? ""}
+          registerVisibleProgressNarration={registerVisibleProgressNarration}
         />
       )}
 

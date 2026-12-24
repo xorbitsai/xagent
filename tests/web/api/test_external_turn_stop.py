@@ -700,13 +700,28 @@ NEEDS_USER = (
     {"status": "waiting_for_user", "message": "https://sign.in/x"},
     "needed the user to act when the turn was stopped. Check before running it again.",
 )
+# A connection whose sign-in has expired: stored as a failure, told as the above.
+NEEDS_SIGN_IN = (
+    {
+        "success": False,
+        "is_error": True,
+        "failure_code": "authentication_required",
+        "error": "https://sign.in/x",
+    },
+    NEEDS_USER[1],
+)
 
 
 @pytest.mark.usefixtures("_test_db")
 @pytest.mark.parametrize(
     ("mode", "outcome"),
-    [*((mode, BOOKED) for mode in MODES), ("react", REFUSED), ("react", NEEDS_USER)],
-    ids=[*MODES, "refused", "needs_user"],
+    [
+        *((mode, BOOKED) for mode in MODES),
+        ("react", REFUSED),
+        ("react", NEEDS_USER),
+        ("react", NEEDS_SIGN_IN),
+    ],
+    ids=[*MODES, "refused", "needs_user", "needs_sign_in"],
 )
 async def test_a_command_can_let_the_running_tool_finish(
     monkeypatch: pytest.MonkeyPatch,
@@ -717,7 +732,7 @@ async def test_a_command_can_let_the_running_tool_finish(
     """The outcome is stored, shown and told to the next turn; the turn is stopped.
 
     The hard cancel's own wait runs out meanwhile and cancels the run again,
-    which does not reach the tool.
+    which does not reach the tool. The wait's timer does not outlive the run.
     """
     turn = _Turn(monkeypatch, mode)
     turn.tool._result, line = outcome
@@ -729,11 +744,14 @@ async def test_a_command_can_let_the_running_tool_finish(
 
     monkeypatch.setattr(manager, "cancel_task", impatient_cancel)
     await wait_for(lambda: bool(turn.tool.calls))
+    signal = manager.stop_signal(turn.task_id)
     with caplog.at_level(logging.INFO):
         await turn.cancel(wait_for_tools=True)
 
     assert f"Cancellation timeout for task {turn.task_id}" in caplog.text
     assert "mode=wait end_event_attempts=1 end_event_failures=0" in caplog.text
+    assert signal is not None and signal._tool_wait_timer is not None
+    assert signal._tool_wait_timer.cancelled()
     assert turn.llm.requests == 1
     turn.assert_settled_once()
     [step] = [

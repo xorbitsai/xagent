@@ -193,6 +193,44 @@ async def test_a_read_only_call_does_not_wait_with_its_batch() -> None:
     assert tracer.of(TOOL_END)[1]["success"] is True
 
 
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_a_call_that_a_pause_had_cut_is_recorded_the_same(
+    read_only: bool,
+) -> None:
+    """The next turn has to know how the call ended, whatever cut it first."""
+    cleaning, finish = asyncio.Event(), asyncio.Event()
+
+    class CleaningTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            try:
+                return await super().execute(**kwargs)
+            finally:
+                cleaning.set()
+                await finish.wait()
+                if not read_only:
+                    raise RuntimeError("cleanup failed")
+
+    tool = CleaningTool("book", gate=asyncio.Event(), read_only=read_only)
+    tracer = RecordingTracer()
+    task, signal, runtime = start_turn(
+        make_react(), tools=[tool], llm=ToolCallingLLM(("book", "a")), tracer=tracer
+    )
+    await wait_for(lambda: bool(tool.calls))
+    runtime.request_interrupt("paused by user")
+    await asyncio.wait_for(cleaning.wait(), timeout=10)
+    stop(signal, task, tool_wait_seconds=10)
+    finish.set()
+    await asyncio.wait([task], timeout=10)
+
+    assert task.cancelled()
+    if read_only:
+        [end] = tracer.of(TOOL_END)
+        assert cut_reason(end) == CUT_READ_ONLY
+    else:
+        [end] = tracer.of(TOOL_ERROR)
+        assert end["during_stop"] is True
+
+
 async def test_a_failed_cleanup_keeps_the_error_it_came_from() -> None:
     """Handing the cancellation on adds nothing to the tool's own error chain."""
 

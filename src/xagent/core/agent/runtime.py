@@ -664,7 +664,8 @@ class PatternRuntime:
         through the same callbacks and payload as a call that was not stopped.
         If the stop lets tools finish, the event of such a call also says
         ``during_stop`` when it has no usable result: no model saw how the
-        call ended, so the next turn has to be told. The pattern writes no end
+        call ended, so the next turn has to be told. All of this holds for a
+        call that a pause had cut before the stop, too. The pattern writes no end
         event for a call whose wait was cancelled, so this is the only one.
 
         The write runs as its own task, so a further cancellation of this one

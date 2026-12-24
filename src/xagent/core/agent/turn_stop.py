@@ -103,6 +103,7 @@ class TurnStopSignal:
     tool_wait_over: asyncio.Future[None] | None = None
     end_event_attempts: int = 0
     end_event_failures: int = 0
+    _tool_wait_timer: asyncio.TimerHandle | None = None
 
     def request(self, *, tool_wait_seconds: float | None = None) -> None:
         self.requested = True
@@ -110,10 +111,14 @@ class TurnStopSignal:
         if tool_wait_seconds is not None and self.tool_wait_over is None:
             loop = asyncio.get_running_loop()
             self.tool_wait_over = loop.create_future()
-            loop.call_later(tool_wait_seconds, self.end_tool_wait)
+            self._tool_wait_timer = loop.call_later(
+                tool_wait_seconds, self.end_tool_wait
+            )
 
     def end_tool_wait(self) -> None:
         """Cut the calls the stop still waits for. No effect without a wait."""
+        if self._tool_wait_timer is not None:
+            self._tool_wait_timer.cancel()
         if self.tool_wait_over is not None and not self.tool_wait_over.done():
             self.tool_wait_over.set_result(None)
 

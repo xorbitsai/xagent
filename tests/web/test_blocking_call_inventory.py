@@ -248,7 +248,12 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "core/tools/adapters/vibe/computer.py": (1, EXEC),
     "core/tools/adapters/vibe/factory.py": (3, EXEC),
     "core/tools/adapters/vibe/javascript_executor.py": (1, EXEC),
-    "core/tools/adapters/vibe/mcp_adapter.py": (3, EXEC),
+    "core/tools/adapters/vibe/mcp_adapter.py": (
+        4,
+        "The upload staging pool and its two submissions belong to a running "
+        "tool call. The personal scope guard reads the current grant and only "
+        "updates a per-call copy of the environment. " + EXEC,
+    ),
     "core/tools/adapters/vibe/output_filter_wrapper.py": (1, EXEC),
     "core/tools/adapters/vibe/python_executor.py": (1, EXEC),
     "core/tools/adapters/vibe/sandboxed_tool/sandboxed_tool_wrapper.py": (4, EXEC),

@@ -136,12 +136,14 @@ export class VoiceAudio {
     }
   }
 
-  async start(): Promise<void> {
+  async start({ captureFirst = false } = {}): Promise<void> {
     this.context = this.options.context ?? new AudioContext()
     // Usually this is the context unlocked by the click that opened the call
     // (see `useVoiceCall`); resume is a no-op then. A context made here still
     // needs the user activation to be live, so resume before any network await.
-    await this.context.resume()
+    // The host click does not activate a cross-origin chat frame. There,
+    // resume() can stay pending until the browser grants capture.
+    if (!captureFirst) await this.context.resume()
     if (this.closed) return
     const context = this.context
     this.outputTap = context.createAnalyser()
@@ -152,6 +154,8 @@ export class VoiceAudio {
     })
     if (this.closed) { media.getTracks().forEach(track => track.stop()); return }
     this.microphone = media
+    if (captureFirst) await context.resume()
+    if (this.closed) return
     await context.audioWorklet.addModule("/voice-capture-worklet.js")
     if (this.closed) return
     // Backend ASR/VAD owns the baseline protocol. Local activity refines turn

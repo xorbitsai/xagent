@@ -703,6 +703,8 @@ function PublicConversationContent({
           // The widget socket accepts no pause: talking over the answer stops
           // the speech, and the words go once the current run has finished.
           onInterrupt={() => false}
+          hostStart={hasResolvedStoredTask && (state.taskId === null || (isConnected && !state.isHistoryLoading))
+            ? openVoiceCall : undefined}
           open={voiceOpen}
           onOpenChange={setVoiceOpen}
         />

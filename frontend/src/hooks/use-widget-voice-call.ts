@@ -169,7 +169,7 @@ export interface WidgetVoiceCallOptions {
  * login, models or settings: the page supplies the transport, and every
  * failure is shown with widget copy that never points at an account.
  */
-export function useWidgetVoiceCall({ transport, taskId, messages, busy, waiting, disabled, onSend, onInterrupt, open, onOpenChange }: WidgetVoiceCallOptions): VoiceCall {
+export function useWidgetVoiceCall({ transport, taskId, messages, busy, waiting, disabled, onSend, onInterrupt, open, onOpenChange }: WidgetVoiceCallOptions, hostStart = false): VoiceCall {
   const { t } = useI18n()
   const [phase, setPhase] = useState<VoicePhase>("idle")
   const [caption, setCaption] = useState("")
@@ -287,7 +287,7 @@ export function useWidgetVoiceCall({ transport, taskId, messages, busy, waiting,
     turns.current.updateBusy(live.current.busy)
     void (async () => {
       try {
-        await call.start()
+        await call.start({ captureFirst: hostStart })
         if (current()) setPhase(turns.current?.muted ? "muted" : "listening")
       } catch (error) {
         if (!current()) return

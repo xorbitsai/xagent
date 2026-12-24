@@ -11,6 +11,8 @@
 // (widget_expand_state), so a menu that mounts or remounts starts out right,
 // and reports the size again after every widget_expand/widget_collapse.
 export type WidgetParentMessageType =
+  | "widget_voice_ready"
+  | "widget_voice_not_ready"
   | "widget_close"
   | "widget_escape"
   | "widget_chrome_ready"
@@ -86,7 +88,12 @@ export function requestPromptContext(
 // the embedding page is an arbitrary third-party origin the iframe can't
 // allowlist in advance (unlike the host, which set iframe.src itself and so
 // already knows this iframe's real origin for its own sends).
-export type WidgetHostMessageType = "widget_expand_rejected" | "widget_close_ends_chat"
+export type WidgetHostMessageType =
+  | "widget_show_chat"
+  | "widget_voice_start"
+  | "widget_voice_stop"
+  | "widget_expand_rejected"
+  | "widget_close_ends_chat"
 
 export function listenForWidgetHostMessage(
   type: WidgetHostMessageType,

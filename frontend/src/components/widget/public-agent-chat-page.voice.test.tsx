@@ -115,12 +115,16 @@ function setFrame({ topLevel, voiceParam }: { topLevel: boolean; voiceParam: boo
   window.history.replaceState({}, "", voiceParam ? "/widget/chat?voice=1" : "/widget/chat")
 }
 
-async function renderPage(authExtra: Record<string, unknown>, mode: "widget" | "share" = "widget") {
+async function renderPage(
+  authExtra: Record<string, unknown>,
+  mode: "widget" | "share" = "widget",
+  expectedView = app.state.taskId === null ? "start" : "panel",
+) {
   fetchMock.mockImplementation(async (url: string) => (url.endsWith("/chat/task/create")
     ? json({ task_id: 60, status: "pending" })
     : json(auth(authExtra))))
   const view = render(<PublicAgentChatPage authMode={mode} routeToken="share-tok" guestId="guest-1" searchAgentId={17} widgetKey="key" />)
-  await screen.findByTestId(app.state.taskId === null ? "start" : "panel")
+  await screen.findByTestId(expectedView)
   return view
 }
 
@@ -191,6 +195,39 @@ describe("widget voice call offer", () => {
 })
 
 describe("widget voice call wiring", () => {
+  const ready = { xagent: true, v: 1, type: "widget_voice_ready" }
+  const startFromHost = () => fireEvent(window, new MessageEvent("message", {
+    source: window.parent, data: { xagent: true, v: 1, type: "widget_voice_start" },
+  }))
+
+  it("accepts a host voice start on the start screen without a task connection", async () => {
+    app.isConnected = false
+    await renderPage({ voice_enabled: true })
+    expect(postToParent).toHaveBeenCalledWith(ready, "*")
+    startFromHost()
+    await waitFor(() => expect(screen.getByTestId("call")).toHaveTextContent("listening"))
+    expect(voice.audios).toHaveLength(1)
+  })
+
+  it("waits for the stored task, connection and history before accepting a host mic click", async () => {
+    localStorage.setItem("widget_task_17_guest-1", "71")
+    app.isConnected = false
+    await renderPage({ voice_enabled: true }, "widget", "panel")
+    expect(postToParent).not.toHaveBeenCalledWith(ready, "*")
+    app.isConnected = true
+    app.state.isHistoryLoading = true
+    act(() => app.rerender?.(value => value + 1))
+    expect(postToParent).not.toHaveBeenCalledWith(ready, "*")
+    startFromHost()
+    expect(voice.audios).toHaveLength(0)
+    app.state.isHistoryLoading = false
+    act(() => app.rerender?.(value => value + 1))
+    expect(postToParent).toHaveBeenCalledWith(ready, "*")
+    startFromHost()
+    await waitFor(() => expect(screen.getByTestId("call")).toHaveTextContent("listening"))
+    expect(voice.audios).toHaveLength(1)
+  })
+
   it("talks to the widget voice endpoints with the guest credential", async () => {
     await renderPage({ voice_enabled: true })
     fireEvent.click(screen.getByText("voice:start"))

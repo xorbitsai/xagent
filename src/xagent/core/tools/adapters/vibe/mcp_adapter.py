@@ -2452,13 +2452,23 @@ def _format_unavailable_mcp_tool_name(server_name: str, server_id: Any | None) -
     return name if name != "mcp_unavailable" else "mcp_server_unavailable"
 
 
+def _has_personal_scope_guard(connection: object) -> bool:
+    # Only mapping connections carry host callbacks. Keep opaque runtime
+    # connections on the existing transport and authorization retry path.
+    return isinstance(connection, Mapping) and "_personal_scope_guard" in connection
+
+
 async def _checked_scope_connection(
     original: Connection, connection: Connection, tool_name: str
 ) -> tuple[Connection, dict[str, Any] | None]:
     """Check the original grant, refreshing only the invocation's stdio env."""
-    if "_personal_scope_guard" not in original:
+    if not _has_personal_scope_guard(original):
         return connection, None
-    if "transport" not in connection or connection["transport"] != "stdio":
+    if (
+        not isinstance(connection, Mapping)
+        or "transport" not in connection
+        or connection["transport"] != "stdio"
+    ):
         return connection, await _scope_denial(original, tool_name)
     env = dict(connection.get("env") or {})
     denial = await _scope_denial(original, tool_name, env)
@@ -2470,7 +2480,7 @@ async def _checked_scope_connection(
 async def _scope_denial(
     connection: Connection, tool_name: str, env: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
-    if "_personal_scope_guard" not in connection:
+    if not _has_personal_scope_guard(connection):
         return None
     guard = connection.get("_personal_scope_guard")
     try:

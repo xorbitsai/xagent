@@ -187,7 +187,8 @@ async def test_refresh_keeps_the_selected_ceiling(monkeypatch, app, returned, va
 
 
 @pytest.mark.asyncio
-async def test_dispatch_denied_before_remote_or_sandbox_call():
+@pytest.mark.parametrize("opaque_invocation", [False, True])
+async def test_dispatch_denied_before_remote_or_sandbox_call(opaque_invocation):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -200,11 +201,17 @@ async def test_dispatch_denied_before_remote_or_sandbox_call():
         mcp_tool=SimpleNamespace(name="outlook_send_message"),
         _sandbox_transport=sandbox,
     )
-    result = await MCPToolAdapter._execute_mcp_call(adapter, connection, {}, None)
+    # An opaque invocation must still honor the original connection's guard.
+    invocation = (
+        SimpleNamespace(transport="streamable_http")
+        if opaque_invocation
+        else connection
+    )
+    result = await MCPToolAdapter._execute_mcp_call(adapter, invocation, {}, None)
     assert result["is_error"]
     sandbox.assert_not_called()
     result = await MCPToolAdapter._execute_named_mcp_call(
-        adapter, connection, "outlook_send_message", {}, None
+        adapter, invocation, "outlook_send_message", {}, None
     )
     assert result["is_error"]
 

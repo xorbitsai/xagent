@@ -767,6 +767,8 @@ def fetch_provider_user_id(
                 "version": composio_apps.QUICKBOOKS_TOOL_VERSION,
             },
         )
+        if status == 403:
+            raise ComposioError("quickbooks_access_denied", rejected=True)
         if (
             status != 200
             or not isinstance(result, dict)
@@ -2004,6 +2006,12 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
         delete_account(config.api_key, account_id)
         if exc.reason == "identity_host_invalid":
             response = _identity_host_invalid_page(app_id)
+        elif exc.reason == "quickbooks_access_denied":
+            response = _page(
+                "QuickBooks access denied",
+                "Check your permissions and choose a QuickBooks Online company you can access.",
+                status_code=403,
+            )
         elif exc.reason == "scope_missing":
             response = _scope_missing_page(app_id)
         elif exc.rejected:
@@ -2261,7 +2269,7 @@ def _store_grant(
     ):
         db.rollback()
         raise _reject("session_epoch_changed_after_exchange", False) from None
-    # Re-check under the owner lock. A read-only reconnect must never
+    # Re-check under the owner lock. A managed reconnect must never
     # silently replace an existing write-capable company connection.
     if flow.app_id == composio_apps.QUICKBOOKS_APP_ID:
         from .services.user_oauth import scoped_user_oauth_query
@@ -2278,10 +2286,10 @@ def _store_grant(
         )
         if previous and composio_apps.QUICKBOOKS_REALM_RE.fullmatch(str(previous)):
             raise _Rejected(
-                "quickbooks_read_only_reconnect",
+                "quickbooks_legacy_reconnect",
                 _page(
                     "QuickBooks connection unchanged",
-                    "The new connection is read-only. Disconnect the existing company first if you want to replace it.",
+                    "The new connection cannot update, void or delete records. Disconnect the existing company first if you want to replace it.",
                     status_code=409,
                 ),
                 flow.actor_flow,
@@ -2324,7 +2332,13 @@ def _store_grant(
                 refresh_token=None,
                 expires_at=None,
                 instance_url=composio_user,
-                scope=None,
+                # CompanyInfo verifies accounting access. Older managed grants
+                # have no recorded scope and stay read-only until reconnected.
+                scope=(
+                    composio_apps.QUICKBOOKS_ACCOUNTING_SCOPE
+                    if flow.app_id == composio_apps.QUICKBOOKS_APP_ID
+                    else None
+                ),
                 email=email,
             )
         )

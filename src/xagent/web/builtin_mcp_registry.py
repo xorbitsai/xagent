@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 QUICKBOOKS_DESCRIPTION = (
     "Connect to QuickBooks Online to view company details, query customers, "
     "invoices and bills, and run reports such as a balance sheet or profit and loss. "
-    "New connections are read-only."
+    "Create customers and invoices, or email invoices with confirmation."
 )
 
 GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"

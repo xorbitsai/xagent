@@ -386,13 +386,16 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
         from .composio_apps import COMPOSIO_APPS, composio_config_present
 
         visible = visible and composio_config_present(COMPOSIO_APPS["quickbooks"])
-        # Refresh only the original 20261207 seed at display time. Preserve
+        # Refresh only the original built-in descriptions at display time. Preserve
         # operator edits and leave the stored definition unchanged.
-        if is_builtin_definition and description == (
+        if is_builtin_definition and description in (
             "Connect to QuickBooks Online to query customers, vendors, invoices, "
             "bills, payments and other records, run reports such as profit and "
             "loss, balance sheet and aged receivables, and create, update, void, "
-            "delete or email records with confirmation."
+            "delete or email records with confirmation.",
+            "Connect to QuickBooks Online to view company details, query customers, "
+            "invoices and bills, and run reports such as a balance sheet or profit and loss. "
+            "New connections are read-only.",
         ):
             description = QUICKBOOKS_DESCRIPTION
 

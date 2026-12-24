@@ -52,13 +52,16 @@ class QuickBooksComposio(FakeComposio):
         super().__init__()
         # The connected account's ``state.val``; a test may replace it.
         self.quickbooks_state: Any = {"realmId": REALM}
+        self.company_status = 200
         self.company_info: Any = {"CompanyInfo": {"Id": "1", "CompanyName": "Acme"}}
 
     def request(self, *, method, url, headers, json, timeout):  # noqa: A002
         path = url[len(composio_auth.COMPOSIO_API_BASE_URL) :]
         if method == "POST" and path == "/tools/execute/QUICKBOOKS_GET_COMPANY_INFO":
             self.calls.append((method, path, json))
-            return _Response(200, {"successful": True, "data": self.company_info})
+            return _Response(
+                self.company_status, {"successful": True, "data": self.company_info}
+            )
         response = super().request(
             method=method, url=url, headers=headers, json=json, timeout=timeout
         )
@@ -367,7 +370,10 @@ def test_the_catalog_shows_quickbooks_only_where_composio_is_configured(
 
     assert shown["is_visible_in_connector"] is (unset is None)
     if unset is None:
-        assert "read-only" in shown["connect_guidance"]["before_connect"]
+        assert (
+            "create customers and invoices"
+            in shown["connect_guidance"]["before_connect"]
+        )
 
 
 @pytest.mark.parametrize("state", [{"realmId": REALM}, {"realm_id": "1234****"}, {}])
@@ -400,7 +406,19 @@ def test_new_grants_always_use_the_verified_account(quickbooks, state):
         provider_user_id=grant.provider_user_id,
     )
     assert "QUICKBOOKS_REALM_ID" not in env
+    # The same account from the previous release had no recorded scope.
     assert env["QUICKBOOKS_READ_ONLY"] == "1"
+    assert "QUICKBOOKS_MANAGED_WRITES" not in env
+    assert grant.scope == "com.intuit.quickbooks.accounting"
+    env = _composio_grant_env(
+        app_id="quickbooks",
+        connected_account_id=account,
+        composio_user_id=grant.instance_url,
+        provider_user_id=grant.provider_user_id,
+        grant_scope=grant.scope,
+    )
+    assert env["QUICKBOOKS_MANAGED_WRITES"] == "1"
+    assert "QUICKBOOKS_READ_ONLY" not in env
 
 
 def test_failed_managed_reconnect_preserves_the_working_account(quickbooks):
@@ -434,7 +452,7 @@ def test_only_live_legacy_grants_block_reconnect(quickbooks, deleted):
         assert replacement.access_token == api.created[-1]
         return
     assert response.status_code == 409
-    assert "read-only" in response.body.decode()
+    assert "cannot update" in response.body.decode()
     (grant,) = _grants(db)
     assert (grant.provider_user_id, grant.access_token) == (REALM, first)
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
@@ -462,4 +480,17 @@ def test_wrong_encryption_key_cannot_replace_a_legacy_grant(quickbooks, monkeypa
     (preserved,) = _grants(db)
     assert (preserved.provider_user_id, preserved.access_token) == (REALM, first)
     assert response.status_code == 409
+    assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]
+
+
+def test_company_permission_refusal_preserves_the_previous_connection(quickbooks):
+    db, user, api = quickbooks
+    assert _connect_actor(db, user, api).status_code == 200
+    first = api.created[-1]
+    api.company_status = 403
+    response = _connect_actor(db, user, api)
+    assert response.status_code == 403
+    assert "company you can access" in response.body.decode()
+    (grant,) = _grants(db)
+    assert grant.access_token == first
     assert api.paths("DELETE") == [f"/connected_accounts/{api.created[-1]}"]

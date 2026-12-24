@@ -47,6 +47,15 @@ const toastErrorMock = vi.hoisted(() => vi.fn())
 const toastInfoMock = vi.hoisted(() => vi.fn())
 const getFileDownloadUrlMock = vi.hoisted(() => vi.fn())
 const fileAccessRequestMock = vi.hoisted(() => vi.fn())
+const connectorApiMock = vi.hoisted(() => ({
+  saveConnector: vi.fn(),
+  skipConnector: vi.fn(),
+  completeConnector: vi.fn(),
+  resumeConnector: vi.fn(),
+  getConnectorState: vi.fn(),
+  testCustomMcpServer: vi.fn(),
+  saveCustomMcpServer: vi.fn(),
+}))
 const appControls = vi.hoisted(() => ({
   filesDisabled: false,
   voiceInputEnabled: true,
@@ -102,8 +111,7 @@ const chatInputProps = vi.hoisted(() => ({
   },
 }))
 
-vi.mock("@/contexts/app-context-chat", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@/contexts/app-context-chat")>(),
+vi.mock("@/contexts/app-context-chat", () => ({
   useApp: () => ({
     state: appState,
     filesDisabled: appControls.filesDisabled,
@@ -268,6 +276,7 @@ vi.mock("@/components/ui/sonner", () => ({ toast: { error: toastErrorMock, info:
 vi.mock("@/components/file/docx-preview-renderer", () => ({ DocxPreviewRenderer: () => null }))
 vi.mock("@/components/file/excel-preview-renderer", () => ({ ExcelPreviewRenderer: () => null }))
 vi.mock("@/components/file/pptx-preview-renderer", () => ({ PptxPreviewRenderer: () => null }))
+vi.mock("@/lib/connector-connect", () => connectorApiMock)
 
 vi.mock("@/components/chat/ChatInput", () => ({
   ChatInput: (props: NonNullable<typeof chatInputProps.current>) => {
@@ -371,6 +380,14 @@ describe("TaskConversationPanel", () => {
     personaAccentColorMock.mockReturnValue(null)
     getFileDownloadUrlMock.mockReset()
     fileAccessRequestMock.mockReset()
+    connectorApiMock.saveConnector.mockReset()
+    connectorApiMock.skipConnector.mockReset()
+    connectorApiMock.completeConnector.mockReset()
+    connectorApiMock.resumeConnector.mockReset()
+    connectorApiMock.getConnectorState.mockReset()
+    connectorApiMock.testCustomMcpServer.mockReset()
+    connectorApiMock.saveCustomMcpServer.mockReset()
+    connectorApiMock.getConnectorState.mockResolvedValue({ state: "pending", tools: [] })
     chatInputProps.current = null
     voiceProps.current = null
     appControls.isConversationResetPending = false
@@ -387,11 +404,17 @@ describe("TaskConversationPanel", () => {
     appControls.taskControlsEnabled = true
     appControls.canStopTask = false
     appControls.stopState = "idle"
+    vi.stubGlobal("ResizeObserver", class {
+      observe() { }
+      unobserve() { }
+      disconnect() { }
+    })
   })
 
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     realChatMessage.enabled = false
     realChatMessage.virtualRenders = 0
     appState.messages = []
@@ -1370,6 +1393,609 @@ describe("TaskConversationPanel", () => {
       JSON.stringify([{ type: "text_input", field: "city", label: "City" }]),
     )
     expect(chatInputProps.current?.currentInteractionRequestId).toBeUndefined()
+  })
+
+  it("keeps the current connector occurrence active when only task state carries it", () => {
+    const prompt = "Connect DeepWiki to continue."
+    const connector = (interactionId: string) => ({
+      type: "connect_connector",
+      field: "connect_connector",
+      label: prompt,
+      interaction_id: interactionId,
+      connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+    })
+    appState.messages = [
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 1000,
+        isResult: true,
+        interactions: [connector("interaction-a")],
+        interactionRequestId: "request-1",
+      },
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 2000 },
+    ]
+    appState.traceEvents = [{
+      event_id: "resumed-trace",
+      event_type: "react_task_start",
+      timestamp: 3000,
+      data: {},
+    }]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [connector("interaction-b")],
+      waitingRequestId: "request-1",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const active = rendered.filter((message) => message.getAttribute("data-active") === "true")
+    expect(active).toHaveLength(1)
+    expect(JSON.parse(active[0].getAttribute("data-interactions") || "[]")).toMatchObject([
+      { interaction_id: "interaction-b" },
+    ])
+    // The retired occurrence stays in history but cannot be acted on.
+    const retired = rendered.find(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    expect(retired).toHaveAttribute("data-active", "false")
+  })
+
+  it("does not repeat the active connector card after a new user turn with no trace yet", () => {
+    const prompt = "Connect DeepWiki to continue."
+    const connector = (interactionId: string) => ({
+      type: "connect_connector",
+      field: "connect_connector",
+      label: prompt,
+      interaction_id: interactionId,
+      connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+    })
+    appState.messages = [
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 1000,
+        isResult: true,
+        interactions: [connector("interaction-a")],
+        interactionRequestId: "request-1",
+      },
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 2000 },
+    ]
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [connector("interaction-a")],
+      waitingRequestId: "request-1",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const cards = screen.getAllByTestId("chat-message").filter(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    expect(cards).toHaveLength(1)
+    expect(cards[0]).toHaveAttribute("data-active", "true")
+  })
+
+  it("keeps the earlier trace before the connector card and the resumed trace after it", () => {
+    const prompt = "Connect DeepWiki to continue."
+    appState.messages = [
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 1000 },
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "before-card", event_type: "react_task_start", timestamp: 1500, data: {} },
+      { event_id: "after-card", event_type: "tool_execution_start", timestamp: 3000, data: { tool_name: "web_search" } },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const cardIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    const traceIndexes = rendered.flatMap((message, index) =>
+      message.getAttribute("data-trace-count") === "1" ? [index] : [],
+    )
+    expect(cardIndex).toBeGreaterThan(-1)
+    expect(traceIndexes).toHaveLength(2)
+    expect(traceIndexes[0]).toBeLessThan(cardIndex)
+    expect(cardIndex).toBeLessThan(traceIndexes[1])
+    expect(rendered[traceIndexes[0]]).toHaveAttribute("data-show-empty-status", "false")
+  })
+
+  it("does not split a connector trace group for a late end alone", () => {
+    const prompt = "Connect DeepWiki to continue."
+    appState.messages = [
+      { id: "user-url", role: "user", content: "https://deepwiki.test/repo", timestamp: 1000 },
+      {
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "before-card", event_type: "react_task_start", timestamp: 1500, data: {} },
+      { event_id: "late-end", event_type: "react_task_end", timestamp: 3000, data: {} },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "DeepWiki",
+      description: "DeepWiki",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const cardIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes('"interaction_id":"interaction-a"'),
+    )
+    const traceIndex = rendered.findIndex(
+      (message) => message.getAttribute("data-trace-count") === "2",
+    )
+    expect(cardIndex).toBeGreaterThan(-1)
+    expect(traceIndex).toBeGreaterThan(-1)
+    expect(traceIndex).toBeLessThan(cardIndex)
+  })
+
+  it.each(["running", "paused", "failed", "completed"])(
+    "does not reactivate an old connector card while the task is %s",
+    (status) => {
+      const prompt = "Connect DeepWiki to continue."
+      appState.messages = [{
+        id: "card-a",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-a",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      }]
+      appState.traceEvents = []
+      appState.currentTask = {
+        id: "42",
+        title: "DeepWiki",
+        description: "DeepWiki",
+        status,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        waitingInteractions: [{
+          type: "connect_connector",
+          field: "connect_connector",
+          label: prompt,
+          interaction_id: "interaction-b",
+          connector: { route: "custom_mcp", name: "DeepWiki", fields: [] },
+        }],
+      }
+
+      render(<TaskConversationPanel mode="embedded-preview" />)
+
+      expect(screen.getAllByTestId("chat-message").every(
+        (message) => message.getAttribute("data-active") === "false",
+      )).toBe(true)
+    },
+  )
+
+  const connectorInteraction = (
+    interactionId: string,
+    prompt: string,
+    route: "mcp" | "custom_mcp" = "custom_mcp",
+  ) => ({
+    type: "connect_connector",
+    field: "connect_connector",
+    label: prompt,
+    interaction_id: interactionId,
+    live_widget: true,
+    connector: route === "custom_mcp"
+      ? { app_id: "acme", name: "Acme", route, logo: {}, fields: [] }
+      : {
+          app_id: "acme",
+          name: "Acme",
+          route,
+          logo: {},
+          what: "orders",
+          key_label: "API key",
+          how: ["Copy the key"],
+          fields: [{ key: "api_key", label: "API key", secret: true }],
+        },
+  })
+
+  it("keeps a snapshot-restored connector card mounted while its save resolves after resume", async () => {
+    const prompt = "Connect Acme to continue."
+    const interaction = connectorInteraction("interaction-save", prompt, "mcp")
+    realChatMessage.enabled = true
+    appState.messages = []
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Acme",
+      description: "Acme",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [interaction],
+      waitingRequestId: "request-save",
+    }
+    let resolveSave!: (value: unknown) => void
+    connectorApiMock.saveConnector.mockReturnValue(new Promise((resolve) => {
+      resolveSave = resolve
+    }))
+
+    const view = render(<TaskConversationPanel mode="page" />)
+    expect(screen.getAllByTestId("connector-connect-card")).toHaveLength(1)
+
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "secret" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "connector.connect.save" }))
+    expect(connectorApiMock.saveConnector).toHaveBeenCalledWith(
+      "interaction-save",
+      "acme",
+      { api_key: "secret" },
+    )
+
+    // The host settles the card and resumes the task before replying to Save.
+    appState.currentTask = {
+      ...appState.currentTask,
+      status: "running",
+      waitingQuestion: undefined,
+      waitingInteractions: undefined,
+      waitingRequestId: undefined,
+    }
+    view.rerender(<TaskConversationPanel mode="page" />)
+    expect(screen.getAllByTestId("connector-connect-card")).toHaveLength(1)
+
+    await act(async () => resolveSave({
+      state: "connected",
+      errorCode: null,
+      errorField: null,
+      secretMasked: "•••• 1234",
+      scope: "local",
+      agentName: "Acme",
+      tools: [{ name: "list_orders", label: "List orders" }],
+      taskResumed: true,
+    }))
+
+    expect(await screen.findByText("List orders")).toBeInTheDocument()
+    expect(screen.getAllByTestId("connector-connect-card")).toHaveLength(1)
+  })
+
+  it("reconciles a late connector question into the snapshot card's row", () => {
+    const prompt = "Connect Acme to continue."
+    const interaction = connectorInteraction("interaction-late", prompt)
+    appState.messages = []
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Acme",
+      description: "Acme",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [interaction],
+      waitingRequestId: "request-late",
+    }
+
+    const view = render(<TaskConversationPanel mode="page" />)
+    const initialCards = screen.getAllByTestId("chat-message").filter(
+      (message) => message.getAttribute("data-interactions")?.includes("interaction-late"),
+    )
+    expect(initialCards).toHaveLength(1)
+    expect(initialCards[0]).toHaveAttribute("data-active", "true")
+
+    appState.messages = [{
+      id: "late-question",
+      role: "assistant",
+      content: prompt,
+      timestamp: 1500,
+      isResult: true,
+      interactions: [interaction],
+      interactionRequestId: "request-late",
+    }]
+    view.rerender(<TaskConversationPanel mode="page" />)
+
+    const cards = screen.getAllByTestId("chat-message").filter(
+      (message) => message.getAttribute("data-interactions")?.includes("interaction-late"),
+    )
+    expect(cards).toHaveLength(1)
+    expect(cards[0]).toHaveAttribute("data-active", "true")
+    expect(cards[0]).toBe(initialCards[0])
+  })
+
+  it("does not persist a connector card restored only from an old trace", () => {
+    const prompt = "Connect Acme to continue."
+    const interaction = connectorInteraction("interaction-old-trace", prompt)
+    realChatMessage.enabled = true
+    appState.messages = []
+    appState.traceEvents = [{
+      event_id: "old-question",
+      event_type: "agent_message",
+      timestamp: 1500,
+      data: {
+        message: prompt,
+        expect_response: true,
+        metadata: { interactions: [interaction] },
+      },
+    }]
+    appState.currentTask = {
+      id: "42",
+      title: "Acme",
+      description: "Acme",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+      waitingQuestion: prompt,
+    }
+
+    const view = render(<TaskConversationPanel mode="page" />)
+    expect(screen.queryAllByTestId("connector-connect-card")).toHaveLength(0)
+
+    appState.currentTask = {
+      ...appState.currentTask,
+      status: "running",
+      waitingQuestion: undefined,
+    }
+    view.rerender(<TaskConversationPanel mode="page" />)
+
+    expect(screen.queryAllByTestId("connector-connect-card")).toHaveLength(0)
+  })
+
+  it("does not carry a snapshot connector card across a task switch", () => {
+    const prompt = "Connect Acme to continue."
+    appState.messages = []
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Acme",
+      description: "Acme",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+      waitingQuestion: prompt,
+      waitingInteractions: [connectorInteraction("interaction-task-42", prompt)],
+      waitingRequestId: "request-42",
+    }
+
+    const view = render(<TaskConversationPanel mode="page" />)
+    expect(screen.getByText(prompt)).toBeInTheDocument()
+
+    appState.taskId = 99
+    appState.currentTask = {
+      id: "99",
+      title: "Other",
+      description: "Other",
+      status: "running",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:20Z",
+    }
+    view.rerender(<TaskConversationPanel mode="page" />)
+
+    expect(screen.queryByText(prompt)).not.toBeInTheDocument()
+  })
+
+  it("keeps one process segment per connector card and pins a settlement to its original call", () => {
+    const promptA = "Connect A to continue."
+    const promptB = "Connect B to continue."
+    appState.messages = [
+      { id: "user-url", role: "user", content: "start", timestamp: 1000 },
+      {
+        id: "card-a",
+        role: "assistant",
+        content: promptA,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [connectorInteraction("interaction-a", promptA)],
+      },
+      {
+        id: "card-b",
+        role: "assistant",
+        content: promptB,
+        timestamp: 4000,
+        isResult: true,
+        interactions: [connectorInteraction("interaction-b", promptB)],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "original-start", event_type: "react_task_start", timestamp: 1400, data: {} },
+      {
+        event_id: "call-start",
+        event_type: "tool_execution_start",
+        timestamp: 1500,
+        data: { invocation_id: "inv-1", tool_name: "find_app_connection" },
+      },
+      {
+        event_id: "call-wait",
+        event_type: "tool_execution_end",
+        timestamp: 1800,
+        data: { invocation_id: "inv-1", tool_name: "find_app_connection", result: { status: "waiting_for_user" } },
+      },
+      { event_id: "resume-a", event_type: "react_task_start", timestamp: 2500, data: {} },
+      {
+        event_id: "next-work",
+        event_type: "tool_execution_start",
+        timestamp: 2600,
+        data: { invocation_id: "inv-2", tool_name: "web_search" },
+      },
+      {
+        event_id: "settle-start",
+        event_type: "tool_execution_start",
+        timestamp: 3000,
+        data: { invocation_id: "inv-1", settlement_delivery: true, tool_name: "find_app_connection" },
+      },
+      {
+        event_id: "settle-end",
+        event_type: "tool_execution_end",
+        timestamp: 3100,
+        data: {
+          invocation_id: "inv-1",
+          settlement_delivery: true,
+          tool_name: "find_app_connection",
+          result: { success: true, status: "connected" },
+        },
+      },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "A and B",
+      description: "A and B",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    const rendered = screen.getAllByTestId("chat-message")
+    const cardA = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes("interaction-a"),
+    )
+    const cardB = rendered.findIndex(
+      (message) => message.getAttribute("data-interactions")?.includes("interaction-b"),
+    )
+    const processRows = rendered.flatMap((message, index) => {
+      const count = Number(message.getAttribute("data-trace-count") || 0)
+      return count > 0 ? [{ index, count, message }] : []
+    })
+    expect(processRows).toHaveLength(2)
+    expect(cardA).toBeGreaterThan(processRows[0].index)
+    expect(cardA).toBeLessThan(processRows[1].index)
+    expect(processRows[1].index).toBeLessThan(cardB)
+    expect(processRows[0].count).toBe(5)
+    expect(processRows[1].count).toBe(2)
+    expect(processRows[1].message).toHaveAttribute("data-process-status", "completed")
+    expect(processRows[1].message).toHaveAttribute("data-show-empty-status", "false")
+  })
+
+  it("renders one terminal settlement action with the real trace renderer", () => {
+    const prompt = "Connect Acme to continue."
+    realChatMessage.enabled = true
+    appState.messages = [
+      { id: "user-url", role: "user", content: "start", timestamp: 1000 },
+      {
+        id: "card-acme",
+        role: "assistant",
+        content: prompt,
+        timestamp: 2000,
+        isResult: true,
+        interactions: [connectorInteraction("interaction-acme", prompt)],
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "original-start", event_type: "react_task_start", timestamp: 1400, data: {} },
+      {
+        event_id: "call-start",
+        event_type: "tool_execution_start",
+        timestamp: 1500,
+        data: { invocation_id: "inv-1", tool_name: "find_app_connection" },
+      },
+      {
+        event_id: "call-wait",
+        event_type: "tool_execution_end",
+        timestamp: 1800,
+        data: { invocation_id: "inv-1", tool_name: "find_app_connection", result: { status: "waiting_for_user" } },
+      },
+      { event_id: "resume", event_type: "react_task_start", timestamp: 2100, data: {} },
+      {
+        event_id: "settle-start",
+        event_type: "tool_execution_start",
+        timestamp: 3000,
+        data: { invocation_id: "inv-1", settlement_delivery: true, tool_name: "find_app_connection" },
+      },
+      {
+        event_id: "settle-end",
+        event_type: "tool_execution_end",
+        timestamp: 3100,
+        data: {
+          invocation_id: "inv-1",
+          settlement_delivery: true,
+          tool_name: "find_app_connection",
+          result: { success: true, status: "connected" },
+        },
+      },
+    ]
+    appState.currentTask = {
+      id: "42",
+      title: "Acme",
+      description: "Acme",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:10Z",
+    }
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    expect(screen.getAllByTestId("connector-connect-card")).toHaveLength(1)
+    expect(screen.getByText(prompt)).toBeInTheDocument()
+    expect(screen.queryByText("Find App Connection")).not.toBeInTheDocument()
+    expect(screen.getByText("traceEventRenderer.thoughtProcess")).toBeInTheDocument()
+
+    // A completed process is collapsed on replay; open it to inspect its steps.
+    fireEvent.click(screen.getByRole("button", { name: "traceEventRenderer.showProcess" }))
+
+    expect(screen.getAllByText("traceEventRenderer.executeTool")).toHaveLength(1)
+    expect(screen.queryByText("traceEventRenderer.toolExecutionFinished")).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /traceEventRenderer.executeTool/ }))
+
+    expect(screen.getByText("traceEventRenderer.output")).toBeInTheDocument()
+    expect(screen.getByText(/"status": "connected"/)).toBeInTheDocument()
+    expect(screen.queryByText(/"status": "waiting_for_user"/)).not.toBeInTheDocument()
+    expect(screen.queryByText("agent.layout.status.waiting_for_user")).not.toBeInTheDocument()
   })
 
   it("shows history loading before waiting-for-user content while history is loading", () => {

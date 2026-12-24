@@ -71,6 +71,15 @@ class FindAppConnectionResult(BaseModel):
 
 _CONTROL_KEYS = frozenset({"success", "status", "message", "is_error"})
 
+# The connect card is a host surface, so the model must not guess its state.
+# Keep the exact guidance in the successful settlement too: a forced
+# final-answer turn may retain only tool results, not this tool's schema.
+_CONNECTED_CARD_UI_GUIDANCE = (
+    "After a card succeeds, report the app as connected and do not infer "
+    "whether a card is visible, absent or stale."
+)
+_CONNECTED_SETTLEMENT_MESSAGE = f"The app is connected. {_CONNECTED_CARD_UI_GUIDANCE}"
+
 
 def _host_fields(data: Mapping[str, Any] | None) -> dict[str, Any]:
     """Host-supplied result data minus every key the tool result is judged by.
@@ -111,9 +120,16 @@ class FindAppConnectionTool(AbstractBaseTool):
         return (
             "Use when the user needs an app or data source that none of your "
             "current tools covers. Looks for an approved app and, if the user "
-            "has not connected it yet, shows them a card to connect it. Never "
-            "ask the user to paste keys or secrets into the chat. After the "
-            "card is completed the connected app's tools become available."
+            "has not connected it yet, shows them a connect card. The card "
+            "itself collects the address and credentials with the user's "
+            "consent. Never ask the user to paste a URL, key or secret into "
+            "the chat and never use chat text to prefill or save the card. "
+            "If a card is pending and the user needs help, issue a fresh card "
+            "when the app is not connected rather than pointing them at UI you "
+            "cannot verify is visible or current. If the app is already "
+            "connected, report that instead of showing a card. "
+            f"{_CONNECTED_CARD_UI_GUIDANCE} The connected app's tools then "
+            "become available."
         )
 
     def args_type(self) -> Type[BaseModel]:
@@ -234,7 +250,7 @@ class FindAppConnectionTool(AbstractBaseTool):
                     **_host_fields(state.result),
                     "success": True,
                     "status": "connected",
-                    "message": "The app is connected.",
+                    "message": _CONNECTED_SETTLEMENT_MESSAGE,
                 }
             )
         if state.status == "skipped":

@@ -41,9 +41,11 @@ interface Props {
    * through the normal event stream.
    */
   pending: boolean
+  /** The host reported this connector connected (now or on restore). */
+  onConnected?: () => void
 }
 
-export function ConnectorConnectCard({ connector, pending }: Props) {
+export function ConnectorConnectCard({ connector, pending, onConnected }: Props) {
   const { t } = useI18n()
   const errorId = useId()
   const [state, setState] = useState<ConnectorCardState>("idle")
@@ -65,6 +67,10 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
   const actedRef = useRef(false)
   const mountedRef = useRef(true)
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
+  // A parent passes this inline, so read it through a ref: the restore effect
+  // keys only on the interaction id and must not re-read on every render.
+  const onConnectedRef = useRef(onConnected)
+  onConnectedRef.current = onConnected
 
   // Reload: restore the card from the server record. Failure here is not an error state.
   useEffect(() => {
@@ -75,7 +81,7 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
         if (res.state === "unavailable") {
           setState("unavailable")
         } else if (res.state === "connected") {
-          setResult(res); setState("connected"); setNeedsContinue(res.taskResumed !== true)
+          setResult(res); setState("connected"); onConnectedRef.current?.(); setNeedsContinue(res.taskResumed !== true)
         } else if (res.state === "skipped") {
           setState("skipped"); setNeedsContinue(res.taskResumed !== true)
         }
@@ -173,6 +179,7 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
       } else if (res.state === "connected") {
         setResult(res)
         setState("connected")
+        onConnectedRef.current?.()
         setNeedsContinue(res.taskResumed !== true)
       } else {
         setNativeError("connector.connect.nativeNotReady")
@@ -257,7 +264,7 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
         onActed={() => { actedRef.current = true; setSkipError(false); setFailure(null); setState("saving") }}
         onEdited={() => { setFailure(null); setState((cur) => (cur === "failed" ? "idle" : cur)) }}
         onUnavailable={() => setState("unavailable")}
-        onSaved={(res) => { setResult(res); setState("connected"); setNeedsContinue(res.taskResumed !== true) }}
+        onSaved={(res) => { setResult(res); setState("connected"); onConnectedRef.current?.(); setNeedsContinue(res.taskResumed !== true) }}
         onSaveFailed={(code) => { setFailure({ code, field: null }); setState("failed") }}
       />
       {failure && errorText && <p role="alert" className="mb-0 mt-[8px] text-[11.5px] text-[#C0322E]">{errorText}</p>}

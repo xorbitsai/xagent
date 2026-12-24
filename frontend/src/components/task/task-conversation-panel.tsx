@@ -21,12 +21,15 @@ import { Button } from "@/components/ui/button"
 import { toast } from "@/components/ui/sonner"
 import {
   useApp,
+  type Interaction,
   type SessionAttachmentsConfig,
   type TaskAutoResume,
+  type Task,
 } from "@/contexts/app-context-chat"
 import { useFileAccess } from "@/contexts/file-access-context"
 import { useI18n, type Translate } from "@/contexts/i18n-context"
 import { isStreamingFinalAnswerMessage } from "@/lib/streaming-final-answer"
+import { connectorOccurrenceIdentity } from "@/lib/connector-occurrence"
 import {
   cancelTaskAutoResume,
   type CancelTaskAutoResumeFailure,
@@ -100,6 +103,10 @@ interface TaskConversationPanelProps {
 
 type CombinedItem = {
   id: string
+  // The React identity of a row. Connector cards use their occurrence identity
+  // so a snapshot-restored card and the real message that later represents it
+  // keep the same component mounted.
+  timelineKey?: string
   role: "user" | "assistant"
   content: string | React.ReactNode
   rawContent?: string
@@ -115,6 +122,18 @@ type CombinedItem = {
   showInterruptedStatus?: boolean
   timelineOrder?: number
   isSystemNotice?: boolean
+}
+
+// A connector card restored from the task snapshot, before (or without) a
+// matching transcript row. It stays in the timeline for the rest of the task
+// so a resume cannot unmount the card while its save is in flight.
+type SnapshotWaitingCard = {
+  taskId: string
+  identity: string
+  interactions: Interaction[]
+  prompt: string | null
+  requestId?: string
+  timestamp: number
 }
 
 // Notice text for a task a system interruption paused, by its reason.
@@ -240,7 +259,38 @@ const isWorkforceAgentToolTraceEvent = (event: unknown): boolean => {
   return isAgentDelegationToolName(toolName)
 }
 
-const findWaitingPrompt = (currentTask: any, traceEvents: any[]) => {
+type WaitingTraceEvent = {
+  event_type?: unknown
+  timestamp?: unknown
+  data?: unknown
+}
+
+type WaitingTraceData = {
+  expect_response?: unknown
+  message?: unknown
+  content?: unknown
+  metadata?: { interactions?: unknown }
+  result?: {
+    status?: unknown
+    message?: unknown
+    interactions?: unknown
+  }
+}
+
+const waitingTraceData = (event: WaitingTraceEvent): WaitingTraceData | undefined => (
+  event.data && typeof event.data === "object"
+    ? event.data as WaitingTraceData
+    : undefined
+)
+
+const waitingInteractionsFrom = (value: unknown): Interaction[] | undefined => (
+  Array.isArray(value) && value.length > 0 ? value as Interaction[] : undefined
+)
+
+const findWaitingPrompt = (
+  currentTask: Task | null | undefined,
+  traceEvents: readonly WaitingTraceEvent[],
+) => {
   if (currentTask?.status !== "waiting_for_user") {
     return null
   }
@@ -250,15 +300,16 @@ const findWaitingPrompt = (currentTask: any, traceEvents: any[]) => {
 
   for (let i = traceEvents.length - 1; i >= 0; i--) {
     const event = traceEvents[i]
+    const data = waitingTraceData(event)
     if (event.event_type === "agent_message") {
-      const expectsResponse = event.data?.expect_response === true
-      const message = event.data?.message || event.data?.content
+      const expectsResponse = data?.expect_response === true
+      const message = data?.message || data?.content
       if (expectsResponse && typeof message === "string" && message.trim()) {
         return message
       }
     }
     if (event.event_type === "react_task_end") {
-      const result = event.data?.result
+      const result = data?.result
       if (result?.status === "waiting_for_user" && typeof result.message === "string" && result.message.trim()) {
         return result.message
       }
@@ -268,7 +319,10 @@ const findWaitingPrompt = (currentTask: any, traceEvents: any[]) => {
   return null
 }
 
-const findWaitingInteractions = (currentTask: any, traceEvents: any[]) => {
+const findWaitingInteractions = (
+  currentTask: Task | null | undefined,
+  traceEvents: readonly WaitingTraceEvent[],
+): Interaction[] | undefined => {
   if (currentTask?.status !== "waiting_for_user") {
     return undefined
   }
@@ -283,21 +337,43 @@ const findWaitingInteractions = (currentTask: any, traceEvents: any[]) => {
 
   for (let i = traceEvents.length - 1; i >= 0; i--) {
     const event = traceEvents[i]
+    const data = waitingTraceData(event)
     if (event.event_type === "agent_message") {
-      const expectsResponse = event.data?.expect_response === true
-      const interactions = event.data?.metadata?.interactions
-      if (expectsResponse && Array.isArray(interactions) && interactions.length > 0) {
+      const expectsResponse = data?.expect_response === true
+      const interactions = waitingInteractionsFrom(data?.metadata?.interactions)
+      if (expectsResponse && interactions) {
         return interactions
       }
     }
     if (event.event_type === "react_task_end") {
-      const interactions = event.data?.result?.interactions
-      if (Array.isArray(interactions) && interactions.length > 0) {
+      const interactions = waitingInteractionsFrom(data?.result?.interactions)
+      if (interactions) {
         return interactions
       }
     }
   }
 
+  return undefined
+}
+
+const findWaitingEventTimestamp = (
+  traceEvents: readonly WaitingTraceEvent[],
+  identity: string,
+): number | undefined => {
+  for (let i = traceEvents.length - 1; i >= 0; i--) {
+    const event = traceEvents[i]
+    const data = waitingTraceData(event)
+    const interactions =
+      event.event_type === "agent_message" && data?.expect_response === true
+        ? data?.metadata?.interactions
+        : event.event_type === "react_task_end"
+          ? data?.result?.interactions
+          : undefined
+    if (connectorOccurrenceIdentity(interactions) === identity) {
+      const timestamp = toTimestampMs(event.timestamp)
+      if (timestamp > 0) return timestamp
+    }
+  }
   return undefined
 }
 
@@ -367,6 +443,7 @@ export function TaskConversationPanel({
   const [leftWidth, setLeftWidth] = useState(50)
   const [isDragging, setIsDragging] = useState(false)
   const [isCancellingAutoResume, setIsCancellingAutoResume] = useState(false)
+  const [snapshotWaitingCards, setSnapshotWaitingCards] = useState<SnapshotWaitingCard[]>([])
   const messagesEndRef = useRef<HTMLDivElement>(null)
   // The orb belongs to this composer only when it can run a call itself.
   const voiceCall = useVoiceCallView()
@@ -500,18 +577,175 @@ export function TaskConversationPanel({
       lastMessageItem.status === "failed"
     )
 
+  const waitingPrompt = useMemo(
+    () => findWaitingPrompt(state.currentTask, managerTraceEvents),
+    [managerTraceEvents, state.currentTask]
+  )
+  const waitingInteractions = useMemo(
+    () => findWaitingInteractions(state.currentTask, managerTraceEvents),
+    [managerTraceEvents, state.currentTask]
+  )
+  const waitingConnectorIdentity = useMemo(
+    () => connectorOccurrenceIdentity(waitingInteractions),
+    [waitingInteractions]
+  )
+  // The authoritative task snapshot is the only source allowed to restore a
+  // connector card with no transcript row. Only its explicit waiting
+  // interactions count: a trace-derived waiting occurrence is history, not a
+  // live card the panel may persist. The restored row belongs to this task
+  // while its save is in flight, including after waiting_for_user ends.
+  const currentSnapshotWaitingCard = useMemo<SnapshotWaitingCard | null>(() => {
+    const currentTask = state.currentTask
+    if (
+      !currentTask
+      || state.taskId === null
+      || currentTask.id !== String(state.taskId)
+      || currentTask.status !== "waiting_for_user"
+      || state.isHistoryLoading
+      || state.isReplaying
+    ) {
+      return null
+    }
+    const interactions = currentTask.waitingInteractions?.length
+      ? currentTask.waitingInteractions
+      : undefined
+    const identity = connectorOccurrenceIdentity(interactions)
+    if (!interactions || !identity) {
+      return null
+    }
+    const timestamp = findWaitingEventTimestamp(
+      managerTraceEvents,
+      identity,
+    ) || toTimestampMs(currentTask.updatedAt) || toTimestampMs(currentTask.createdAt)
+    return {
+      taskId: String(state.taskId),
+      identity,
+      interactions,
+      prompt: waitingPrompt,
+      requestId: currentTask.waitingRequestId,
+      timestamp,
+    }
+  }, [
+    managerTraceEvents,
+    state.currentTask,
+    state.isHistoryLoading,
+    state.isReplaying,
+    state.taskId,
+    waitingPrompt,
+  ])
+
+  const transcriptConnectorIdentities = useMemo(() => {
+    const identities = new Set<string>()
+    for (const item of messageItems) {
+      if (item.role !== "assistant") continue
+      const identity = connectorOccurrenceIdentity(item.interactions)
+      if (identity) identities.add(identity)
+    }
+    return identities
+  }, [messageItems])
+
+  useEffect(() => {
+    if (state.taskId === null) {
+      setSnapshotWaitingCards((previous) => (previous.length === 0 ? previous : []))
+      return
+    }
+    const taskId = String(state.taskId)
+    setSnapshotWaitingCards((previous) => {
+      const kept = previous.filter(
+        (card) => card.taskId === taskId && !transcriptConnectorIdentities.has(card.identity),
+      )
+      const nextCard =
+        currentSnapshotWaitingCard
+        && !transcriptConnectorIdentities.has(currentSnapshotWaitingCard.identity)
+          ? currentSnapshotWaitingCard
+          : null
+      if (!nextCard) {
+        return kept.length === previous.length ? previous : kept
+      }
+      const existingIndex = kept.findIndex(
+        (card) => card.identity === nextCard.identity,
+      )
+      if (existingIndex >= 0) {
+        const existing = kept[existingIndex]
+        if (
+          existing.timestamp === nextCard.timestamp
+          && existing.prompt === nextCard.prompt
+          && existing.requestId === nextCard.requestId
+          && existing.interactions === nextCard.interactions
+        ) {
+          return previous
+        }
+        return kept.map((card, index) =>
+          index === existingIndex ? nextCard : card,
+        )
+      }
+      return [...kept, nextCard]
+    })
+  }, [currentSnapshotWaitingCard, state.taskId, transcriptConnectorIdentities])
+
   const timelineItems = useMemo<CombinedItem[]>(() => {
+    const taskId = state.taskId === null ? null : String(state.taskId)
     const sortedMessages = [...messageItems].sort((a, b) => a.timestamp - b.timestamp)
-    const items: CombinedItem[] = sortedMessages.map((item, index) => ({
-      ...item,
-      traceEvents: undefined,
-      timelineOrder: index * 2 + 1,
-    }))
+    const baseItems: CombinedItem[] = sortedMessages.map((item, index) => {
+      const identity = item.role === "assistant"
+        ? connectorOccurrenceIdentity(item.interactions)
+        : undefined
+      return {
+        ...item,
+        traceEvents: undefined,
+        timelineKey: identity && taskId ? `connector-card-${taskId}-${identity}` : undefined,
+        timelineOrder: index * 2 + 1,
+      }
+    })
+
+    // A connector occurrence is one card. Keep the newest real row when a
+    // replay or late delivery repeats it.
+    const latestRealCardIdByIdentity = new Map<string, string>()
+    for (const item of baseItems) {
+      if (item.role !== "assistant") continue
+      const identity = connectorOccurrenceIdentity(item.interactions)
+      if (identity) latestRealCardIdByIdentity.set(identity, item.id)
+    }
+    const realCardIdentities = new Set(latestRealCardIdByIdentity.keys())
+    const renderableBaseItems = realCardIdentities.size === 0
+      ? baseItems
+      : baseItems.filter((item) => {
+        if (item.role !== "assistant") return true
+        const identity = connectorOccurrenceIdentity(item.interactions)
+        return !identity || latestRealCardIdByIdentity.get(identity) === item.id
+      })
+
+    const snapshotCardsByIdentity = new Map<string, SnapshotWaitingCard>()
+    snapshotWaitingCards
+      .filter((card) => taskId !== null && card.taskId === taskId)
+      .forEach((card) => snapshotCardsByIdentity.set(card.identity, card))
+    if (currentSnapshotWaitingCard) {
+      snapshotCardsByIdentity.set(
+        currentSnapshotWaitingCard.identity,
+        currentSnapshotWaitingCard,
+      )
+    }
+    const snapshotItems: CombinedItem[] = Array.from(snapshotCardsByIdentity.values())
+      .filter((card) => !realCardIdentities.has(card.identity))
+      .map((card, index) => ({
+        id: `waiting-card-${card.taskId}-${card.identity}`,
+        timelineKey: `connector-card-${card.taskId}-${card.identity}`,
+        role: "assistant",
+        content: card.prompt,
+        timestamp: card.timestamp,
+        interactions: card.interactions,
+        interactionRequestId: card.requestId,
+        showEmptyStatus: false,
+        timelineOrder: (sortedMessages.length + index) * 2 + 1,
+      }))
+
+    const items: CombinedItem[] = [...renderableBaseItems, ...snapshotItems]
 
     type TimelineProcessEvent = {
       event_id?: string
       event_type?: string
       timestamp?: unknown
+      data?: Record<string, unknown>
       [key: string]: unknown
     }
 
@@ -543,11 +777,42 @@ export function TaskConversationPanel({
 
     const processEvents = Array.from(processEventsById.values())
     if (processEvents.length === 0) {
+      items.sort(
+        (a, b) =>
+          a.timestamp - b.timestamp ||
+          (a.timelineOrder ?? Number.MAX_SAFE_INTEGER) -
+          (b.timelineOrder ?? Number.MAX_SAFE_INTEGER)
+      )
       return items
     }
 
     const userTurnAnchors = getUserTimelineAnchors(sortedMessages)
     const userTurnCount = userTurnAnchors.length
+
+    type ConnectorBoundary = {
+      key: string
+      timestamp: number
+    }
+    const boundariesByGroup = new Map<number, ConnectorBoundary[]>()
+    items.forEach((item) => {
+      if (item.role !== "assistant") return
+      const identity = connectorOccurrenceIdentity(item.interactions)
+      if (!identity) return
+      const groupIndex =
+        item.timestamp > 0
+          ? getProcessGroupIndex(userTurnAnchors, item.timestamp)
+          : userTurnCount
+      const boundary: ConnectorBoundary = {
+        key: item.timelineKey || identity,
+        timestamp: item.timestamp,
+      }
+      const group = boundariesByGroup.get(groupIndex) || []
+      group.push(boundary)
+      boundariesByGroup.set(groupIndex, group)
+    })
+    boundariesByGroup.forEach((boundaries) => {
+      boundaries.sort((a, b) => a.timestamp - b.timestamp || a.key.localeCompare(b.key))
+    })
 
     const processGroups = new Map<number, TimelineProcessEvent[]>()
     processEvents.forEach((event) => {
@@ -563,11 +828,115 @@ export function TaskConversationPanel({
       processGroups.set(groupIndex, group)
     })
 
-    const groupEntries = Array.from(processGroups.entries()).sort((a, b) => a[0] - b[0])
+    const rawGroupEntries = Array.from(processGroups.entries()).sort((a, b) => a[0] - b[0])
     const latestGroupIndex =
-      groupEntries.length > 0 ? groupEntries[groupEntries.length - 1][0] : -1
+      rawGroupEntries.length > 0 ? rawGroupEntries[rawGroupEntries.length - 1][0] : -1
 
-    groupEntries.forEach(([groupIndex, events]) => {
+    type ProcessGroupSegment = {
+      groupIndex: number
+      events: TimelineProcessEvent[]
+      boundaryBefore?: ConnectorBoundary
+      startsAfterLatestCard: boolean
+    }
+
+    const groupEntries: ProcessGroupSegment[] = []
+    rawGroupEntries.forEach(([groupIndex, events]) => {
+      const boundaries = boundariesByGroup.get(groupIndex) || []
+      // A turn with no connector card keeps its events exactly as replayed;
+      // there is nothing to split around and reordering could change a trace.
+      if (boundaries.length === 0) {
+        groupEntries.push({
+          groupIndex,
+          events,
+          startsAfterLatestCard: true,
+        })
+        return
+      }
+
+      const ordered = events
+        .map((event) => {
+          const eventTime = toTimestampMs(event.timestamp)
+          return { event, eventTime }
+        })
+        .sort((a, b) => a.eventTime - b.eventTime)
+
+      const segments: TimelineProcessEvent[][] = [[]]
+      const boundaryBeforeSegment: Array<ConnectorBoundary | undefined> = [undefined]
+      // A settlement reopens the call it belongs to. Pin every event carrying
+      // the same invocation id to the segment that first carried that call, so
+      // a post-card START/END pair never becomes a second renderer/action.
+      const invocationSegments = new Map<string, number>()
+      let nextBoundaryIndex = 0
+
+      for (const { event, eventTime } of ordered) {
+        const data = event.data && typeof event.data === "object" ? event.data : undefined
+        const invocationId = typeof data?.invocation_id === "string" && data.invocation_id
+          ? data.invocation_id
+          : undefined
+        const pinnedSegment = invocationId
+          ? invocationSegments.get(invocationId)
+          : undefined
+
+        let segmentIndex: number
+        if (pinnedSegment !== undefined) {
+          segmentIndex = pinnedSegment
+        } else {
+          // Cross every card before this event, but commit the pointer only
+          // when a genuine start opens a segment. A lone late end stays with
+          // the work it closes and must not consume the next card.
+          let crossedBoundary: ConnectorBoundary | undefined
+          let crossedBoundaryIndex = nextBoundaryIndex
+          while (
+            crossedBoundaryIndex < boundaries.length
+            && boundaries[crossedBoundaryIndex].timestamp < eventTime
+          ) {
+            crossedBoundary = boundaries[crossedBoundaryIndex]
+            crossedBoundaryIndex += 1
+          }
+          const startsNewWork =
+            event.event_type === "react_task_start"
+            || event.event_type === "task_start_react"
+            || event.event_type === "tool_execution_start"
+          if (crossedBoundary && startsNewWork) {
+            segments.push([])
+            boundaryBeforeSegment.push(crossedBoundary)
+            nextBoundaryIndex = crossedBoundaryIndex
+            segmentIndex = segments.length - 1
+          } else {
+            // A start before the next card is still the same resumed segment:
+            // react -> tool, or two starts in the same stretch of work.
+            segmentIndex = segments.length - 1
+          }
+        }
+
+        if (invocationId !== undefined && !invocationSegments.has(invocationId)) {
+          invocationSegments.set(invocationId, segmentIndex)
+        }
+        segments[segmentIndex].push(event)
+      }
+
+      const latestBoundary = boundaries[boundaries.length - 1]
+      segments.forEach((segmentEvents, segmentIndex) => {
+        if (segmentEvents.length === 0) return
+        const firstTimestamp = segmentEvents
+          .map((event) => toTimestampMs(event.timestamp))
+          .find((timestamp) => timestamp > 0)
+        groupEntries.push({
+          groupIndex,
+          events: segmentEvents,
+          boundaryBefore: boundaryBeforeSegment[segmentIndex],
+          startsAfterLatestCard: firstTimestamp !== undefined
+            && firstTimestamp > latestBoundary.timestamp,
+        })
+      })
+    })
+
+    groupEntries.forEach(({
+      groupIndex,
+      events,
+      boundaryBefore,
+      startsAfterLatestCard,
+    }) => {
       if (events.length === 0) {
         return
       }
@@ -580,19 +949,24 @@ export function TaskConversationPanel({
       let groupTimestamp = validEventTimes.length
         ? Math.min(...validEventTimes)
         : 0
-      // A process group belongs after the user turn it was anchored to; never
+      // A process segment belongs after the user turn it was anchored to; never
       // let it sort above that turn's message (fixes replay ordering).
       const anchor = userTurnAnchors[groupIndex - 1]
       if (anchor && groupTimestamp <= anchor.timestamp) {
         groupTimestamp = anchor.timestamp + 1
       }
-      const firstEvent = events[0]
+      if (boundaryBefore && groupTimestamp <= boundaryBefore.timestamp) {
+        groupTimestamp = boundaryBefore.timestamp + 1
+      }
       const shouldShowEmptyStatus =
         !hasFinalAssistantMessage &&
         groupIndex === latestGroupIndex &&
-        groupIndex >= userTurnCount
+        groupIndex >= userTurnCount &&
+        startsAfterLatestCard
       const isCurrentTurnGroup =
-        groupIndex >= userTurnCount && groupIndex === latestGroupIndex
+        groupIndex >= userTurnCount &&
+        groupIndex === latestGroupIndex &&
+        startsAfterLatestCard
       const inferredProcessStatus = resolveTraceProcessStatus({ traceEvents: events })
       // A turn the visitor stopped is recorded by the id of the user message
       // that opened it (the group's anchor). That record outranks both the
@@ -614,13 +988,19 @@ export function TaskConversationPanel({
             processStatus: state.currentTask?.status,
             traceEvents: events,
           })
-        // A later user turn closes this process group. If the old trace has no
-        // terminal event (for example, a server restart interrupted a nested
-        // Agent call), do not leave it spinning forever after replay.
+        // A later user turn, or a later card in the same turn, closes this
+        // process segment. If the old trace has no terminal event (for example,
+        // a server restart interrupted a nested Agent call), do not leave it
+        // spinning forever after replay.
         : inferredProcessStatus || "completed"
 
+      const firstEvent = events[0]
+      const processIdentity = boundaryBefore?.key
+        ?? `${groupIndex}-${firstEvent?.event_id || groupTimestamp}`
+      const processItemKey = `process-${processIdentity}`
       items.push({
-        id: `process-${groupIndex}-${firstEvent?.event_id || groupTimestamp}`,
+        id: processItemKey,
+        timelineKey: processItemKey,
         role: "assistant",
         content: null,
         timestamp: groupTimestamp,
@@ -645,11 +1025,14 @@ export function TaskConversationPanel({
     )
     return items
   }, [
+    currentSnapshotWaitingCard,
     hasFinalAssistantMessage,
+    managerTraceEvents,
     messageItems,
+    snapshotWaitingCards,
     state.currentTask?.status,
     state.stoppedTurnAnchorIds,
-    managerTraceEvents,
+    state.taskId,
   ])
 
   // One task-id reference per failed turn. With the trace hidden, a failed
@@ -703,39 +1086,51 @@ export function TaskConversationPanel({
     })
   }, [managerTraceEvents, messageItems])
 
-  const waitingPrompt = useMemo(
-    () => findWaitingPrompt(state.currentTask, managerTraceEvents as any[]),
-    [managerTraceEvents, state.currentTask]
-  )
-  const waitingInteractions = useMemo(
-    () => findWaitingInteractions(state.currentTask, managerTraceEvents as any[]),
-    [managerTraceEvents, state.currentTask]
-  )
-
   const activeWaitingMessageId = useMemo(() => {
     if (state.currentTask?.status !== "waiting_for_user") {
       return null
     }
 
+    // A connector card is only active when it carries the occurrence the task
+    // waits on now. Matching wording would keep a retired card live when the
+    // same prompt returns with a new interaction id.
+    if (waitingConnectorIdentity) {
+      for (let i = timelineItems.length - 1; i >= 0; i--) {
+        const item = timelineItems[i]
+        if (
+          item.role === "assistant"
+          && connectorOccurrenceIdentity(item.interactions) === waitingConnectorIdentity
+        ) {
+          return item.id
+        }
+      }
+      return null
+    }
+
     if (waitingPrompt) {
       const normalizedPrompt = waitingPrompt.trim()
-      for (let i = messageItems.length - 1; i >= 0; i--) {
-        const item = messageItems[i]
+      for (let i = timelineItems.length - 1; i >= 0; i--) {
+        const item = timelineItems[i]
         if (item.role === "assistant" && typeof item.content === "string" && item.content.trim() === normalizedPrompt) {
           return item.id
         }
       }
     }
 
-    for (let i = messageItems.length - 1; i >= 0; i--) {
-      const item = messageItems[i]
+    for (let i = timelineItems.length - 1; i >= 0; i--) {
+      const item = timelineItems[i]
       if (item.role === "assistant" && item.interactions && item.interactions.length > 0) {
         return item.id
       }
     }
 
     return null
-  }, [messageItems, state.currentTask?.status, waitingPrompt])
+  }, [state.currentTask?.status, timelineItems, waitingConnectorIdentity, waitingPrompt])
+  // A connector card already in the transcript owns the wait. The virtual
+  // message must not render its prompt or interactions a second time.
+  const hasActiveWaitingConnectorCard = Boolean(
+    waitingConnectorIdentity && activeWaitingMessageId,
+  )
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView?.({ behavior: "smooth" })
@@ -1024,7 +1419,14 @@ export function TaskConversationPanel({
       state.currentTask?.status === "failed") &&
     !hasFinalAssistantMessage &&
     !timelineItems.some((item) => item.showEmptyStatus)
-
+  const virtualWaitingContent =
+    state.currentTask?.status === "waiting_for_user" && !hasActiveWaitingConnectorCard
+      ? waitingPrompt
+      : null
+  const virtualWaitingInteractions =
+    state.currentTask?.status === "waiting_for_user" && !hasActiveWaitingConnectorCard
+      ? waitingInteractions
+      : undefined
   return (
     <div
       ref={containerRef}
@@ -1114,7 +1516,7 @@ export function TaskConversationPanel({
                       (item.isStreamingFinalAnswer || !showProcessView)
                     return (
                       <ChatMessage
-                        key={item.id}
+                        key={item.timelineKey ?? item.id}
                         role={item.role}
                         content={item.content}
                         rawContent={item.rawContent}
@@ -1159,7 +1561,7 @@ export function TaskConversationPanel({
                   {shouldShowVirtualMessage && (
                     <ChatMessage
                       role="assistant"
-                      content={state.currentTask?.status === "waiting_for_user" ? waitingPrompt : null}
+                      content={virtualWaitingContent}
                       traceEvents={currentTurnTraceEvents as any || []}
                       showProcessView={showProcessView}
                       toolCallsOnly={toolCallsOnly}
@@ -1167,9 +1569,9 @@ export function TaskConversationPanel({
                       isVirtual
                       processStatus={isLatestTurnVisitorStopped ? "interrupted" : state.currentTask?.status}
                       taskStatus={state.currentTask?.status}
-                      interactions={state.currentTask?.status === "waiting_for_user" ? waitingInteractions : undefined}
+                      interactions={virtualWaitingInteractions}
                       interactionRequestId={state.currentTask?.status === "waiting_for_user" ? state.currentTask.waitingRequestId : undefined}
-                      interactionsActive={state.currentTask?.status === "waiting_for_user"}
+                      interactionsActive={virtualWaitingInteractions !== undefined}
                       onOpenExecutionPlan={showDagPreview ? openDagPreview : undefined}
                       onAgentExecutionClick={onAgentExecutionClick}
                       failureTaskId={

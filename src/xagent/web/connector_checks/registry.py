@@ -1444,6 +1444,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
             reads=(
                 "google_calendar_get_event",
                 "google_calendar_meeting_time",
+                "google_calendar_find_free_slots",
             ),
             writes=(
                 "google_calendar_create_events",

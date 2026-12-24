@@ -283,6 +283,10 @@ class ToolCallExecutionContext:
     react_step_id: str | None = None
     dag_step_id: str | None = None
     invocation_id: str | None = None
+    # The host clock time zone for this call, bridged from the execution
+    # context metadata. Only the adapter that owns the trusted built-in
+    # calendar tool may forward it, as requester metadata.
+    requester_timezone: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tool_call_id:

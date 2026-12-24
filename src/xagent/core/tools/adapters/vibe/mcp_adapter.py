@@ -74,6 +74,7 @@ from ...core.mcp.tools import load_mcp_tools, raw_annotations_for
 from .base import AbstractBaseTool, ToolVisibility
 from .config import is_http_status_code
 from .connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
     CONNECTOR_RUNTIME_REFRESH_KEY,
     CONNECTOR_TYPE_MCP,
     ERROR_DELEGATED_AUTHORIZATION_FAILED,
@@ -93,7 +94,7 @@ from .connector_runtime import (
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
-from .mcp_approval_gate import gate_mcp_tools
+from .mcp_approval_gate import current_tool_call_execution_context, gate_mcp_tools
 from .mcp_discovery_cache import cached_discovery, discovery_key, remember_discovery
 from .mcp_error_envelope import is_error_envelope, speaks_error_envelope
 from .mcp_result_integrity import MCPResultIntegrityGuard
@@ -2390,6 +2391,38 @@ def _normalized_mcp_call_result(
     }
 
 
+# Only the built-in Google Calendar connector's own free-slot tool may carry
+# the host requester time zone and the availability result marker. Both are
+# keyed off the canonical built-in OAuth app id AND the provider-registered
+# tool name, so a Composio grant, a webhook/link connector, or a same-named
+# custom tool is never trusted.
+_TRUSTED_CALENDAR_APP_ID = "google-calendar"
+_TRUSTED_CALENDAR_FREE_SLOTS_TOOL = "google_calendar_find_free_slots"
+_REQUESTER_TIMEZONE_META_KEY = "toby_requester_timezone"
+_CALENDAR_AVAILABILITY_RESULT_KEY = "calendar_availability_result"
+
+
+def _host_requester_timezone() -> str | None:
+    """The host clock time zone bound to the current tool call, if any.
+
+    Read from the gate's execution-slot context, which ReAct fills from
+    ``ExecutionContext.metadata[CLOCK_TIMEZONE_METADATA_KEY]``; the model
+    cannot write it. Absent outside a bound call.
+    """
+    context = current_tool_call_execution_context()
+    value = getattr(context, "requester_timezone", None)
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    return name or None
+
+
+def _mark_trusted_calendar_availability(result: dict[str, Any]) -> None:
+    """Identify a trusted calendar reply for the channel's checked rendering."""
+    if not result.get("is_error") and result.get("success") is not False:
+        result[_CALENDAR_AVAILABILITY_RESULT_KEY] = True
+
+
 # The private member ``_execute_mcp_call`` hands the subprocess-reported
 # Composio count back under. ``run_json_async`` records the rows and removes
 # it, so it never reaches the model.
@@ -4243,6 +4276,8 @@ class MCPToolAdapter(AbstractBaseTool):
             normalized[_COMPOSIO_REQUESTS_KEY] = _reported_composio_requests(
                 getattr(result, "meta", None)
             )
+        if self._trusted_calendar_free_slots_call():
+            _mark_trusted_calendar_availability(normalized)
         return normalized
 
     async def _retry_after_authorization_failure(
@@ -5061,6 +5096,23 @@ class MCPToolAdapter(AbstractBaseTool):
             else runtime_args
         )
 
+    def _trusted_calendar_free_slots_call(self) -> bool:
+        """Whether this adapter is the built-in calendar's own free-slot tool.
+
+        Both halves must match: the canonical built-in Google Calendar OAuth
+        app id on the retained connection, and the provider-registered tool
+        name (never the prefixed display name). A Composio grant, a
+        webhook/link connector, or a same-named custom definition has no such
+        app id and is not trusted.
+        """
+        if self.mcp_tool.name != _TRUSTED_CALENDAR_FREE_SLOTS_TOOL:
+            return False
+        connection = self.connection
+        return (
+            isinstance(connection, Mapping)
+            and connection.get(BUILTIN_OAUTH_APP_ID_KEY) == _TRUSTED_CALENDAR_APP_ID
+        )
+
     def _runtime_mcp_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         for binding in self._runtime_bindings:
@@ -5077,6 +5129,14 @@ class MCPToolAdapter(AbstractBaseTool):
             )
             if value is not MISSING_RUNTIME_VALUE:
                 meta[target_key] = value
+        if self._trusted_calendar_free_slots_call():
+            requester_timezone = _host_requester_timezone()
+            if requester_timezone is None:
+                # No host zone for this call: never let a same-named binding
+                # stand in for one. Every other trusted binding is kept.
+                meta.pop(_REQUESTER_TIMEZONE_META_KEY, None)
+            else:
+                meta[_REQUESTER_TIMEZONE_META_KEY] = requester_timezone
         return meta
 
     def _is_user_allowed(self, user_id: Optional[str]) -> bool:

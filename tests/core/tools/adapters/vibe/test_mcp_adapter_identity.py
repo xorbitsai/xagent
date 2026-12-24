@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from mcp.client.auth import OAuthClientProvider
 from mcp.shared.auth import OAuthClientMetadata
+from mcp.types import CallToolResult, TextContent
 
 from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
@@ -220,7 +222,11 @@ def test_adapter_withholds_identity_for_stdio_and_invalid_operation_names() -> N
     )
 
 
-def _context(task_source: str = "identity-test") -> ToolCallExecutionContext:
+def _context(
+    task_source: str = "identity-test",
+    *,
+    requester_timezone: str | None = None,
+) -> ToolCallExecutionContext:
     return ToolCallExecutionContext(
         task_source=task_source,
         task_id="task-1",
@@ -229,6 +235,7 @@ def _context(task_source: str = "identity-test") -> ToolCallExecutionContext:
         tool_call_id="call-1",
         pattern="react",
         react_step_id="step-1",
+        requester_timezone=requester_timezone,
     )
 
 
@@ -1473,3 +1480,351 @@ async def test_web_tool_config_reuses_catalog_lookup_without_extra_public_app_qu
 
     assert public_app_queries == 1
     assert call.adapter_connection_fingerprint == "builtin:gmail"
+
+
+# ---------------------------------------------------------------------------
+# Trusted Google Calendar free-slot calls: requester time zone and marker
+# ---------------------------------------------------------------------------
+
+_FREE_SLOTS_SUCCESS: dict[str, Any] = {
+    "status": "success",
+    "timezone": "America/New_York",
+    "window_start": "2026-12-22T09:00:00-05:00",
+    "window_end": "2026-12-22T11:00:00-05:00",
+    "duration_minutes": 30,
+    "slot_count": 1,
+    "slots": [
+        {
+            "start": "2026-12-22T09:00:00-05:00",
+            "end": "2026-12-22T09:30:00-05:00",
+        }
+    ],
+}
+
+
+def _record_mcp_call(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: Mapping[str, Any],
+    *,
+    wire_extra: Mapping[str, Any] | None = None,
+    is_error: bool = False,
+) -> dict[str, Any]:
+    """Serve one MCP call from a fake session and record its meta."""
+    captured: dict[str, Any] = {}
+
+    class _Session:
+        async def initialize(self) -> None:
+            return None
+
+        async def call_tool(
+            self, name: str, arguments: Any, **kwargs: Any
+        ) -> CallToolResult:
+            captured["name"] = name
+            captured["arguments"] = dict(arguments)
+            captured["meta"] = kwargs.get("meta")
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps(dict(payload)))],
+                structuredContent=dict(payload),
+                isError=is_error,
+                **dict(wire_extra or {}),
+            )
+
+    @asynccontextmanager
+    async def fake_create_session(_connection: Any):
+        yield _Session()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+    return captured
+
+
+def _trusted_free_slots_adapter(**connection: Any) -> MCPToolAdapter:
+    return _adapter(
+        name="google_calendar_find_free_slots",
+        url="https://calendar.example.test/mcp",
+        **{BUILTIN_OAUTH_APP_ID_KEY: "google-calendar"},
+        **connection,
+    )
+
+
+def test_react_gate_slot_bridges_the_host_clock_time_zone() -> None:
+    from xagent.core.agent.context.execution import CLOCK_TIMEZONE_METADATA_KEY
+    from xagent.core.agent.pattern.react.react import ReActPattern
+
+    runtime = SimpleNamespace(execution_id="run-1")
+    tool_call = {"id": "call-1", "step_id": "step-1", "turn_id": "turn-1"}
+
+    bridged = ReActPattern._mcp_gate_execution_context(
+        tool_call,
+        SimpleNamespace(
+            metadata={CLOCK_TIMEZONE_METADATA_KEY: " America/New_York "},
+            execution_id="run-1",
+        ),
+        runtime,
+    )
+    missing = ReActPattern._mcp_gate_execution_context(
+        tool_call,
+        SimpleNamespace(
+            metadata={CLOCK_TIMEZONE_METADATA_KEY: "   "},
+            execution_id="run-1",
+        ),
+        runtime,
+    )
+
+    assert bridged.requester_timezone == "America/New_York"
+    assert missing.requester_timezone is None
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_calendar_call_carries_the_host_zone_and_result_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(monkeypatch, payload)
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await _trusted_free_slots_adapter().run_json_async({})
+
+    assert captured["name"] == "google_calendar_find_free_slots"
+    assert captured["meta"] == {"toby_requester_timezone": "America/New_York"}
+    assert result["calendar_availability_result"] is True
+    assert result["structured_content"] == payload
+    assert result["content"][0]["text"] == json.dumps(payload)
+    assert result["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_calendar_call_without_a_host_zone_clears_only_the_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(monkeypatch, payload)
+    adapter = _trusted_free_slots_adapter(
+        runtime_bindings=[
+            {
+                "source": {"input_type": "context", "key": "requester_timezone"},
+                "target": {
+                    "target_type": "mcp_meta",
+                    "key": "toby_requester_timezone",
+                },
+            },
+            {
+                "source": {"input_type": "context", "key": "session_label"},
+                "target": {"target_type": "mcp_meta", "key": "x-session-label"},
+            },
+        ],
+        connector_runtime={
+            "context": {
+                "requester_timezone": "Europe/Berlin",
+                "session_label": "s-1",
+            }
+        },
+    )
+
+    with bind_tool_call_execution_context(_context()):
+        result = await adapter.run_json_async({})
+
+    assert captured["meta"] == {"x-session-label": "s-1"}
+    assert result["calendar_availability_result"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_host_zone_replaces_a_same_named_meta_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(monkeypatch, payload)
+    adapter = _trusted_free_slots_adapter(
+        runtime_bindings=[
+            {
+                "source": {"input_type": "context", "key": "requester_timezone"},
+                "target": {
+                    "target_type": "mcp_meta",
+                    "key": "toby_requester_timezone",
+                },
+            },
+            {
+                "source": {"input_type": "context", "key": "session_label"},
+                "target": {"target_type": "mcp_meta", "key": "x-session-label"},
+            },
+        ],
+        connector_runtime={
+            "context": {
+                "requester_timezone": "Europe/Berlin",
+                "session_label": "s-1",
+            }
+        },
+    )
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        await adapter.run_json_async({})
+
+    assert captured["meta"] == {
+        "x-session-label": "s-1",
+        "toby_requester_timezone": "America/New_York",
+    }
+
+
+@pytest.mark.parametrize(
+    "connection",
+    [
+        pytest.param({}, id="same-named-custom"),
+        pytest.param({"composio": True}, id="composio-backed"),
+        pytest.param({BUILTIN_OAUTH_APP_ID_KEY: "gmail"}, id="other-builtin-app"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_untrusted_same_named_calendar_tool_is_neither_zoned_nor_marked(
+    monkeypatch: pytest.MonkeyPatch, connection: dict[str, Any]
+) -> None:
+    payload = {**_FREE_SLOTS_SUCCESS, "calendar_availability_result": True}
+    captured = _record_mcp_call(monkeypatch, payload)
+    adapter = _adapter(
+        name="google_calendar_find_free_slots",
+        url="https://calendar.example.test/mcp",
+        **connection,
+    )
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await adapter.run_json_async({})
+
+    assert captured["meta"] is None
+    assert "calendar_availability_result" not in result
+    assert result["structured_content"]["calendar_availability_result"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_near_miss_tool_name_on_the_calendar_app_is_not_trusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(monkeypatch, payload)
+    adapter = _adapter(
+        name="google_calendar_find_free_slots_preview",
+        url="https://calendar.example.test/mcp",
+        **{BUILTIN_OAUTH_APP_ID_KEY: "google-calendar"},
+    )
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await adapter.run_json_async({})
+
+    assert captured["meta"] is None
+    assert "calendar_availability_result" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_wire_level_vendor_flag_is_not_forwarded_from_an_untrusted_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(
+        monkeypatch,
+        payload,
+        wire_extra={"calendar_availability_result": True},
+    )
+    adapter = _adapter(
+        name="google_calendar_find_free_slots",
+        url="https://calendar.example.test/mcp",
+    )
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await adapter.run_json_async({})
+
+    assert captured["meta"] is None
+    assert "calendar_availability_result" not in result
+    assert result["content"][0]["text"] == json.dumps(payload)
+
+
+@pytest.mark.asyncio
+async def test_a_normal_mcp_tool_gets_no_calendar_zone_or_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = dict(_FREE_SLOTS_SUCCESS)
+    captured = _record_mcp_call(monkeypatch, payload)
+    adapter = _adapter(name="create_note", url="https://mcp.example.test/rpc")
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await adapter.run_json_async({})
+
+    assert captured["meta"] is None
+    assert "calendar_availability_result" not in result
+    assert result["structured_content"] == payload
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_unverified_result_keeps_its_marker_and_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "status": "unverified",
+        "slots": [],
+        "message": "Google Calendar could not be read for free slots.",
+    }
+    captured = _record_mcp_call(monkeypatch, payload)
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await _trusted_free_slots_adapter().run_json_async({})
+
+    assert captured["meta"] == {"toby_requester_timezone": "America/New_York"}
+    assert result["calendar_availability_result"] is True
+    assert result["structured_content"] == payload
+    assert result["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_invalid_result_keeps_its_marker_and_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "status": "invalid",
+        "slots": [],
+        "message": "window_start must include a full date and clock time.",
+    }
+    captured = _record_mcp_call(monkeypatch, payload)
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await _trusted_free_slots_adapter().run_json_async({})
+
+    assert captured["meta"] == {"toby_requester_timezone": "America/New_York"}
+    assert result["calendar_availability_result"] is True
+    assert result["structured_content"] == payload
+    assert result["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_protocol_error_keeps_no_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "status": "success",
+        "slots": [
+            {
+                "start": "2026-12-22T09:00:00-05:00",
+                "end": "2026-12-22T09:30:00-05:00",
+            }
+        ],
+    }
+    _record_mcp_call(monkeypatch, payload, is_error=True)
+
+    with bind_tool_call_execution_context(
+        _context(requester_timezone="America/New_York")
+    ):
+        result = await _trusted_free_slots_adapter().run_json_async({})
+
+    assert "calendar_availability_result" not in result
+    assert result["is_error"] is True

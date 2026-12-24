@@ -5736,6 +5736,7 @@ class WebToolConfig(BaseToolConfig):
         actor_builtin_invalid_reason: str = "config_load_failed",
         custom_stdio: bool = False,
         actor_private_owner_key: str | None = None,
+        user_owned_remote: bool = False,
     ) -> Dict[str, Any]:
         """Build one MCP server config, preserving explicit unavailable outcomes.
 
@@ -5865,13 +5866,6 @@ class WebToolConfig(BaseToolConfig):
             # Some oauth records might be saved with the app_id as provider instead of the general provider_name
             # For example, "google-drive" instead of "google"
             app_id = app_info.get("id") if app_info else None
-            # Host-only operation filter identity: builtin OAuth spans actor and ordinary grants.
-            if (
-                app_info.get("auth_type") == "builtin_oauth"
-                and isinstance(app_id, str)
-                and app_id
-            ):
-                config["builtin_app_id"] = app_id
 
             hook_token: _ResolvedHookToken | None = None
             if app_info and not actor_builtin:
@@ -6462,8 +6456,11 @@ class WebToolConfig(BaseToolConfig):
             getattr(server, "concurrent_tools", None) or []
         )
         try:
-            catalog_allowlist = self._catalog_read_only_tools(
-                server, resolved_catalog_app
+            catalog_app = self._resolve_catalog_app(server, resolved_catalog_app)
+            catalog_allowlist = (
+                self._catalog_read_only_tools(server, catalog_app)
+                if catalog_app is not None
+                else {}
             )
             transport_config.update(catalog_allowlist)
             # The owner's own allowlist applies only where no catalog app
@@ -6475,6 +6472,15 @@ class WebToolConfig(BaseToolConfig):
                 owner_allowed_tools is not None
             ):
                 transport_config["read_only_tools"] = owner_allowed_tools
+            if not user_owned_remote:
+                builtin_app_id = self._builtin_catalog_app_id(
+                    server,
+                    catalog_app,
+                    actor_private=actor_private,
+                    custom_stdio=custom_stdio,
+                )
+                if builtin_app_id is not None:
+                    config["builtin_app_id"] = builtin_app_id
         except _CatalogIdentityUnresolved:
             logger.warning(
                 "MCP server '%s' claims a catalog identity that does not resolve",
@@ -6528,6 +6534,46 @@ class WebToolConfig(BaseToolConfig):
             self._catalog_entries = load_catalog_entries(self.db)
         return self._catalog_entries
 
+    def _resolve_catalog_app(
+        self, server: Any, resolved_app: Mapping[str, Any] | None = None
+    ) -> Mapping[str, Any] | None:
+        """Resolve ``server`` to its catalog app (see _catalog_read_only_tools)."""
+        from ...builtin_identity import builtin_provenance_identity
+        from ...web.mcp_apps import match_catalog_entries
+
+        if resolved_app is not None:
+            return resolved_app
+        entries = self._catalog_entries_for_pass()
+        if entries is None:
+            return None
+        auth = getattr(server, "auth", None)
+        claimed: str | None = None
+        if isinstance(auth, Mapping):
+            if "app_id" in auth:
+                raw = auth.get("app_id")
+                claimed = raw if isinstance(raw, str) else ""
+            elif "builtin_provenance" in auth:
+                identity = builtin_provenance_identity(auth.get("builtin_provenance"))
+                if identity is None:
+                    claimed = ""  # malformed marker: claims, cannot resolve
+                elif identity[0] == "xagent":
+                    claimed = identity[1]
+                # A marker from another registry is not a claim here.
+        if claimed is not None:
+            matches = match_catalog_entries(entries, app_id=claimed)
+            if not matches:
+                raise _CatalogIdentityUnresolved
+        else:
+            matches = match_catalog_entries(entries, name=str(server.name))
+            if len(matches) > 1 and any(
+                "read_only_tools" in (m.app().get("launch_config") or {})
+                for m in matches
+            ):
+                raise _CatalogIdentityUnresolved
+            if len(matches) != 1:
+                return None
+        return matches[0].app()
+
     def _catalog_read_only_tools(
         self, server: Any, resolved_app: Mapping[str, Any] | None = None
     ) -> Dict[str, Any]:
@@ -6555,48 +6601,96 @@ class WebToolConfig(BaseToolConfig):
 
         Without a database there is no catalog to consult: unfiltered.
         """
-        from ...builtin_identity import builtin_provenance_identity
-        from ...web.mcp_apps import match_catalog_entries
-
-        app: Mapping[str, Any] | None = resolved_app
+        app = self._resolve_catalog_app(server, resolved_app)
         if app is None:
-            entries = self._catalog_entries_for_pass()
-            if entries is None:
-                return {}
-            auth = getattr(server, "auth", None)
-            claimed: str | None = None
-            if isinstance(auth, Mapping):
-                if "app_id" in auth:
-                    raw = auth.get("app_id")
-                    claimed = raw if isinstance(raw, str) else ""
-                elif "builtin_provenance" in auth:
-                    identity = builtin_provenance_identity(
-                        auth.get("builtin_provenance")
-                    )
-                    if identity is None:
-                        claimed = ""  # malformed marker: claims, cannot resolve
-                    elif identity[0] == "xagent":
-                        claimed = identity[1]
-                    # A marker from another registry is not a claim here.
-            if claimed is not None:
-                matches = match_catalog_entries(entries, app_id=claimed)
-                if not matches:
-                    raise _CatalogIdentityUnresolved
-            else:
-                matches = match_catalog_entries(entries, name=str(server.name))
-                if len(matches) > 1 and any(
-                    "read_only_tools" in (m.app().get("launch_config") or {})
-                    for m in matches
-                ):
-                    raise _CatalogIdentityUnresolved
-                if len(matches) != 1:
-                    return {}
-            app = matches[0].app()
-
+            return {}
         launch_config = app.get("launch_config")
         if isinstance(launch_config, Mapping) and "read_only_tools" in launch_config:
             return {"read_only_tools": launch_config["read_only_tools"]}
         return {}
+
+    def _builtin_catalog_app_id(
+        self,
+        server: Any,
+        app: Mapping[str, Any] | None,
+        *,
+        actor_private: bool,
+        custom_stdio: bool,
+    ) -> str | None:
+        if app is None or actor_private or custom_stdio:
+            return None
+        app_id = app.get("id")
+        if not isinstance(app_id, str) or not app_id:
+            return None
+        from ..builtin_mcp_registry import (
+            _persisted_builtin_provenance_matches,
+            is_builtin_public_mcp_app,
+        )
+
+        if not is_builtin_public_mcp_app(app_id):
+            return None
+        launch = app.get("launch_config")
+        if not isinstance(launch, Mapping):
+            return None
+        if not _persisted_builtin_provenance_matches(app_id, launch):
+            return None
+        if server.transport == "oauth":
+            return app_id if app.get("auth_type") == "builtin_oauth" else None
+        app_transport = str(app.get("transport") or "").lower()
+        server_transport = str(server.transport or "").lower()
+        if not app_transport or app_transport != server_transport:
+            return None
+        names = {
+            value
+            for value in (app_id, app.get("name"))
+            if isinstance(value, str) and value
+        }
+        if str(server.name or "") not in names:
+            return None
+        if server_transport == "stdio":
+            from ...builtin_identity import builtin_provenance_identity
+
+            auth = getattr(server, "auth", None)
+            marker = launch.get("builtin_provenance")
+            if isinstance(marker, Mapping):
+                expected = builtin_provenance_identity(marker)
+                if expected is None or expected != ("xagent", app_id):
+                    return None
+                actual = (
+                    builtin_provenance_identity(auth.get("builtin_provenance"))
+                    if isinstance(auth, Mapping)
+                    else None
+                )
+                if actual != expected:
+                    return None
+            elif isinstance(auth, Mapping) and "builtin_provenance" in auth:
+                if builtin_provenance_identity(auth.get("builtin_provenance")) != (
+                    "xagent",
+                    app_id,
+                ):
+                    return None
+            command = launch.get("command")
+            if not isinstance(command, str) or command != getattr(
+                server, "command", None
+            ):
+                return None
+            expected_args = launch.get("args")
+            if expected_args is None:
+                expected_args = []
+            if cast(Any, getattr(server, "args", None) or []) != expected_args:
+                return None
+            return app_id
+        if server_transport in {"sse", "websocket", "streamable_http"}:
+            auth = getattr(server, "auth", None)
+            if not isinstance(auth, Mapping) or auth.get("type") != "mcp_oauth":
+                return None
+            launch_url = launch.get("url")
+            if not isinstance(launch_url, str) or not launch_url:
+                return None
+            if str(getattr(server, "url", None) or "") != launch_url:
+                return None
+            return app_id
+        return None
 
     async def _load_mcp_server_config(
         self,
@@ -6610,6 +6704,7 @@ class WebToolConfig(BaseToolConfig):
         actor_builtin_invalid_reason: str = "config_load_failed",
         custom_stdio: bool = False,
         actor_private_owner_key: str | None = None,
+        user_owned_remote: bool = False,
     ) -> Dict[str, Any]:
         """Isolate unexpected failures while loading one MCP server config."""
         try:
@@ -6623,6 +6718,7 @@ class WebToolConfig(BaseToolConfig):
                 actor_builtin_invalid_reason=actor_builtin_invalid_reason,
                 custom_stdio=custom_stdio,
                 actor_private_owner_key=actor_private_owner_key,
+                user_owned_remote=user_owned_remote,
             )
         except ConnectorRuntimeError:
             raise
@@ -7022,6 +7118,11 @@ class WebToolConfig(BaseToolConfig):
                 # The visible query already dropped every mapped server that
                 # another owner holds, so a mapped id here is the run's own.
                 actor_private_owner_key=actor_private_servers.get(int(server.id)),
+                user_owned_remote=(
+                    int(server.id) in owned_server_ids
+                    and str(server.transport or "").lower()
+                    in {"sse", "websocket", "streamable_http"}
+                ),
             )
             for server in servers
         ]

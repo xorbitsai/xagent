@@ -334,6 +334,220 @@ def test_declared_empty_and_null_reach_the_connection_as_declared(catalog_db):
         assert read_only_tool_names(got) == frozenset()  # the loader fails closed
 
 
+# ---- builtin catalog identity on non-OAuth configs ---------------------------
+
+
+@pytest.fixture()
+def registry_catalog_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from xagent.web.models.database import Base
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    yield db
+    db.close()
+    engine.dispose()
+
+
+def _seed_registry_app(db, app_id, *, visible=True):
+    from xagent.web.builtin_mcp_registry import get_builtin_execution_fields
+    from xagent.web.models.public_mcp import PublicMCPApp
+
+    execution = get_builtin_execution_fields(app_id)
+    assert execution is not None
+    db.add(
+        PublicMCPApp(
+            app_id=app_id,
+            name=execution["name"],
+            transport=execution["transport"],
+            provider_name=execution["provider_name"],
+            oauth_scopes=execution["oauth_scopes"],
+            launch_config=execution["launch_config"],
+            is_visible_in_connector=visible,
+        )
+    )
+    db.commit()
+
+
+def _build_server(db, server):
+    return asyncio.run(
+        _cfg(db)._build_mcp_server_config(
+            server=server, user_env_by_id={}, shared_env_by_id={}, env_source_by_id={}
+        )
+    )
+
+
+def _patch_remote_runtime_success(monkeypatch):
+    from xagent.web.services import mcp_runtime
+    from xagent.web.tools import config as config_module
+
+    async def build_runtime(*_args, **_kwargs):
+        return SimpleNamespace(
+            connection={
+                "transport": "streamable_http",
+                "url": "https://mcp.example.test/mcp",
+                "headers": {"Authorization": "Bearer test"},
+            },
+            grant_id=None,
+            access_token="test",
+            resource_owner_key=None,
+        )
+
+    monkeypatch.setattr(
+        config_module, "_oauth_token_resolver_hook", lambda _request: None
+    )
+    monkeypatch.setattr(mcp_runtime, "build_mcp_runtime_connection", build_runtime)
+    monkeypatch.setattr(
+        mcp_runtime,
+        "connection_to_transport_config",
+        lambda connection: dict(connection),
+    )
+    monkeypatch.setattr(mcp_runtime, "resolve_mcp_task_headers", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "xagent.web.services.connector_identity.ensure_connector_identity",
+        AsyncMock(return_value=None),
+    )
+
+
+@pytest.mark.parametrize(
+    ("app_id", "expects_allowlist"),
+    [
+        ("cosmos", True),  # stdio api_key with a catalog allowlist
+        ("chrome-devtools", False),  # stdio keyless
+    ],
+)
+def test_non_oauth_stdio_builtin_config_stamps_top_level_builtin_app_id(
+    registry_catalog_db, app_id, expects_allowlist
+):
+    from xagent.web.api.mcp import _ensure_catalog_app_server
+    from xagent.web.builtin_mcp_registry import get_builtin_execution_fields
+
+    _seed_registry_app(registry_catalog_db, app_id)
+    server, _ = _ensure_catalog_app_server(registry_catalog_db, app_id)
+
+    built = _build_server(registry_catalog_db, server)
+
+    assert built["builtin_app_id"] == app_id
+    assert "builtin_app_id" not in built["config"]
+    if expects_allowlist:
+        launch = get_builtin_execution_fields(app_id)
+        assert launch is not None
+        assert (
+            built["config"]["read_only_tools"]
+            == launch["launch_config"]["read_only_tools"]
+        )
+    else:
+        assert "read_only_tools" not in built["config"]
+
+
+def test_non_oauth_remote_oauth_builtin_config_stamps_top_level_builtin_app_id(
+    registry_catalog_db, monkeypatch
+):
+    from xagent.web.api.mcp import _ensure_catalog_mcp_oauth_server
+
+    _seed_registry_app(registry_catalog_db, "granola")
+    server, _ = _ensure_catalog_mcp_oauth_server(registry_catalog_db, "granola")
+    _patch_remote_runtime_success(monkeypatch)
+
+    built = _build_server(registry_catalog_db, server)
+
+    assert built["builtin_app_id"] == "granola"
+    assert "builtin_app_id" not in built["config"]
+    assert "read_only_tools" not in built["config"]
+
+
+def test_oauth_builtin_catalog_app_requires_persisted_provenance(catalog_db):
+    assert (
+        _cfg(catalog_db)._builtin_catalog_app_id(
+            SimpleNamespace(transport="oauth"),
+            {"id": "word", "auth_type": "builtin_oauth", "launch_config": {}},
+            actor_private=False,
+            custom_stdio=False,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "server_kwargs",
+    [
+        {
+            "name": "cosmos",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["-c", "custom"],
+        },
+        {
+            "name": "my-own-server",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["-c", "custom"],
+            "auth": {"app_id": "cosmos"},
+        },
+        {
+            "name": "my-own-server",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["-c", "custom"],
+            "auth": {
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "cosmos",
+                    "version": 1,
+                }
+            },
+        },
+        {
+            "name": "my-own-server",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["-c", "custom"],
+        },
+    ],
+    ids=["same-name", "forged-app-id", "forged-provenance", "ordinary-custom"],
+)
+def test_custom_servers_never_get_builtin_app_id(registry_catalog_db, server_kwargs):
+    from xagent.web.models.mcp import MCPServer
+
+    _seed_registry_app(registry_catalog_db, "cosmos")
+    server = MCPServer(id=101, managed="external", **server_kwargs)
+
+    built = _build_server(registry_catalog_db, server)
+
+    assert built["transport"] == "stdio"
+    assert "builtin_app_id" not in built
+    assert "builtin_app_id" not in built["config"]
+
+
+def test_same_name_remote_custom_server_never_gets_builtin_app_id(
+    registry_catalog_db, monkeypatch
+):
+    from xagent.web.models.mcp import MCPServer
+
+    _seed_registry_app(registry_catalog_db, "granola")
+    _patch_remote_runtime_success(monkeypatch)
+    server = MCPServer(
+        id=102,
+        name="granola",
+        managed="external",
+        transport="streamable_http",
+        url="https://custom.example.test/mcp",
+        auth={"app_id": "granola"},
+    )
+
+    built = _build_server(registry_catalog_db, server)
+
+    assert built["transport"] == "streamable_http"
+    assert "builtin_app_id" not in built
+    assert "builtin_app_id" not in built["config"]
+
+
 def test_builtin_launch_config_comes_from_the_registry(catalog_db, monkeypatch):
     from xagent.web import mcp_apps
 

@@ -52,6 +52,46 @@ def _assert_not_leaked(error: BaseException, payload: str) -> None:
     assert "\x19" not in message
 
 
+@pytest.mark.asyncio
+async def test_react_rejects_raw_python_control_in_truncated_tool_arguments_without_leaking_source():
+    sentinel = "PY_EXEC_TRUNCATED_SENTINEL_7F3A9C"
+    malformed_arguments = '{"code": "print(1)","note": "' + sentinel + "\x19"
+    first = _tool_call_response("python_executor", malformed_arguments, "call_bad")
+    first["finish_reason"] = "length"
+    second = _tool_call_response("python_executor", malformed_arguments, "call_bad")
+    second["finish_reason"] = "length"
+    llm = FakeLLM([first, second])
+
+    context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
+    context.add_user_message("Run.")
+    runtime = PatternRuntime(execution_id="t")
+
+    with reject_raw_python_controls():
+        result = await ReActPattern(max_iterations=4).run(
+            context=context,
+            tools=[PythonExecutorTool()],
+            llm=llm,
+            runtime=runtime,
+        )
+
+    assert result["success"] is False
+    assert result["status"] == "invalid_tool_protocol"
+    assert result["protocol_code"] == "truncated_tool_arguments"
+    assert result["finish_reason"] == "length"
+    assert len(llm.calls) == 2
+    assert any(
+        "smaller" in str(message.get("content", ""))
+        for message in llm.calls[1]["messages"]
+    )
+
+    serialized_calls = repr(llm.calls)
+    serialized_context = repr(vars(context))
+    for serialized in (serialized_calls, serialized_context):
+        assert sentinel not in serialized
+        assert "\x19" not in serialized
+        assert "\x19" not in serialized
+
+
 class TestPythonExecutorArgsControlValidation:
     def test_default_off_keeps_existing_behavior(self):
         code = "value = 'before\x197'"

@@ -1615,7 +1615,13 @@ class ReActPattern(AgentPattern):
                     await answer_streamer.fail(str(exc))
                 raise
             else:
+                truncated_tool_call = is_truncated_tool_call(response)
                 normalized = self._normalize_llm_response(response, tools=tools)
+                normalized["_truncated_tool_call"] = truncated_tool_call
+            if "_truncated_tool_call" not in normalized:
+                normalized["_truncated_tool_call"] = is_truncated_tool_call(
+                    normalized.get("raw")
+                )
             self.repeated_tool_decision = None
             response = normalized["raw"]
             self.last_response = response
@@ -1664,7 +1670,7 @@ class ReActPattern(AgentPattern):
                         empty_final_answer=(
                             self._empty_final_answer_call(normalized) is not None
                         ),
-                        response=response,
+                        response=normalized,
                     )
                 if answer_streamer is not None:
                     await answer_streamer.fail(INVALID_TOOL_PROTOCOL_RETRYING_REASON)
@@ -1703,7 +1709,7 @@ class ReActPattern(AgentPattern):
                     # Handing this one the full tool set would run ordinary
                     # work there, so stop as the loop does at its bound.
                     break
-                truncated = is_truncated_tool_call(response)
+                truncated = bool(normalized.get("_truncated_tool_call"))
                 # A cut-off final_answer has its arguments dropped, so it looks
                 # empty; the truncation is the cause the retry has to address.
                 empty_final_answer = (
@@ -1831,7 +1837,7 @@ class ReActPattern(AgentPattern):
                             empty_final_answer=(
                                 self._empty_final_answer_call(normalized) is not None
                             ),
-                            response=response,
+                            response=normalized,
                         )
             original_tool_calls = normalized.get("tool_calls") or []
             kept_tool_calls, stripped_final_answers = (
@@ -2101,11 +2107,24 @@ class ReActPattern(AgentPattern):
         produced an answer" - see ``agent_tool._classify_delegated_failure``.
         """
 
-        truncated = is_truncated_tool_call(response)
+        normalized_response = (
+            response
+            if isinstance(response, dict) and "_truncated_tool_call" in response
+            else None
+        )
+        raw_response = (
+            normalized_response.get("raw")
+            if normalized_response is not None
+            else response
+        )
+        if normalized_response is not None:
+            truncated = bool(normalized_response.get("_truncated_tool_call"))
+        else:
+            truncated = is_truncated_tool_call(raw_response)
         if truncated:
             # A cut-off final_answer only looks empty: its arguments were dropped.
             empty_final_answer = False
-        protocol_error = get_tool_protocol_error(response)
+        protocol_error = get_tool_protocol_error(raw_response)
         protocol_code: str | None
         if truncated:
             protocol_code = TRUNCATED_TOOL_ARGUMENTS
@@ -2113,7 +2132,7 @@ class ReActPattern(AgentPattern):
             protocol_code = protocol_error.get("code")
         else:
             protocol_code = None
-        finish_reason = response_finish_reason(response)
+        finish_reason = response_finish_reason(raw_response)
         logger.warning(
             "ReAct failing the run after an invalid tool protocol: %s "
             "(iteration=%s empty_final_answer=%s code=%s finish_reason=%s)",
@@ -2728,7 +2747,9 @@ class ReActPattern(AgentPattern):
                 metadata=metadata,
             )
             raise
+        truncated_tool_call = is_truncated_tool_call(response)
         normalized = self._normalize_llm_response(response, tools=executable_tools)
+        normalized["_truncated_tool_call"] = truncated_tool_call
         response = normalized["raw"]
         retry_is_invalid = self._response_requires_tool_protocol_retry(
             normalized,
@@ -2782,7 +2803,10 @@ class ReActPattern(AgentPattern):
         """
         if get_tool_protocol_error(normalized.get("raw")) is not None:
             return True
-        if is_truncated_tool_call(normalized.get("raw")):
+        truncated_tool_call = normalized.get("_truncated_tool_call")
+        if truncated_tool_call is None:
+            truncated_tool_call = is_truncated_tool_call(normalized.get("raw"))
+        if truncated_tool_call:
             # Unvalidated providers pass cut-off arguments through; running
             # the call would hand the tool a fragment of what was asked.
             return True

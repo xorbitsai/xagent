@@ -2475,12 +2475,8 @@ async def _scope_denial(
     guard = connection.get("_personal_scope_guard")
     try:
         if callable(guard):
-            allowed = (
-                await asyncio.to_thread(guard, tool_name)
-                if env is None
-                else await asyncio.to_thread(guard, tool_name, env)
-            )
-            if allowed is True:
+            args = (tool_name,) if env is None else (tool_name, env)
+            if await asyncio.to_thread(guard, *args) is True:
                 return None
     except Exception as exc:
         logger.warning(

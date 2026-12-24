@@ -1644,3 +1644,50 @@ def test_json_null_is_not_a_legacy_grant(oauth_db, token_endpoint):
     db.expire_all()
     with pytest.raises(InvalidSelection):
         _start(db, user)
+
+
+@pytest.mark.parametrize("failure", ["missing_decision", "error_page"])
+def test_failed_start_preserves_pending_consent(
+    oauth_db, token_endpoint, monkeypatch, failure
+):
+    from xagent.web.connector_scope_policy import InvalidSelection
+
+    db, user = oauth_db
+    first = _start(db, user, selection=_READ_MAIL)
+    if failure == "missing_decision":
+        with pytest.raises(InvalidSelection):
+            _start(db, user, paused=True)
+    else:
+        error = auth_api.HTMLResponse("Not available", status_code=400)
+        monkeypatch.setattr(auth_api, "_generic_oauth_login", lambda *a, **kw: error)
+        assert (
+            auth_api.start_builtin_oauth_for_resource_owner(
+                provider="microsoft",
+                app_id="outlook",
+                user=user,
+                resource_owner_key=OWNER,
+                db=db,
+                db_provider=_db_provider("microsoft"),
+                scope_selection=_READ_MAIL,
+            )
+            is error
+        )
+    # A host may commit after handling the refusal. No second window opened.
+    db.commit()
+    token_endpoint.return_value._data["scope"] = "User.Read Mail.Read"
+    assert _callback(db, first).status_code == 200
+    assert db.query(UserOAuth).one().scope_decision["selection"] == _READ_MAIL
+
+
+def test_expired_scope_request_is_not_consumed(oauth_db):
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+    from xagent.web.services.actor_scope_requests import consume
+
+    db, user = oauth_db
+    flow = _start(db, user, selection=_READ_MAIL)
+    db.query(ActorScopeRequest).one().expires_at = datetime.now(
+        timezone.utc
+    ) - timedelta(minutes=1)
+    db.commit()
+    assert not consume(db, user.id, OWNER, "outlook", flow.nonce)
+    assert db.query(ActorScopeRequest).one().nonce == flow.nonce

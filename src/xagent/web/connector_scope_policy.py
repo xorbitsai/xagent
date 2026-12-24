@@ -20,6 +20,7 @@ class Capability:
 class ConnectorScopePolicy:
     provider: str
     version: str
+    # The host catalog exposes these capability IDs to the consent picker.
     required: tuple[str, ...]
     base: Capability
     options: dict[str, dict[bool | str, Capability | None]]

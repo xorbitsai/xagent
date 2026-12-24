@@ -409,13 +409,14 @@ def test_independent_actor_flows_replace_one_credential(
         assert rows[0].resource_owner_key == "toby:slack:41:UALICE"
 
 
-def _start_actor_flow(db, user, *, app_id: str, provider: str):
+def _start_actor_flow(db, user, *, app_id: str, provider: str, selection=None):
     response = auth_api.start_builtin_oauth_for_resource_owner(
         provider=provider,
         app_id=app_id,
         user=user,
         resource_owner_key="toby:slack:41:UALICE",
         db=db,
+        scope_selection=selection,
         db_provider=_provider(),
     )
     db.commit()
@@ -1113,3 +1114,91 @@ def test_pending_cleanup_skips_another_owners_inflight_replacement(postgresql_en
         remember(other, second, "b", "linear", "two", now + timedelta(minutes=5))
     with factory() as db:
         assert {r.nonce for r in db.query(ActorScopeRequest)} == {"one", "two"}
+
+
+def test_scoped_callback_serializes_disconnect_before_consume(
+    postgresql_engine, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    from xagent.web.models.actor_oauth_flow import ActorScopeRequest
+    from xagent.web.services import actor_scope_requests
+
+    Base.metadata.create_all(
+        postgresql_engine,
+        tables=[
+            User.__table__,
+            PublicMCPApp.__table__,
+            MCPServer.__table__,
+            UserMCPServer.__table__,
+            ActorOAuthFlowState.__table__,
+            ActorScopeRequest.__table__,
+            UserOAuth.__table__,
+        ],
+    )
+    factory = sessionmaker(bind=postgresql_engine, autoflush=False)
+    selection = {
+        "policy_version": "linear.v1",
+        "choices": {"issues_manage": False, "comments_create": False},
+    }
+    with factory() as db:
+        user = User(username="workspace-account", password_hash="hash")
+        db.add(user)
+        db.flush()
+        _seed_actor_app(db, user, app_id="linear", provider="linear")
+        db.commit()
+        request = _start_actor_flow(
+            db, user, app_id="linear", provider="linear", selection=selection
+        )
+        uid = user.id
+
+    responses = iter(
+        [
+            _Response(
+                {
+                    "access_token": "actor-token",
+                    "refresh_token": "refresh",
+                    "scope": "read",
+                }
+            ),
+            _Response(
+                {"data": {"viewer": {"id": "alice", "email": "alice@example.test"}}}
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        auth_api.requests, "post", lambda *args, **kwargs: next(responses)
+    )
+    consume = actor_scope_requests.consume
+    blocked = []
+
+    def consume_under_lock(db, user_id, owner, app_id, nonce):
+        # The callback must already own the user lock, before touching the
+        # pending row. A disconnect on another connection cannot slip in.
+        with factory() as other:
+            other.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            with pytest.raises(OperationalError) as err:
+                actor_scope_requests.disconnect(
+                    other, user_id=user_id, owner=owner, app_id=app_id
+                )
+            blocked.append(err.value.orig.pgcode)
+        return consume(db, user_id, owner, app_id, nonce)
+
+    monkeypatch.setattr(actor_scope_requests, "consume", consume_under_lock)
+    with factory() as db:
+        assert (
+            auth_api.generic_oauth_callback(
+                "linear", request, db, _provider()
+            ).status_code
+            == 200
+        )
+    assert blocked == ["55P03"]
+    with factory.begin() as db:
+        assert db.query(ActorScopeRequest).count() == 0
+        assert db.query(UserOAuth).one().scope_decision["selection"] == selection
+        assert (
+            actor_scope_requests.disconnect(
+                db, user_id=uid, owner="toby:slack:41:UALICE", app_id="linear"
+            )
+            == 1
+        )

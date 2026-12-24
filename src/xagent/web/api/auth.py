@@ -3757,34 +3757,29 @@ def start_builtin_oauth_for_resource_owner(
         if via_composio or require_saved_decision:
             raise scope_policy.InvalidSelection
         decision = scope_policy.resolve(app_id, provider, scope_selection)
-    if not via_composio and scope_policy.policy_for(app_id, provider) is not None:
-        # Fence starts with and without the picker under the same actor lock.
-        # A callback without a matching request must restart, including one
-        # that began before this version was deployed.
-        actor_scope_requests.remember(
-            db, int(user.id), owner_key, app_id, nonce_digest, expires_at
-        )
-        if decision is None:
-            # When the picker is paused, reconnect with the saved ceiling.
-            # Never fall back to catalog defaults for an unverifiable decision.
-            from ..services.personal_scope_guard import saved_decision
+    scoped_app = (
+        not via_composio and scope_policy.policy_for(app_id, provider) is not None
+    )
+    if scoped_app and decision is None:
+        # Read the saved ceiling under the same lock as disconnect and callback.
+        # A failed start must leave any existing sign-in window usable.
+        from ..services.personal_scope_guard import saved_decision
 
-            prior = (
-                scoped_user_oauth_query(
-                    db, user_id=int(user.id), resource_owner_key=owner_key
-                )
-                .filter(
-                    UserOAuth.provider == app_id, UserOAuth.scope_decision.is_not(None)
-                )
-                .populate_existing()
-                .all()
+        actor_scope_requests.lock_user(db, int(user.id))
+        prior = (
+            scoped_user_oauth_query(
+                db, user_id=int(user.id), resource_owner_key=owner_key
             )
-            if len(prior) > 1:
+            .filter(UserOAuth.provider == app_id, UserOAuth.scope_decision.is_not(None))
+            .populate_existing()
+            .all()
+        )
+        if len(prior) > 1:
+            raise scope_policy.InvalidSelection
+        if prior:
+            decision = saved_decision(prior[0])
+            if decision is None:  # JSON null passed the SQL IS NOT NULL filter.
                 raise scope_policy.InvalidSelection
-            if prior:
-                decision = saved_decision(prior[0])
-                if decision is None:  # JSON null passed the SQL IS NOT NULL filter.
-                    raise scope_policy.InvalidSelection
     if require_saved_decision and decision is None:
         raise scope_policy.InvalidSelection
     response = _generic_oauth_login(
@@ -3810,6 +3805,11 @@ def start_builtin_oauth_for_resource_owner(
     else:
         callback_url = _resolve_oauth_redirect_uri(provider, db_provider)
     cookie_secure, cookie_path = _oauth_cookie_scope_for(callback_url)
+    # Only a successful redirect can supersede another pending request.
+    if scoped_app:
+        actor_scope_requests.remember(
+            db, int(user.id), owner_key, app_id, nonce_digest, expires_at
+        )
     db.add(ActorOAuthFlowState(nonce=nonce_digest, expires_at=expires_at))
     response.set_cookie(
         _actor_oauth_cookie_name(nonce_digest),

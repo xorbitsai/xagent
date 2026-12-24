@@ -343,3 +343,30 @@ async def test_rotation_during_setup_never_dispatches_a_stale_session(
     assert started == ["first", "second"]
     assert sent == ([] if continuous else ["second"])
     assert result["is_error"] is continuous
+
+
+@pytest.mark.asyncio
+async def test_refresh_rejects_invalid_stored_decision_before_provider_io(monkeypatch):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from xagent.web.tools import config
+
+    account = SimpleNamespace(
+        provider="linear",
+        oauth_provider="linear",
+        resource_owner_key="actor:alice",
+        scope="read",
+        scope_decision={"selection": {}},
+        access_token="old",
+        refresh_token="old-refresh",
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        user_id=1,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(config, "send_oauth_refresh_request", send)
+    with pytest.raises(config._OAuthRefreshPermanentlyInvalid):
+        await config.refresh_oauth_token_if_needed(MagicMock(), account, "linear")
+    send.assert_not_awaited()
+    assert account.access_token == "old"

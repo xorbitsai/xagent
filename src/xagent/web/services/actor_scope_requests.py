@@ -19,13 +19,17 @@ def _key(user_id: int, owner: str, app_id: str) -> str:
     return sha256(json.dumps([user_id, owner, app_id]).encode()).hexdigest()
 
 
-def _lock_and_cancel(db: Session, user_id: int, owner: str, app_id: str) -> None:
+def lock_user(db: Session, user_id: int) -> None:
     # Same stable user lock used when the callback stores the grant. The
     # browser nonce is consumed BEFORE provider I/O and cannot fence that race.
     # NO KEY UPDATE still serializes writers, but allows the KEY SHARE
     # held by connector inserts referencing users.id in this transaction
     # or another workspace request.
     db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).one()
+
+
+def _lock_and_cancel(db: Session, user_id: int, owner: str, app_id: str) -> None:
+    lock_user(db, user_id)
     db.query(ActorScopeRequest).filter_by(
         owner_app=_key(user_id, owner, app_id)
     ).delete(synchronize_session=False)

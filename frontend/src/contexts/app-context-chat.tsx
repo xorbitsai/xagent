@@ -21,6 +21,7 @@ import {
 } from "@/contexts/file-access-context"
 import { useConnectorRuntimeDialogActionsIfMounted } from "@/contexts/connector-runtime-dialog-context"
 import { FIRST_GATE_CLEARED_MESSAGE_KEY, isConnectorRuntimeDialogTriggerCode, shouldHoldFirstMessage } from "@/lib/connector-runtime-api"
+import { connectorOccurrenceIdentity } from "@/lib/connector-occurrence"
 import { getAgentTaskHref } from "@/lib/agent-ui-access"
 import type { AutoResumeCancelSnapshot } from "@/lib/task-auto-resume-api"
 
@@ -840,6 +841,48 @@ export const normalizeInteractions = (value: unknown): Interaction[] => {
       return normalized
     })
     .filter(Boolean) as Interaction[]
+}
+
+// The dedup identity for a waiting message: the connector occurrence when
+// there is one, otherwise the request id unchanged. That preserves the
+// existing identity (or lack of one) for every other interaction type.
+const waitingOccurrenceIdentity = (
+  interactions: Interaction[],
+  requestId?: string,
+): string | undefined => {
+  return connectorOccurrenceIdentity(interactions) ?? requestId
+}
+
+// A retired connector occurrence must not come back as the task's waiting
+// state when its frame is replayed after a newer one replaced it. The
+// transcript already records display order, so a frame is only stale when its
+// occurrence appears there before a different latest occurrence. History
+// replay is chronological and the restored task state is authoritative.
+const isRetiredConnectorOccurrenceFrame = (
+  messages: ReadonlyArray<{ role?: string; interactions?: Interaction[] }>,
+  interactions: Interaction[],
+): boolean => {
+  const identity = connectorOccurrenceIdentity(interactions)
+  if (!identity) {
+    return false
+  }
+  let latestConnectorIdentity: string | undefined
+  let sawIncomingIdentity = false
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      continue
+    }
+    const displayed = connectorOccurrenceIdentity(message.interactions)
+    if (!displayed) {
+      continue
+    }
+    if (displayed === identity) {
+      sawIncomingIdentity = true
+    }
+    latestConnectorIdentity = displayed
+  }
+  return sawIncomingIdentity && latestConnectorIdentity !== undefined
+    && latestConnectorIdentity !== identity
 }
 
 const extractClarificationMessage = (raw: unknown): { message?: string; interactions: Interaction[] } | null => {
@@ -4785,6 +4828,16 @@ export function AppProvider({
             const expectsUserResponse =
               isAgentMessage &&
               eventData.expect_response === true
+            // A replayed frame for a connector card the task already moved
+            // past must not re-assert it as the current wait.
+            if (
+              expectsUserResponse
+              && !isHistoricalDataLoadingRef.current
+              && !isMessageForOtherTask
+              && isRetiredConnectorOccurrenceFrame(currentState.messages, interactions)
+            ) {
+              return
+            }
             const agentMessageDisplay = eventData.display || eventData.metadata?.display
             const isExplicitTranscriptMessage =
               agentMessageDisplay === "chat" ||
@@ -4857,7 +4910,9 @@ export function AppProvider({
             if (!canonicalMessageId && !streamMessageId && !identifiedRefusal && !identifiedCard && isDuplicateMessageForViewedTask(
               messageContent,
               'agent-message',
-              isAgentMessage ? interactionRequestId : undefined,
+              isAgentMessage
+                ? waitingOccurrenceIdentity(interactions, interactionRequestId)
+                : undefined,
             )) {
               return
             }
@@ -6205,6 +6260,8 @@ export function AppProvider({
             }
             dispatch({ type: "ADD_TRACE_EVENT", payload: traceEvent })
           } else if (eventType === "react_task_end" || eventType === "task_end_react") {
+            const result = eventData.result
+            const interactions = normalizeInteractions(result?.interactions)
             const traceEvent: TraceEvent = {
               event_id: generateMessageId("react-task-end"),
               event_type: eventType,
@@ -6218,13 +6275,23 @@ export function AppProvider({
             }
             dispatch({ type: "ADD_TRACE_EVENT", payload: traceEvent })
 
-            const result = eventData.result
+            // Keep the trace, but do not let a retired occurrence return as a
+            // card after the dedup window. The same guard covers the bubble:
+            // an old card appended here would become the transcript's latest
+            // occurrence and let a later replayed frame look current again.
+            const isRetiredConnectorFrame =
+              !isHistoricalDataLoadingRef.current
+              && !isMessageForOtherTask
+              && isRetiredConnectorOccurrenceFrame(currentState.messages, interactions)
             const messageContent =
               result && typeof result === "object" && result.status === "waiting_for_user"
                 ? result.message || ""
                 : ""
-            if (messageContent && !isDuplicateMessageForViewedTask(messageContent, 'agent-message')) {
-              const interactions = normalizeInteractions(result.interactions)
+            if (messageContent && !isRetiredConnectorFrame && !isDuplicateMessageForViewedTask(
+              messageContent,
+              'agent-message',
+              connectorOccurrenceIdentity(interactions),
+            )) {
               const msgId = generateMessageId("msg-agent")
               dispatch({
                 type: "ADD_MESSAGE",
@@ -7338,6 +7405,13 @@ export function AppProvider({
         const waitingRequestId = typeof waitingRequestIdValue === "string"
           ? waitingRequestIdValue
           : undefined
+        if (
+          !isHistoricalDataLoadingRef.current
+          && !isMessageForOtherTask
+          && isRetiredConnectorOccurrenceFrame(currentState.messages, interactions)
+        ) {
+          break
+        }
         dispatch({
           type: "UPDATE_TASK_STATUS",
           payload: {
@@ -7358,7 +7432,7 @@ export function AppProvider({
           !isDuplicateMessageForViewedTask(
             waitingMessage,
             'agent-message',
-            waitingRequestId,
+            waitingOccurrenceIdentity(interactions, waitingRequestId),
           )
         ) {
           dispatch({

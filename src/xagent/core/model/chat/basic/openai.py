@@ -53,7 +53,7 @@ from ..types import (
 )
 from ..xinference_compat import apply_cache_lifecycle
 from .base import BaseLLM
-from .reasoning_effort import pop_agent_reasoning_effort
+from .reasoning_effort import is_deepseek_model_name, pop_agent_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -61,16 +61,6 @@ logger = logging.getLogger(__name__)
 # OpenAI-compatible servers. Different DeepSeek chat templates read different
 # names, so both are sent; servers whose template reads neither ignore them.
 _DEEPSEEK_TEMPLATE_THINKING_KEYS = ("thinking", "enable_thinking")
-
-
-def _is_deepseek_model_name(model_name: str) -> bool:
-    """Whether a model name names a DeepSeek model on any path segment.
-
-    Covers bare names (``deepseek-v4.1-flash``) and vendor-prefixed ones
-    (``deepseek-ai/DeepSeek-V3``, ``accounts/x/models/deepseek-v3``).
-    """
-    slug = model_name.strip().split(":", 1)[0]
-    return any(part.lower().startswith("deepseek") for part in slug.split("/"))
 
 
 # GLM-5.3 always reasons: it reads no on/off switch, rejects
@@ -2368,7 +2358,7 @@ class OpenAILLM(OpenAICompatibleLLM):
         """
         _ = tools, response_format, output_config, is_streaming
         updated_extra_body = dict(extra_body)
-        if not _is_deepseek_model_name(self.model_name):
+        if not is_deepseek_model_name(self.model_name):
             return updated_extra_body
 
         template_kwargs = updated_extra_body.get("chat_template_kwargs")
@@ -2397,7 +2387,7 @@ class OpenAILLM(OpenAICompatibleLLM):
     @property
     def supports_reasoning_effort(self) -> bool:
         """Only DeepSeek and GLM-5.3 models act on an agent-level effort."""
-        return _is_deepseek_model_name(self.model_name) or _is_glm53_model_name(
+        return is_deepseek_model_name(self.model_name) or _is_glm53_model_name(
             self.model_name
         )
 
@@ -2408,7 +2398,7 @@ class OpenAILLM(OpenAICompatibleLLM):
     ) -> Optional[Dict[str, Any]]:
         if not self.supports_reasoning_effort:
             return super()._translate_reasoning_effort(kwargs, thinking)
-        if _is_deepseek_model_name(self.model_name):
+        if is_deepseek_model_name(self.model_name):
             return translate_deepseek_reasoning_effort(kwargs, thinking)
         return _translate_glm53_reasoning_effort(kwargs, thinking)
 

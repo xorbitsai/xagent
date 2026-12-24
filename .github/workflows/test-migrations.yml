@@ -189,6 +189,7 @@ on:
       - 'src/xagent/web/models/expired_task.py'
       - 'tests/web/services/test_task_retention_purge.py'
       - 'src/xagent/web/services/task_deletion.py'
+      - 'src/xagent/web/api/admin_users.py'
       - 'src/xagent/web/models/task_command.py'
       - 'tests/web/services/test_task_retention_purge_postgresql.py'
       - 'tests/web/services/test_task_retention_anchor_postgresql.py'
@@ -580,6 +581,7 @@ jobs:
             src/xagent/web/models/expired_task.py
             tests/web/services/test_task_retention_purge.py
             src/xagent/web/services/task_deletion.py
+            src/xagent/web/api/admin_users.py
             src/xagent/web/models/task_command.py
             tests/web/services/test_task_retention_purge_postgresql.py
             tests/web/services/test_task_retention_anchor_postgresql.py
@@ -864,6 +866,7 @@ jobs:
           tests/alembic/test_20261209_add_skill_versions.py
           tests/alembic/test_20261217_add_tool_call_durations.py
           tests/alembic/test_20261221_connector_scopes.py
+          tests/alembic/test_20261221_tool_duration_task_id.py
           tests/migrations/test_kb_web_recrawl_schedules_migration.py
           tests/alembic/test_20261212_add_agent_version_restored_from.py
         env:

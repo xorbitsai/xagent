@@ -24,6 +24,7 @@ from ..models.task_command import TaskExecutionCommand
 from ..models.task_execution_event import TaskExecutionEvent
 from ..models.task_interaction import TaskInteractionRequest
 from ..models.task_runtime_secret import TaskRuntimeSecret
+from ..models.tool_call_duration import ToolCallDuration
 from ..models.trigger import TriggerRun, TriggerRunStatus
 from ..models.uploaded_file import UploadedFile
 from .kb_file_service import find_referenced_file_ids
@@ -73,16 +74,17 @@ def _delete_task_content_rows(db: Session, task_id: int) -> bool:
 
     Covers every task-owned table whose rows carry execution content and that
     the task row's own deletion would not reliably cascade: interaction
-    requests, auto-recovery state, the trace and its two blob tables, the DAG
-    execution and runtime secrets. Chat messages and execution events are
-    left to the callers: the task purge relies on the ORM cascade and ``ON
-    DELETE CASCADE`` for them, and the redaction deletes them itself.
-    Connector runtime context is the purge's alone: it is non-secret routing
-    input a redacted task's next turn is validated against, not content.
+    requests, auto-recovery state, the trace and its two blob tables, the tool
+    call durations recorded with the trace, the DAG execution and runtime
+    secrets. Chat messages and execution events are left to the callers: the
+    task purge relies on the ORM cascade and ``ON DELETE CASCADE`` for them,
+    and the redaction deletes them itself. Connector runtime context is the
+    purge's alone: it is non-secret routing input a redacted task's next turn
+    is validated against, not content.
 
-    Returns whether any trace row was removed. The caller holds the task row
-    lock and owns the transaction. Statement order is load-bearing; the
-    comments below say why.
+    Returns whether any trace row was removed; the duration rows do not count.
+    The caller holds the task row lock and owns the transaction. Statement
+    order is load-bearing; the comments below say why.
     """
 
     # NULL the checkpoint pointer columns before the trace_events delete
@@ -144,6 +146,11 @@ def _delete_task_content_rows(db: Session, task_id: int) -> bool:
         .filter(model.task_id == task_id)
         .delete(synchronize_session=False)
         for model in (TraceCheckpointBlob, TraceMessageBlob, TraceEvent)
+    )
+    # Duration rows have no foreign key. They go with the trace events they
+    # were recorded with, under the task row lock the caller holds.
+    db.query(ToolCallDuration).filter(ToolCallDuration.task_id == task_id).delete(
+        synchronize_session=False
     )
     db.query(DAGExecution).filter(DAGExecution.task_id == task_id).delete(
         synchronize_session=False

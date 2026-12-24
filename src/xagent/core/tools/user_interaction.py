@@ -106,7 +106,7 @@ class ToolInteractionSettlement:
         result: Any = None,
         error: str | None = None,
     ) -> ToolInteractionSettlement:
-        """The user denied the call; it definitely did not execute."""
+        """The user or their policy denied the call. It definitely did not execute."""
 
         return cls(status="rejected", result=result, error=error)
 

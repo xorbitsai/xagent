@@ -82,8 +82,12 @@ from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
 from .. import zoho_desk_oauth
 from ..composio_apps import (
+    QUICKBOOKS_ACCOUNTING_SCOPE,
     QUICKBOOKS_APP_ID,
+    QUICKBOOKS_MANAGED_ID,
+    QUICKBOOKS_READ_ONLY_ENV,
     QUICKBOOKS_REALM_ID_ENV,
+    QUICKBOOKS_WRITES_ENV,
     is_multi_account_app,
 )
 from ..connector_scope_policy import InvalidSelection, policy_for
@@ -291,8 +295,9 @@ class _LegacyOAuthTokenResolution:
     # (the one ``access_token`` names) first; empty for every other grant.
     composio_accounts: tuple[ConnectedAccount, ...] = ()
     # The grant's UserOAuth.provider_user_id: the identity its connect
-    # verified (QuickBooks' realm, which its subprocess needs).
+    # verified (the QuickBooks account ID, or a legacy company ID).
     provider_user_id: str | None = None
+    grant_scope: str | None = None
     scope_guard: DispatchGuard | None = None
     scope_tools: frozenset[str] | None = None
 
@@ -492,6 +497,7 @@ def _composio_grant_env(
     composio_user_id: str | None,
     connected_accounts: tuple[ConnectedAccount, ...] = (),
     provider_user_id: str | None = None,
+    grant_scope: str | None = None,
 ) -> dict[str, str]:
     """Env for a Composio-backed grant, which replaces the launch config's
     env_mapping: the grant holds Composio ids, not a provider token.
@@ -502,9 +508,8 @@ def _composio_grant_env(
     on the account it names. Every other grant passes none and launches
     exactly as before.
 
-    QuickBooks also gets the realm its connect verified (the grant's
-    ``provider_user_id``) as ``QUICKBOOKS_REALM_ID``: every QuickBooks path
-    is under that company, and a grant without it cannot run.
+    QuickBooks grants marked as managed use managed tools. Numeric
+    company grants retain the existing proxy and write operations.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -544,7 +549,13 @@ def _composio_grant_env(
     if app_id == QUICKBOOKS_APP_ID:
         if not provider_user_id:
             raise _OAuthInstanceUrlRequired(env_key=QUICKBOOKS_REALM_ID_ENV)
-        env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
+        if provider_user_id == QUICKBOOKS_MANAGED_ID:
+            if grant_scope == QUICKBOOKS_ACCOUNTING_SCOPE:
+                env[QUICKBOOKS_WRITES_ENV] = "1"
+            else:
+                env[QUICKBOOKS_READ_ONLY_ENV] = "1"
+        else:
+            env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
     return env
 
 
@@ -2410,6 +2421,7 @@ class WebToolConfig(BaseToolConfig):
         # actor and lifecycle identity on every secret read.
         self._mcp_actor_stdio_connection_adapter = mcp_actor_stdio_connection_adapter
         self._mcp_actor_execution_identity = mcp_actor_execution_identity
+        self._mcp_actor_stdio_catalog_ids: dict[str, str] = {}
         self._mcp_actor_stdio_session_identities: dict[
             str, ActorMCPStdioSessionIdentity
         ] = {}
@@ -2853,6 +2865,10 @@ class WebToolConfig(BaseToolConfig):
             }
             for server_name in sorted(scoped)
         ]
+
+    def get_actor_mcp_stdio_catalog_ids(self) -> Dict[str, str]:
+        """Return resolver-verified catalog IDs outside transport data."""
+        return dict(self._mcp_actor_stdio_catalog_ids)
 
     def get_actor_mcp_stdio_session_identities(
         self,
@@ -4610,6 +4626,7 @@ class WebToolConfig(BaseToolConfig):
         grant_token_type: str | None = None,
         composio_accounts: tuple[ConnectedAccount, ...] = (),
         provider_user_id: str | None = None,
+        grant_scope: str | None = None,
     ) -> Dict[str, Any]:
         from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -4631,6 +4648,7 @@ class WebToolConfig(BaseToolConfig):
                         composio_user_id=instance_url,
                         connected_accounts=composio_accounts,
                         provider_user_id=provider_user_id,
+                        grant_scope=grant_scope,
                     )
                 )
                 # The subprocess runs on Composio's grant, so its tool calls are
@@ -5115,6 +5133,7 @@ class WebToolConfig(BaseToolConfig):
         instance_url = getattr(oauth_account, "instance_url", None)
         token_type = getattr(oauth_account, "token_type", None)
         provider_user_id = getattr(oauth_account, "provider_user_id", None)
+        grant_scope = getattr(oauth_account, "scope", None)
         guard = None
         decision = saved_decision(oauth_account)
         scoped_actor = (
@@ -5135,6 +5154,7 @@ class WebToolConfig(BaseToolConfig):
             credential_present=True,
             token_type=token_type,
             provider_user_id=provider_user_id,
+            grant_scope=grant_scope,
             scope_guard=guard,
             scope_tools=decision.tools if decision else None,
         )
@@ -6024,6 +6044,7 @@ class WebToolConfig(BaseToolConfig):
                         grant_token_type=legacy_token.token_type,
                         composio_accounts=legacy_token.composio_accounts,
                         provider_user_id=legacy_token.provider_user_id,
+                        grant_scope=legacy_token.grant_scope,
                     )
                     from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -6752,6 +6773,7 @@ class WebToolConfig(BaseToolConfig):
         connector outside a task (services/mcp_connector_session.py). Tasks
         never pass it."""
         self._mcp_oauth_diagnostics = []
+        self._mcp_actor_stdio_catalog_ids = {}
         self._mcp_actor_stdio_session_identities = {}
         self._reset_mcp_config_load_cache_state()
 
@@ -6944,6 +6966,7 @@ class WebToolConfig(BaseToolConfig):
             actor_stdio_block_reasons = dict(
                 actor_stdio_resolution.blocked_server_reasons
             )
+            self._mcp_actor_stdio_catalog_ids = dict(actor_stdio_resolution.catalog_ids)
             self._mcp_actor_stdio_session_identities = dict(
                 actor_stdio_resolution.session_identities
             )

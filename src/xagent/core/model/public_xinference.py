@@ -1,5 +1,7 @@
 """Public-only sessions at the Xinference SDK's client and model boundaries."""
 
+import ast
+import json
 from typing import Any
 from urllib.parse import quote
 
@@ -10,9 +12,120 @@ from xinference_client.client.restful.async_restful_client import (
     AsyncRESTfulChatModelHandle,
 )
 
+from ..utils.security import redact_sensitive_text
 from .network_policy import ModelNetworkPolicy
 from .public_http import create_public_model_aiohttp_session
 from .public_requests import Session
+
+_ERROR_MESSAGE_LIMIT = 2000
+
+
+class XinferenceAPIError(RuntimeError):
+    """A failure the Xinference server reported, with its fields kept.
+
+    The SDK raises every one as text only. ``status_code`` is the HTTP status,
+    or ``None`` for an error event on a stream that had already answered 200.
+    ``code`` and ``type`` are the server's own, when it sent them, and ``body``
+    is its error object. ``response`` gives access to the response headers.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        body: dict[str, Any] | None = None,
+        response: aiohttp.ClientResponse | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.response = response
+        self.code = _text(body, "code")
+        self.type = _text(body, "type")
+        label = ", ".join(str(part) for part in (status_code, self.code) if part)
+        prefix = f"Xinference API error ({label})" if label else "Xinference API error"
+        # The code is the server's text too. Redacted before it is cut, so a cut
+        # cannot hide a secret from the redactor.
+        text = redact_sensitive_text(f"{prefix}: {message}")
+        super().__init__(text[:_ERROR_MESSAGE_LIMIT])
+
+
+def _text(payload: Any, name: str) -> str | None:
+    value = payload.get(name) if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _detail_text(detail: Any) -> str | None:
+    """The readable part of a ``detail`` field, without the request it echoes."""
+    if isinstance(detail, str):
+        return detail or None
+    if isinstance(detail, dict):
+        return _text(detail, "message") or _text(detail, "code")
+    if isinstance(detail, list):
+        # FastAPI's validation list repeats the caller's input under ``input``.
+        problems = []
+        for item in detail:
+            message = _text(item, "msg")
+            if message is None:
+                continue
+            loc = item.get("loc")
+            where = ".".join(map(str, loc)) if isinstance(loc, list) else ""
+            problems.append(f"{where}: {message}" if where else message)
+        return "; ".join(problems) or None
+    return None
+
+
+async def _raise_for_api_error(response: aiohttp.ClientResponse) -> None:
+    """Raise a typed error before the SDK reduces an error response to text."""
+    if response.status < 400:
+        return
+    try:
+        try:
+            payload = json.loads(await response.read())
+        except (aiohttp.ClientError, ValueError, RecursionError):
+            payload = None
+    finally:
+        response.release()
+    if not isinstance(payload, dict):
+        payload = {}
+    # Xinference Cloud sends ``error``; a self-hosted server sends ``detail``.
+    error = payload.get("error")
+    body = error if isinstance(error, dict) else None
+    if (
+        body is not None
+        and response.status >= 500
+        and body.get("type") == "invalid_request_error"
+    ):
+        # The Cloud also groups a model that is not running under this type.
+        # The status is right: changing the request does not help.
+        body = {name: value for name, value in body.items() if name != "type"}
+    message = (
+        _text(body, "message")
+        or _text(payload, "error")
+        or _detail_text(payload.get("detail"))
+        or response.reason
+        or "no error message"
+    )
+    raise XinferenceAPIError(
+        message, status_code=response.status, body=body, response=response
+    )
+
+
+def stream_event_error(error: Exception) -> XinferenceAPIError | None:
+    """The error event behind a failure the SDK raised while reading a stream.
+
+    The SDK raises a bare ``Exception`` whose text is ``str()`` of the event's
+    error object. Returns ``None`` when ``error`` is anything else.
+    """
+    if type(error) is not Exception:
+        return None
+    try:
+        body = ast.literal_eval(str(error))
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    return XinferenceAPIError(_text(body, "message") or "the stream failed", body=body)
 
 
 class PublicXinferenceClient(RESTfulClient):  # type: ignore[no-any-unimported]  # SDK is untyped
@@ -59,7 +172,9 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         self.timeout = aiohttp.ClientTimeout(total=1800)
         self._cache_lifecycle_support: dict[str, bool] = {}
         self._chat_priority_support: dict[str, bool] = {}
-        self.session = create_public_model_aiohttp_session(timeout=self.timeout)
+        self.session = create_public_model_aiohttp_session(
+            timeout=self.timeout, raise_for_status=_raise_for_api_error
+        )
 
     async def get_model(self, model_uid: str) -> Any:
         handle = await super().get_model(model_uid)
@@ -108,6 +223,7 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
             headers=self._headers,
             # Allow the Cloud upstream budget (1.5 s) plus the client round trip.
             timeout=aiohttp.ClientTimeout(total=2.5),
+            raise_for_status=False,
         ) as response:
             response.raise_for_status()
             # aiohttp considers unfollowed redirects successful.
@@ -119,5 +235,7 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
 
     async def _guard_model_handle(self, handle: Any) -> Any:
         await handle.session.close()
-        handle.session = create_public_model_aiohttp_session(timeout=handle.timeout)
+        handle.session = create_public_model_aiohttp_session(
+            timeout=handle.timeout, raise_for_status=_raise_for_api_error
+        )
         return handle

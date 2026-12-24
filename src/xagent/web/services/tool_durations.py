@@ -5,8 +5,13 @@ staged in the transaction that stores its finishing trace event, so the event
 and the row exist together or not at all. Calls that never ran, were
 interrupted or are waiting for a user carry no duration and leave no row.
 
-Percentiles are computed from the rows when they are asked for. Rows are kept
-for ``TOOL_DURATION_RETENTION`` and deleted by the prune loop.
+Each row carries the id of the task it ran for and is deleted in the same
+transaction as that task's trace events, so it does not outlive them, except
+that a delete run by a release that does not know the column during a rolling
+upgrade misses it and leaves it to the retention. Percentiles are computed from
+the rows when they are asked for. Rows are also kept for no longer than
+``TOOL_DURATION_RETENTION``, and rows without a task are deleted by the prune
+loop.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ...db.sqlite import begin_sqlite_write_transaction
@@ -59,13 +64,14 @@ class ToolDurationStats:
 
 
 def stage_tool_duration_no_commit(
-    db: Session, *, event_type: str, data: Any, finished_at: datetime
+    db: Session, *, task_id: int, event_type: str, data: Any, finished_at: datetime
 ) -> None:
     """Add the duration row of a finished tool call to the caller's transaction.
 
     An event without ``duration_ms`` is not a call that ran, and adds nothing.
     A value the table cannot hold is skipped with a warning: failing the insert
-    would fail the trace event stored in the same transaction.
+    would fail the trace event stored in the same transaction. ``task_id`` is
+    the task that trace event belongs to.
     """
     if (
         event_type not in _FINISHED_EVENT_TYPES
@@ -88,6 +94,7 @@ def stage_tool_duration_no_commit(
         return
     db.add(
         ToolCallDuration(
+            task_id=task_id,
             tool_name=tool_name,
             duration_ms=duration_ms,
             success=event_type == "tool_execution_end" and data.get("success") is True,
@@ -116,6 +123,18 @@ def load_tool_duration_stats(
     Covers calls that finished in the ``window_days`` days up to ``now`` and
     tools with at least ``min_samples`` of them. A database error is raised,
     never reported as an empty list.
+
+    All rows of a task are deleted together: when the task or its content is
+    deleted, and when its execution records expire, which depends on the task's
+    last activity and not on when each call finished. ``window_days`` filters
+    the remaining rows by finish time, so an old call of a recently active task
+    still counts.
+
+    Two kinds of rows count for longer. A row without a task, written before the
+    task column existed or by a release that does not write it, counts until the
+    next successful prune. When such a release deletes a task, clears its content
+    or expires its execution records during a rolling upgrade, the rows a newer
+    release wrote for that task count until they are 30 days old.
 
     Every call queries the database. A caller on the path of a tool call must
     keep the result and reuse it.
@@ -220,7 +239,11 @@ def delete_expired_tool_durations(
     batch_size: int = 5000,
     should_continue: Callable[[], bool] | None = None,
 ) -> int:
-    """Delete rows older than the retention and return how many were deleted.
+    """Delete expired and task-less rows and return how many were deleted.
+
+    A row is deleted when it is older than the retention or has no task. The
+    second case covers rows written before the task column existed and by a
+    release that does not write it.
 
     Each batch is its own transaction. ``should_continue`` is asked before each
     one, so a stop takes effect after the batch in flight.
@@ -244,7 +267,12 @@ def delete_expired_tool_durations(
             ids = list(
                 session.scalars(
                     select(ToolCallDuration.id)
-                    .where(ToolCallDuration.finished_at < cutoff)
+                    .where(
+                        or_(
+                            ToolCallDuration.finished_at < cutoff,
+                            ToolCallDuration.task_id.is_(None),
+                        )
+                    )
                     .order_by(ToolCallDuration.id)
                     .limit(batch_size)
                     .with_for_update(skip_locked=True)

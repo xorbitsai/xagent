@@ -4459,3 +4459,287 @@ def test_citing_rule_says_to_use_time_not_ts():
     assert "otherwise in UTC" in doc
     for tool in (slack.slack_get_thread_replies, slack.slack_search_messages):
         assert '"time"' in " ".join(tool.__doc__.split())
+
+
+_MEMBER = {
+    "id": "U123ABC",
+    "name": "chelsea.s",
+    "is_app_user": True,  # A person who authorized this app is still a valid target.
+    "real_name": "Chelsea Smith",
+    "profile": {"display_name": "Chelsea", "email": "private@example.test"},
+}
+
+
+def _page(*members, cursor=""):
+    return MockResponse(
+        {
+            "ok": True,
+            "members": list(members),
+            "response_metadata": {"next_cursor": cursor},
+        }
+    )
+
+
+def _lookup(monkeypatch, query, *responses):
+    request = Mock(side_effect=responses)
+    monkeypatch.setattr(slack.requests, "request", request)
+    return json.loads(slack.slack_lookup_user(query)), request
+
+
+@pytest.mark.parametrize("prefix", ["", "@"])
+def test_lookup_email_and_post_mention(monkeypatch, prefix):
+    email = "private@example.test"
+    result, request = _lookup(
+        monkeypatch,
+        f" {prefix}{email} ",
+        MockResponse({"ok": True, "user": _MEMBER}),
+        MockResponse({"ok": True}),
+    )
+    assert result == {
+        "status": "success",
+        "id": "U123ABC",
+        "name": "Chelsea Smith",
+        "display_name": "Chelsea",
+        "mention": "<@U123ABC>",
+    }
+    assert request.call_args.kwargs["url"].endswith("/users.lookupByEmail")
+    assert request.call_args.kwargs["params"] == {"email": email}
+    text = f"{result['mention']} check @example"
+    assert (
+        json.loads(slack.slack_post_message("C123456", text, thread_ts="10.1"))[
+            "status"
+        ]
+        == "success"
+    )
+    assert request.call_args.kwargs["json"] == {
+        "channel": "C123456",
+        "text": text,
+        "thread_ts": "10.1",
+    }
+
+
+def test_lookup_profile_full_name_takes_precedence(monkeypatch):
+    # users.list may use the display name as the top-level real_name.
+    member = dict(
+        _MEMBER,
+        real_name="Chelsea",
+        profile={"real_name": "Chelsea Smith", "display_name": "Chelsea"},
+    )
+    result, _ = _lookup(monkeypatch, "Chelsea Smith", _page(member))
+    assert result["name"] == "Chelsea Smith"
+    assert result["mention"] == "<@U123ABC>"
+
+
+@pytest.mark.parametrize("metadata", [{"next_cursor": None}, {}, {"next_cursor": ""}])
+def test_lookup_terminal_cursor_keeps_unique_match(monkeypatch, metadata):
+    last = MockResponse({"ok": True, "members": [], "response_metadata": metadata})
+    result, request = _lookup(
+        monkeypatch, "Chelsea", _page(_MEMBER, cursor="more"), last
+    )
+    assert request.call_count == 2
+    assert result["mention"] == "<@U123ABC>"
+
+
+@pytest.mark.parametrize("query", [" cheLSea ", "CHELSEA SMITH"])
+def test_lookup_member_pages_and_deduplicates(monkeypatch, query):
+    member = dict(_MEMBER, id="W123ABC")
+    result, request = _lookup(
+        monkeypatch, query, _page(member, cursor="next"), _page(member)
+    )
+    assert result["mention"] == "<@W123ABC>"
+    assert request.call_count == 2
+    assert request.call_args.kwargs["params"]["cursor"] == "next"
+    assert request.call_args.kwargs["url"].endswith("/users.list")
+    assert "private@" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"deleted": True},
+        {"is_bot": True},
+        {"is_invited_user": True},
+        {"id": "USLACKBOT"},
+        {"id": "U123> <!here"},
+    ],
+)
+def test_lookup_excludes_invalid_targets(monkeypatch, other):
+    user = {**_MEMBER, **other}
+    for query, response in [
+        ("Chelsea", _page(user)),
+        ("c@example.test", MockResponse({"ok": True, "user": user})),
+    ]:
+        result, _ = _lookup(monkeypatch, query, response)
+        assert result["status"] == "error"
+        assert "mention" not in result
+
+
+@pytest.mark.parametrize(
+    ("query", "response"),
+    [
+        ("Chel", _page(_MEMBER)),
+        (
+            "missing@example.test",
+            MockResponse({"ok": False, "error": "users_not_found"}),
+        ),
+    ],
+)
+def test_lookup_no_exact_match(monkeypatch, query, response):
+    result, _ = _lookup(monkeypatch, query, response)
+    assert "not found" in result["message"].lower()
+
+
+@pytest.mark.parametrize(
+    ("query", "display_name"),
+    [
+        (" @cHeLsEa ", "@Chelsea"),
+        ("@Chelsea", "Chelsea"),
+        ("team@west", "Team@West"),
+    ],
+)
+def test_lookup_at_sign_in_name(monkeypatch, query, display_name):
+    member = dict(_MEMBER, profile={"display_name": display_name})
+    result, request = _lookup(monkeypatch, query, _page(member))
+    assert request.call_args.kwargs["url"].endswith("/users.list")
+    assert result["mention"] == "<@U123ABC>"
+
+
+def test_lookup_at_sign_across_pages(monkeypatch):
+    literal = dict(_MEMBER, id="U222222", profile={"display_name": "@Chelsea"})
+    result, _ = _lookup(
+        monkeypatch, "@Chelsea", _page(_MEMBER, cursor="next"), _page(literal)
+    )
+    assert result["status"] == "error"
+    assert "multiple" in result["message"].lower()
+    assert "Do not send" in result["message"]
+    assert "exact email" in result["message"]
+    assert "mention" not in result
+
+
+def test_lookup_duplicate_on_later_page(monkeypatch):
+    result, _ = _lookup(
+        monkeypatch,
+        "Chelsea",
+        _page(_MEMBER, cursor="next"),
+        _page(dict(_MEMBER, id="U222222", is_app_user=False)),
+    )
+    assert "multiple" in result["message"].lower()
+    assert "email" in result["message"]
+    assert "U123ABC" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        _page(cursor="more"),
+        _page(cursor=False),
+        _page(cursor=0),
+        MockResponse({"ok": True}),
+        MockResponse(
+            {"ok": True, "members": [], "response_metadata": {"next_cursor": 123}}
+        ),
+        MockResponse(status_code=429),
+        requests.Timeout(),
+    ],
+)
+def test_lookup_never_picks_from_partial_list(monkeypatch, last):
+    monkeypatch.setattr(slack, "MAX_PAGES", 2)
+    result, request = _lookup(
+        monkeypatch, "Chelsea", _page(_MEMBER, cursor="next"), last
+    )
+    assert result["status"] == "error"
+    assert "not found" not in result["message"].lower()
+    assert "U123ABC" not in str(result)
+    assert request.call_count == 2
+
+
+def test_lookup_errors_do_not_leak_email(monkeypatch, caplog):
+    email = "private@example.test"
+    result, _ = _lookup(monkeypatch, email, requests.HTTPError("failed for " + email))
+    assert result["status"] == "error"
+    assert email not in str(result) + caplog.text
+    result, _ = _lookup(
+        monkeypatch,
+        email,
+        MockResponse(
+            {"ok": False, "error": "missing_scope", "needed": "users:read.email"}
+        ),
+    )
+    assert "reconnect" in result["message"]
+    assert "users:read.email" in result["message"]
+
+
+@pytest.mark.parametrize("code", ["no_permission", "internal_error", "unknown_error"])
+def test_lookup_api_error_guidance(monkeypatch, caplog, code):
+    email = "private@example.test"
+    result, _ = _lookup(monkeypatch, email, MockResponse({"ok": False, "error": code}))
+    assert result["status"] == "error"
+    assert "Do not send" in result["message"]
+    assert code in result["message"] and code in caplog.text
+    assert email not in str(result) + caplog.text
+    assert ("retry later" in result["message"]) == (code == "internal_error")
+    if code == "no_permission":
+        assert "reconnect" in result["message"]
+
+
+def test_lookup_api_error_hides_unexpected_text(monkeypatch, caplog):
+    email = "private@example.test"
+    result, _ = _lookup(
+        monkeypatch,
+        email,
+        MockResponse({"ok": False, "error": f"lookup failed: {email}"}),
+    )
+    assert result["status"] == "error"
+    assert email not in str(result) + caplog.text
+
+
+@pytest.mark.parametrize("query", ["  ", " @ "])
+def test_lookup_blank_does_not_read_directory(monkeypatch, query):
+    result, request = _lookup(monkeypatch, query)
+    assert result["status"] == "error"
+    request.assert_not_called()
+
+
+async def test_lookup_and_mention_guidance():
+    tools = {t.name: t for t in await slack.mcp.list_tools()}
+    assert tools["slack_lookup_user"].annotations.readOnlyHint
+    instructions = tools["slack_post_message"].description
+    assert "slack_lookup_user" in instructions
+    assert "same workspace" in instructions
+    assert "independently verified" in instructions
+    assert "exact prior mention" in instructions
+    assert "use its mentions[].id" in instructions
+    assert "do not look up its label" in instructions
+    assert "never guess" in instructions.lower()
+
+
+async def test_history_fallback_label_cannot_resolve_a_name_only_tag(monkeypatch):
+    # The author supplied this label. users.info cannot verify U999999.
+    history = _readable_slack(
+        users={},
+        read_payloads=[
+            {"ok": True, "messages": [{"ts": "1.1", "text": "<@U999999|Chelsea>"}]}
+        ],
+    )
+    monkeypatch.setattr(slack.requests, "request", history)
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+    (mention,) = result["messages"][0]["mentions"]
+    assert mention == {"id": "U999999", "name": "Chelsea"}
+
+    # A directory lookup for the same name resolves a different recipient.
+    target, _ = _lookup(monkeypatch, mention["name"], _page(_MEMBER))
+    assert target["mention"] == "<@U123ABC>"
+    tools = {
+        t.name: " ".join(t.description.split()) for t in await slack.mcp.list_tools()
+    }
+    assert "For a name alone, call slack_lookup_user" in tools["slack_post_message"]
+    assert "history label" in tools["slack_lookup_user"]
+    assert "supplied by the poster" in tools["slack_get_channel_history"]
+
+
+@pytest.mark.parametrize("code", ["token_revoked", "invalid_auth", "token_expired"])
+def test_lookup_revoked_token_needs_reconnect(monkeypatch, code):
+    result, _ = _lookup(
+        monkeypatch, "Chelsea", MockResponse({"ok": False, "error": code})
+    )
+    assert "reconnect" in result["message"]

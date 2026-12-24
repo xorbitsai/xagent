@@ -19,8 +19,15 @@ from ..config import (
     get_google_restricted_scopes,
     get_zoom_meeting_write_enabled,
 )
+from ..migrations.slack_scope_history import remember_fresh_slack_seed
 
 logger = logging.getLogger(__name__)
+
+QUICKBOOKS_DESCRIPTION = (
+    "Connect to QuickBooks Online to view company details, query customers, "
+    "invoices and bills, and run reports such as a balance sheet or profit and loss. "
+    "Create customers and invoices, or email invoices with confirmation."
+)
 
 GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 GOOGLE_DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
@@ -209,6 +216,8 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
                 "mpim:history",
                 "reactions:write",
                 "files:write",
+                "users:read",
+                "users:read.email",
             ],
         },
         {
@@ -1198,6 +1207,8 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "mpim:history",
                 "reactions:write",
                 "files:write",
+                "users:read",
+                "users:read.email",
             ],
             "is_visible_in_connector": True,
             "launch_config": {
@@ -1767,7 +1778,7 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "quickbooks",
             "name": "QuickBooks",
-            "description": "Connect to QuickBooks Online to query customers, vendors, invoices, bills, payments and other records, run reports such as profit and loss, balance sheet and aged receivables, and create, update, void, delete or email records with confirmation.",
+            "description": QUICKBOOKS_DESCRIPTION,
             "icon": "https://www.google.com/s2/favicons?domain=quickbooks.intuit.com&sz=128",
             "transport": "oauth",
             # Composio-only: there is no oauth_providers row for this
@@ -2746,6 +2757,8 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         ]
         if provider_rows_to_insert:
             bind.execute(sa.insert(OAUTH_PROVIDERS_TABLE), provider_rows_to_insert)
+            if any(row["provider_name"] == "slack" for row in provider_rows_to_insert):
+                remember_fresh_slack_seed(bind, "oauth_providers")
 
     if "public_mcp_apps" in existing_tables:
         app_columns = {
@@ -2795,3 +2808,5 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         ]
         if app_rows_to_insert:
             bind.execute(sa.insert(PUBLIC_MCP_APPS_TABLE), app_rows_to_insert)
+            if any(row["app_id"] == "slack" for row in app_rows_to_insert):
+                remember_fresh_slack_seed(bind, "public_mcp_apps")

@@ -109,6 +109,25 @@ def test_connect_connector_is_not_model_facing() -> None:
     assert "connect_connector" not in INTERACTION_TYPE_ALIASES
 
 
+def test_guidance_refuses_chat_secrets_and_describes_the_connected_outcome() -> None:
+    description = _tool(FakeResolver()).description.lower()
+
+    # The card, not the chat, is the input surface.
+    assert (
+        "never ask the user to paste a url, key or secret into the chat" in description
+    )
+    assert "never use chat text to prefill or save the card" in description
+    # Consent stays explicit, and an already-connected app is reported as such.
+    assert "with the user's consent" in description
+    assert "if the app is already connected, report that" in description
+    # After success the model reports the status, not a guessed UI state.
+    assert "after a card succeeds, report the app as connected" in description
+    assert "do not infer whether a card is visible, absent or stale" in description
+    # Do not point at a UI whose presence the model cannot know.
+    assert "fresh card" in description
+    assert "cannot verify is visible" in description
+
+
 @pytest.mark.asyncio
 async def test_already_connected_succeeds_without_waiting() -> None:
     resolver = FakeResolver(ConnectorResolution("connected", result={"server": "db"}))
@@ -386,9 +405,33 @@ def test_by_category_selection_without_basic_still_admits_the_tool() -> None:
 class _FakeLLM:
     def __init__(self, responses: list[Any]) -> None:
         self.responses = responses
+        self.calls: list[dict[str, Any]] = []
 
     async def chat(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
         return self.responses.pop(0)
+
+
+class _CalculatorArgs(BaseModel):
+    expression: str
+
+
+class _FakeTool:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+        class Metadata:
+            name = "calculator"
+            description = "Evaluate math expressions."
+
+        self.metadata = Metadata()
+
+    def args_type(self) -> type[BaseModel]:
+        return _CalculatorArgs
+
+    async def run_json_async(self, args: dict[str, Any]) -> Any:
+        self.calls.append(args)
+        return {"result": 4, "expression": args["expression"]}
 
 
 def _call(name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
@@ -455,6 +498,82 @@ async def test_end_to_end_pause_checkpoint_resume_settlement() -> None:
     assert record.status == "completed"
     assert record.result["status"] == "connected" and record.result["server"] == "db"
     assert "SECRET-123" not in repr(record.result)
+
+
+@pytest.mark.asyncio
+async def test_connected_settlement_keeps_card_ui_guidance_for_iteration_limit() -> (
+    None
+):
+    resolver = FakeResolver(
+        ConnectorResolution("needs_connection", connector=CONNECTOR)
+    )
+    context = ExecutionContext(execution_id="connect-iteration-limit")
+    context.add_user_message("Count my Cosmos orders")
+    pattern = ReActPattern(max_iterations=1)
+
+    waiting = await pattern.run(
+        context=context,
+        tools=[_tool(resolver)],
+        llm=_FakeLLM([_call("find_app_connection", ARGS, "c1")]),
+        runtime=PatternRuntime(execution_id="connect-iteration-limit"),
+    )
+    assert waiting["status"] == "waiting_for_user"
+
+    resolver.state = ConnectorConnectionState("connected", result={"server": "db"})
+    context.add_user_message("done, key=SECRET-123")
+    resumed = ReActPattern(max_iterations=1)
+    resumed.load_state(pattern.get_state())
+    calculator = _FakeTool()
+    llm = _FakeLLM(
+        [
+            _call("calculator", {"expression": "2+2"}, "c2"),
+            _call(
+                "final_answer",
+                {
+                    "response_language": "English",
+                    "answer": "The app is connected; the remaining work was not run.",
+                    "outcome": "partial",
+                },
+                "c3",
+            ),
+        ]
+    )
+
+    final = await resumed.run(
+        context=context,
+        tools=[_tool(resolver), calculator],
+        llm=llm,
+    )
+
+    assert final["success"] is True
+    assert final["completion_outcome"] == "partial"
+    assert final["termination_reason"] == "max_iterations"
+    assert calculator.calls == [{"expression": "2+2"}]
+    assert len(llm.calls) == 2
+    guidance = (
+        "After a card succeeds, report the app as connected and do not infer "
+        "whether a card is visible, absent or stale."
+    )
+    # The resumed run's first turn is an ordinary turn: it offers the full
+    # tool set and actually runs one more tool before the cap is used up.
+    first_tool_names = [tool["function"]["name"] for tool in llm.calls[0]["tools"]]
+    assert "find_app_connection" in first_tool_names
+    assert "calculator" in first_tool_names
+    assert "final_answer" in first_tool_names
+    # Only the second turn, after the cap, is the answer-only delivery turn.
+    assert [tool["function"]["name"] for tool in llm.calls[-1]["tools"]] == [
+        "final_answer"
+    ]
+    tool_messages = [
+        message
+        for message in llm.calls[-1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert tool_messages
+    # The settlement guidance must reach the model through the retained tool
+    # result itself, not through the tool schema this turn no longer offers.
+    assert any(guidance in str(message.get("content")) for message in tool_messages)
+    assert "SECRET-123" not in repr(tool_messages)
 
 
 def _assert_interaction_id_on_every_layer(waiting, pattern, runtime, resolver) -> None:

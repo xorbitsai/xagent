@@ -37,6 +37,8 @@ interface ClarificationFormProps {
   requestId?: string
   active?: boolean
   filesDisabled?: boolean
+  /** A connect card in this batch reported that its app is connected. */
+  onConnectorConnected?: (interactionId: string) => void
   /**
    * Injected send path (e.g. the agent builder chat). Held to the delivery
    * contract in clarification-delivery.ts: it rejects with the same
@@ -101,7 +103,14 @@ export function ClarificationForm(props: ClarificationFormProps) {
     <div className="space-y-4">
       {summaries.map((interaction, index) => <TeammateSummary key={`${interaction.field}-${index}`} interaction={interaction} />)}
       {connectors.map((connector) => (
-        <ConnectorInteraction key={connector.interaction_id} connector={connector} active={props.active ?? true} />
+        <ConnectorInteraction
+          key={connector.interaction_id}
+          connector={connector}
+          active={props.active ?? true}
+          onConnected={props.onConnectorConnected
+            ? () => props.onConnectorConnected?.(connector.interaction_id)
+            : undefined}
+        />
       ))}
       {hasUnusable && <ConnectorUnusableNotice />}
       {fields.length > 0 && <ClarificationFields {...props} interactions={fields} />}

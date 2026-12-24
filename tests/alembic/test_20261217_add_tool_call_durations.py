@@ -1,7 +1,9 @@
 """The ``tool_call_durations`` migration on SQLite and PostgreSQL.
 
-The PostgreSQL half comes from ``disposable_database_factory``, which reads
-``XAGENT_TEST_POSTGRES_URL`` and skips when it is unset.
+The expected structure is written out here and does not follow the model, which
+has columns later revisions added. The PostgreSQL half comes from
+``disposable_database_factory``, which reads ``XAGENT_TEST_POSTGRES_URL`` and
+skips when it is unset.
 """
 
 from __future__ import annotations
@@ -16,7 +18,6 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.orm import Session
 
 from tests.shared.postgres_disposable import (
     disposable_database_factory,
@@ -29,6 +30,7 @@ from xagent.web.models.tool_call_duration import ToolCallDuration
 REVISION = "20261217_tool_call_durations"
 DOWN_REVISION = "20261216_agent_reasoning_effort"
 TABLE = "tool_call_durations"
+INDEX = "ix_tool_call_durations_finished_at_tool_name"
 MIGRATION = (
     Path(__file__).parents[2]
     / "src/xagent/migrations/versions/20261217_add_tool_call_durations.py"
@@ -48,6 +50,34 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[sa.Engine
         return
     with disposable_database_factory("xagent_tool_durations_mig") as make_database:
         yield make_database("m")
+
+
+def _frozen_table() -> sa.Table:
+    """The table as this revision creates it, whatever the model has become."""
+    table = sa.Table(
+        TABLE,
+        sa.MetaData(),
+        sa.Column(
+            "id",
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
+            primary_key=True,
+        ),
+        sa.Column("tool_name", sa.String(255), nullable=False),
+        sa.Column("duration_ms", sa.Integer(), nullable=False),
+        sa.Column("success", sa.Boolean(), nullable=False),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    sa.Index(INDEX, table.c.finished_at, table.c.tool_name)
+    return table
+
+
+def _expected_shape(connection: sa.Connection) -> dict[str, object]:
+    """The shape of the frozen table, which is left dropped again."""
+    table = _frozen_table()
+    table.create(connection)
+    shape = _shape(connection)
+    table.drop(connection)
+    return shape
 
 
 def _shape(connection: sa.Connection) -> dict[str, object]:
@@ -76,15 +106,13 @@ def _commit(connection: sa.Connection) -> None:
         connection.commit()
 
 
-def test_upgrade_matches_the_model_and_downgrade_removes_it(engine: sa.Engine) -> None:
+def test_upgrade_builds_the_table_and_downgrade_removes_it(engine: sa.Engine) -> None:
     config = create_alembic_config(engine)
     with engine.connect() as connection:
         Base.metadata.create_all(connection)
-        from_models = _shape(connection)
-        assert from_models["indexes"] == {
-            "ix_tool_call_durations_finished_at_tool_name": ["finished_at", "tool_name"]
-        }
         ToolCallDuration.__table__.drop(connection)
+        expected = _expected_shape(connection)
+        assert expected["indexes"] == {INDEX: ["finished_at", "tool_name"]}
         _commit(connection)
         config.attributes["connection"] = connection
         command.stamp(config, DOWN_REVISION)
@@ -94,17 +122,18 @@ def test_upgrade_matches_the_model_and_downgrade_removes_it(engine: sa.Engine) -
         for _ in range(2):
             command.upgrade(config, REVISION)
             _commit(connection)
-            assert _shape(connection) == from_models
-            with Session(connection) as session:
-                session.add(
-                    ToolCallDuration(
-                        tool_name="search",
-                        duration_ms=12,
-                        success=True,
-                        finished_at=datetime.now(timezone.utc),
-                    )
+            assert _shape(connection) == expected
+            connection.execute(
+                _frozen_table()
+                .insert()
+                .values(
+                    tool_name="search",
+                    duration_ms=12,
+                    success=True,
+                    finished_at=datetime.now(timezone.utc),
                 )
-                session.commit()
+            )
+            connection.commit()
 
             command.downgrade(config, DOWN_REVISION)
             _commit(connection)
@@ -118,10 +147,13 @@ def test_a_table_without_its_index_is_completed_and_can_be_removed(
 ) -> None:
     # What a SQLite upgrade leaves when it stops after creating the table.
     config = create_alembic_config(engine)
-    (index,) = ToolCallDuration.__table__.indexes
+    table = _frozen_table()
+    (index,) = table.indexes
     with engine.connect() as connection:
         Base.metadata.create_all(connection)
-        from_models = _shape(connection)
+        ToolCallDuration.__table__.drop(connection)
+        expected = _expected_shape(connection)
+        table.create(connection)
         index.drop(connection)
         assert _shape(connection)["indexes"] == {}
         _commit(connection)
@@ -131,7 +163,7 @@ def test_a_table_without_its_index_is_completed_and_can_be_removed(
 
         command.upgrade(config, REVISION)
         _commit(connection)
-        assert _shape(connection) == from_models
+        assert _shape(connection) == expected
 
         # The downgrade must not need the index either.
         index.drop(connection)
@@ -152,8 +184,8 @@ def test_offline_sql_builds_and_removes_the_same_table(engine: sa.Engine) -> Non
 
     with engine.connect() as connection:
         Base.metadata.create_all(connection)
-        from_models = _shape(connection)
         ToolCallDuration.__table__.drop(connection)
+        expected = _expected_shape(connection)
         _commit(connection)
         config.attributes["connection"] = connection
         command.stamp(config, DOWN_REVISION)
@@ -162,7 +194,7 @@ def test_offline_sql_builds_and_removes_the_same_table(engine: sa.Engine) -> Non
         config.output_buffer = StringIO()
         command.upgrade(config, f"{DOWN_REVISION}:{REVISION}", sql=True)
         run_script(connection)
-        assert _shape(connection) == from_models
+        assert _shape(connection) == expected
 
         command.downgrade(config, f"{REVISION}:{DOWN_REVISION}", sql=True)
         run_script(connection)

@@ -1,26 +1,117 @@
 """Xinference LLM provider implementation."""
 
 import asyncio
+import json
 import logging
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+import re
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
+from uuid import uuid4
 
 from ...public_http import is_model_network_policy_error
-from ...public_xinference import PublicAsyncXinferenceClient
+from ...public_xinference import (
+    PublicAsyncXinferenceClient,
+    XinferenceAPIError,
+    stream_event_error,
+)
 from ..cache_lifecycle import agent_cache_session
-from ..exceptions import LLMTimeoutError
+from ..error import provider_vetoed_retry
+from ..exceptions import LLMRetryableError, LLMTimeoutError
 from ..routing_context import xinference_interactive, xinference_routing_key
 from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
 from ..xinference_compat import cache_lifecycle_host_allowed
 from .base import BaseLLM
-from .reasoning_effort import pop_agent_reasoning_effort
+from .call_boundary import (
+    PROVIDER_UNAVAILABLE,
+    RATE_LIMITED,
+    TIMEOUT,
+    classify_provider_failure,
+)
+from .reasoning_effort import is_deepseek_model_name, pop_agent_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
 _MODEL_DISCOVERY_TIMEOUT_SECONDS = 30.0
 # Xinference schedules lower priority values first.
 _INTERACTIVE_PRIORITY_HINT = -1
+# DeepSeek models that always reason. Asking a server to turn their reasoning
+# off only stops it from separating the reasoning from the answer.
+_ALWAYS_REASONING_DEEPSEEK = re.compile(
+    r"(?<![a-z0-9])(?:r1(?!\d)|reasoner|prover)", re.IGNORECASE
+)
+
+
+def _is_switchable_deepseek(model_name: str) -> bool:
+    """Whether the name is a DeepSeek model whose reasoning can be turned off."""
+    return is_deepseek_model_name(model_name) and not (
+        _ALWAYS_REASONING_DEEPSEEK.search(model_name)
+    )
+
+
+_THINKING_SWITCHES = ("thinking", "enable_thinking")
+_THINKING_AMOUNTS = ("thinking_budget", "reasoning_effort")
+
+
+def _template_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The caller's chat-template settings, given as a dict or as JSON text."""
+    template_kwargs = config.get("chat_template_kwargs")
+    if isinstance(template_kwargs, str):
+        try:
+            template_kwargs = json.loads(template_kwargs)
+        except json.JSONDecodeError:
+            return {}
+    return template_kwargs if isinstance(template_kwargs, dict) else {}
+
+
+def _asks_to_think(name: str, value: Any) -> bool:
+    """Whether one request setting asks the model to think."""
+    if name in _THINKING_SWITCHES:
+        return bool(value)
+    if name == "thinking_budget":
+        return type(value) is int and value > 0
+    if name == "reasoning_effort":
+        return value is not None and value != "none"
+    return False
+
+
+def _caller_set_thinking(config: Dict[str, Any]) -> bool:
+    """Whether the caller switched thinking on or off, or asked for some of it."""
+    template_kwargs = _template_kwargs(config)
+    return any(name in template_kwargs for name in _THINKING_SWITCHES) or any(
+        _asks_to_think(name, settings.get(name))
+        for settings in (config, template_kwargs)
+        for name in _THINKING_AMOUNTS
+    )
+
+
+def _drop_thinking_requests(config: Dict[str, Any]) -> None:
+    """Remove every setting that asks for thinking; keep the ones turning it off."""
+    template_kwargs = _template_kwargs(config)
+    kept = {
+        name: value
+        for name, value in template_kwargs.items()
+        if not _asks_to_think(name, value)
+    }
+    if len(kept) != len(template_kwargs):
+        config["chat_template_kwargs"] = kept
+    for name in _THINKING_AMOUNTS:
+        if _asks_to_think(name, config.get(name)):
+            del config[name]
+
+
+def _has_reasoning_text(raw_chunk: Any) -> bool:
+    """Whether a stream chunk carries reasoning text."""
+    chunk = raw_chunk if isinstance(raw_chunk, dict) else dict(raw_chunk)
+    choices = chunk.get("choices")
+    if not choices:
+        return False
+    delta = choices[0].get("delta") or {}
+    return any(
+        isinstance(delta.get(field), str) and delta[field]
+        for field in ("reasoning_content", "reasoning")
+    )
 
 
 async def _await_with_timeout(
@@ -58,6 +149,26 @@ async def _await_before_deadline(
     )
 
 
+# Server failures that the same request may get past later.
+_TRANSIENT_FAILURE_CODES = frozenset({RATE_LIMITED, TIMEOUT, PROVIDER_UNAVAILABLE})
+
+
+def _call_error(prefix: str, error: Exception) -> RuntimeError:
+    """The error to raise for a failed call, retryable when the server's was.
+
+    Raise it from ``error``, or from the :func:`stream_event_error` it stands
+    for, so the status and the server's code stay readable on the cause.
+    """
+    text = f"{prefix}: {error}"
+    if (
+        isinstance(error, XinferenceAPIError)
+        and classify_provider_failure(error) in _TRANSIENT_FAILURE_CODES
+        and not provider_vetoed_retry(error)
+    ):
+        return LLMRetryableError(text)
+    return RuntimeError(text)
+
+
 def _create_async_client(base_url: str, api_key: Optional[str]) -> Any:
     return PublicAsyncXinferenceClient(base_url, api_key)
 
@@ -87,6 +198,35 @@ def _normalize_model_list_response(
         return normalized
 
     return []
+
+
+@dataclass(eq=False)
+class _StreamedToolCall:
+    """A tool call being received, with the index the server uses for it.
+
+    ``repeated`` is set when a fragment names the function again after the
+    arguments are complete. More arguments then belong to another call. It holds
+    the id this call had before that fragment, and the fragment's own.
+    """
+
+    server_index: Optional[int]
+    payload: Dict[str, Any]
+    repeated: Optional[Tuple[str, Optional[str]]] = None
+
+
+def _unused_id(call_id: Optional[str], calls: List[_StreamedToolCall]) -> str:
+    """Return ``call_id``, or a random id if it is missing or another call has it."""
+    if call_id and all(c.payload["id"] != call_id for c in calls):
+        return call_id
+    return f"call_{uuid4().hex}"
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 class XinferenceLLM(BaseLLM):
@@ -219,6 +359,48 @@ class XinferenceLLM(BaseLLM):
 
         return config
 
+    def _apply_tool_choice_and_thinking(
+        self,
+        config: dict[str, Any],
+        tools: Optional[List[Dict[str, Any]]],
+        tool_choice: Optional[Union[str, Dict[str, Any]]],
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[bool]:
+        """Put ``tool_choice`` in ``config`` and return the thinking switch.
+
+        ``tool_choice`` is sent only with tools: servers reject a forced choice
+        that has none to pick from. The returned switch is ``None`` when the
+        request should leave thinking to the server. A forced call on a DeepSeek
+        model that can switch thinking also removes the caller's own thinking
+        requests from ``config``.
+        """
+        if tools and tool_choice:
+            config["tool_choice"] = tool_choice
+        forces_tool = "tool_choice" in config and tool_choice not in ("auto", "none")
+        switchable_deepseek = _is_switchable_deepseek(self._model_name)
+        drops_thinking = forces_tool and switchable_deepseek
+        if drops_thinking:
+            # Not every Xinference release accepts DeepSeek thinking together
+            # with a forced tool call, so the forced call wins.
+            _drop_thinking_requests(config)
+
+        if thinking is not None:
+            wants_thinking = thinking.get("type") == "enabled" or bool(
+                thinking.get("enable", False)
+            )
+            if not wants_thinking:
+                return False
+        elif not self.supports_thinking_mode:
+            # DeepSeek servers may reason by default, which costs time and
+            # tokens on a model that was not set up for thinking.
+            if switchable_deepseek and not _caller_set_thinking(config):
+                return False
+            return None
+
+        if drops_thinking:
+            return None
+        return True
+
     def _apply_session_affinity(self, config: dict[str, Any]) -> None:
         key = xinference_routing_key.get()
         if self._supports_session_affinity and key is not None:
@@ -288,7 +470,8 @@ class XinferenceLLM(BaseLLM):
             - If tool call triggered: return dict with type "tool_call" and tool_calls list
 
         Raises:
-            RuntimeError: If the API call fails
+            LLMRetryableError: If the server is rate limiting or unavailable
+            RuntimeError: If the API call fails otherwise
             LLMTimeoutError: If the request times out
         """
         # Sanitize messages
@@ -304,18 +487,9 @@ class XinferenceLLM(BaseLLM):
             **kwargs,
         )
 
-        # Handle thinking mode
-        enable_thinking = None
-        if thinking is not None:
-            if thinking.get("type") == "enabled" or thinking.get("enable", False):
-                enable_thinking = True
-            elif thinking.get("type") == "disabled" or not thinking.get(
-                "enable", False
-            ):
-                enable_thinking = False
-        elif self.supports_thinking_mode:
-            # Auto-enable thinking mode for models that support it
-            enable_thinking = True
+        enable_thinking = self._apply_tool_choice_and_thinking(
+            generate_config, tools, tool_choice, thinking
+        )
 
         async def call_model() -> Any:
             model_handle = await self._ensure_client()
@@ -343,7 +517,7 @@ class XinferenceLLM(BaseLLM):
 
         except Exception as e:
             logger.error(f"Xinference chat failed: {e}")
-            raise RuntimeError(f"Xinference chat failed: {str(e)}") from e
+            raise _call_error("Xinference chat failed", e) from e
 
     def _process_chat_response(self, response: Any) -> Dict[str, Any]:
         """Process the chat response from Xinference.
@@ -373,9 +547,14 @@ class XinferenceLLM(BaseLLM):
         choices = response_dict.get("choices", [])
         if choices:
             choice = choices[0]
-            message = choice.get("message", {})
+            message = choice.get("message") or {}
             reasoning_content = message.get("reasoning_content") or ""
             finish_reason = choice.get("finish_reason")
+            finish_entry = (
+                {"finish_reason": finish_reason}
+                if isinstance(finish_reason, str) and finish_reason
+                else {}
+            )
 
             # Check for tool calls
             tool_calls = message.get("tool_calls")
@@ -384,6 +563,7 @@ class XinferenceLLM(BaseLLM):
                     "type": "tool_call",
                     "tool_calls": tool_calls,
                     "raw": response_dict,
+                    **finish_entry,
                 }
                 if reasoning_content:
                     result["reasoning_content"] = reasoning_content
@@ -397,6 +577,7 @@ class XinferenceLLM(BaseLLM):
                     "type": "text",
                     "content": content,
                     "raw": response_dict,
+                    **finish_entry,
                 }
                 if reasoning_content:
                     result["reasoning_content"] = reasoning_content
@@ -427,6 +608,7 @@ class XinferenceLLM(BaseLLM):
                     "reasoning_content": reasoning_content,
                     "reasoning": reasoning_content,
                     "raw": response_dict,
+                    **finish_entry,
                 }
 
         # Fallback: try to get content directly from response
@@ -520,7 +702,8 @@ class XinferenceLLM(BaseLLM):
             StreamChunk: Stream chunks
 
         Raises:
-            RuntimeError: If API call fails
+            LLMRetryableError: If the server is rate limiting or unavailable
+            RuntimeError: If API call fails otherwise
             LLMTimeoutError: If timeout occurs
         """
         # Sanitize messages
@@ -539,17 +722,9 @@ class XinferenceLLM(BaseLLM):
             **kwargs,
         )
 
-        # Handle thinking mode
-        enable_thinking = None
-        if thinking is not None:
-            if thinking.get("type") == "enabled" or thinking.get("enable", False):
-                enable_thinking = True
-            elif thinking.get("type") == "disabled" or not thinking.get(
-                "enable", False
-            ):
-                enable_thinking = False
-        elif self.supports_thinking_mode:
-            enable_thinking = True
+        enable_thinking = self._apply_tool_choice_and_thinking(
+            generate_config, tools, tool_choice, thinking
+        )
 
         iterator: Optional[AsyncIterator[Any]] = None
         try:
@@ -582,22 +757,22 @@ class XinferenceLLM(BaseLLM):
             iterator = stream.__aiter__()
 
             # Accumulated tool calls across chunks
-            accumulated_tool_calls: Dict[str, Dict] = {}
+            accumulated_tool_calls: List[_StreamedToolCall] = []
             last_usage: Optional[Dict[str, Any]] = None
             usage_emitted = False
             first_payload_seen = False
             next_payload_deadline = first_deadline
 
-            def parse_item(item: Any) -> Optional[StreamChunk]:
+            def parse_item(item: Any) -> List[StreamChunk]:
                 nonlocal last_usage, usage_emitted
                 item_dict = dict(item) if not isinstance(item, dict) else item
                 usage = item_dict.get("usage")
                 if usage:
                     last_usage = dict(usage)
-                chunk = self._parse_stream_chunk(item_dict, accumulated_tool_calls)
-                if chunk is not None and chunk.is_usage():
+                chunks = self._parse_stream_chunks(item_dict, accumulated_tool_calls)
+                if any(chunk.is_usage() for chunk in chunks):
                     usage_emitted = True
-                return chunk
+                return chunks
 
             while True:
                 if first_payload_seen:
@@ -615,8 +790,8 @@ class XinferenceLLM(BaseLLM):
                 except StopAsyncIteration:
                     break
 
-                parsed_chunk = parse_item(item)
-                if parsed_chunk:
+                parsed_chunks = parse_item(item)
+                for parsed_chunk in parsed_chunks:
                     if parsed_chunk.type in {
                         ChunkType.TOKEN,
                         ChunkType.TOOL_CALL,
@@ -627,6 +802,11 @@ class XinferenceLLM(BaseLLM):
                             loop.time() + self.timeout_config.token_interval_timeout
                         )
                     yield parsed_chunk
+                if not parsed_chunks and _has_reasoning_text(item):
+                    # Reasoning is progress, so it restarts the running limit.
+                    # Before the first payload that stays the first-token limit:
+                    # a server may go quiet while it builds the whole tool call.
+                    next_payload_deadline = loop.time() + timeout
 
             if last_usage and not usage_emitted:
                 self._record_stream_usage(last_usage)
@@ -639,8 +819,9 @@ class XinferenceLLM(BaseLLM):
             raise
 
         except Exception as e:
-            logger.error(f"Xinference stream chat failed: {e}")
-            raise RuntimeError(f"Xinference stream chat failed: {str(e)}") from e
+            cause = stream_event_error(e) or e
+            logger.error(f"Xinference stream chat failed: {cause}")
+            raise _call_error("Xinference stream chat failed", cause) from cause
 
         finally:
             if iterator is not None:
@@ -648,9 +829,9 @@ class XinferenceLLM(BaseLLM):
                 if callable(close_stream):
                     await close_stream()
 
-    def _parse_stream_chunk(
-        self, raw_chunk: Any, accumulated_tool_calls: Dict
-    ) -> Optional[StreamChunk]:
+    def _parse_stream_chunks(
+        self, raw_chunk: Any, accumulated_tool_calls: List[_StreamedToolCall]
+    ) -> List[StreamChunk]:
         """
         Parse a Xinference stream chunk.
 
@@ -659,7 +840,10 @@ class XinferenceLLM(BaseLLM):
             accumulated_tool_calls: Accumulated tool calls across chunks
 
         Returns:
-            StreamChunk or None
+            The chunks this one expands to, in emission order, empty when there
+            is nothing to emit. Text and tool-call fragments in the same delta
+            become a TOKEN and then a TOOL_CALL, and a finish reason sent with
+            them is carried by the last of the two.
         """
         chunk_dict = dict(raw_chunk) if not isinstance(raw_chunk, dict) else raw_chunk
 
@@ -667,109 +851,185 @@ class XinferenceLLM(BaseLLM):
         usage = chunk_dict.get("usage")
 
         # Check choices
-        choices = chunk_dict.get("choices", [])
+        choices = chunk_dict.get("choices") or []
         if not choices:
             if usage:
                 self._record_stream_usage(usage)
-                return StreamChunk(
-                    type=ChunkType.USAGE,
-                    usage=dict(usage),
-                    raw=chunk_dict,
-                )
+                return [
+                    StreamChunk(
+                        type=ChunkType.USAGE,
+                        usage=dict(usage),
+                        raw=chunk_dict,
+                    )
+                ]
             # No choices, might be a metadata chunk
-            return None
+            return []
 
         choice = choices[0]
-        delta = choice.get("delta", {})
+        delta = choice.get("delta") or {}
         finish_reason = choice.get("finish_reason")
+        chunks: List[StreamChunk] = []
 
         # Handle token content
         content = delta.get("content", "")
         if content:
-            return StreamChunk(
-                type=ChunkType.TOKEN,
-                content=content,
-                delta=content,
-                raw=chunk_dict,
+            chunks.append(
+                StreamChunk(
+                    type=ChunkType.TOKEN,
+                    content=content,
+                    delta=content,
+                    raw=chunk_dict,
+                )
             )
 
         # Handle tool calls
         tool_calls = delta.get("tool_calls")
         if tool_calls:
             for tool_call in tool_calls:
-                call_id = tool_call.get("id")
-                index = tool_call.get("index")
-                if not call_id and isinstance(index, int):
-                    for (
-                        existing_id,
-                        existing_tool_call,
-                    ) in accumulated_tool_calls.items():
-                        if existing_tool_call.get("index") == index:
-                            call_id = existing_id
-                            break
-                if not call_id and len(accumulated_tool_calls) == 1:
-                    existing_id, existing_tool_call = next(
-                        iter(accumulated_tool_calls.items())
-                    )
-                    existing_index = existing_tool_call.get("index")
-                    if not isinstance(index, int) or (
-                        isinstance(existing_index, int) and existing_index == index
-                    ):
-                        call_id = existing_id
-                if not call_id:
+                call = self._stream_tool_call_entry(tool_call, accumulated_tool_calls)
+                if call is None:
                     continue
-
-                if call_id and call_id not in accumulated_tool_calls:
-                    accumulated_tool_calls[call_id] = {
-                        "index": index if isinstance(index, int) else None,
-                        "id": call_id,
-                        "type": tool_call.get("type", "function"),
-                        "function": {
-                            "name": "",
-                            "arguments": "",
-                        },
-                    }
-                elif isinstance(index, int):
-                    accumulated_tool_calls[call_id]["index"] = index
-
                 if tool_call.get("type"):
-                    accumulated_tool_calls[call_id]["type"] = tool_call["type"]
+                    call["type"] = tool_call["type"]
                 function = tool_call.get("function") or {}
                 if function.get("name"):
-                    accumulated_tool_calls[call_id]["function"]["name"] = function[
-                        "name"
-                    ]
-                if "arguments" in function:
-                    accumulated_tool_calls[call_id]["function"]["arguments"] += (
-                        function.get("arguments") or ""
-                    )
+                    call["function"]["name"] = function["name"]
+                call["function"]["arguments"] += function.get("arguments") or ""
 
             # Return accumulated tool calls
-            tool_calls_list = list(accumulated_tool_calls.values())
+            tool_calls_list = [c.payload for c in accumulated_tool_calls]
             if tool_calls_list:
-                return StreamChunk(
-                    type=ChunkType.TOOL_CALL,
-                    tool_calls=tool_calls_list,
-                    raw=chunk_dict,
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.TOOL_CALL,
+                        tool_calls=tool_calls_list,
+                        raw=chunk_dict,
+                    )
                 )
 
         # Handle finish reason
         if finish_reason:
-            if accumulated_tool_calls:
-                return StreamChunk(
-                    type=ChunkType.TOOL_CALL,
-                    tool_calls=list(accumulated_tool_calls.values()),
-                    finish_reason=finish_reason,
-                    raw=chunk_dict,
+            if chunks:
+                chunks[-1].finish_reason = finish_reason
+            elif accumulated_tool_calls:
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.TOOL_CALL,
+                        tool_calls=[c.payload for c in accumulated_tool_calls],
+                        finish_reason=finish_reason,
+                        raw=chunk_dict,
+                    )
+                )
+            else:
+                chunks.append(
+                    StreamChunk(
+                        type=ChunkType.END,
+                        finish_reason=finish_reason,
+                        raw=chunk_dict,
+                    )
                 )
 
-            return StreamChunk(
-                type=ChunkType.END,
-                finish_reason=finish_reason,
-                raw=chunk_dict,
-            )
+        return chunks
 
-        return None
+    @staticmethod
+    def _stream_tool_call_entry(
+        tool_call: Dict[str, Any], calls: List[_StreamedToolCall]
+    ) -> Optional[Dict[str, Any]]:
+        """Return the accumulated call a fragment belongs to, creating it if new.
+
+        A fragment continues the call with its id at its index, or else the
+        latest call there. Some servers restart the index in every chunk, so a
+        fragment that names a function without a known id may start another call:
+
+        - If the function differs, it does. A longer name without an id does not
+          differ while the arguments are incomplete: it may be the rest of the
+          same name.
+        - If the function is the same and the call's arguments are complete, it
+          does once more arguments arrive, in that fragment or a later one.
+          Whitespace alone stays with the call.
+
+        An id is used across indexes only when the index is missing on either
+        side, or is new on a fragment without a function name. A fragment with
+        neither belongs to the only call there is.
+
+        A fragment that matches nothing starts a call when it has an id, or an
+        index and a name; otherwise there is nothing to run and None is returned.
+        """
+        call_id = tool_call.get("id")
+        index = tool_call.get("index")
+        if not isinstance(index, int):
+            index = None
+        function = tool_call.get("function") or {}
+        name = function.get("name")
+        arguments = function.get("arguments") or ""
+        same_id = next(
+            (c for c in calls if call_id and c.payload["id"] == call_id), None
+        )
+        latest = next(
+            (
+                c
+                for c in reversed(calls)
+                if index is not None and c.server_index == index
+            ),
+            None,
+        )
+        call = None
+        if same_id is not None and (
+            index is None
+            or same_id.server_index in (None, index)
+            or (latest is None and not name)
+        ):
+            call = same_id
+        elif latest is not None:
+            received = latest.payload["function"]
+            known_name = received["name"]
+            # Without an id, a longer name may be the rest of the same name,
+            # unless the arguments are already complete.
+            if (
+                not name
+                or not known_name
+                or name == known_name
+                or (
+                    not call_id
+                    and name.startswith(known_name)
+                    and not _is_json(received["arguments"])
+                )
+            ):
+                call = latest
+                if name and _is_json(received["arguments"]):
+                    call.repeated = (call.payload["id"], call_id)
+        elif index is None and not call_id and len(calls) == 1:
+            call = calls[0]
+
+        if call is not None and call.repeated and arguments.strip():
+            # The repeated name started another call. Give each its own id.
+            previous_id, call_id = call.repeated
+            call.repeated = None
+            call.payload["id"] = ""
+            call.payload["id"] = _unused_id(previous_id, calls)
+            name = name or call.payload["function"]["name"]
+            index = call.server_index
+            call = None
+
+        if call is not None:
+            if call_id and same_id is None:
+                # An id may arrive after the call's first fragment.
+                call.payload["id"] = call_id
+            if call.server_index is None:
+                call.server_index = index
+            return call.payload
+
+        if not call_id and (index is None or not name):
+            return None
+        payload = {
+            # Numbered as they start, because the server may restart its index.
+            "index": len(calls),
+            "id": _unused_id(call_id, calls),
+            "type": "function",
+            "function": {"name": name or "", "arguments": ""},
+        }
+        calls.append(_StreamedToolCall(index, payload))
+        return payload
 
     def _record_stream_usage(self, usage: Dict[str, Any]) -> None:
         add_token_usage(

@@ -1637,7 +1637,7 @@ class ReActPattern(AgentPattern):
                         unavailable_tool_call and not settlement_fence
                     )
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=auto_load_allowed,
@@ -1649,6 +1649,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not restore_full_tool_set
                         ),
@@ -1676,9 +1677,17 @@ class ReActPattern(AgentPattern):
                 if answer_streamer is not None:
                     await answer_streamer.fail(str(exc))
                 raise
+            else:
+                truncated_tool_call = is_truncated_tool_call(response)
+                normalized = self._normalize_llm_response(response, tools=tools)
+                normalized["_truncated_tool_call"] = truncated_tool_call
+            if "_truncated_tool_call" not in normalized:
+                normalized["_truncated_tool_call"] = is_truncated_tool_call(
+                    normalized.get("raw")
+                )
             self.repeated_tool_decision = None
+            response = normalized["raw"]
             self.last_response = response
-            normalized = self._normalize_llm_response(response)
             requires_protocol_retry = self._response_requires_tool_protocol_retry(
                 normalized,
                 force_final_answer=force_final_answer_now,
@@ -1724,7 +1733,7 @@ class ReActPattern(AgentPattern):
                         empty_final_answer=(
                             self._empty_final_answer_call(normalized) is not None
                         ),
-                        response=response,
+                        response=normalized,
                     )
                 if answer_streamer is not None:
                     await answer_streamer.fail(INVALID_TOOL_PROTOCOL_RETRYING_REASON)
@@ -1763,7 +1772,7 @@ class ReActPattern(AgentPattern):
                     # Handing this one the full tool set would run ordinary
                     # work there, so stop as the loop does at its bound.
                     break
-                truncated = is_truncated_tool_call(response)
+                truncated = bool(normalized.get("_truncated_tool_call"))
                 # A cut-off final_answer has its arguments dropped, so it looks
                 # empty; the truncation is the cause the retry has to address.
                 empty_final_answer = (
@@ -1832,7 +1841,7 @@ class ReActPattern(AgentPattern):
                     recovery_reason = None
                 try:
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=recover_full_tool_set,
@@ -1844,6 +1853,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not recover_full_tool_set
                         ),
@@ -1866,8 +1876,8 @@ class ReActPattern(AgentPattern):
                 if recover_full_tool_set:
                     self._release_forced_answer()
                     force_final_answer_now = False
+                response = normalized["raw"]
                 self.last_response = response
-                normalized = self._normalize_llm_response(response)
                 if self._response_requires_tool_protocol_retry(
                     normalized,
                     force_final_answer=force_final_answer_now,
@@ -1903,7 +1913,7 @@ class ReActPattern(AgentPattern):
                             empty_final_answer=(
                                 self._empty_final_answer_call(normalized) is not None
                             ),
-                            response=response,
+                            response=normalized,
                         )
             original_tool_calls = normalized.get("tool_calls") or []
             kept_tool_calls, stripped_final_answers = (
@@ -2173,11 +2183,24 @@ class ReActPattern(AgentPattern):
         produced an answer" - see ``agent_tool._classify_delegated_failure``.
         """
 
-        truncated = is_truncated_tool_call(response)
+        normalized_response = (
+            response
+            if isinstance(response, dict) and "_truncated_tool_call" in response
+            else None
+        )
+        raw_response = (
+            normalized_response.get("raw")
+            if normalized_response is not None
+            else response
+        )
+        if normalized_response is not None:
+            truncated = bool(normalized_response.get("_truncated_tool_call"))
+        else:
+            truncated = is_truncated_tool_call(raw_response)
         if truncated:
             # A cut-off final_answer only looks empty: its arguments were dropped.
             empty_final_answer = False
-        protocol_error = get_tool_protocol_error(response)
+        protocol_error = get_tool_protocol_error(raw_response)
         protocol_code: str | None
         if truncated:
             protocol_code = TRUNCATED_TOOL_ARGUMENTS
@@ -2185,7 +2208,7 @@ class ReActPattern(AgentPattern):
             protocol_code = protocol_error.get("code")
         else:
             protocol_code = None
-        finish_reason = response_finish_reason(response)
+        finish_reason = response_finish_reason(raw_response)
         logger.warning(
             "ReAct failing the run after an invalid tool protocol: %s "
             "(iteration=%s empty_final_answer=%s code=%s finish_reason=%s)",
@@ -2558,7 +2581,7 @@ class ReActPattern(AgentPattern):
         context: Any,
         tool_schemas: list[dict[str, Any]],
         **retry: Any,
-    ) -> tuple[Any, Any]:
+    ) -> tuple[dict[str, Any], Any]:
         """The protocol retry, repeated while the provider refuses deferred tools.
 
         A provider that checks calls against the schemas it sent reports one
@@ -2572,7 +2595,7 @@ class ReActPattern(AgentPattern):
         while True:
             refused: frozenset[str] | None = None
             try:
-                response, streamer = await self._retry_tool_protocol_response(
+                normalized, streamer = await self._retry_tool_protocol_response(
                     context=context, tool_schemas=tool_schemas, **retry
                 )
             except LLMToolProtocolError as exc:
@@ -2582,7 +2605,7 @@ class ReActPattern(AgentPattern):
                 error: LLMToolProtocolError | None = exc
             else:
                 error = None
-                protocol_error = get_tool_protocol_error(response)
+                protocol_error = get_tool_protocol_error(normalized["raw"])
                 if (
                     auto_load
                     and isinstance(protocol_error, dict)
@@ -2596,7 +2619,7 @@ class ReActPattern(AgentPattern):
             ):
                 if error is not None:
                     raise error
-                return response, streamer
+                return normalized, streamer
             attempts += 1
             tool_schemas = rebuild()
 
@@ -2608,11 +2631,12 @@ class ReActPattern(AgentPattern):
         runtime: PatternRuntime,
         iteration: int,
         tool_schemas: list[dict[str, Any]],
+        executable_tools: list[Any],
         force_final_answer: bool,
         recovery_reason: str | None = None,
         empty_final_answer: bool = False,
         require_structured_final_answer: bool = False,
-    ) -> tuple[Any, ReActFinalAnswerStreamer]:
+    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer]:
         # tool_schemas is the repaired turn's ordinary surface. Whether that
         # turn, if forced, offered reads was decided when it was built
         # (_forced_answer_read_open), so the retry sends exactly the tools the
@@ -2810,7 +2834,10 @@ class ReActPattern(AgentPattern):
                 metadata=metadata,
             )
             raise
-        normalized = self._normalize_llm_response(response)
+        truncated_tool_call = is_truncated_tool_call(response)
+        normalized = self._normalize_llm_response(response, tools=executable_tools)
+        normalized["_truncated_tool_call"] = truncated_tool_call
+        response = normalized["raw"]
         retry_is_invalid = self._response_requires_tool_protocol_retry(
             normalized,
             force_final_answer=force_final_answer,
@@ -2844,7 +2871,7 @@ class ReActPattern(AgentPattern):
             response=response,
             metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
-        return response, answer_streamer
+        return normalized, answer_streamer
 
     def _response_requires_tool_protocol_retry(
         self,
@@ -2863,7 +2890,10 @@ class ReActPattern(AgentPattern):
         """
         if get_tool_protocol_error(normalized.get("raw")) is not None:
             return True
-        if is_truncated_tool_call(normalized.get("raw")):
+        truncated_tool_call = normalized.get("_truncated_tool_call")
+        if truncated_tool_call is None:
+            truncated_tool_call = is_truncated_tool_call(normalized.get("raw"))
+        if truncated_tool_call:
             # Unvalidated providers pass cut-off arguments through; running
             # the call would hand the tool a fragment of what was asked.
             return True
@@ -4606,7 +4636,9 @@ class ReActPattern(AgentPattern):
         messages.pop()
         messages[matching_indexes[0]] = replacement
 
-    def _normalize_llm_response(self, response: Any) -> dict[str, Any]:
+    def _normalize_llm_response(
+        self, response: Any, *, tools: list[Any] | None = None
+    ) -> dict[str, Any]:
         if isinstance(response, str):
             content = unwrap_final_answer_content(response)
             return {
@@ -4620,7 +4652,25 @@ class ReActPattern(AgentPattern):
             text = unwrap_final_answer_content(str(response))
             return {"content": text, "tool_calls": [], "done": True, "raw": response}
 
-        tool_calls = self._normalize_tool_calls(response.get("tool_calls", []))
+        raw_tool_calls = response.get("tool_calls", [])
+        replacements: dict[int, dict[str, Any]] = {}
+        tool_calls = self._normalize_tool_calls(
+            raw_tool_calls,
+            tools=tools,
+            replacements=replacements,
+        )
+        if replacements:
+            # A rejected call must not persist either the original or the
+            # NUL-stripped source in the provider-response snapshot that a
+            # checkpoint stores. The provider "raw" payload can duplicate the
+            # arguments, so omit it only for a rejected response. Keep every
+            # other call and all metadata untouched, and never mutate the
+            # upstream response.
+            raw_tool_calls = list(raw_tool_calls)
+            for index, replacement in replacements.items():
+                raw_tool_calls[index] = replacement
+            response = {**response, "tool_calls": raw_tool_calls}
+            response.pop("raw", None)
         content_value: Any = response.get("content")
         if content_value is None:
             content_value = (
@@ -4638,7 +4688,7 @@ class ReActPattern(AgentPattern):
         return {
             "content": content_value,
             "tool_calls": tool_calls,
-            "raw_tool_calls": response.get("tool_calls", []),
+            "raw_tool_calls": raw_tool_calls,
             "done": bool(done),
             "raw": response,
         }
@@ -4658,7 +4708,20 @@ class ReActPattern(AgentPattern):
             return {marker_key: normalized_response[marker_key]}
         return {}
 
-    def _normalize_tool_calls(self, tool_calls: list[Any]) -> list[dict[str, Any]]:
+    def _normalize_tool_calls(
+        self,
+        tool_calls: list[Any],
+        *,
+        tools: list[Any] | None = None,
+        replacements: dict[int, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        from ....tools.adapters.vibe.python_executor import (
+            RAW_PYTHON_CONTROLS_REJECTED_KEY,
+            has_rejected_python_source,
+            is_python_executor_tool,
+            should_reject_raw_python_controls,
+        )
+
         normalized: list[dict[str, Any]] = []
         issued_at = datetime.now(timezone.utc).timestamp()
         for index, tool_call in enumerate(tool_calls):
@@ -4666,19 +4729,45 @@ class ReActPattern(AgentPattern):
             if parts is None:
                 continue
             call_id, name, arguments = parts
-
-            normalized.append(
-                {
-                    "id": call_id or f"tool_call_{index}",
-                    "invocation_id": uuid.uuid4().hex,
-                    "issued_at": issued_at,
-                    "name": name,
-                    "args": strip_nul_from_tool_arguments(
-                        self._coerce_arguments(arguments, tool_name=name),
-                        tool_name=name,
-                    ),
-                }
-            )
+            coerced_args = self._coerce_arguments(arguments, tool_name=name)
+            # Decide before NUL stripping: stripping hides the evidence and
+            # could hand the executor a control-free rewrite of the source.
+            if not should_reject_raw_python_controls():
+                rejected = False
+            elif tools is not None and isinstance(name, str):
+                matched_tool = self._match_tool(name, tools)
+                rejected = (
+                    matched_tool is not None
+                    and is_python_executor_tool(matched_tool)
+                    and has_rejected_python_source(coerced_args)
+                )
+            else:
+                rejected = False
+            if rejected:
+                if replacements is not None:
+                    replacements[index] = {
+                        "id": call_id or f"tool_call_{index}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(
+                                {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
+                            ),
+                        },
+                    }
+                args: dict[str, Any] = {}
+            else:
+                args = strip_nul_from_tool_arguments(coerced_args, tool_name=name)
+            entry: dict[str, Any] = {
+                "id": call_id or f"tool_call_{index}",
+                "invocation_id": uuid.uuid4().hex,
+                "issued_at": issued_at,
+                "name": name,
+                "args": args,
+            }
+            if rejected:
+                entry[RAW_PYTHON_CONTROLS_REJECTED_KEY] = True
+            normalized.append(entry)
 
         return [call for call in normalized if call.get("name")]
 
@@ -8303,6 +8392,13 @@ class ReActPattern(AgentPattern):
         context: Any,
         timing: _ToolTiming,
     ) -> Any:
+        from ....tools.adapters.vibe.python_executor import (
+            raise_if_python_tool_call_rejected,
+        )
+
+        # A call rejected before NUL stripping carries no usable source; fail
+        # it here, before matching or invoking any tool.
+        raise_if_python_tool_call_rejected(tool_call)
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
             raise ValueError(

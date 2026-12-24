@@ -5,9 +5,11 @@ Framework wrapper around the pure Python executor tool
 
 import asyncio
 import logging
-from typing import Any, Dict, Mapping, Optional, Type
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator, Mapping, Optional, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .....config import get_python_executor_timeout_seconds, in_sandbox_tool_runner
 from ....workspace import TaskWorkspace
@@ -16,7 +18,6 @@ from ...artifacts import (
     changed_generated_artifact_files,
     snapshot_generated_artifact_files,
 )
-from ...core.python_executor import PythonExecutorCore
 from ...core.python_subprocess import run_python_code_in_subprocess
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 from .function import FunctionTool
@@ -24,11 +25,127 @@ from .sandboxed_tool.sandbox_config import sandbox_config
 
 logger = logging.getLogger(__name__)
 
+_REJECT_RAW_PYTHON_CONTROLS: ContextVar[bool] = ContextVar(
+    "xagent_reject_raw_python_controls", default=False
+)
+_ALLOWED_PYTHON_CONTROLS = frozenset("\t\r\n")
+# A pending ReAct call whose source was rejected before NUL stripping. It is
+# set only by ``_normalize_tool_calls`` on a freshly built call record, never
+# copied from model-supplied arguments, so a model cannot forge it. A plain
+# boolean survives ``get_state``/JSON checkpoint round-trips unchanged.
+RAW_PYTHON_CONTROLS_REJECTED_KEY = "_xagent_raw_python_controls_rejected"
+_RAW_CONTROL_CHARACTER_MESSAGE = (
+    "Python source contains a raw C0 control character. Re-read the exact "
+    "original value (for example with json.dumps or repr) before retrying. "
+    "Do not simply delete the control character or keep the adjacent digits "
+    "in its place. If the value must contain a control character, write it "
+    'as a Python escape sequence in the source, for example "\\x19". '
+    "Tabs, carriage returns, and line feeds are allowed."
+)
+
+
+class RawPythonControlCharacterError(Exception):
+    """Raised when enabled control-character rejection finds raw C0 controls.
+
+    Kept outside ``ValueError``/``AssertionError`` on purpose: Pydantic wraps
+    those into a ``ValidationError`` whose default rendering echoes the input,
+    and the input is the Python source that must not leak.
+    """
+
+
+@contextmanager
+def reject_raw_python_controls() -> Iterator[None]:
+    """Reject raw C0 control characters in Python source in this context.
+
+    Disabled by default, so existing callers keep their current behavior.
+    The setting is scoped to the current context and task, restored on exit
+    (including exceptions), and nests safely.
+    """
+    token = _REJECT_RAW_PYTHON_CONTROLS.set(True)
+    try:
+        yield
+    finally:
+        _REJECT_RAW_PYTHON_CONTROLS.reset(token)
+
+
+def _has_raw_control_character(code: str) -> bool:
+    return any(
+        ord(character) < 0x20 and character not in _ALLOWED_PYTHON_CONTROLS
+        for character in code
+    )
+
+
+def _reject_raw_python_controls_in_code(code: str) -> None:
+    if _REJECT_RAW_PYTHON_CONTROLS.get() and _has_raw_control_character(code):
+        raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
+
+
+def is_python_executor_tool(tool: object) -> bool:
+    from .output_filter_wrapper import OutputFilteredToolWrapper
+    from .sandboxed_tool.sandboxed_tool_wrapper import SandboxedToolWrapper
+
+    if isinstance(tool, OutputFilteredToolWrapper):
+        tool = tool._target
+
+    if isinstance(tool, SandboxedToolWrapper):
+        tool = tool._reconstruction_target
+
+    return isinstance(tool, (PythonExecutorTool, PythonExecutorFunctionTool))
+
+
+def should_reject_raw_python_controls() -> bool:
+    return bool(_REJECT_RAW_PYTHON_CONTROLS.get(False))
+
+
+def has_rejected_python_source(arguments: Mapping[str, object]) -> bool:
+    if not should_reject_raw_python_controls():
+        return False
+
+    stack: list[object] = [arguments]
+    seen: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_raw_control_character(current):
+                return True
+            continue
+        if isinstance(current, (Mapping, list, tuple)):
+            marker = id(current)
+            if marker in seen:
+                continue
+            seen.add(marker)
+
+            if isinstance(current, Mapping):
+                # NUL-stripped keys can collide, so keep the last value to match normalization.
+                effective = {
+                    key.replace("\x00", "") if isinstance(key, str) else key: value
+                    for key, value in current.items()
+                }
+                stack.extend(effective.values())
+            else:
+                stack.extend(current)
+
+    return False
+
+
+def raise_if_python_tool_call_rejected(tool_call: Mapping[str, object]) -> None:
+    if tool_call.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is True:
+        raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
+
 
 class PythonExecutorFunctionTool(FunctionTool):
     """Python executor tool with CODE_EXECUTION category."""
 
     category = ToolCategory.CODE_EXECUTION
+
+    def _validate_parsed_args(self, parsed_args: BaseModel) -> None:
+        # FunctionTool validates in the caller's context and only then runs the
+        # callable in a fresh one, so checking the Pydantic-parsed field here
+        # sees bytes/bytearray coerced to ``str`` before that context is lost.
+        code = getattr(parsed_args, "code")
+        if isinstance(code, str):
+            _reject_raw_python_controls_in_code(code)
 
 
 class PythonExecutorArgs(BaseModel):
@@ -36,6 +153,12 @@ class PythonExecutorArgs(BaseModel):
     capture_output: bool = Field(
         default=True, description="Whether to capture stdout/stderr"
     )
+
+    @field_validator("code")
+    @classmethod
+    def _reject_hidden_controls(cls, value: str) -> str:
+        _reject_raw_python_controls_in_code(value)
+        return value
 
 
 class PythonExecutorResult(BaseModel):
@@ -127,6 +250,8 @@ class PythonExecutorTool(AbstractBaseTool):
         if in_sandbox_tool_runner():
             # The sandbox wrapper already bounds this runner process; a second
             # interpreter here would only add startup cost.
+            from ...core.python_executor import PythonExecutorCore
+
             return PythonExecutorCore(working_directory).execute_code(
                 code, capture_output
             )

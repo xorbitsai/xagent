@@ -574,7 +574,7 @@ describe("TaskConversationPanel", () => {
     expect(screen.queryByTestId("task-interruption-notice")).not.toBeInTheDocument()
   })
 
-  it("shows the provider failure and task ID only after automatic recovery is exhausted", () => {
+  it.each(["limit_reached", "expired"])("shows the provider failure and task ID after recovery stops with %s", (stopReason) => {
     appState.currentTask = {
       id: "42", status: "paused", autoRecovery: { reason: "llm_unavailable" },
       autoResume: { status: "scheduled", runId: "run-1", stateVersion: 4 },
@@ -583,7 +583,7 @@ describe("TaskConversationPanel", () => {
     expect(screen.queryByText(/common.errors.modelUnavailable/)).toBeNull()
     appState.currentTask = {
       ...appState.currentTask,
-      autoResume: { status: "stopped", stopReason: "limit_reached", runId: "run-1", stateVersion: 4 },
+      autoResume: { status: "stopped", stopReason, runId: "run-1", stateVersion: 4 },
     }
     rerender(<TaskConversationPanel mode="page" />)
     expect(screen.getByTestId("task-interruption-notice")).toHaveTextContent("common.errors.modelUnavailable")
@@ -2313,13 +2313,33 @@ describe("TaskConversationPanel", () => {
     expect(renderedMessages[0]).toHaveAttribute("data-failure-task-id", "")
   })
 
+  it.each(["failed", "completed"] as const)("uses the %s result for an earlier process with a provider error", (status) => {
+    appState.currentTask = { id: "42", status: "running" }
+    appState.messages = [
+      { id: "u1", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "r1", role: "assistant", content: "Result", timestamp: "1700", status, isResult: true },
+      { id: "u2", role: "user", content: "Follow up", timestamp: "2000" },
+    ]
+    appState.traceEvents = [
+      { event_id: "a", event_type: "tool_call", timestamp: 1200, data: {} },
+      { event_id: "b", event_type: "trace_error", timestamp: 1500,
+        data: { error_code: "model_error", kind: "timeout" } },
+    ]
+
+    render(<TaskConversationPanel mode="page" />)
+    const [, process, result] = screen.getAllByTestId("chat-message")
+    expect(process).toHaveAttribute("data-process-status", status)
+    expect(process).toHaveAttribute("data-failure-task-id", "")
+    expect(result).toHaveAttribute("data-failure-task-id", status === "failed" ? "42" : "")
+  })
+
   it.each([true, false])("shows one provider failure per submitted turn (process view %s)", (showProcessView) => {
     realChatMessage.enabled = true
     appState.currentTask = { id: "42", title: "Task", status: "failed" }
     appState.messages = [
       { id: "u1", role: "user", content: "Run analysis", timestamp: "1000" },
       { id: "r1", role: "assistant", content: "Task execution failed.", timestamp: "1700",
-        status: "failed", isResult: true, traceEvents: [
+        status: "failed", isResult: true, providerFailure: "common.errors.modelAccess", traceEvents: [
           { event_id: "a", event_type: "trace_error", timestamp: 1500,
             data: { error_code: "model_error", kind: "authentication_failed", error_message: "401 private" } },
         ] },
@@ -2343,7 +2363,7 @@ describe("TaskConversationPanel", () => {
       { id: "final_answer_1", role: "assistant", content: "private stream error", timestamp: "1300",
         status: "failed", isResult: true },
       { id: "r", role: "assistant", content: "Task execution failed.", timestamp: "1700",
-        status: "failed", isResult: true },
+        status: "failed", isResult: true, providerFailure: "common.errors.modelUnavailable" },
     ]
     appState.traceEvents = [
       { event_id: "a", event_type: "trace_error", timestamp: 1500,

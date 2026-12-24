@@ -31,18 +31,3 @@ export function traceProviderFailure(event: ChatTrace): ProviderFailureKey | und
   const details = event.data as Record<string, unknown>
   return providerFailureKey(details.error_code, details)
 }
-
-// A replayed task_failure row only carries a generic sentence. Use the last
-// error of this turn, never a prior turn or an intermediate failed attempt.
-export function replayProviderFailure(
-  turn: readonly { traceEvents?: ChatTrace[] }[],
-): ProviderFailureKey | undefined {
-  for (let i = turn.length - 1; i >= 0; i--) {
-    const events = turn[i].traceEvents
-    if (!events) continue
-    for (let j = events.length - 1; j >= 0; j--) {
-      const event = events[j]
-      if (event?.event_type === "trace_error") return traceProviderFailure(event)
-    }
-  }
-}

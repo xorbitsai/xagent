@@ -35,7 +35,7 @@ import {
   type CancelTaskAutoResumeFailure,
 } from "@/lib/task-auto-resume-api"
 import { getProcessGroupIndex, getUserTimelineAnchors } from "@/lib/task-timeline"
-import { replayProviderFailure, type ProviderFailureKey } from "@/lib/provider-failure"
+import { traceProviderFailure, type ProviderFailureKey } from "@/lib/provider-failure"
 import { resolveTraceProcessStatus } from "@/lib/trace-process-status"
 import { cn } from "@/lib/utils"
 import { useAgentAccentAttributes } from "@/lib/agent-accent"
@@ -103,7 +103,7 @@ interface TaskConversationPanelProps {
 }
 
 type CombinedItem = {
-  providerFailure?: ProviderFailureKey | null
+  providerFailure?: ProviderFailureKey
   id: string
   // The React identity of a row. Connector cards use their occurrence identity
   // so a snapshot-restored card and the real message that later represents it
@@ -975,6 +975,14 @@ export function TaskConversationPanel({
         groupIndex === latestGroupIndex &&
         startsAfterLatestCard
       const inferredProcessStatus = resolveTraceProcessStatus({ traceEvents: events })
+      // A provider attempt may recover. Only the settled result can mark
+      // the last process segment of an earlier turn as failed.
+      const nextAnchor = userTurnAnchors[groupIndex]
+      const failedProviderGroup = nextAnchor && startsAfterLatestCard && events.some(traceProviderFailure)
+        && sortedMessages.findLast(item =>
+          item.role === "assistant" && !item.isSystemNotice && !item.isStreamingFinalAnswer
+          && item.timestamp >= (anchor?.timestamp ?? 0) && item.timestamp < nextAnchor.timestamp
+        )?.status === "failed"
       // A turn the visitor stopped is recorded by the id of the user message
       // that opened it (the group's anchor). That record outranks both the
       // task status and the inferred status, for the current turn and for
@@ -999,7 +1007,7 @@ export function TaskConversationPanel({
         // process segment. If the old trace has no terminal event (for example,
         // a server restart interrupted a nested Agent call), do not leave it
         // spinning forever after replay.
-        : inferredProcessStatus || "completed"
+        : inferredProcessStatus || (failedProviderGroup ? "failed" : "completed")
 
       const firstEvent = events[0]
       const processIdentity = boundaryBefore?.key
@@ -1059,10 +1067,8 @@ export function TaskConversationPanel({
       const chosen = resultRows.findLast((item) => !item.isStreamingFinalAnswer)
         ?? resultRows.at(-1) ?? failed.at(-1)
       if (chosen) {
-        const key = chosen.providerFailure === undefined
-          ? replayProviderFailure(turn) ?? (chosen.isStreamingFinalAnswer ? "common.errors.taskFailed" : undefined)
-          : chosen.providerFailure
-        failureRows.set(chosen.id, key ?? undefined)
+        failureRows.set(chosen.id, chosen.providerFailure
+          ?? (chosen.isStreamingFinalAnswer ? "common.errors.taskFailed" : undefined))
       }
       lastTurnHasReference = Boolean(chosen)
       turn = []
@@ -1374,7 +1380,7 @@ export function TaskConversationPanel({
     : undefined
   const providerRetriesExhausted = interruptionReason === "llm_unavailable"
     && autoResume?.status === "stopped"
-    && autoResume.stopReason === "limit_reached"
+    && (autoResume.stopReason === "limit_reached" || autoResume.stopReason === "expired")
   const isSupersededAutoResume = autoResume?.status === "stopped"
     && autoResume.stopReason === "superseded"
   const showStoppedResumeAction = autoResume?.status === "stopped"

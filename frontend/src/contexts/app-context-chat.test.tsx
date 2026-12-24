@@ -3084,7 +3084,7 @@ describe("AppProvider websocket message routing", () => {
     expect(screen.getByTestId("task-status")).toHaveTextContent("running")
   })
 
-  it.each([true, false])("replays consecutive provider failures with separate IDs (process view %s)", (showProcessView) => {
+  it.each([true, false])("keeps untyped failures generic on replay after a provider attempt (process view %s)", (showProcessView) => {
     render(
       <AppProvider token="token">
         <SeedRunningTask />
@@ -3101,15 +3101,17 @@ describe("AppProvider websocket message routing", () => {
         })
         replay(1, "user_message", { message: `Request ${offset}`, source: "chat_history" })
         replay(2, "trace_error", { error_code: "model_error", kind: "server_error", error_message: "503 private" })
+        // A resumed run can end on quota_exceeded without a later trace_error.
+        // The persisted row carries no terminal code, even for that refusal.
         replay(3, "agent_message", {
           role: "assistant", message: "Task execution failed.", display: "chat",
           message_type: "task_failure", source: "chat_history",
         })
       }
     })
-    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(2)
+    expect(screen.getAllByText("common.errors.taskFailed")).toHaveLength(2)
     expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(2)
-    expect(screen.queryByText(/503 private|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+    expect(screen.queryByText(/503 private|common.errors.modelUnavailable|common.errors.unknown/)).toBeNull()
   })
 
   it("keeps a quota refusal after a recoverable provider failure", () => {

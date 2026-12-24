@@ -902,8 +902,7 @@ const extractClarificationMessage = (raw: unknown): { message?: string; interact
 
 
 interface Message {
-  // A live non-provider failure takes precedence over earlier attempts.
-  providerFailure?: ProviderFailureKey | null
+  providerFailure?: ProviderFailureKey
   id: string
   role: "user" | "assistant"
   content: string | React.ReactNode
@@ -2109,7 +2108,7 @@ export function projectAppState(state: AppState, action: AppAction): AppState {
             index === deliveredIndex
               ? {
                 ...message,
-                providerFailure: message.providerFailure === undefined ? messageToAdd.providerFailure : message.providerFailure,
+                providerFailure: message.providerFailure ?? messageToAdd.providerFailure,
                 interactions: message.interactions ?? messageToAdd.interactions,
                 interactionRequestId:
                   message.interactionRequestId ?? messageToAdd.interactionRequestId,
@@ -4926,7 +4925,8 @@ export function AppProvider({
               payload: {
                 id: msgId,
                 role: "assistant",
-                content: messageContent,
+                // History has no terminal code. A trace can belong to an earlier attempt.
+                content: eventData.message_type === "task_failure" ? t("common.errors.taskFailed") : messageContent,
                 rawContent: messageContent,
                 timestamp: message.timestamp,
                 // Legacy chat_history replay rows carry no canonical id, so
@@ -7148,7 +7148,7 @@ export function AppProvider({
               payload: {
                 id: typeof message.message_id === "string" ? message.message_id : generateMessageId("msg-task-failed"),
                 role: "assistant",
-                providerFailure: providerFailure ?? null,
+                providerFailure,
                 content: failureReason,
                 timestamp: message.timestamp,
                 status: "failed",

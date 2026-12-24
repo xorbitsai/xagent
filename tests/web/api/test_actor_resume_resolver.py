@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -765,6 +765,10 @@ async def _run_unpreacquired_actor_resume(
     configurator: Any = None,
     attempt_scope: Any = None,
     late_result: bool = False,
+    final_status: str = TaskStatus.COMPLETED.value,
+    prior_status: TaskStatus = TaskStatus.PAUSED,
+    lease_run_id: str | None = "run-9",
+    lease_attempt_id: str | None = "attempt-3",
 ) -> dict[str, Any]:
     """The real ``execute_resume_background`` on the path ``resume_task`` takes:
     no preacquired lease and no delivery turn, with the real turn lookup."""
@@ -784,13 +788,16 @@ async def _run_unpreacquired_actor_resume(
 
     db = _build_db_mock()
     lease = TaskLease(
-        task_id=TASK_ID, runner_id="r", run_id="run-9", attempt_id="attempt-3"
+        task_id=TASK_ID,
+        runner_id="r",
+        run_id=lease_run_id,
+        attempt_id=lease_attempt_id,
     )
 
     def _acquire(*args: Any, **kwargs: Any) -> TaskLease:
         # What the real claim reports: the status read before it flipped to
         # RUNNING, and no turn for a task that is not a routine trigger.
-        kwargs["prior_status_out"].append(TaskStatus.PAUSED)
+        kwargs["prior_status_out"].append(prior_status)
         kwargs["history_turn_id_out"].append(None)
         return lease
 
@@ -825,7 +832,7 @@ async def _run_unpreacquired_actor_resume(
                     "task_agent_id": None,
                     "agent_name": None,
                     "agent_logo_url": None,
-                    "final_status": TaskStatus.COMPLETED.value,
+                    "final_status": final_status,
                     "lease_released": True,
                     "report": task_execution_service.SettlementReport(),
                     "normalized_outputs": [],
@@ -1080,6 +1087,7 @@ async def test_unpreacquired_actor_resume_cancel(
     _seed_external_task(tmp_path, with_user_turn=True)
     agent = MagicMock()
     agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent.resume_execution_by_id = AsyncMock()
     owner_holder: dict[str, asyncio.Task[Any]] = {}
     gate = asyncio.Event()
     exits: list[bool] = []
@@ -1148,6 +1156,101 @@ async def test_unpreacquired_actor_resume_cancel(
     assert exits == [True]
     assert predicate_calls == [expect_explicit]
     assert m_cwr.call_count == (0 if expect_explicit else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("predicate_result", "predicate_error", "expected_host_stopped"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (1, None, False),
+        (None, RuntimeError("predicate failed"), False),
+    ],
+)
+async def test_actor_resume_cancel_during_turn_lookup_uses_host_stop_scope(
+    tmp_path: Any,
+    predicate_result: Any,
+    predicate_error: BaseException | None,
+    expected_host_stopped: bool,
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    events: list[str] = []
+    scope_active = False
+    predicate_calls = 0
+
+    def _cancel_during_lookup(task_id: int) -> str | None:
+        assert task_id == TASK_ID
+        assert scope_active
+        events.append("lookup")
+        raise asyncio.CancelledError()
+
+    @asynccontextmanager
+    async def scope(
+        task_id: int, run_id: str, attempt_id: str
+    ) -> AsyncIterator[Callable[[], bool]]:
+        nonlocal scope_active, predicate_calls
+        assert (task_id, run_id, attempt_id) == (TASK_ID, "run-9", "attempt-3")
+        scope_active = True
+        events.append("enter")
+
+        def _should_stop() -> bool:
+            nonlocal predicate_calls
+            predicate_calls += 1
+            if predicate_error is not None:
+                raise predicate_error
+            return cast(bool, predicate_result)
+
+        try:
+            yield _should_stop
+        finally:
+            scope_active = False
+            events.append("exit")
+
+    def _settle(*args: Any, **kwargs: Any) -> bool:
+        events.append("settle")
+        return False
+
+    with (
+        patch.object(
+            agent_runtime_service,
+            "get_agent_manager",
+            return_value=AgentServiceManager(),
+        ),
+        patch.object(
+            task_execution_service,
+            "_load_actor_resume_turn_id",
+            side_effect=_cancel_during_lookup,
+        ),
+        patch.object(
+            task_execution_service,
+            "_resume_cancel_settlement_error",
+            return_value="cancelled",
+        ) as m_error,
+        patch.object(
+            task_execution_service,
+            "_settle_resumed_task_lease",
+            side_effect=_settle,
+        ) as m_lease,
+        patch.object(
+            task_execution_service.background_task_manager,
+            "cancel_was_requested",
+            return_value=False,
+        ) as m_cancel_requested,
+    ):
+        task = asyncio.create_task(
+            _run_unpreacquired_actor_resume(agent, attempt_scope=scope)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert events == ["enter", "lookup", "exit", "settle"]
+    assert predicate_calls == 1
+    assert m_lease.call_args.kwargs.get("host_stopped", False) is expected_host_stopped
+    assert m_error.call_args.kwargs["explicit_cancel"] is expected_host_stopped
+    assert m_cancel_requested.call_count == (0 if expected_host_stopped else 2)
 
 
 async def _async_factory(req: Any) -> Any: ...
@@ -1491,6 +1594,88 @@ async def test_leased_attempt_restores_checkpoint_before_first_model_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prior_status", [TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER]
+)
+async def test_prompt_transform_failure_restores_prior_actor_status(
+    tmp_path: Any, prior_status: TaskStatus, caplog: Any
+) -> None:
+    from tests.core.agent.test_runner import (
+        FakePattern,
+        FakeWorkspaceManager,
+        RecordingLLM,
+        TracerCheckpointStore,
+    )
+    from xagent.core.agent.agent import Agent
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.runner import AgentRunner, restored_prompt_transform
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+    execution_id = str(TASK_ID)
+    context = ExecutionContext(execution_id=execution_id, system_prompt="host-safe")
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    llm = RecordingLLM()
+    runner = AgentRunner(
+        agent=Agent(name="a", patterns=[FakePattern({"success": True})], llm=llm),
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    events: list[str] = []
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+
+    async def resume_execution(execution_id_arg: Any, **kwargs: Any) -> Any:
+        with restored_prompt_transform(
+            lambda _prompt: (_ for _ in ()).throw(
+                RuntimeError("sensitive host transform detail")
+            )
+        ):
+            return await runner.resume(
+                str(execution_id_arg),
+                task="continue",
+                metadata=kwargs.get("metadata", {}),
+            )
+
+    agent.resume_execution_by_id = AsyncMock(side_effect=resume_execution)
+
+    @asynccontextmanager
+    async def observed_scope(*args: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    with (
+        patch.object(
+            agent_runtime_service,
+            "get_agent_manager",
+            return_value=AgentServiceManager(),
+        ),
+        patch.object(
+            task_execution_service,
+            "_restore_resumed_task_lease_to_prior_status",
+            side_effect=lambda *args, **kwargs: events.append("restore") or True,
+        ) as restore,
+        patch.object(task_execution_service, "_settle_resumed_task_lease") as settle,
+    ):
+        result = await _run_unpreacquired_actor_resume(
+            agent, attempt_scope=observed_scope, prior_status=prior_status
+        )
+
+    assert result["error"] is None
+    assert not llm.chats
+    assert "task_failed" not in result["published"]
+    assert restore.call_args is not None
+    assert restore.call_args.kwargs["status"] is prior_status
+    assert events == ["exit", "restore"]
+    assert not settle.called
+    assert "sensitive host transform detail" not in caplog.text
+    assert "restored prompt transform failed" in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("late_result", [False, True])
 async def test_unpreacquired_actor_resume_scope_exit_failure(
     tmp_path: Any,
@@ -1593,6 +1778,192 @@ async def test_unpreacquired_resume_restores_lease_on_scope_teardown_failure(tmp
         isinstance(result["error"], RuntimeError)
         and str(result["error"]) == "exit failed"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final_status", [TaskStatus.PAUSED.value, TaskStatus.WAITING_FOR_USER.value]
+)
+async def test_committed_pause_scope_exit_failure_is_recorded_not_raised(
+    tmp_path: Any, final_status: str
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent.resume_execution_by_id = AsyncMock(return_value={"status": "paused"})
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[None]:
+        yield
+        raise RuntimeError("exit failed")
+
+    result = await _run_unpreacquired_actor_resume(
+        agent, attempt_scope=scope, final_status=final_status
+    )
+
+    assert result["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_pending_cancelled_base_exception_is_passed_to_scope_exit_and_preserved(
+    tmp_path: Any,
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent.resume_execution_by_id = AsyncMock(
+        side_effect=asyncio.CancelledError("primary")
+    )
+    seen: list[tuple[Any, BaseException | None, Any]] = []
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        except BaseException as exc:
+            seen.append((type(exc), exc, exc.__traceback__))
+            raise RuntimeError("exit failed")
+
+    with pytest.raises(asyncio.CancelledError, match="primary"):
+        await _run_unpreacquired_actor_resume(agent, attempt_scope=scope)
+
+    assert len(seen) == 1
+    assert seen[0][0] is asyncio.CancelledError
+    assert isinstance(seen[0][1], asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_non_cancelled_base_exception_is_passed_to_scope_exit_and_preserved(
+    tmp_path: Any,
+) -> None:
+    class ScopeBaseFailure(BaseException):
+        pass
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    original = ScopeBaseFailure("primary")
+    agent.resume_execution_by_id = AsyncMock(side_effect=original)
+    seen: list[tuple[Any, BaseException | None, Any]] = []
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        except BaseException as exc:
+            seen.append((type(exc), exc, exc.__traceback__))
+            raise RuntimeError("exit failed")
+
+    with pytest.raises(ScopeBaseFailure) as exc_info:
+        await _run_unpreacquired_actor_resume(agent, attempt_scope=scope)
+
+    assert exc_info.value is original
+    assert seen == [(ScopeBaseFailure, original, seen[0][2])]
+    assert seen[0][2] is not None
+
+
+@pytest.mark.asyncio
+async def test_settlement_error_is_passed_to_scope_exit_as_latest_exception(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    owner_holder: dict[str, asyncio.Task[Any]] = {}
+    gate = asyncio.Event()
+
+    async def _cancel(*args: Any, **kwargs: Any) -> Any:
+        owner = owner_holder["owner"]
+        owner.cancel()
+        await asyncio.wait_for(gate.wait(), timeout=1.0)
+        return {"status": "ok"}
+
+    agent.resume_execution_by_id = AsyncMock(side_effect=_cancel)
+    seen: list[BaseException] = []
+
+    settlement_error = RuntimeError("settlement failed")
+
+    @asynccontextmanager
+    async def owned_scope(*args: Any) -> AsyncIterator[Callable[[], bool]]:
+        owner_holder["owner"] = asyncio.current_task()
+        assert owner_holder["owner"] is not None
+        try:
+            yield lambda: True
+        except BaseException as exc:
+            seen.append(exc)
+            raise
+        finally:
+            gate.set()
+
+    with (
+        patch.object(
+            agent_runtime_service,
+            "get_agent_manager",
+            return_value=AgentServiceManager(),
+        ),
+        patch.object(
+            task_execution_service,
+            "_resume_cancel_settlement_error",
+            side_effect=settlement_error,
+        ),
+    ):
+        task = asyncio.create_task(
+            _run_unpreacquired_actor_resume(agent, attempt_scope=owned_scope)
+        )
+        result = await task
+
+    assert isinstance(result["error"], RuntimeError)
+    assert str(result["error"]) == "settlement failed"
+    assert seen == [settlement_error]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lease_run_id", "lease_attempt_id", "scope_value", "message"),
+    [
+        (None, "attempt-3", None, "missing run_id or attempt_id"),
+        ("run-9", None, None, "missing run_id or attempt_id"),
+        ("run-9", "attempt-3", object(), "must yield Callable"),
+    ],
+)
+async def test_actor_resume_rejects_invalid_lease_scope_inputs(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    lease_run_id: str | None,
+    lease_attempt_id: str | None,
+    scope_value: Any,
+    message: str,
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    agent = MagicMock()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent.resume_execution_by_id = AsyncMock()
+    entered = 0
+    exited = 0
+
+    @asynccontextmanager
+    async def scope(*args: Any) -> AsyncIterator[Any]:
+        nonlocal entered, exited
+        entered += 1
+        try:
+            yield scope_value
+        finally:
+            exited += 1
+
+    result = await _run_unpreacquired_actor_resume(
+        agent,
+        attempt_scope=scope,
+        lease_run_id=lease_run_id,
+        lease_attempt_id=lease_attempt_id,
+    )
+
+    assert result["error"] is None
+    agent.resume_execution_by_id.assert_not_awaited()
+    assert message.lower() in caplog.text.lower()
+    if lease_run_id is None or lease_attempt_id is None:
+        assert entered == exited == 0
+    else:
+        assert entered == exited == 1
 
 
 @pytest.mark.asyncio

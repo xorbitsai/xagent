@@ -2447,6 +2447,7 @@ async def test_external_resume_cancel_sets_failure(monkeypatch, canonical, stop)
     async def scope(*args: Any):
         yield lambda: stop
 
+    received = _capture()
     await _drive_resume_on_db(
         monkeypatch,
         canonical,
@@ -2464,6 +2465,9 @@ async def test_external_resume_cancel_sets_failure(monkeypatch, canonical, stop)
     rows = _answer_rows(canonical)
     assert len(rows) == 1
     assert rows[0].content == EXTERNAL_TURN_INTERRUPTED_MESSAGE
+    assert [(s.status, s.error_code) for s in received] == [
+        ("failed", "external_turn_interrupted")
+    ]
 
 
 RUN_USAGE_PATHS = {

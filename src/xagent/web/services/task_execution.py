@@ -38,6 +38,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import uuid
@@ -81,6 +82,7 @@ from ...core.agent.result_card import (
 )
 from ...core.agent.runner import (
     InjectionDisposition,
+    RestoredPromptTransformError,
     UserMessageInjectionOutcome,
     classify_injection,
     track_user_message_injection,
@@ -4728,9 +4730,6 @@ async def execute_resume_background(
             # Before the resume is announced, so a failure here leaves the task
             # in its resting status rather than failing it.
             assert lease is not None
-            actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
-                lambda: _load_actor_resume_turn_id(task_id)
-            )
             if actor_resume_attempt_scope is not None:
                 if not lease.run_id or not lease.attempt_id:
                     raise ActorResumeSetupFailed("lease missing run_id or attempt_id")
@@ -4751,6 +4750,9 @@ async def execute_resume_background(
                         "resume attempt scope must yield Callable[[], bool] | None"
                     )
                 resume_stop_requested = scope_value
+            actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
+                lambda: _load_actor_resume_turn_id(task_id)
+            )
             _bind_actor_resume_execution_identity(
                 agent_service,
                 task_id=task_id,
@@ -5229,9 +5231,7 @@ async def execute_resume_background(
         agent_logo_url = finalized["agent_logo_url"]
         final_status = finalized["final_status"]
         lease_released = bool(finalized["lease_released"])
-        resume_committed_success = (
-            lease_released and final_status == TaskStatus.COMPLETED.value
-        )
+        resume_committed_success = lease_released
         report = finalized["report"]
 
         if delivery_turn_id is not None:
@@ -5435,6 +5435,7 @@ async def execute_resume_background(
                         CheckpointAccessRefusedError,
                         ActorResumeIdentityUnavailable,
                         ActorResumeSetupFailed,
+                        RestoredPromptTransformError,
                     ),
                 )
                 or (
@@ -5896,22 +5897,24 @@ async def execute_resume_background(
                         exc_info=True,
                     )
 
+        pending_exc_type, pending_exc, pending_exc_tb = sys.exc_info()
+        exit_error = pending_exc if pending_exc is not None else resume_caught_error
         try:
-            if resume_caught_error is None:
+            if exit_error is None:
                 await resume_resource_stack.__aexit__(None, None, None)
             else:
                 await resume_resource_stack.__aexit__(
-                    type(resume_caught_error),
-                    resume_caught_error,
-                    resume_caught_error.__traceback__,
+                    pending_exc_type or type(exit_error),
+                    exit_error,
+                    pending_exc_tb or exit_error.__traceback__,
                 )
         except Exception:
-            if isinstance(resume_caught_error, asyncio.CancelledError):
+            if pending_exc is not None:
                 logger.exception(
                     "host __aexit__ failed during resume", extra={"task_id": task_id}
                 )
-                raise resume_caught_error from None
-            if resume_committed_success and resume_caught_error is None:
+                raise pending_exc from None
+            if resume_committed_success:
                 logger.exception(
                     "host __aexit__ failed after committed resume",
                     extra={"task_id": task_id},

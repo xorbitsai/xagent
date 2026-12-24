@@ -52,6 +52,7 @@ from xagent.core.agent.language import (
 from xagent.core.agent.pattern.dag import dag as dag_module
 from xagent.core.agent.runner import (
     AgentRunner,
+    RestoredPromptTransformError,
     UserMessageInjectionOutcome,
     apply_restored_prompt_transform,
     restored_prompt_transform,
@@ -2242,10 +2243,38 @@ async def test_resume_restored_prompt_transform(
 
     tracer.by_execution_id["exec-2"] = {"context": context.to_dict()}
     await runner.resume("exec-2", task="continue")
-
     second_content = llm.chats[1]["messages"][0]["content"]
     assert "keep old-host tail" in second_content
     assert "old-host" in second_content and "new-host" not in second_content
+
+
+@pytest.mark.asyncio
+async def test_resume_restored_prompt_transform_sanitizes_host_error(
+    tmp_path: Path,
+) -> None:
+    execution_id = "exec-transform-error"
+    context = ExecutionContext(
+        execution_id=execution_id,
+        system_prompt="keep old-host tail",
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    runner = AgentRunner(
+        agent=Agent(name="a", patterns=[], llm=RecordingLLM()),
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    with restored_prompt_transform(
+        lambda _prompt: (_ for _ in ()).throw(RuntimeError("host-only detail"))
+    ):
+        with pytest.raises(
+            RestoredPromptTransformError, match="restored prompt transform failed"
+        ) as exc:
+            await runner.resume(execution_id, task="continue")
+
+    assert "host-only detail" not in str(exc.value)
 
 
 @pytest.mark.asyncio

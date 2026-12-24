@@ -164,6 +164,10 @@ def apply_restored_prompt_transform(prompt: str | None) -> str | None:
     return wrapper(prompt) if wrapper is not None else prompt
 
 
+class RestoredPromptTransformError(RuntimeError):
+    """Raised when a host transform cannot update a restored prompt."""
+
+
 # Longest an outside cancellation of a run is held back while one taken live
 # user message is being claimed, written and finished. Every outside
 # cancellation is held back alike, whatever caused it, a lost task lease
@@ -553,9 +557,14 @@ class AgentRunner:
                     context, getattr(self.agent, "llm", None)
                 )
                 self._merge_context_metadata(context, metadata, restored=True)
-                context.system_prompt = apply_restored_prompt_transform(
-                    context.system_prompt
-                )
+                try:
+                    context.system_prompt = apply_restored_prompt_transform(
+                        context.system_prompt
+                    )
+                except Exception:  # noqa: BLE001
+                    raise RestoredPromptTransformError(
+                        "restored prompt transform failed"
+                    ) from None
                 self.context_manager.set_context(context)
                 execution_id = context.execution_id
                 workspace = None

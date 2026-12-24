@@ -16,7 +16,9 @@ clean vulnerability scan or certification of a deployed image.
 - JSON repair is pinned to `0.64.0` to stabilize tool-argument repair behavior.
   Updating that pin requires the malformed/streamed tool-argument regressions,
   not just a successful dependency resolution.
-- OpenAI 2.x, Xinference 2.x and SQLAlchemy 2.0 contracts remain supported.
+- OpenAI 2.x and SQLAlchemy 2.0 contracts remain supported. The minimum
+  `xinference-client` version is 5.1.0.post1. The 5.1.0 wheel omitted
+  `request_priority`, which `xinference_client.types` imports.
 
 ### Larger version transitions
 

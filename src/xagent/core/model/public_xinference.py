@@ -1,12 +1,14 @@
 """Public-only sessions at the Xinference SDK's client and model boundaries."""
 
 import ast
+import asyncio
 import json
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
 from xinference_client import RESTfulClient
+from xinference_client.client.common import normalize_endpoint
 from xinference_client.client.restful.async_restful_client import (
     AsyncClient,
     AsyncRESTfulChatModelHandle,
@@ -159,19 +161,20 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
     def __init__(self, base_url: str, api_key: str | None = None) -> None:
         self.session: Any = None
         ModelNetworkPolicy().destination(base_url)
-        # The SDK's constructor creates an unrestricted aiohttp session and
-        # performs a synchronous Requests auth probe. Initialize its tested
-        # 2.x client state here instead, preserving the chat adapter's existing
-        # explicit-key/no-blocking-probe behavior. Bound to the tested 2.x SDK;
-        # real-SDK regressions cover discovery and every returned model handle.
-        self.base_url = base_url
+        # The SDK constructor creates an unrestricted session. Mirror its 5.1
+        # initialization with a guarded session and mark auth as decided so
+        # discovery skips the lazy cluster probe and keeps the caller's key.
+        self.base_url = normalize_endpoint(base_url)
+        self._api_key = api_key
         self._headers = (
             {"Authorization": f"Bearer {api_key}"} if api_key is not None else {}
         )
         self._cluster_authed = api_key is not None
+        self._init_task = None
         self.timeout = aiohttp.ClientTimeout(total=1800)
         self._cache_lifecycle_support: dict[str, bool] = {}
         self._chat_priority_support: dict[str, bool] = {}
+        self._session_loop = asyncio.get_running_loop()
         self.session = create_public_model_aiohttp_session(
             timeout=self.timeout, raise_for_status=_raise_for_api_error
         )

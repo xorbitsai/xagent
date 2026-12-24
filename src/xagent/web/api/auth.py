@@ -69,6 +69,7 @@ from ...core.runtime_performance import (
 from ...core.utils.api_key import verify_dummy
 from ...core.utils.security import host_matches_suffix
 from .. import browser_idle
+from .. import connector_scope_policy as scope_policy
 from .. import jwt_codec as jwt
 from .. import zoho_desk_oauth
 from ..auth_config import (
@@ -120,7 +121,7 @@ from ..oauth_provider_quirks import (
 )
 from ..oauth_scope_check import missing_required_scopes
 from ..schemas.voice_preferences import VoiceConversationPreferences
-from ..services import gmail_provisioning
+from ..services import actor_scope_requests, gmail_provisioning
 from ..services.auth_attempts import (
     AttemptBucket,
     clear_shared_attempt,
@@ -3715,6 +3716,8 @@ def start_builtin_oauth_for_resource_owner(
     db_provider: Any,
     account: str | None = None,
     force_google_consent: bool = False,
+    scope_selection: dict[str, Any] | None = None,
+    require_saved_decision: bool = False,
 ) -> Any:
     """Start actor OAuth; the caller owns the surrounding transaction."""
     if not isinstance(app_id, str) or not app_id.strip():
@@ -3749,8 +3752,39 @@ def start_builtin_oauth_for_resource_owner(
     browser_nonce = secrets.token_urlsafe(32)
     nonce_digest = hashlib.sha256(browser_nonce.encode()).hexdigest()
     expires_at = datetime.now(timezone.utc) + _ACTOR_OAUTH_FLOW_TTL
+    decision = None
+    if scope_selection is not None:
+        if via_composio or require_saved_decision:
+            raise scope_policy.InvalidSelection
+        decision = scope_policy.resolve(app_id, provider, scope_selection)
+    scoped_app = (
+        not via_composio and scope_policy.policy_for(app_id, provider) is not None
+    )
+    if scoped_app and decision is None:
+        # Read the saved ceiling under the same lock as disconnect and callback.
+        # A failed start must leave any existing sign-in window usable.
+        from ..services.personal_scope_guard import saved_decision
+
+        actor_scope_requests.lock_user(db, int(user.id))
+        prior = (
+            scoped_user_oauth_query(
+                db, user_id=int(user.id), resource_owner_key=owner_key
+            )
+            .filter(UserOAuth.provider == app_id, UserOAuth.scope_decision.is_not(None))
+            .populate_existing()
+            .all()
+        )
+        if len(prior) > 1:
+            raise scope_policy.InvalidSelection
+        if prior:
+            decision = saved_decision(prior[0])
+            if decision is None:  # JSON null passed the SQL IS NOT NULL filter.
+                raise scope_policy.InvalidSelection
+    if require_saved_decision and decision is None:
+        raise scope_policy.InvalidSelection
     response = _generic_oauth_login(
         provider,
+        scope_decision=decision,
         token=None,
         app_id=app_id,
         redirect=redirect,
@@ -3771,6 +3805,11 @@ def start_builtin_oauth_for_resource_owner(
     else:
         callback_url = _resolve_oauth_redirect_uri(provider, db_provider)
     cookie_secure, cookie_path = _oauth_cookie_scope_for(callback_url)
+    # Only a successful redirect can supersede another pending request.
+    if scoped_app:
+        actor_scope_requests.remember(
+            db, int(user.id), owner_key, app_id, nonce_digest, expires_at
+        )
     db.add(ActorOAuthFlowState(nonce=nonce_digest, expires_at=expires_at))
     response.set_cookie(
         _actor_oauth_cookie_name(nonce_digest),
@@ -4536,6 +4575,7 @@ def _generic_oauth_login(
     trusted_session_epoch: str | None = None,
     force_google_consent: bool = False,
     auth_backend: str | None = None,
+    scope_decision: scope_policy.ScopeDecision | None = None,
 ) -> Any:
     """Build a native, ordinary Composio, or trusted actor OAuth redirect.
 
@@ -4776,6 +4816,20 @@ def _generic_oauth_login(
                 app_scopes = app_info["oauth_scopes"]
             app_optional_scopes = app_info.get("optional_oauth_scopes") or []
 
+    if scope_decision is not None:
+        if (
+            not native_start
+            or not actor_flow_nonce
+            or not app_info
+            or app_info.get("provider") != provider
+            or app_info.get("auth_type") != "builtin_oauth"
+            or not set(default_scopes or ()).issubset(scope_decision.requested)
+            or app_optional_scopes
+        ):
+            raise scope_policy.InvalidSelection
+        # Replace only this request's app scopes, never the shared catalog.
+        app_scopes = sorted(scope_decision.requested)
+        state_payload["scope_decision"] = scope_decision.snapshot()
     scopes, scope_str = _merged_oauth_scopes(default_scopes, app_scopes, provider)
     # Sent via the authorize request's own optional_scope parameter (see
     # get_builtin_execution_fields_and_optional_scopes) rather than merged
@@ -5770,6 +5824,28 @@ def _generic_oauth_callback(
             status_code=400,
         )
 
+    decision = None
+    if "scope_decision" in payload:
+        try:
+            if (
+                not is_actor_flow
+                or not app_id
+                or not target_app_info
+                or target_app_info.get("provider") != provider
+                or target_app_info.get("auth_type") != "builtin_oauth"
+            ):
+                raise scope_policy.InvalidSelection
+            decision = scope_policy.restore(app_id, provider, payload["scope_decision"])
+        except scope_policy.InvalidSelection:
+            _log_oauth_callback_rejection(
+                provider,
+                "scope_policy_changed",
+                app_id=app_id,
+                actor_flow=is_actor_flow,
+            )
+            return _oauth_popup_feedback_response(
+                "Permissions changed", "Please connect again to choose permissions."
+            )
     token_url = db_provider.token_url
     userinfo_url = db_provider.userinfo_url
     if zoho_desk_data_center is not None:
@@ -5898,6 +5974,8 @@ def _generic_oauth_callback(
             data["code_verifier"] = code_verifier
         if account_host is not None:
             data.update(account_host.token_params)
+        if decision is not None and provider == "microsoft":
+            data["scope"] = " ".join(sorted(decision.requested))
         if is_deputy:
             # Deputy's docs list `scope` as a required body param on the
             # code-exchange request itself, not just the authorize redirect
@@ -6148,12 +6226,38 @@ def _generic_oauth_callback(
                     "Cannot connect Shopify", html.escape(exc.message)
                 )
 
+        if (
+            decision is not None
+            and app_id == "outlook"
+            and provider == "microsoft"
+            and "scope" not in token_data
+        ):
+            # Microsoft v2 code redemption defines omission as the original
+            # request. Both legs use this signed selection. Explicit nulls
+            # and refresh responses never get this fallback.
+            # https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow#redeem-a-code-for-an-access-token
+            token_data["scope"] = " ".join(sorted(decision.requested))
+
         # The user (or an admin) can grant fewer scopes than the authorize
         # request asked for. Reject before anything is stored, so the
         # connector is not shown as connected with tools that would fail.
+        if decision is not None and (
+            not decision.accepts(token_data.get("scope"))
+            or not isinstance(token_data.get("refresh_token"), str)
+            or not token_data["refresh_token"].strip()
+        ):
+            _log_oauth_callback_rejection(
+                provider, "scope_unconfirmed", app_id=app_id, actor_flow=is_actor_flow
+            )
+            return _oauth_popup_feedback_response(
+                "Permissions could not be verified",
+                "The provider did not confirm the selected permissions and offline access. Check the app's existing permissions before reconnecting.",
+            )
         required_scopes, _ = _merged_oauth_scopes(
             db_provider.default_scopes,
-            target_app_info.get("oauth_scopes")
+            sorted(decision.requested)
+            if decision is not None
+            else target_app_info.get("oauth_scopes")
             if app_id and isinstance(target_app_info, dict)
             else None,
             provider,
@@ -6702,6 +6806,25 @@ def _generic_oauth_callback(
             if is_actor_flow:
                 # Serialize replacement in the stable user namespace.
                 db.query(User.id).filter(User.id == user_id).with_for_update().one()
+                # Decide from the trusted actor/app pair at the final write.
+                # A pre-rollout callback may have consumed its browser nonce
+                # before a newer grant committed, and carries no scope claims.
+                if app_id and scope_policy.policy_for(app_id, provider) is not None:
+                    assert resource_owner_key and actor_flow_nonce
+                    if not actor_scope_requests.consume(
+                        db, user_id, resource_owner_key, app_id, actor_flow_nonce
+                    ):
+                        db.rollback()
+                        _log_oauth_callback_rejection(
+                            provider,
+                            "scope_request_superseded",
+                            app_id=app_id,
+                            actor_flow=is_actor_flow,
+                        )
+                        return _oauth_popup_feedback_response(
+                            "Sign-in superseded",
+                            "Use the most recent sign-in window or reconnect.",
+                        )
 
             # Provider I/O happened after the initial generation check. Lock
             # only now, before credential writes, so a reset wins this race.
@@ -6967,6 +7090,20 @@ def _generic_oauth_callback(
                     )
                 )
             setattr(oauth_account, "scope", token_scope)
+            if decision is not None:
+                # This id belongs to the saved grant, never to the browser's
+                # selection. Refresh preserves it. A new callback replaces it
+                # even when SQLite reuses a deleted row id and scopes match.
+                setattr(
+                    oauth_account,
+                    "scope_decision",
+                    {**decision.snapshot(), "grant_id": secrets.token_hex(16)},
+                )
+            elif is_actor_flow and app_id and scope_policy.policy_for(app_id, provider):
+                # Unselected grants keep a NULL decision. Preserve sub-second
+                # creation time on SQLite, whose default is second-granular.
+                if db.get_bind().dialect.name == "sqlite":
+                    setattr(oauth_account, "created_at", datetime.now(timezone.utc))
             setattr(oauth_account, "email", email)
             # The grant remembers the exact callback its authorization sent.
             # Deputy's refresh repeats this value, so a later configuration

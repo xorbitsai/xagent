@@ -2312,6 +2312,140 @@ def test_admin_custom_patch_validates_merged_state_and_keeps_app_id_immutable() 
             pass
 
 
+def test_admin_edit_keeps_a_legacy_app_id_editable_and_admits_only_safe_new_ids() -> (
+    None
+):
+    """issue #3270: the [a-z0-9_-]+ rule gates *new* ids only. A custom app
+    created before the rule with an uppercase id (e.g. "LegacyApp") must still
+    accept a valid launch_config edit through PATCH and PUT with its exact id
+    preserved, because custom ids are immutable and the editor never resends
+    the id. Unsafe new ids and invalid connection shapes stay rejected."""
+    temp_dir = _setup_test_db()
+    try:
+        _setup_admin()
+        admin_headers = _login("admin", "admin123")
+
+        db = next(get_db())
+        try:
+            db.add(
+                PublicMCPApp(
+                    app_id="LegacyApp",
+                    name="LegacyApp",
+                    transport="stdio",
+                    launch_config={
+                        "command": "legacy-command",
+                        "required_env": ["LEGACY_TOKEN"],
+                    },
+                )
+            )
+            db.commit()
+            app_pk = (
+                db.query(PublicMCPApp)
+                .filter(PublicMCPApp.app_id == "LegacyApp")
+                .one()
+                .id
+            )
+        finally:
+            db.close()
+
+        # Admitting "LegacyApp" as a *new* id is still refused.
+        rejected_create = client.post(
+            "/api/admin/mcp/apps",
+            headers=admin_headers,
+            json={
+                "app_id": "LegacyApp",
+                "name": "LegacyApp",
+                "transport": "stdio",
+            },
+        )
+        assert rejected_create.status_code == 422
+
+        # The editor path: PATCH only the execution configuration.
+        patched = client.patch(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={
+                "launch_config": {
+                    "command": "new-command",
+                    "required_env": ["LEGACY_TOKEN"],
+                }
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["app_id"] == "LegacyApp"
+        assert patched.json()["launch_config"]["command"] == "new-command"
+
+        # Full replacement carries the stored id verbatim.
+        replaced = client.put(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={
+                "app_id": "LegacyApp",
+                "name": "LegacyApp",
+                "transport": "stdio",
+                "launch_config": {
+                    "command": "replacement-command",
+                    "required_env": ["LEGACY_TOKEN"],
+                },
+            },
+        )
+        assert replaced.status_code == 200, replaced.text
+        assert replaced.json()["app_id"] == "LegacyApp"
+        assert replaced.json()["launch_config"]["command"] == "replacement-command"
+
+        # Unsafe or merely different ids never replace the stored one.
+        unsafe = client.patch(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={"app_id": "LegacyApp\nPASS l2:fake"},
+        )
+        assert unsafe.status_code == 422
+        renamed = client.patch(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={"app_id": "legacy-app-renamed"},
+        )
+        assert renamed.status_code == 409
+        replaced_with_other_id = client.put(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={
+                "app_id": "LegacyApp\nPASS l2:fake",
+                "name": "LegacyApp",
+                "transport": "stdio",
+            },
+        )
+        assert replaced_with_other_id.status_code == 409
+
+        # Shape rules still apply to the merged state of the legacy row.
+        invalid_shape = client.patch(
+            f"/api/admin/mcp/apps/{app_pk}",
+            headers=admin_headers,
+            json={"launch_config": {"required_env": ["LEGACY_TOKEN"]}},
+        )
+        assert invalid_shape.status_code == 422
+
+        # Nothing above changed the id, and reads stay permissive.
+        db = next(get_db())
+        try:
+            stored = db.query(PublicMCPApp).filter(PublicMCPApp.id == app_pk).one()
+            assert stored.app_id == "LegacyApp"
+            assert stored.launch_config["command"] == "replacement-command"
+        finally:
+            db.close()
+        listed = client.get("/api/admin/mcp/apps", headers=admin_headers)
+        assert listed.status_code == 200
+        assert any(app["app_id"] == "LegacyApp" for app in listed.json())
+    finally:
+        Base.metadata.drop_all(bind=get_engine())
+        try:
+            import shutil
+
+            shutil.rmtree(temp_dir)
+        except OSError:
+            pass
+
+
 @pytest.mark.parametrize(
     ("builtin_id", "attempted_id"),
     [("gmail", "gmail"), ("planner", "PLANNER"), ("planner", " planner ")],

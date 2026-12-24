@@ -237,6 +237,7 @@ function StateProbe() {
             return {
               event_type: event.event_type,
               message: data?.message,
+              error_code: (event.data as { error_code?: string })?.error_code,
             }
           })
         )}
@@ -3046,6 +3047,92 @@ describe("AppProvider websocket message routing", () => {
     // a failed non-DAG task completion must not fabricate one just because
     // the completion payload includes a status.
     expect(screen.getByTestId("dag-phase").textContent).toBe("")
+  })
+
+  it.each([
+    ["authentication_failed", 401, "common.errors.modelAccess"],
+    ["server_error", 503, "common.errors.modelUnavailable"],
+  ])("keeps the %s provider failure safe in the chat transcript", async (kind, status, key) => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    await waitFor(() => expect(screen.getByTestId("task-status")).toHaveTextContent("running"))
+    act(() => webSocketOptions.current?.onMessage?.({
+      type: "task_completed",
+      task: { id: 1, status: "failed" },
+      timestamp: "2026-05-27T05:00:02Z",
+      success: false,
+      error_code: "model_error",
+      error_details: { kind, status_code: status },
+      output: "Model provider call failed: private diagnostics",
+    } as TestWebSocketMessage))
+    const transcript = screen.getByTestId("messages")
+    expect(transcript).not.toHaveTextContent("private diagnostics")
+    expect(transcript).toHaveTextContent(key)
+  })
+
+  it("preserves provider failure classification on replay without settling an active turn", async () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
+    await waitFor(() => expect(screen.getByTestId("task-status")).toHaveTextContent("running"))
+    act(() => webSocketOptions.current?.onMessage?.({
+      type: "trace_event",
+      task_id: 1,
+      timestamp: "2026-05-27T05:00:01Z",
+      data: { event_id: "t", event_type: "trace_error", data: {
+        error_code: "model_error", kind: "server_error", error_message: "503 private",
+      } },
+    }))
+    expect(screen.getByTestId("trace-events")).toHaveTextContent("model_error")
+    expect(screen.getByTestId("task-status")).toHaveTextContent("running")
+  })
+
+  it.each([true, false])("replays consecutive provider failures with separate IDs (process view %s)", (showProcessView) => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <TaskConversationPanel mode="embedded-preview" showProcessView={showProcessView} />
+      </AppProvider>
+    )
+    const send = webSocketOptions.current!.onMessage!
+    act(() => {
+      send(taskInfoMessage(1, { status: "failed" }))
+      for (const offset of [0, 3]) {
+        const replay = (n: number, event_type: string, data: Record<string, unknown>) => send({
+          type: "trace_event", task_id: 1, timestamp: `2026-05-27T05:00:0${n + offset}Z`,
+          data: { event_id: `chat_message_${n + offset}`, event_type, data },
+        })
+        replay(1, "user_message", { message: `Request ${offset}`, source: "chat_history" })
+        replay(2, "trace_error", { error_code: "model_error", kind: "server_error", error_message: "503 private" })
+        replay(3, "agent_message", {
+          role: "assistant", message: "Task execution failed.", display: "chat",
+          message_type: "task_failure", source: "chat_history",
+        })
+      }
+    })
+    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(2)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(2)
+    expect(screen.queryByText(/503 private|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+  })
+
+  it("keeps a quota refusal after a recoverable provider failure", () => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <TaskConversationPanel mode="embedded-preview" showProcessView />
+      </AppProvider>
+    )
+    const send = webSocketOptions.current!.onMessage!
+    act(() => {
+      send({
+        type: "trace_event", task_id: 1, timestamp: "2026-05-27T05:00:01Z",
+        data: { event_id: "attempt", event_type: "trace_error",
+          data: { error_code: "model_error", kind: "timeout", error_message: "private timeout" } },
+      })
+      send({
+        type: "task_completed", task_id: 1, timestamp: "2026-05-27T05:00:02Z",
+        data: { success: false, error_code: "quota_exceeded", output: "Quota exhausted." },
+      })
+    })
+    expect(screen.queryByText("common.errors.modelUnavailable")).toBeNull()
+    expect(screen.getByText("Quota exhausted.")).toBeTruthy()
   })
 
   it("surfaces the failure reason from a failed task_completed payload", async () => {

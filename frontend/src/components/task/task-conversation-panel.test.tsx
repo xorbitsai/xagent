@@ -574,6 +574,24 @@ describe("TaskConversationPanel", () => {
     expect(screen.queryByTestId("task-interruption-notice")).not.toBeInTheDocument()
   })
 
+  it("shows the provider failure and task ID only after automatic recovery is exhausted", () => {
+    appState.currentTask = {
+      id: "42", status: "paused", autoRecovery: { reason: "llm_unavailable" },
+      autoResume: { status: "scheduled", runId: "run-1", stateVersion: 4 },
+    }
+    const { rerender } = render(<TaskConversationPanel mode="page" />)
+    expect(screen.queryByText(/common.errors.modelUnavailable/)).toBeNull()
+    appState.currentTask = {
+      ...appState.currentTask,
+      autoResume: { status: "stopped", stopReason: "limit_reached", runId: "run-1", stateVersion: 4 },
+    }
+    rerender(<TaskConversationPanel mode="page" />)
+    expect(screen.getByTestId("task-interruption-notice")).toHaveTextContent("common.errors.modelUnavailable")
+    expect(screen.getByTestId("task-interruption-notice")).toHaveTextContent("common.errors.taskIdReference")
+    fireEvent.click(screen.getByRole("button", { name: "agent.input.actions.resumeTask" }))
+    expect(resumeTaskMock).toHaveBeenCalledTimes(1)
+  })
+
   it.each([
     "limit_reached",
     "expired",
@@ -2293,6 +2311,96 @@ describe("TaskConversationPanel", () => {
     const renderedMessages = screen.getAllByTestId("chat-message")
     expect(renderedMessages.at(-1)).toHaveAttribute("data-failure-task-id", "42")
     expect(renderedMessages[0]).toHaveAttribute("data-failure-task-id", "")
+  })
+
+  it.each([true, false])("shows one provider failure per submitted turn (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+    appState.messages = [
+      { id: "u1", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "r1", role: "assistant", content: "Task execution failed.", timestamp: "1700",
+        status: "failed", isResult: true, traceEvents: [
+          { event_id: "a", event_type: "trace_error", timestamp: 1500,
+            data: { error_code: "model_error", kind: "authentication_failed", error_message: "401 private" } },
+        ] },
+      { id: "u2", role: "user", content: "Try again", timestamp: "2000" },
+      { id: "r2", role: "assistant", content: "Task execution failed.", timestamp: "2700",
+        status: "failed", isResult: true, providerFailure: "common.errors.modelUnavailable" },
+    ]
+    render(<TaskConversationPanel mode="page" showProcessView={showProcessView} />)
+
+    expect(screen.getAllByText("common.errors.modelAccess")).toHaveLength(1)
+    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(2)
+    expect(screen.queryByText(/401 private|Task execution failed|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+  })
+
+  it.each([true, false])("shows the provider failure only once after a failed stream (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+    appState.messages = [
+      { id: "u", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "final_answer_1", role: "assistant", content: "private stream error", timestamp: "1300",
+        status: "failed", isResult: true },
+      { id: "r", role: "assistant", content: "Task execution failed.", timestamp: "1700",
+        status: "failed", isResult: true },
+    ]
+    appState.traceEvents = [
+      { event_id: "a", event_type: "trace_error", timestamp: 1500,
+        data: { error_code: "model_error", kind: "timeout", error_message: "private timeout" } },
+    ]
+    render(<TaskConversationPanel mode="page" showProcessView={showProcessView} />)
+    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(1)
+    expect(screen.queryByText(/private|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+  })
+
+  it.each([true, false])("keeps a failed stream private while a retry can recover (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", status: "running" }
+    appState.messages = [
+      { id: "u", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "final_answer_1", role: "assistant", content: "401 private stream error", timestamp: "1300",
+        status: "failed", isResult: true },
+    ]
+    const panel = () => <TaskConversationPanel mode="page" showProcessView={showProcessView} />
+    const { rerender } = render(panel())
+    expect(screen.queryByText(/private|common.errors.taskFailed/)).toBeNull()
+    expect(screen.queryByTestId("task-failure-reference")).toBeNull()
+
+    appState.currentTask = { id: "42", status: "completed" }
+    appState.messages = [...appState.messages, {
+      id: "answer", role: "assistant", content: "Recovered", timestamp: "1700", status: "completed", isResult: true,
+    }]
+    rerender(panel())
+    expect(screen.getByText("Recovered")).toBeTruthy()
+    expect(screen.queryByText(/private|common.errors.taskFailed/)).toBeNull()
+    expect(screen.queryByTestId("task-failure-reference")).toBeNull()
+  })
+
+  it("shows one error for a failed submission in the widget", () => {
+    realChatMessage.enabled = true
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Run analysis", timestamp: "1000" },
+      {
+        id: "msg-failed",
+        role: "assistant",
+        content: "Task execution failed.",
+        timestamp: "1700",
+        status: "failed",
+        isResult: true,
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "start", event_type: "task_start", timestamp: 1500, data: {} },
+      { event_id: "fail", event_type: "task_failed", timestamp: 1600, data: { error: "boom" } },
+    ]
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+
+    render(<TaskConversationPanel mode="page" showProcessView={false} />)
+
+    expect(screen.getAllByText("common.errors.taskFailed")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(1)
   })
 
   it("labels a failed embedded turn once when trace group and result row both fail", () => {

@@ -564,6 +564,7 @@ import type { SessionUploadedFile } from "@/lib/widget-session-upload"
 import { useI18n, type Translate } from "@/contexts/i18n-context"
 import { normalizeTimestampMs } from "@/lib/time-utils"
 import { unwrapFinalAnswerContent } from "@/lib/final-answer"
+import { providerFailureKey, type ProviderFailureKey } from "@/lib/provider-failure"
 import { normalizeCompletionOutcome, normalizeTaskCompletedMessage, type TaskCompletionOutcome } from "@/lib/task-completion"
 import { emitTaskError } from "@/lib/task-error-events"
 import { isStoppedTaskStatus, normalizeTaskStatus, type TaskStatus } from "@/lib/task-status"
@@ -901,6 +902,8 @@ const extractClarificationMessage = (raw: unknown): { message?: string; interact
 
 
 interface Message {
+  // A live non-provider failure takes precedence over earlier attempts.
+  providerFailure?: ProviderFailureKey | null
   id: string
   role: "user" | "assistant"
   content: string | React.ReactNode
@@ -2106,6 +2109,7 @@ export function projectAppState(state: AppState, action: AppAction): AppState {
             index === deliveredIndex
               ? {
                 ...message,
+                providerFailure: message.providerFailure === undefined ? messageToAdd.providerFailure : message.providerFailure,
                 interactions: message.interactions ?? messageToAdd.interactions,
                 interactionRequestId:
                   message.interactionRequestId ?? messageToAdd.interactionRequestId,
@@ -4902,12 +4906,12 @@ export function AppProvider({
                 message.event_id || traceEventData.event_id || eventData.event_id,
               )
               : null
-            // Identical refusals can belong to different turns. The persisted
-            // message ID also pairs the live refusal with its history replay.
-            const identifiedRefusal = eventData.message_type === "input_review_rejected"
+            // Refusals and generic failure rows can be identical across turns.
+            // Pair a replay with its original by persisted ID, never by text.
+            const identifiedFailure = (eventData.message_type === "input_review_rejected" || eventData.message_type === "task_failure")
               && agentMessageId !== null
             const identifiedCard = resultCard !== null && agentMessageId !== null
-            if (!canonicalMessageId && !streamMessageId && !identifiedRefusal && !identifiedCard && isDuplicateMessageForViewedTask(
+            if (!canonicalMessageId && !streamMessageId && !identifiedFailure && !identifiedCard && isDuplicateMessageForViewedTask(
               messageContent,
               'agent-message',
               isAgentMessage
@@ -4940,7 +4944,7 @@ export function AppProvider({
             })
             // The refusal bubble is settled. The task's terminal frame owns
             // the overall status and blocked outcome.
-            if (eventData.status === "completed" && !identifiedRefusal) {
+            if (eventData.status === "completed" && !identifiedFailure) {
               dispatch({ type: "UPDATE_TASK_STATUS", payload: { status: "completed" } })
               dispatch({ type: "SET_PROCESSING", payload: false })
             }
@@ -6153,21 +6157,12 @@ export function AppProvider({
 
           // Error Events
           else if (eventType === "trace_error") {
-            // Prioritize error_message, if not present use error, finally use default message
-            const errorMessage = eventData.error_message || eventData.error || 'Trace error occurred'
+            const providerFailure = providerFailureKey(eventData.error_code, eventData)
+            const errorMessage = providerFailure
+              ? t(providerFailure)
+              : eventData.error_message || eventData.error || 'Trace error occurred'
             const stepName = eventData.step_name || eventData.name || `${t('agent.logs.event.messages.execStepPrefix')}${eventData.step_id || t('common.errors.unknown')}`
             const stepId = message.step_id || eventData.step_id
-
-            // Debug information
-            console.trace('trace_error debug:', {
-              message_step_id: message.step_id,
-              eventData_step_id: eventData.step_id,
-              stepName: stepName,
-              stepId: stepId,
-              hasStepId: !!stepId,
-              eventData: eventData,
-              errorMessage: errorMessage
-            })
 
             // Only add to trace events for displaying execution logs, do not mark step as failed
             const traceEvent: TraceEvent = {
@@ -6178,8 +6173,12 @@ export function AppProvider({
               data: {
                 action: t('agent.logs.event.actions.trace_error'),
                 step_name: stepName,
-                error: errorMessage,
-                error_type: eventData.error_type,
+                // An attempt can recover. Only settlement makes it a failed turn.
+                ...(providerFailure ? {
+                  error_code: "model_error",
+                  kind: eventData.kind,
+                  status_code: eventData.status_code,
+                } : { error: errorMessage, error_type: eventData.error_type }),
                 tool_names: eventData.tool_name ? [eventData.tool_name] : eventData.tool_names || [],
                 ...(eventData.execution_time && { execution_time: eventData.execution_time }),
               }
@@ -7114,9 +7113,10 @@ export function AppProvider({
           // fall back to its message when the terminal event omits output. The
           // broadcast always sets `result` === `output`, so `result` is not a
           // distinct source and is intentionally not consulted here.
-          const failureReason =
-            getString(taskData.output) ||
-            getString(taskData.errorDetails?.message)
+          const providerFailure = providerFailureKey(taskData.errorCode, taskData.errorDetails)
+          const failureReason = providerFailure
+            ? t(providerFailure)
+            : getString(taskData.output) || getString(taskData.errorDetails?.message)
           // Coded failures (for example a quota-gate refusal, or "model_error"
           // for a model-provider failure) also notify the app layer so it can
           // surface them richly (see task-error-events). Stock xagent mounts a
@@ -7148,9 +7148,7 @@ export function AppProvider({
               payload: {
                 id: typeof message.message_id === "string" ? message.message_id : generateMessageId("msg-task-failed"),
                 role: "assistant",
-                // The reason verbatim, no prefix: a reload replays the
-                // persisted transcript row (this same text), so any live-only
-                // decoration would make the two views diverge.
+                providerFailure: providerFailure ?? null,
                 content: failureReason,
                 timestamp: message.timestamp,
                 status: "failed",

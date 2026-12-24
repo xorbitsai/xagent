@@ -549,6 +549,23 @@ describe("ChatMessage failure task reference", () => {
     expect(screen.queryByTestId("task-failure-reference")).toBeNull()
   })
 
+  it.each([true, false])("copies only the provider advice and task ID (process view %s)", (showProcessView) => {
+    const writeText = vi.fn()
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
+    render(
+      <ChatMessage
+        role="assistant"
+        content={RAW_ERROR}
+        showProcessView={showProcessView}
+        providerFailure="common.errors.modelAccess"
+        processStatus="failed"
+        failureTaskId={42}
+      />
+    )
+    fireEvent.click(screen.getByTitle("common.copy"))
+    expect(writeText).toHaveBeenCalledWith(`common.errors.modelAccess\n${REFERENCE}`)
+  })
+
   it("copies the task id along with the displayed failure text", () => {
     const writeText = vi.fn()
     Object.defineProperty(navigator, "clipboard", {

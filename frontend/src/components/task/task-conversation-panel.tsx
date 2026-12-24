@@ -35,6 +35,7 @@ import {
   type CancelTaskAutoResumeFailure,
 } from "@/lib/task-auto-resume-api"
 import { getProcessGroupIndex, getUserTimelineAnchors } from "@/lib/task-timeline"
+import { replayProviderFailure, type ProviderFailureKey } from "@/lib/provider-failure"
 import { resolveTraceProcessStatus } from "@/lib/trace-process-status"
 import { cn } from "@/lib/utils"
 import { useAgentAccentAttributes } from "@/lib/agent-accent"
@@ -102,6 +103,7 @@ interface TaskConversationPanelProps {
 }
 
 type CombinedItem = {
+  providerFailure?: ProviderFailureKey | null
   id: string
   // The React identity of a row. Connector cards use their occurrence identity
   // so a snapshot-restored card and the real message that later represents it
@@ -122,6 +124,10 @@ type CombinedItem = {
   showInterruptedStatus?: boolean
   timelineOrder?: number
   isSystemNotice?: boolean
+}
+
+function isAssistantFailure(item: CombinedItem) {
+  return item.role === "assistant" && (item.status === "failed" || item.processStatus === "failed")
 }
 
 // A connector card restored from the task snapshot, before (or without) a
@@ -545,6 +551,7 @@ export function TaskConversationPanel({
           role: message.role,
           content: message.content,
           rawContent: message.rawContent,
+          providerFailure: message.providerFailure,
           timestamp: toTimestampMs(message.timestamp),
           status: message.status,
           isStreamingFinalAnswer: isStreamingFinalAnswerMessage({
@@ -1035,24 +1042,27 @@ export function TaskConversationPanel({
     state.taskId,
   ])
 
-  // One task-id reference per failed turn. With the trace hidden, a failed
-  // turn can render both its failed process group and its failed result row,
-  // so the result row takes the reference and the process group only gets it
-  // when it is the turn's sole failure mark.
-  const { failureReferenceItemIds, lastTurnHasFailureReference } = useMemo(() => {
-    const ids = new Set<string>()
+  // A turn can include a failed stream, process steps and a terminal row.
+  // The final result owns both the user-facing failure and the task ID.
+  const { failureRows, lastTurnHasFailureReference } = useMemo(() => {
+    // A row with no translation override keeps its existing failure text.
+    const failureRows = new Map<string, ProviderFailureKey | undefined>()
     let turn: CombinedItem[] = []
     let lastTurnHasReference = false
-    const closeTurn = () => {
-      const failed = turn.filter(
-        (item) =>
-          item.role === "assistant" &&
-          (item.status === "failed" || item.processStatus === "failed")
-      )
+    const closeTurn = (latest = false) => {
+      // A failed stream is an attempt. Wait for settlement before exposing a
+      // failure, and never reuse its raw exception as a user-facing answer.
+      const recovered = turn.some(item => item.role === "assistant" && item.status === "completed" && !item.traceEvents)
+      const streamFailed = latest ? state.currentTask?.status === "failed" : !recovered
+      const failed = turn.filter(item => isAssistantFailure(item) && (!item.isStreamingFinalAnswer || streamFailed))
       const resultRows = failed.filter((item) => !Array.isArray(item.traceEvents))
-      const chosen = resultRows.at(-1) ?? failed.at(-1)
+      const chosen = resultRows.findLast((item) => !item.isStreamingFinalAnswer)
+        ?? resultRows.at(-1) ?? failed.at(-1)
       if (chosen) {
-        ids.add(chosen.id)
+        const key = chosen.providerFailure === undefined
+          ? replayProviderFailure(turn) ?? (chosen.isStreamingFinalAnswer ? "common.errors.taskFailed" : undefined)
+          : chosen.providerFailure
+        failureRows.set(chosen.id, key ?? undefined)
       }
       lastTurnHasReference = Boolean(chosen)
       turn = []
@@ -1064,9 +1074,9 @@ export function TaskConversationPanel({
       }
       turn.push(item)
     })
-    closeTurn()
-    return { failureReferenceItemIds: ids, lastTurnHasFailureReference: lastTurnHasReference }
-  }, [timelineItems])
+    closeTurn(true)
+    return { failureRows, lastTurnHasFailureReference: lastTurnHasReference }
+  }, [timelineItems, state.currentTask?.status])
 
   const currentTurnTraceEvents = useMemo(() => {
     if (managerTraceEvents.length === 0) {
@@ -1362,6 +1372,9 @@ export function TaskConversationPanel({
     && state.currentTask.status === "paused"
     ? state.currentTask.autoResume
     : undefined
+  const providerRetriesExhausted = interruptionReason === "llm_unavailable"
+    && autoResume?.status === "stopped"
+    && autoResume.stopReason === "limit_reached"
   const isSupersededAutoResume = autoResume?.status === "stopped"
     && autoResume.stopReason === "superseded"
   const showStoppedResumeAction = autoResume?.status === "stopped"
@@ -1418,6 +1431,7 @@ export function TaskConversationPanel({
       state.currentTask?.status === "waiting_for_user" ||
       state.currentTask?.status === "failed") &&
     !hasFinalAssistantMessage &&
+    !(state.currentTask?.status === "failed" && lastTurnHasFailureReference) &&
     !timelineItems.some((item) => item.showEmptyStatus)
   const virtualWaitingContent =
     state.currentTask?.status === "waiting_for_user" && !hasActiveWaitingConnectorCard
@@ -1455,9 +1469,11 @@ export function TaskConversationPanel({
         {(autoResume || interruptionReason) && (
           <div data-testid="task-interruption-notice" className="mx-4 mt-3 flex items-center gap-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
             <span role="status" className="flex-1">
-              {autoResume
-                ? autoResumeNotice(autoResume, t, locale)
-                : t(interruptionNoticeKey(interruptionReason as string))}
+              {providerRetriesExhausted && state.taskId !== null
+                ? <>{t("common.errors.modelUnavailable")} ({t("common.errors.taskIdReference", { id: state.taskId })})</>
+                : autoResume
+                  ? autoResumeNotice(autoResume, t, locale)
+                  : t(interruptionNoticeKey(interruptionReason as string))}
             </span>
             {showCancelAutoResumeAction && (
               <Button
@@ -1507,17 +1523,23 @@ export function TaskConversationPanel({
                     if (item.isSystemNotice) {
                       return <CompactionNotice key={item.id} text={item.content as string} />
                     }
+                    // A failed stream and its settlement can have different IDs.
+                    // Keep process steps, but draw only the selected failure bubble.
+                    const duplicateFailure = isAssistantFailure(item) && !failureRows.has(item.id)
+                    if (duplicateFailure && !item.traceEvents) return null
                     // A failed final-answer stream always renders as failed; a
                     // verbatim terminal reason (#893) only needs the flag when
                     // the trace is hidden, so its raw text gets the generic
                     // replacement in ChatMessage.
                     const isFailedResultMessage =
                       item.status === "failed" &&
-                      (item.isStreamingFinalAnswer || !showProcessView)
+                      (item.isStreamingFinalAnswer || !showProcessView || failureRows.get(item.id) !== undefined)
                     return (
                       <ChatMessage
                         key={item.timelineKey ?? item.id}
                         role={item.role}
+                        suppressFailure={duplicateFailure}
+                        providerFailure={failureRows.get(item.id)}
                         content={item.content}
                         rawContent={item.rawContent}
                         traceEvents={item.traceEvents as any || []}
@@ -1550,7 +1572,7 @@ export function TaskConversationPanel({
                         onOpenExecutionPlan={showDagPreview ? openDagPreview : undefined}
                         onAgentExecutionClick={onAgentExecutionClick}
                         failureTaskId={
-                          failureReferenceItemIds.has(item.id) ? state.taskId : undefined
+                          failureRows.has(item.id) ? state.taskId : undefined
                         }
                         connectionNotice={connectionNotice}
                         agent={agent}

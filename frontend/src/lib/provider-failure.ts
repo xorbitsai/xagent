@@ -12,8 +12,8 @@ export function providerFailureKey(
   if (code !== "model_error") return undefined
   const status = details?.status_code
   const kind = details?.kind
-  if (status === 401 || status === 403 ||
-      kind === "authentication_failed" || kind === "access_denied") {
+  if (status === 401 || status === 403 || status === 404 ||
+      kind === "authentication_failed" || kind === "access_denied" || kind === "not_found") {
     return "common.errors.modelAccess"
   }
   if (kind === "timeout" || kind === "server_error" || kind === "rate_limited" ||

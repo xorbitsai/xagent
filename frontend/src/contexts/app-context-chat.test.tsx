@@ -3069,6 +3069,28 @@ describe("AppProvider websocket message routing", () => {
     expect(transcript).toHaveTextContent(key)
   })
 
+  it("merges a wrapped provider completion into its persisted failure row", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe />
+      <TaskConversationPanel mode="embedded-preview" showProcessView={false} />
+    </AppProvider>)
+    const send = webSocketOptions.current!.onMessage!
+    const message_id = "execution_message_123"
+    const frame = { task_id: 1, timestamp: "2026-05-27T05:00:02Z" }
+    act(() => send({ ...frame, type: "trace_event", data: {
+      event_type: "agent_message", event_id: message_id,
+      data: { message_id, message_type: "task_failure", message: "Task execution failed.", display: "chat" },
+    } }))
+    act(() => send({ ...frame, type: "task_completed", data: {
+      ...frame, type: "task_completed", message_id, success: false,
+      error_code: "model_error", error_details: { status_code: 503 }, output: "private",
+    } }))
+    expect(JSON.parse(screen.getByTestId("messages").textContent || "[]")).toEqual([
+      expect.objectContaining({ id: message_id, status: "failed" }),
+    ])
+    expect(screen.getByText("common.errors.modelUnavailable")).toBeTruthy()
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(1)
+  })
+
   it("preserves provider failure classification on replay without settling an active turn", async () => {
     render(<AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>)
     await waitFor(() => expect(screen.getByTestId("task-status")).toHaveTextContent("running"))

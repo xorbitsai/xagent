@@ -7142,11 +7142,16 @@ export function AppProvider({
           const lastMessage = currentState.messages[currentState.messages.length - 1]
           const lastContent =
             typeof lastMessage?.content === "string" ? lastMessage.content : ""
-          if (failureReason && (message.message_id || lastContent !== failureReason)) {
+          // The socket wraps task_completed in data. Only provider guidance
+          // can enrich the generic V2 row without replacing its stored text.
+          const nestedId = isJsonRecord(message.data) ? message.data.message_id : undefined
+          const failureId = providerFailure && typeof nestedId === "string" && nestedId.startsWith("execution_message_")
+            ? nestedId : message.message_id
+          if (failureReason && (failureId || lastContent !== failureReason)) {
             dispatch({
               type: "ADD_MESSAGE",
               payload: {
-                id: typeof message.message_id === "string" ? message.message_id : generateMessageId("msg-task-failed"),
+                id: typeof failureId === "string" ? failureId : generateMessageId("msg-task-failed"),
                 role: "assistant",
                 providerFailure,
                 content: failureReason,

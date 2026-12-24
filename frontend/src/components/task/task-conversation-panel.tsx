@@ -943,7 +943,7 @@ export function TaskConversationPanel({
       events,
       boundaryBefore,
       startsAfterLatestCard,
-    }) => {
+    }, index) => {
       if (events.length === 0) {
         return
       }
@@ -975,14 +975,18 @@ export function TaskConversationPanel({
         groupIndex === latestGroupIndex &&
         startsAfterLatestCard
       const inferredProcessStatus = resolveTraceProcessStatus({ traceEvents: events })
-      // A provider attempt may recover. Only the settled result can mark
-      // the last process segment of an earlier turn as failed.
+      // A connector can resume without starting a new segment. Only the last
+      // segment can inherit the failed outcome, even if it began before the card.
+      const isLastSegment = groupEntries[index + 1]?.groupIndex !== groupIndex
       const nextAnchor = userTurnAnchors[groupIndex]
-      const failedProviderGroup = nextAnchor && startsAfterLatestCard && events.some(traceProviderFailure)
-        && sortedMessages.findLast(item =>
-          item.role === "assistant" && !item.isSystemNotice && !item.isStreamingFinalAnswer
-          && item.timestamp >= (anchor?.timestamp ?? 0) && item.timestamp < nextAnchor.timestamp
-        )?.status === "failed"
+      const failedProviderGroup = isLastSegment && events.some(traceProviderFailure) && (
+        nextAnchor
+          ? sortedMessages.findLast(item =>
+              item.role === "assistant" && !item.isSystemNotice && !item.isStreamingFinalAnswer
+              && item.timestamp >= (anchor?.timestamp ?? 0) && item.timestamp < nextAnchor.timestamp
+            )?.status === "failed"
+          : state.currentTask?.status === "failed"
+      )
       // A turn the visitor stopped is recorded by the id of the user message
       // that opened it (the group's anchor). That record outranks both the
       // task status and the inferred status, for the current turn and for
@@ -998,6 +1002,8 @@ export function TaskConversationPanel({
         !!anchor && state.stoppedTurnAnchorIds.includes(anchor.id)
       const processStatus = isVisitorStoppedGroup
         ? "interrupted"
+        : failedProviderGroup
+        ? "failed"
         : isCurrentTurnGroup
         ? resolveTraceProcessStatus({
             processStatus: state.currentTask?.status,
@@ -1007,7 +1013,7 @@ export function TaskConversationPanel({
         // process segment. If the old trace has no terminal event (for example,
         // a server restart interrupted a nested Agent call), do not leave it
         // spinning forever after replay.
-        : inferredProcessStatus || (failedProviderGroup ? "failed" : "completed")
+        : inferredProcessStatus || "completed"
 
       const firstEvent = events[0]
       const processIdentity = boundaryBefore?.key
@@ -1074,6 +1080,8 @@ export function TaskConversationPanel({
       turn = []
     }
     timelineItems.forEach((item) => {
+      // An inline notice is neither a failed result nor evidence of recovery.
+      if (item.isSystemNotice) return
       if (item.role === "user") {
         closeTurn()
         return

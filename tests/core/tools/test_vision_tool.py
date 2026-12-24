@@ -794,20 +794,24 @@ class TestVisionToolUnderstandImages:
 
     @pytest.mark.asyncio
     async def test_understand_no_model_available(self):
-        """Test understanding when no vision model is available"""
+        """A model that cannot read images is no default: nothing can serve."""
         from unittest.mock import Mock
 
-        # Create a mock model that doesn't have vision capability
         mock_model = Mock(spec=BaseLLM)
         mock_model.has_ability = Mock(return_value=False)
+        mock_model.model_id = "general-only"
 
         tool = VisionTool(mock_model)
+        assert tool.core is None
+        assert tool._default_id is None
+
         result = await tool.understand_images(
             "data:image/jpeg;base64,ZmFrZV9pbWFnZV9kYXRh", "What is this?"
         )
 
         assert result.success is False
-        assert "does not support vision capabilities" in result.error
+        assert "No vision model is available" in result.error
+        mock_model.vision_chat.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_understand_model_error(
@@ -2634,3 +2638,221 @@ class TestDrawBoundingBoxes:
             finally:
                 if os.path.exists(temp_image_path):
                     os.unlink(temp_image_path)
+
+
+@pytest.mark.asyncio
+async def test_vision_tool_selects_model_per_call(mock_vision_model, mock_workspace):
+    alternative = Mock(spec=BaseLLM)
+    alternative.model_id = "allowed-alternative"
+    alternative.has_ability.return_value = True
+    alternative.vision_chat = AsyncMock(return_value="alternative response")
+    mock_vision_model.model_id = "configured-default"
+    tool = VisionTool(
+        mock_vision_model,
+        mock_workspace,
+        vision_models={alternative.model_id: alternative},
+    )
+    understand = next(
+        item for item in tool.get_tools() if item.name == "understand_media"
+    )
+    assert alternative.model_id in understand.description
+    assert "model_id" in understand.args_type().model_fields
+    args = {"media": "https://example.test/image.png", "question": "What's here?"}
+
+    selected = await understand.run_json_async(
+        {**args, "model_id": alternative.model_id}
+    )
+    with patch.object(tool, "_resolve_media", new_callable=AsyncMock) as resolve:
+        invalid = await understand.run_json_async({**args, "model_id": "private-model"})
+        resolve.assert_not_awaited()
+    default = await understand.run_json_async(args)
+
+    assert selected["success"] and selected["answer"] == "alternative response"
+    assert not invalid["success"] and "unavailable" in invalid["error"]
+    assert default["success"]
+    alternative.vision_chat.assert_awaited_once()
+    mock_vision_model.vision_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_vision_tool_can_run_without_default(mock_vision_model, mock_workspace):
+    model_id = "selectable-model"
+    tools = get_vision_tool(
+        workspace=mock_workspace, vision_models={model_id: mock_vision_model}
+    )
+    understand = next(tool for tool in tools if tool.name == "understand_media")
+    assert "Supply model_id" in understand.description
+    args = {"media": "https://example.test/image.png", "question": "What's here?"}
+
+    missing = await understand.run_json_async(args)
+    assert not missing["success"] and "Specify model_id" in missing["error"]
+    mock_vision_model.vision_chat.assert_not_awaited()
+
+    selected = await understand.run_json_async({**args, "model_id": model_id})
+    assert selected["success"]
+    mock_vision_model.vision_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_detect_objects_uses_selected_model(
+    mock_vision_model, mock_vision_model_with_detection
+):
+    model_id = "detection-model"
+    tools = get_vision_tool(
+        vision_model=mock_vision_model,
+        vision_models={model_id: mock_vision_model_with_detection},
+    )
+    detect = next(tool for tool in tools if tool.name == "detect_objects")
+    result = await detect.run_json_async(
+        {
+            "images": "data:image/jpeg;base64,ZmFrZV9pbWFnZV9kYXRh",
+            "task": "Find objects",
+            "model_id": model_id,
+        }
+    )
+    assert result["success"]
+    assert [detection["class"] for detection in result["detections"]] == [
+        "person",
+        "car",
+    ]
+    mock_vision_model.vision_chat.assert_not_awaited()
+    mock_vision_model_with_detection.vision_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_vision_tool_non_vision_default_exposes_catalog():
+    """When the explicit vision model lacks vision ability (e.g. the general
+    model ``G`` supplied by ``resolve_llms_from_names`` fallback), the tool
+    must behave as if there is no default: ``core`` is ``None``, the
+    description instructs callers to supply ``model_id``, and valid
+    ``model_id`` calls succeed.
+    """
+    non_vision_default = Mock(spec=BaseLLM)
+    non_vision_default.model_id = "general-g"
+    non_vision_default.has_ability.return_value = False  # no vision ability
+    non_vision_default.vision_chat = AsyncMock(return_value="should not be called")
+
+    selectable = Mock(spec=BaseLLM)
+    selectable.model_id = "selectable-vision"
+    selectable.has_ability.return_value = True
+    selectable.vision_chat = AsyncMock(return_value="vision response")
+
+    tool = VisionTool(
+        non_vision_default,
+        workspace=None,
+        vision_models={selectable.model_id: selectable},
+    )
+
+    # No core created from a non-vision model
+    assert tool.core is None
+    assert tool._default_id is None
+
+    understand = next(
+        item for item in tool.get_tools() if item.name == "understand_media"
+    )
+    # Catalog is exposed, description instructs to supply model_id
+    assert selectable.model_id in understand.description
+    assert "Supply model_id" in understand.description
+
+    args = {"media": "https://example.test/image.png", "question": "What's here?"}
+
+    # Without model_id → fails gracefully
+    missing = await understand.run_json_async(args)
+    assert not missing["success"]
+    assert (
+        "model_id" in missing["error"].lower() or "specify" in missing["error"].lower()
+    )
+
+    # With valid model_id → succeeds using the selectable model
+    selected = await understand.run_json_async(
+        {**args, "model_id": selectable.model_id}
+    )
+    assert selected["success"]
+    assert selected["answer"] == "vision response"
+    non_vision_default.vision_chat.assert_not_awaited()
+    selectable.vision_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_vision_tool_auto_router_default_reads_images():
+    """An Auto router never advertises ``vision`` but still serves images when
+    its candidates read them (``accepts_image_input``).  It must be treated as
+    a usable default, exactly as ``VisionCore`` treats it.
+    """
+    router = Mock(spec=BaseLLM)
+    router.model_id = "auto"
+    router.has_ability = Mock(return_value=False)
+    router.accepts_image_input = True
+    router.vision_chat = AsyncMock(return_value="routed to an image candidate")
+
+    tool = VisionTool(router)
+    assert tool.core is not None
+    assert tool._default_id == "auto"
+
+    understand = next(
+        item for item in tool.get_tools() if item.name == "understand_media"
+    )
+    assert "Omit model_id to use the configured default" in understand.description
+
+    result = await understand.run_json_async(
+        {"media": "https://example.test/image.png", "question": "What's here?"}
+    )
+    assert result["success"]
+    assert result["answer"] == "routed to an image candidate"
+    router.vision_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_vision_tool_auto_router_default_keeps_catalog_selectable():
+    router = Mock(spec=BaseLLM)
+    router.model_id = "auto"
+    router.has_ability = Mock(return_value=False)
+    router.accepts_image_input = True
+    router.vision_chat = AsyncMock(return_value="from the router")
+
+    alternative = Mock(spec=BaseLLM)
+    alternative.model_id = "pinned-vision"
+    alternative.has_ability.return_value = True
+    alternative.vision_chat = AsyncMock(return_value="from the alternative")
+
+    tool = VisionTool(router, vision_models={alternative.model_id: alternative})
+    understand = next(
+        item for item in tool.get_tools() if item.name == "understand_media"
+    )
+    assert alternative.model_id in understand.description
+    args = {"media": "https://example.test/image.png", "question": "What's here?"}
+
+    via_default = await understand.run_json_async(args)
+    via_alternative = await understand.run_json_async(
+        {**args, "model_id": alternative.model_id}
+    )
+
+    assert via_default["answer"] == "from the router"
+    assert via_alternative["answer"] == "from the alternative"
+    router.vision_chat.assert_awaited_once()
+    alternative.vision_chat.assert_awaited_once()
+
+
+def test_get_vision_tool_offers_nothing_for_unreadable_default_without_catalog():
+    """A default that cannot read images plus an empty catalog can serve no
+    call, so no tool is offered (same as no model at all)."""
+    non_vision = Mock(spec=BaseLLM)
+    non_vision.model_id = "general-only"
+    non_vision.has_ability = Mock(return_value=False)
+
+    with patch(
+        "xagent.core.tools.adapters.vibe.vision_tool.get_default_vision_model",
+        return_value=non_vision,
+    ):
+        assert get_vision_tool() == []
+        non_vision.has_ability.assert_called()
+
+
+def test_get_vision_tool_keeps_auto_router_that_reads_images():
+    router = Mock(spec=BaseLLM)
+    router.model_id = "auto"
+    router.has_ability = Mock(return_value=False)
+    router.accepts_image_input = True
+
+    tools = get_vision_tool(vision_model=router)
+    assert {tool.name for tool in tools} == {"understand_media", "detect_objects"}

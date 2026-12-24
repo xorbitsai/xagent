@@ -274,6 +274,53 @@ async def _emit_mcp_load_summary(
         )
 
 
+def _apply_disabled_builtin_mcp_operations(
+    config: "BaseToolConfig",
+    mcp_configs: List[dict[str, Any]],
+    tools: List[Any],
+) -> List[Any]:
+    """Drop the gated operations this execution context declares disabled.
+
+    A gate's trusted actor catalog app id takes precedence; otherwise a config's
+    top-level integer ``id``/``builtin_app_id`` pair identifies the builtin for
+    its connector ref. Matches use the loaded adapter's real identity - never a
+    model-facing alias or fingerprint. Tools of the same name loaded from
+    another builtin are therefore left alone.
+    """
+
+    getter = getattr(config, "get_disabled_builtin_mcp_operations", None)
+    disabled = getter() if callable(getter) else frozenset()
+    if not disabled:
+        return tools
+
+    builtin_app_ids = {
+        cfg["id"]: cfg["builtin_app_id"]
+        for cfg in mcp_configs
+        if type(cfg.get("id")) is int
+        and type(cfg.get("builtin_app_id")) is str
+        and cfg["builtin_app_id"]
+    }
+
+    # Lazy: the loader/factory paths import this module before the gate.
+    from .mcp_approval_gate import MCPApprovalGateTool
+
+    kept: List[Any] = []
+    for tool in tools:
+        if isinstance(tool, MCPApprovalGateTool):
+            builtin_app_id = tool.catalog_app_id
+            if builtin_app_id is None:
+                ref = tool.connector_ref
+                if ref is not None and ref.connector_type == "mcp":
+                    builtin_app_id = builtin_app_ids.get(ref.connector_id)
+            if (
+                builtin_app_id is not None
+                and (builtin_app_id, tool.adapter_operation_id) in disabled
+            ):
+                continue
+        kept.append(tool)
+    return kept
+
+
 async def _finish_mcp_setup(
     config: "BaseToolConfig",
     summary: MCPToolLoadSummary,
@@ -571,6 +618,8 @@ async def create_mcp_tools(config: "BaseToolConfig") -> List[Any]:
             forced_failure_reason="loader_failed",
         )
     else:
+        # Keep the loader summary stable across policy changes. Even a fully
+        # hidden server loaded successfully. Filter the task's tools below.
         if reused is not None:
             summary = reused[1]
         else:
@@ -584,4 +633,5 @@ async def create_mcp_tools(config: "BaseToolConfig") -> List[Any]:
                 mcp_configs=mcp_configs,
             )
 
+    tools = _apply_disabled_builtin_mcp_operations(config, mcp_configs, tools)
     return await _finish_mcp_setup(config, summary, tools)

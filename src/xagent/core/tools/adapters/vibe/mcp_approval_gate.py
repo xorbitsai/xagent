@@ -1288,6 +1288,16 @@ class MCPApprovalGateTool(AbstractBaseTool):
         return self._target
 
     @property
+    def connector_ref(self) -> ConnectorRef | None:
+        """The connector this gate dispatches to, when the loader knows it."""
+        return self._connector_ref
+
+    @property
+    def catalog_app_id(self) -> str | None:
+        """Trusted actor catalog app id bound to this call, when known."""
+        return self._catalog_app_id
+
+    @property
     def adapter_operation_id(self) -> str | None:
         return normalize_adapter_operation_id(
             read_adapter_identity_attribute(self._target, "adapter_operation_id")

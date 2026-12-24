@@ -17,6 +17,7 @@ from xagent.core.tools.adapters.vibe.config import (
 )
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.mcp_adapter import UnavailableMCPTool
+from xagent.core.tools.adapters.vibe.mcp_approval_gate import gate_mcp_tools
 
 
 class _LoadedTool:
@@ -84,6 +85,94 @@ def loader(monkeypatch: pytest.MonkeyPatch) -> _Loader:
 
 
 SERVERS = [{"name": "Gmail", "transport": "streamable_http", "config": {"url": "u"}}]
+
+
+DISABLED_GMAIL_SEND = frozenset({("gmail", "gmail_send_messages")})
+
+LATEST_SERVERS = [
+    {
+        "id": 11,
+        "name": "Renamed Gmail",
+        "builtin_app_id": "gmail",
+        "transport": "streamable_http",
+        "config": {"url": "u"},
+    },
+    {
+        "id": 12,
+        "name": "Custom",
+        "transport": "streamable_http",
+        "config": {"url": "v"},
+    },
+]
+
+
+class _ConfigWithDisabledOperations(_Config):
+    def __init__(
+        self, servers: list[dict[str, Any]], disabled: frozenset[tuple[str, str]]
+    ) -> None:
+        super().__init__(servers)
+        self.disabled = disabled
+
+    def get_disabled_builtin_mcp_operations(self) -> frozenset[tuple[str, str]]:
+        return self.disabled
+
+
+def _target(name: str, server: str, operation: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        name=name, source_server=server, adapter_operation_id=operation
+    )
+
+
+@pytest.mark.asyncio
+async def test_disabled_builtin_operation_survives_rename_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _ConfigWithDisabledOperations(LATEST_SERVERS, DISABLED_GMAIL_SEND)
+    calls = 0
+
+    async def load(mcp_configs, **kwargs):
+        nonlocal calls
+        calls += 1
+        return [
+            *gate_mcp_tools(
+                [_target("send_message", "Renamed Gmail", "gmail_send_messages")],
+                connection={"id": 11},
+            ),
+            *gate_mcp_tools(
+                [_target("read_messages", "Renamed Gmail", "gmail_read_messages")],
+                connection={"id": 11},
+            ),
+            *gate_mcp_tools(
+                [_target("gmail_send_messages", "Custom", "gmail_send_messages")],
+                connection={"id": 12},
+            ),
+        ]
+
+    monkeypatch.setattr(
+        ToolFactory, "_create_mcp_tools_from_configs", staticmethod(load)
+    )
+
+    first = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in first) == ["gmail_send_messages", "read_messages"]
+
+    config.disabled = frozenset()
+    second = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in second) == [
+        "gmail_send_messages",
+        "read_messages",
+        "send_message",
+    ]
+
+    config.disabled = DISABLED_GMAIL_SEND.union({("gmail", "gmail_read_messages")})
+    config.policy = MCPFailurePolicy.STRICT
+    third = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in third) == ["gmail_send_messages"]
+    assert calls == 1
+    assert len(config.summaries) == 3
+    for summary in config.summaries:
+        assert summary.successful_tool_count == 3
+        assert summary.failures == ()
+        assert set(summary.loaded_servers) == {"Renamed Gmail", "Custom"}
 
 
 @pytest.mark.asyncio
@@ -331,3 +420,76 @@ async def test_per_call_catalog_binding_is_forwarded_and_invalidates_reuse(monke
     ids.clear()
     await mcp_tools.create_mcp_tools(config)
     assert seen == [{"alias": "posthog"}, None]
+
+
+@pytest.mark.asyncio
+async def test_actor_catalog_ids_disable_builtin_operation_without_numeric_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _ConfigWithDisabledOperations(
+        [
+            {
+                "name": "Gmail",
+                "builtin_app_id": "gmail",
+                "transport": "stdio",
+                "config": {"command": "python"},
+            },
+            {
+                "name": "Custom",
+                "builtin_app_id": "custom",
+                "transport": "stdio",
+                "config": {"command": "python"},
+            },
+        ],
+        DISABLED_GMAIL_SEND,
+    )
+    config.identities = {"Gmail": SimpleNamespace(key=("turn-1",))}
+    monkeypatch.setattr(
+        config,
+        "get_actor_mcp_stdio_catalog_ids",
+        lambda: {"Custom": "custom"},
+        raising=False,
+    )
+    monkeypatch.setattr(config, "get_max_output_length", lambda: 4096, raising=False)
+    calls = 0
+
+    async def load(mcp_configs, **kwargs):
+        nonlocal calls
+        calls += 1
+        assert kwargs["actor_stdio_catalog_ids"] == {"Custom": "custom"}
+        assert set(kwargs["actor_stdio_session_identities"]) == {"Gmail"}
+        by_name = {cfg["name"]: cfg for cfg in mcp_configs}
+        return [
+            *gate_mcp_tools(
+                [_target("send_message", "Gmail", "gmail_send_messages")],
+                catalog_app_id=by_name["Gmail"]["builtin_app_id"],
+            ),
+            *gate_mcp_tools(
+                [_target("read_messages", "Gmail", "gmail_read_messages")],
+                catalog_app_id=by_name["Gmail"]["builtin_app_id"],
+            ),
+            *gate_mcp_tools(
+                [_target("gmail_send_messages", "Custom", "gmail_send_messages")],
+                catalog_app_id=kwargs["actor_stdio_catalog_ids"]["Custom"],
+            ),
+        ]
+
+    monkeypatch.setattr(
+        ToolFactory, "_create_mcp_tools_from_configs", staticmethod(load)
+    )
+
+    first = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in first) == ["gmail_send_messages", "read_messages"]
+
+    config.disabled = frozenset()
+    second = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in second) == [
+        "gmail_send_messages",
+        "read_messages",
+        "send_message",
+    ]
+
+    config.disabled = DISABLED_GMAIL_SEND
+    third = await mcp_tools.create_mcp_tools(config)
+    assert sorted(t.name for t in third) == ["gmail_send_messages", "read_messages"]
+    assert calls == 1

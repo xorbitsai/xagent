@@ -118,6 +118,16 @@ it("signals readiness only after connection and starts the existing call once", 
   expect(closeSocket).toHaveBeenCalledTimes(1)
 })
 
+it("releases the microphone and socket of a manual call before host readiness", async () => {
+  render(<Chat connected={false} />)
+  fireEvent.click(screen.getByText("Manual call"))
+  await screen.findByText("listening")
+  fromHost("widget_voice_stop")
+  expect(stopTrack).toHaveBeenCalledTimes(1)
+  expect(closeSocket).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole("textbox")).toBeTruthy()
+})
+
 it.each(["NotAllowedError", "NotFoundError", "NotReadableError"])(
   "restores typing after %s without opening recognition, keeping manual retry available",
   async name => {

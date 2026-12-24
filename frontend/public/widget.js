@@ -1445,7 +1445,7 @@
     var wasOpen = isOpen;
     isOpen = false;
     voiceUntil = 0;
-    if (voiceReady && iframe.contentWindow) {
+    if (iframe.contentWindow) {
       iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_voice_stop' }, host);
     }
     panel.classList.remove('open');
@@ -1738,6 +1738,8 @@
     } else if (data.type === 'widget_voice_ready') {
       voiceReady = true;
       deliverVoiceStart();
+    } else if (data.type === 'widget_voice_not_ready') {
+      voiceReady = false;
     } else if (data.type === 'widget_chrome_ready') {
       // The child's own close control only exists once its "active" header
       // has actually mounted -- loading/error/expired states render none.

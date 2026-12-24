@@ -77,6 +77,27 @@ it("cancels a cold start on close and never replays it on a normal open", async 
   expect(post).not.toHaveBeenCalled()
 })
 
+it("sends stop on close even before host voice is ready", async () => {
+  const { api, loaded } = mount(guest)
+  api.open()
+  const { post } = await loaded()
+  api.close()
+  expect(post.mock.calls).toEqual([[stop, origin]])
+})
+
+it("waits for the chat to reconnect before delivering a fresh mic click once", async () => {
+  const { api, loaded } = mount(session)
+  api.open()
+  const { post, receive } = await loaded()
+  receive()
+  receive("widget_voice_not_ready")
+  api.open({ startVoice: true })
+  expect(post).not.toHaveBeenCalled()
+  receive()
+  receive()
+  expect(post.mock.calls).toEqual([[start, origin]])
+})
+
 it("stops voice on either close control and allows a fresh mic click on a warm panel", async () => {
   const { api, loaded } = mount(session)
   api.open()

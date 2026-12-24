@@ -5,25 +5,34 @@ import { listenForWidgetHostMessage, postToParentWidget } from "@/lib/widget-par
 export type HostVoiceOptions = WidgetVoiceCallOptions & {
   // The page supplies its own call button action once the chat is connected.
   hostStart?: () => void
+  onHostBusy?: () => void
+}
+
+function announceVoiceReady() {
+  postToParentWidget("widget_voice_ready")
+  return () => postToParentWidget("widget_voice_not_ready")
 }
 
 // A Session can be minimized with the composer hidden behind history. Even
 // when policy or the grant prevents mounting the call, a mic click should
 // bring the visitor back to the current composer.
-export function useVoiceTextFallback(enabled: boolean, showChat: (view: { kind: "chat" }) => void) {
+export function useVoiceTextFallback(enabled: boolean, showChat: () => void) {
   useEffect(() => {
-    if (!enabled) return
-    const restore = () => showChat({ kind: "chat" })
+    // An opted-out host sends a one-shot view change even during reconnect.
     if (new URLSearchParams(window.location.search).get("voice") !== "1") {
-      return listenForWidgetHostMessage("widget_show_chat", restore)
+      return listenForWidgetHostMessage("widget_show_chat", showChat)
     }
-    const unsubscribe = listenForWidgetHostMessage("widget_voice_start", restore)
-    postToParentWidget("widget_voice_ready")
-    return unsubscribe
+    if (!enabled) return
+    const unsubscribe = listenForWidgetHostMessage("widget_voice_start", showChat)
+    const withdraw = announceVoiceReady()
+    return () => {
+      unsubscribe()
+      withdraw()
+    }
   }, [enabled, showChat])
 }
 
-export function useHostVoiceCall({ hostStart, ...options }: HostVoiceOptions) {
+export function useHostVoiceCall({ hostStart, onHostBusy, ...options }: HostVoiceOptions) {
   const [starting, setStarting] = useState(false)
   const call = useWidgetVoiceCall(options, starting)
   const { open, busy, disabled } = options
@@ -35,8 +44,9 @@ export function useHostVoiceCall({ hostStart, ...options }: HostVoiceOptions) {
       observer?.disconnect()
       observer = undefined
     }
-    const onStart = listenForWidgetHostMessage("widget_voice_start", () => {
-      if (!hostStart || observer || open || busy || disabled || document.hidden) return
+    const unsubscribeStart = listenForWidgetHostMessage("widget_voice_start", () => {
+      if (!hostStart || observer || open || disabled || document.hidden) return
+      if (busy) return onHostBusy?.()
       const start = () => {
         setStarting(true)
         hostStart()
@@ -53,20 +63,20 @@ export function useHostVoiceCall({ hostStart, ...options }: HostVoiceOptions) {
       observer.observe(document.documentElement)
     })
     const stop = () => { cancel(); end() }
-    const onStop = listenForWidgetHostMessage("widget_voice_stop", stop)
+    const unsubscribeStop = listenForWidgetHostMessage("widget_voice_stop", stop)
     document.addEventListener("visibilitychange", cancel)
     window.addEventListener("pagehide", stop)
     return () => {
       cancel()
-      onStart()
-      onStop()
+      unsubscribeStart()
+      unsubscribeStop()
       document.removeEventListener("visibilitychange", cancel)
       window.removeEventListener("pagehide", stop)
     }
-  }, [hostStart, open, busy, disabled, end])
+  }, [hostStart, onHostBusy, open, busy, disabled, end])
 
   useEffect(() => {
-    if (ready) postToParentWidget("widget_voice_ready")
+    if (ready) return announceVoiceReady()
   }, [ready])
 
   // A permission prompt or AudioContext.resume() may never settle. End

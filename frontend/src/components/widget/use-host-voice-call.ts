@@ -7,6 +7,22 @@ export type HostVoiceOptions = WidgetVoiceCallOptions & {
   hostStart?: () => void
 }
 
+// A Session can be minimized with the composer hidden behind history. Even
+// when policy or the grant prevents mounting the call, a mic click should
+// bring the visitor back to the current composer.
+export function useVoiceTextFallback(enabled: boolean, showChat: (view: { kind: "chat" }) => void) {
+  useEffect(() => {
+    if (!enabled) return
+    const restore = () => showChat({ kind: "chat" })
+    if (new URLSearchParams(window.location.search).get("voice") !== "1") {
+      return listenForWidgetHostMessage("widget_show_chat", restore)
+    }
+    const unsubscribe = listenForWidgetHostMessage("widget_voice_start", restore)
+    postToParentWidget("widget_voice_ready")
+    return unsubscribe
+  }, [enabled, showChat])
+}
+
 export function useHostVoiceCall({ hostStart, ...options }: HostVoiceOptions) {
   const [starting, setStarting] = useState(false)
   const call = useWidgetVoiceCall(options, starting)

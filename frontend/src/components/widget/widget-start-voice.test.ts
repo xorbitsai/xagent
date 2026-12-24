@@ -187,3 +187,31 @@ it("keeps the composer empty on an opted-out mic click with a page greeting", as
   receive("initial_message_request")
   expect(post).not.toHaveBeenCalled()
 })
+
+it("accepts only a trusted click in browsers without UserActivation", async () => {
+  Reflect.deleteProperty(navigator, "userActivation")
+  const { api, loaded } = mount(guest)
+  api.open({ startVoice: true })
+  const { post, receive } = await loaded()
+  receive()
+  const button = document.createElement("button")
+  button.onclick = () => api.open({ startVoice: true })
+  button.click()
+  expect(post).not.toHaveBeenCalled()
+
+  // jsdom cannot create a trusted event. Supply the browser's current event.
+  vi.stubGlobal("event", { type: "click", isTrusted: true })
+  api.open({ startVoice: true })
+  expect(post.mock.calls).toEqual([[start, origin]])
+})
+
+it("brings an opted-out Session back from history without requesting voice", async () => {
+  const { api, loaded } = mount({ ...session, "data-voice": "false" })
+  api.open()
+  const { post, receive } = await loaded()
+  receive("widget_chrome_ready")
+  api.close()
+  post.mockClear()
+  api.open({ startVoice: true })
+  expect(post.mock.calls).toEqual([[{ xagent: true, v: 1, type: "widget_show_chat" }, origin]])
+})

@@ -824,6 +824,20 @@ describe("session widget voice call and history", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "widgetSession.history.menuLabel" }))
   }
 
+  it.each([
+    ["list", true], ["detail", true], ["detail", false], ["opt-out", false],
+  ] as const)("returns from the history %s on a host mic click (voice %s)", async (where, enabled) => {
+    const voiceParam = where !== "opt-out"
+    renderPage({ capabilities: { ...historyCapabilities, voice: enabled }, voiceParam })
+    openHistory()
+    if (where === "detail") fireEvent.click(screen.getByText("list-open"))
+    fireEvent(window, new MessageEvent("message", {
+      source: window.parent, data: { xagent: true, v: 1, type: voiceParam ? "widget_voice_start" : "widget_show_chat" },
+    }))
+    expect(screen.queryByTestId(/history-/)).toBeNull()
+    await waitFor(() => expect(socketInstances).toHaveLength(enabled ? 1 : 0))
+  })
+
   it("hangs up and stops the microphone when the history list opens", async () => {
     await callOnPanel()
     openHistory()

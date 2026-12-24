@@ -149,16 +149,17 @@ it("can acquire the microphone when a cross-origin frame cannot resume audio unt
 })
 
 it("releases a late permission grant after close, even when another call has started", async () => {
-  const late = Promise.withResolvers<typeof media>()
+  let grant!: (stream: typeof media) => void
+  const late = new Promise<typeof media>(resolve => { grant = resolve })
   const lateStop = vi.fn()
-  getUserMedia.mockReturnValueOnce(late.promise)
+  getUserMedia.mockReturnValueOnce(late)
   render(<Chat />)
   fromHost()
   await screen.findByText("connecting")
   fromHost("widget_voice_stop")
   fromHost()
   await screen.findByText("listening")
-  await act(async () => late.resolve({ getTracks: () => [{ stop: lateStop }] }))
+  await act(async () => grant({ getTracks: () => [{ stop: lateStop }] }))
   expect(lateStop).toHaveBeenCalledTimes(1)
   expect(stopTrack).not.toHaveBeenCalled()
   expect(openAsrSocket).toHaveBeenCalledTimes(1)

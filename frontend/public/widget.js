@@ -1683,8 +1683,10 @@
     var expandedOption = readOpenBoolean(options, 'expanded', W_BAD_EXPANDED);
     var continueOption = readOpenBoolean(options, 'continueConversation', W_BAD_CONTINUE);
     var voice = readOpenBoolean(options, 'startVoice', 'Xagent Widget: XagentWidget.open() startVoice must be true or false; ignoring it.');
-    voiceUntil = voice && embedVoice && value === null && !document.hidden
-      && navigator.userActivation && navigator.userActivation.isActive ? Date.now() + 10000 : 0;
+    // Older Safari and Firefox expose the current click but no UserActivation.
+    var activated = navigator.userActivation ? navigator.userActivation.isActive
+      : window.event && window.event.type === 'click' && window.event.isTrusted;
+    voiceUntil = voice && embedVoice && value === null && !document.hidden && activated ? Date.now() + 10000 : 0;
     if (voice) initialMessageDelivered = true;
     if (value !== null) {
       initialMessageDelivered = true;
@@ -1705,6 +1707,9 @@
     var opened = openPanel();
     if (expandedOption !== null) postExpandState();
     if (value !== null) deliverOpenMessage();
+    if (voice && !embedVoice && value === null && panel.classList.contains('xagent-widget-chrome-ready') && iframe.contentWindow) {
+      iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_show_chat' }, host);
+    }
     deliverVoiceStart();
     // Last, so a listener that calls open() itself delivers its message after
     // this one's, as two sequential calls would.

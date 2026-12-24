@@ -10,7 +10,9 @@ them. Three writers each own their columns and never overwrite another's:
   ``last_job_id``, or turns a schedule off.
 
 Every function here opens its own database session and commits on its own, so
-none of them can commit work belonging to a caller's session. The scan's own
+none of them can commit work belonging to a caller's session, except
+``delete_recrawl_schedule``: it runs in the caller's session and never commits,
+so the delete shares the fate of the caller's transaction. The scan's own
 synchronous steps run on its pool of two threads (``_get_scan_executor``);
 the event loop only awaits.
 """
@@ -281,20 +283,25 @@ def set_recrawl_frequency(
         return updated > 0
 
 
-def delete_recrawl_schedule(collection: str, *, storage_user_id: int | None) -> None:
-    """Delete a collection's schedule row in its own committed transaction.
+def delete_recrawl_schedule(
+    db: Session, collection: str, *, storage_user_id: int | None
+) -> None:
+    """Delete a collection's schedule row in ``db``'s transaction, uncommitted.
+
+    The caller commits the delete with the rest of its change or rolls it back
+    with it. Until then the row stays locked: a scan claiming a round of it
+    (``_create_job_and_enqueue``) waits, and claims nothing once the delete is
+    committed.
 
     ``storage_user_id`` limits the delete to the row recorded for that storage
     account; ``None`` deletes the row whatever account it was recorded for.
     Callers pass ``None`` only for an administrator, whose delete or rename
     acts on every account's data.
     """
-    with _session() as db:
-        query = db.query(Schedule).filter(Schedule.collection == collection)
-        if storage_user_id is not None:
-            query = query.filter(Schedule.storage_user_id == int(storage_user_id))
-        query.delete(synchronize_session=False)
-        db.commit()
+    query = db.query(Schedule).filter(Schedule.collection == collection)
+    if storage_user_id is not None:
+        query = query.filter(Schedule.storage_user_id == int(storage_user_id))
+    query.delete(synchronize_session=False)
 
 
 # ---- worker ----------------------------------------------------------------

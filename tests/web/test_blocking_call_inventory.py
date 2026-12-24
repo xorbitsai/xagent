@@ -70,6 +70,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "web/api/auth.py": (10, HTTP),
     "web/api/chat.py": (8, HTTP),
     "web/api/files.py": (7, HTTP),
+    # One of them builds the rename hook's own one-thread pool.
     "web/api/kb.py": (22, HTTP),
     "web/api/mcp.py": (5, HTTP),
     "web/api/model.py": (2, HTTP),
@@ -150,10 +151,12 @@ ALLOWED: dict[str, tuple[int, str]] = {
         "propagates, so a cancelled and awaited task owns no live thread.",
     ),
     "web/services/db_runtime.py": (
-        1,
-        "run_db_io_cancellation_safe itself: drains the worker before a "
-        "cancellation propagates, so a cancelled and awaited task owns no "
-        "live thread.",
+        3,
+        "run_db_io_cancellation_safe (on the default executor or on one the "
+        "caller passes) and regain_db_connection: each drains its worker "
+        "before a cancellation propagates, so a cancelled and awaited task "
+        "owns no live thread; the regain worker only checks a pooled "
+        "connection out and writes nothing.",
     ),
     "web/services/agent_management.py": (
         2,

@@ -10,12 +10,15 @@ instead of as a plausible-looking set of slots.
 from __future__ import annotations
 
 import copy
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from xagent.web.tools.mcp import calendar, calendar_free_slots
 
@@ -435,10 +438,25 @@ def test_the_allowed_limits_bound_the_number_of_slots(monkeypatch):
     assert len(many["slots"]) == 20
 
 
-def test_a_duration_longer_than_the_window_fits_no_slot(monkeypatch):
+@pytest.mark.parametrize(
+    ("start", "end", "minutes"),
+    [
+        (WINDOW_START, WINDOW_END, 121),
+        (WINDOW_START, WINDOW_END, 5_000_000_000_000),
+        ("0001-01-01T00:00", "0001-01-01T00:01", 30),
+    ],
+    ids=["short-window", "timedelta-overflow", "date-underflow"],
+)
+def test_a_duration_longer_than_the_window_fits_no_slot(
+    monkeypatch, start, end, minutes
+):
     service = _FakeService()
 
-    result = _run(monkeypatch, service, **_arguments(duration_minutes=121))
+    result = _run(
+        monkeypatch,
+        service,
+        **_arguments(window_start=start, window_end=end, duration_minutes=minutes),
+    )
 
     assert result["status"] == "success"
     assert result["slots"] == []
@@ -461,6 +479,8 @@ def test_a_duration_longer_than_the_window_fits_no_slot(monkeypatch):
         ),
         pytest.param({"window_start": ""}, id="empty"),
         pytest.param({"window_start": "tomorrow at 9"}, id="not-iso"),
+        pytest.param({"window_start": "2026-02-30T09:00"}, id="invalid-calendar-date"),
+        pytest.param({"window_start": "2026-12-22T09:00+00:60"}, id="invalid-offset"),
     ],
 )
 def test_a_bad_window_is_invalid(monkeypatch, overrides):
@@ -810,6 +830,48 @@ def test_only_the_primary_calendar_entry_is_read(monkeypatch):
         {"start": "2026-12-22T10:00:00+00:00", "end": "2026-12-22T10:30:00+00:00"},
         {"start": "2026-12-22T10:30:00+00:00", "end": "2026-12-22T11:00:00+00:00"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "permission"),
+    [
+        ("calendar", "read primary calendar details"),
+        ("time_zone", "read calendar events"),
+        ("freebusy", "read calendar availability"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("status", "field", "reason", "reconnect"),
+    [
+        (403, "errors", "insufficientPermissions", True),
+        (403, "details", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", True),
+        (403, "errors", "forbidden", False),
+        (401, "errors", "insufficientPermissions", False),
+    ],
+    ids=["legacy-scope", "scope-error-info", "ordinary-forbidden", "not-403"],
+)
+def test_only_confirmed_scope_403_asks_to_reconnect(
+    monkeypatch, caplog, operation, permission, status, field, reason, reconnect
+):
+    private = "synthetic-provider-diagnostic"
+    error = HttpError(
+        Response({"status": str(status)}),
+        json.dumps(
+            {"error": {"message": private, field: [{"reason": reason}]}}
+        ).encode(),
+    )
+    service = _FakeService(errors={operation: error})
+
+    result = _run(monkeypatch, service, **_arguments(timezone=""))
+
+    assert result["status"] == "unverified"
+    assert result["slots"] == []
+    assert result.get("reason") == ("insufficient_scope" if reconnect else None)
+    assert ("Reconnect the Google Calendar connector" in result["message"]) == reconnect
+    if reconnect:
+        assert permission in result["message"]
+    assert private not in str(result)
+    assert private not in caplog.text
 
 
 def test_a_free_busy_failure_is_unverified(monkeypatch):

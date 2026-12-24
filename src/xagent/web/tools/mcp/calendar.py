@@ -1321,6 +1321,25 @@ class _FreeSlotsUnverified(Exception):
     """Google Calendar did not return complete free/busy evidence."""
 
 
+class _FreeSlotsInsufficientScope(_FreeSlotsUnverified):
+    """Google confirmed that the connector's access token lacks a scope."""
+
+
+def _free_slots_read_error(
+    exc: Exception, fallback: str, permission: str
+) -> _FreeSlotsUnverified:
+    if (
+        isinstance(exc, HttpError)
+        and exc.resp.status == 403
+        and _is_insufficient_scope_error(exc)
+    ):
+        return _FreeSlotsInsufficientScope(
+            f"Google Calendar is missing permission to {permission}. "
+            "Reconnect the Google Calendar connector, then try again."
+        )
+    return _FreeSlotsUnverified(fallback)
+
+
 def _free_slots_request(duration_minutes: Any, slot_count: Any) -> tuple[int, int]:
     """The two numeric limits, or a ValueError naming the wrong one."""
     if (
@@ -1413,7 +1432,9 @@ def _free_slots_calendar_zone(service: Any) -> tuple[str, ZoneInfo]:
             .execute()
         )
     except Exception as exc:
-        raise _FreeSlotsUnverified("Could not read the calendar's time zone.") from exc
+        raise _free_slots_read_error(
+            exc, "Could not read the calendar's time zone.", "read calendar events"
+        ) from exc
     name = response.get("timeZone") if isinstance(response, dict) else None
     if not isinstance(name, str) or not name.strip():
         raise _FreeSlotsUnverified(
@@ -1441,7 +1462,11 @@ def _free_slots_primary_id(service: Any) -> str:
     try:
         info = service.calendars().get(calendarId="primary").execute()
     except Exception as exc:
-        raise _FreeSlotsUnverified("Could not read the primary calendar id.") from exc
+        raise _free_slots_read_error(
+            exc,
+            "Could not read the primary calendar id.",
+            "read primary calendar details",
+        ) from exc
     calendar_id = info.get("id") if isinstance(info, dict) else None
     if (
         not isinstance(calendar_id, str)
@@ -1479,8 +1504,10 @@ def _free_slots_busy(
             .execute()
         )
     except Exception as exc:
-        raise _FreeSlotsUnverified(
-            "The Google Calendar free/busy query failed."
+        raise _free_slots_read_error(
+            exc,
+            "The Google Calendar free/busy query failed.",
+            "read calendar availability",
         ) from exc
 
     if not isinstance(response, dict):
@@ -1558,7 +1585,7 @@ def google_calendar_find_free_slots(
 
     timezone is only for a time zone the user states in this conversation. Otherwise the host's trusted requester time zone is used, then the calendar's own time zone; the returned timezone says which one was used. duration_minutes is how long each slot must be (default 30) and slot_count the most slots to return (default 3, at most 20).
 
-    Returns status "success" with slots as local start/end pairs, earliest first, plus timezone, window_start, window_end, duration_minutes and slot_count. A window with fewer free slots than requested is still success with the slots that fit, so tell the user how many were actually found. status "unverified" means Google Calendar did not return complete free/busy data or could not be read: tell the user availability could not be verified, and never say the user is free. status "invalid" means an argument is wrong: fix what the message names and call again.
+    Returns status "success" with slots as local start/end pairs, earliest first, plus timezone, window_start, window_end, duration_minutes and slot_count. A window with fewer free slots than requested is still success with the slots that fit, so tell the user how many were actually found. status "unverified" means Google Calendar did not return complete free/busy data or could not be read: tell the user availability could not be verified, and never say the user is free. If reason is "insufficient_scope", ask the user to reconnect the Google Calendar connector. status "invalid" means an argument is wrong: fix what the message names and call again.
     """
     unverified = {"status": "unverified", "slots": []}
     try:
@@ -1596,6 +1623,8 @@ def google_calendar_find_free_slots(
             ],
         }
 
+    except _FreeSlotsInsufficientScope as exc:
+        return {**unverified, "message": str(exc), "reason": "insufficient_scope"}
     except _FreeSlotsUnverified as exc:
         logger.warning("Free/busy evidence is incomplete: %s", exc)
         return {**unverified, "message": str(exc)}

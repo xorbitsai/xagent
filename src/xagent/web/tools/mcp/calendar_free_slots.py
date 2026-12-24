@@ -12,7 +12,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from dateutil import parser as _date_parser
 from dateutil import tz as _date_tz
 
 _DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
@@ -61,7 +60,7 @@ def local_instant(value: str, field_name: str, zone: ZoneInfo) -> datetime:
             f"pass {_DATE_TIME_HINT}."
         )
     try:
-        parsed = _date_parser.isoparse(text)
+        parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise ValueError(f"{field_name} ({value!r}) is not {_DATE_TIME_HINT}.") from exc
     if parsed.tzinfo is None:
@@ -148,6 +147,8 @@ def free_slots(
     """
     start = start.astimezone(UTC)
     end = end.astimezone(UTC)
+    # Bound the duration before constructing a timedelta or subtracting it
+    # from a date near datetime.min. Either operation can overflow.
     if duration_minutes > (end - start) // timedelta(minutes=1):
         return []
     duration = timedelta(minutes=duration_minutes)

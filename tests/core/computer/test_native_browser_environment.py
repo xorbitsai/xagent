@@ -69,6 +69,10 @@ class FakeCuaDriver:
         if name == "list_windows":
             return CuaDriverResult(structured={"windows": self.windows})
         if name == "get_window_state":
+            if payload.get("include_screenshot") is False:
+                for element in self.elements:
+                    if element.get("element_index") == 6:
+                        element["element_token"] = "snapshot-2:6"
             structured: dict[str, Any] = {
                 "window_id": payload["window_id"],
                 "pid": payload["pid"],
@@ -242,6 +246,7 @@ async def test_local_browser_binds_frontmost_window_and_redacts_password() -> No
     assert observation.elements[1].label == "Sensitive input"
     assert observation.elements[1].text is None
     assert "do-not-leak" not in observation.model_dump_json()
+    assert driver.calls[0] == ("start_session", {"session": "task-1"})
     assert [name for name, _payload in driver.calls[:3]] == [
         "start_session",
         "list_windows",
@@ -386,6 +391,7 @@ async def test_native_browser_click_uses_bound_window_and_element_token(
     assert name == "click"
     assert payload["pid"] == 200
     assert payload["window_id"] == 20
+    assert payload["scope"] == "window"
     assert payload["element_token"] == "snapshot-1:4"
     assert payload["delivery_mode"] == "background"
     assert second.metadata["last_action_result"]["effect"] == "confirmed"
@@ -1275,8 +1281,23 @@ async def test_local_browser_falls_back_to_address_field_when_keyboard_is_safe()
     assert set_value["element_token"] == "snapshot-1:6"
     assert set_value["value"] == "https://example.com/account"
     press_key = next(payload for name, payload in driver.calls if name == "press_key")
-    assert press_key["element_token"] == "snapshot-1:6"
+    names = [name for name, _ in driver.calls]
+    start = names.index("set_value")
+    assert names[start : start + 3] == ["set_value", "get_window_state", "press_key"]
+    refresh = driver.calls[start + 1][1]
+    assert refresh["include_screenshot"] is False
+    assert refresh["tree_format"] == "elements"
+    for key in ("pid", "window_id", "session"):
+        assert refresh[key] == set_value[key] == press_key[key]
+    assert press_key["element_token"] == "snapshot-2:6"
+    assert press_key["scope"] == "window"
     assert press_key["key"] == "return"
+    assert "scope" not in set_value
+    assert all(
+        args["tree_format"] == "elements"
+        for name, args in driver.calls
+        if name == "get_window_state"
+    )
     assert press_key["delivery_mode"] == "background"
 
 
@@ -1354,3 +1375,43 @@ async def test_local_browser_honors_exact_user_selected_window() -> None:
     observation = await selected.observe()
     assert observation.metadata["pid"] == 100
     assert observation.metadata["window_id"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "tool", "supports_scope"),
+    [
+        (
+            ComputerAction(
+                type=ComputerActionType.DOUBLE_CLICK,
+                target=ComputerTarget(element_id="snapshot-1:4"),
+            ),
+            "double_click",
+            False,
+        ),
+        (ComputerAction(type=ComputerActionType.SCROLL, delta_y=0.5), "scroll", True),
+        (
+            ComputerAction(
+                type=ComputerActionType.DRAG,
+                start=NormalizedPoint(x=0.2, y=0.2),
+                end=NormalizedPoint(x=0.3, y=0.4),
+            ),
+            "drag",
+            True,
+        ),
+    ],
+)
+async def test_window_actions_use_the_driver_scope_schema(
+    action: ComputerAction, tool: str, supports_scope: bool
+) -> None:
+    driver = FakeCuaDriver()
+    env = make_environment(driver)
+    await env.observe()
+    await env._execute_action(action)
+    name, args = driver.calls[-1]
+    assert name == tool
+    assert (args["session"], args["pid"], args["window_id"]) == ("task-1", 200, 20)
+    if supports_scope:
+        assert args["scope"] == "window"
+    else:
+        assert "scope" not in args

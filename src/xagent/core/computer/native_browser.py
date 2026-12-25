@@ -498,11 +498,7 @@ class NativeBrowserEnvironment(ComputerEnvironment):
         if self._session_started:
             return
         await self._get_driver().call_tool(
-            "start_session",
-            {
-                "session": self.session_id,
-                "capture_scope": "window",
-            },
+            "start_session", {"session": self.session_id}
         )
         self._session_started = True
 
@@ -649,6 +645,7 @@ class NativeBrowserEnvironment(ComputerEnvironment):
                 "pid": target.pid,
                 "window_id": target.window_id,
                 "include_screenshot": True,
+                "tree_format": "elements",
                 "max_elements": requested_max_elements,
             },
         )
@@ -1264,6 +1261,10 @@ class NativeBrowserEnvironment(ComputerEnvironment):
         *,
         remember: bool = True,
     ) -> CuaDriverResult:
+        # CuaDriver 0.82 selects the scope per action. double_click and
+        # set_value bind via pid/window_id and reject an explicit scope.
+        if name in {"click", "scroll", "drag", "press_key"}:
+            arguments = {**arguments, "scope": "window"}
         result = await self._get_driver().call_tool(name, arguments)
         status = str(result.structured.get("status") or "").strip().lower()
         if status in {"refused", "failed", "error"}:
@@ -1351,6 +1352,7 @@ class NativeBrowserEnvironment(ComputerEnvironment):
                 "pid": target.pid,
                 "window_id": target.window_id,
                 "include_screenshot": False,
+                "tree_format": "elements",
                 "max_elements": min(self.max_elements, MAX_OBSERVATION_ELEMENTS),
             },
         )

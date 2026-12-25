@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from mcp.types import CallToolResult, ImageContent, TextContent
 
-from xagent.core.computer import cua_driver
+from xagent.core.computer import cua_driver, native_browser_readiness
 from xagent.core.computer.cua_driver import CuaDriverError, CuaDriverMCPClient
 
 
@@ -24,8 +25,11 @@ class FakeSession:
     async def __aexit__(self, *_args: Any) -> None:
         self.closed = True
 
-    async def initialize(self) -> None:
+    version = "0.82.1"
+
+    async def initialize(self) -> SimpleNamespace:
         self.initialized = True
+        return SimpleNamespace(serverInfo=SimpleNamespace(version=self.version))
 
     async def call_tool(
         self,
@@ -77,9 +81,30 @@ class BlockingInitializeSession(FakeSession):
         super().__init__(*_args, **_kwargs)
         self.initialize_started = asyncio.Event()
 
-    async def initialize(self) -> None:
+    async def initialize(self) -> SimpleNamespace:
         self.initialize_started.set()
         await asyncio.Event().wait()
+        raise AssertionError("initialization should be cancelled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.34.1", "unknown"])
+async def test_incompatible_driver_fails_before_health_check(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    session = FakeSession()
+    session.version = version
+
+    @asynccontextmanager
+    async def fake_stdio(*args: Any, **kwargs: Any):
+        yield object(), object()
+
+    monkeypatch.setattr(cua_driver, "stdio_client", fake_stdio)
+    monkeypatch.setattr(cua_driver, "ClientSession", lambda *a, **kw: session)
+    readiness = await native_browser_readiness._probe_local_browser_readiness()
+    assert not readiness.ready
+    assert "Upgrade cua-driver to 0.82.1 or later" in readiness.message
+    assert session.closed and not session.calls
 
 
 @pytest.mark.asyncio
@@ -161,23 +186,25 @@ async def test_cua_driver_client_restores_sessions_before_using_restarted_worker
 
     await client.call_tool(
         "start_session",
-        {"session": "task-1", "capture_scope": "window"},
+        {"session": "task-1"},
     )
     assert client._queue is not None
     assert client._worker is not None
     await client._queue.put(None)
     await client._worker
 
-    await client.call_tool("capture", {"session": "task-1"})
+    await client.call_tool(
+        "get_window_state", {"session": "task-1", "pid": 200, "window_id": 20}
+    )
     await client.close()
 
     assert len(sessions) == 2
     assert sessions[1].calls == [
         (
             "start_session",
-            {"session": "task-1", "capture_scope": "window"},
+            {"session": "task-1"},
         ),
-        ("capture", {"session": "task-1"}),
+        ("get_window_state", {"session": "task-1", "pid": 200, "window_id": 20}),
     ]
 
 

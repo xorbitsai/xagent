@@ -46,6 +46,8 @@ repos:
           # `type` syntax that fails under python_version = 3.11 and aborts the
           # whole mypy run before it reaches project code.
           - numpy==1.26.4
+          # Match uv.lock: newer rpds stubs use Python 3.12 type parameters.
+          - rpds-py==0.30.0
           - html2text
           - rich
           - prompt_toolkit

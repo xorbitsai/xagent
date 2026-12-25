@@ -1591,6 +1591,11 @@ def test_mixed_keys_preserve_csv_results_and_tool_arguments() -> None:
     rows = list(csv.DictReader(["a,b", "1,2,extra"]))
     result = ExecutionContext().add_tool_result("read_csv_file", rows)
     assert "extra" in result.content
+    stored = json.loads(json.dumps(rows))
+    assert (
+        result.content
+        == ExecutionContext().add_tool_result("read_csv_file", stored).content
+    )
     call = ReActPattern()._tool_call_for_context({"args": rows[0]})
     assert json.loads(call["function"]["arguments"])["null"] == ["extra"]
 

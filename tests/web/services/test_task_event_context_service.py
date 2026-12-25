@@ -1057,14 +1057,20 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
     context.add_assistant_message("\n\n", tool_calls=[call])
     context.add_tool_result(name, result, "a")
     facts, replay = pattern._tool_turn_facts(context, names)
-    live = context.get_messages_for_llm(extra_turn_text=facts)[1:]
     context.metadata["turn_context"] = "private host note"
+    live = context.get_messages_for_llm(extra_turn_text=facts)[1:]
+    assert "private host note" in live[0]["content"]
+    # Compare only the public prefix. Host-local notes are never persisted.
+    live[0]["content"] = live[0]["content"].replace("private host note\n\n", "")
     suffix = context.render_turn_context(replay)
     assert "private host note" not in suffix
     assert ", ".join(names) in suffix
     if "api_call" in names:
         assert "inventory" in suffix
 
+    pattern._deferred_builtin_categories = {"browser": ("computer",)}
+    public, replay_builtin = pattern._tool_turn_facts(context, ["computer"])
+    assert "computer" in public and public == replay_builtin
     pattern._connector_tool_sources = {"mailbox": "private-provider"}
     pattern._connector_tool_identities = {"private-provider": "private-account"}
     private, safe = pattern._tool_turn_facts(context, [*names, "mailbox"])

@@ -145,6 +145,7 @@ from ...context.execution import (
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
+    stable_tool_json,
     tool_evidence_state,
 )
 from ...context.memory_tool import build_memory_tools, mark_memory_tools
@@ -1250,7 +1251,6 @@ class ReActPattern(AgentPattern):
         self._connector_tool_sources, self._connector_tool_identities = (
             connector_tool_facts(tools)
         )
-        self._connector_tool_sources.update(self._deferred_builtin_sources())
         # Read by get_system_context to contradict skill text naming edit_image.
         context.metadata[IMAGE_EDIT_UNAVAILABLE_METADATA_KEY] = (
             "generate_image" in self._tool_decision_groups_by_name
@@ -5159,7 +5159,7 @@ class ReActPattern(AgentPattern):
             f"{SPILL_READ_AVAILABLE_NOTE if self._spill_reader_present else ''}",
         ]
         access_fact = tool_access_fact(
-            self._connector_tool_sources,
+            self._connector_tool_sources | self._deferred_builtin_sources(),
             inventory_tool_names,
             self._connector_tool_identities,
         )
@@ -7486,13 +7486,7 @@ class ReActPattern(AgentPattern):
 
     def _tool_call_for_context(self, tool_call: dict[str, Any]) -> dict[str, Any]:
         args = tool_call.get("args", {})
-        try:
-            arguments = json.dumps(
-                args, ensure_ascii=False, sort_keys=True, default=str
-            )
-        except TypeError:
-            # Keep the previous JSON representation for mixed key types.
-            arguments = json.dumps(args, ensure_ascii=False, default=str)
+        arguments = stable_tool_json(args)
         return {
             "id": tool_call.get("id"),
             "type": "function",

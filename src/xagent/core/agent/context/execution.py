@@ -99,6 +99,17 @@ from .skill_tool import (
 logger = logging.getLogger(__name__)
 
 
+def stable_tool_json(value: Any) -> str:
+    """Render mixed CSV keys as event storage would before sorting them."""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    except TypeError:
+        # DictReader uses None for overflow columns. JSON storage converts
+        # this key to "null", which can then be sorted alongside field names.
+        stored = json.loads(json.dumps(value, default=str))
+        return json.dumps(stored, ensure_ascii=False, sort_keys=True)
+
+
 def snapshot_container(value: Any) -> Any:
     """Return a point-in-time copy of a container held in live state.
 
@@ -1115,12 +1126,9 @@ class ExecutionContext:
         # regardless of whether it just arrived or was loaded from a V2 event.
         if isinstance(formatted, (dict, list)):
             try:
-                formatted = json.dumps(
-                    formatted, ensure_ascii=False, sort_keys=True, default=str
-                )
+                formatted = stable_tool_json(formatted)
             except (TypeError, ValueError, RecursionError):
-                # CSV overflow columns use None as a key. Preserve the original
-                # observation when the result cannot be represented as sorted JSON.
+                # Preserve non-JSON observations such as circular containers.
                 formatted = str(formatted)
         parts = [f"Tool {tool_name} returned: {formatted}"]
         notice = render_spill_notice(spill_records, style="observation")

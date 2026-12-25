@@ -982,7 +982,7 @@ export function TaskConversationPanel({
       const failedProviderGroup = isLastSegment && events.some(traceProviderFailure) && (
         nextAnchor
           ? sortedMessages.findLast(item =>
-              item.role === "assistant" && !item.isSystemNotice && !item.isStreamingFinalAnswer
+              item.role === "assistant" && !item.isSystemNotice
               && item.timestamp >= (anchor?.timestamp ?? 0) && item.timestamp < nextAnchor.timestamp
             )?.status === "failed"
           : state.currentTask?.status === "failed"
@@ -1066,15 +1066,18 @@ export function TaskConversationPanel({
     const closeTurn = (latest = false) => {
       // A failed stream is an attempt. Wait for settlement before exposing a
       // failure, and never reuse its raw exception as a user-facing answer.
-      const recovered = turn.some(item => item.role === "assistant" && item.status === "completed" && !item.traceEvents)
+      const recovered = turn.findLast(item =>
+        !item.traceEvents && (item.status === "completed" || item.status === "failed")
+      )?.status === "completed"
       const streamFailed = latest ? state.currentTask?.status === "failed" : !recovered
       const failed = turn.filter(item => isAssistantFailure(item) && (!item.isStreamingFinalAnswer || streamFailed))
       const resultRows = failed.filter((item) => !Array.isArray(item.traceEvents))
       const chosen = resultRows.findLast((item) => !item.isStreamingFinalAnswer)
         ?? resultRows.at(-1) ?? failed.at(-1)
       if (chosen) {
-        failureRows.set(chosen.id, chosen.providerFailure
-          ?? (chosen.isStreamingFinalAnswer ? "common.errors.taskFailed" : undefined))
+        // A trace may describe an earlier attempt, so only a terminal result can select specific guidance.
+        const genericFailure = chosen.isStreamingFinalAnswer || chosen.traceEvents?.some(traceProviderFailure)
+        failureRows.set(chosen.id, chosen.providerFailure ?? (genericFailure ? "common.errors.taskFailed" : undefined))
       }
       lastTurnHasReference = Boolean(chosen)
       turn = []

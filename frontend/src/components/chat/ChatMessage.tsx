@@ -832,7 +832,7 @@ export function ChatMessage({
       )}
 
       {/* Action Row */}
-      {copyableContent && (
+      {!isProcessOnlyMessage && copyableContent && (
         <div
           className={cn(
             "flex items-center gap-1.5 text-xs text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity duration-200",

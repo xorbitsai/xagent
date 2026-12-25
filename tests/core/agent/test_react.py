@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from langchain_core.tools import tool as langchain_tool
@@ -1548,6 +1548,51 @@ async def test_react_pattern_streams_only_final_answer_after_tool_call() -> None
         "final_answer_delta",
         "final_answer_end",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desktop", [True, False])
+async def test_recovery_records_the_effective_tool_inventory(desktop: bool) -> None:
+    context = ExecutionContext(execution_id="task-1")
+    context.add_user_message("Calculate 2+2 and 3+3")
+    context.metadata["turn_context"] = "private host note"
+    tools = [FakeTool()]
+    if desktop:
+        computer = FakeTool()
+        computer.metadata.name = "computer"
+        tools.append(computer)
+    tracer = TraceEventRecorder()
+    tracer.records_execution_events = True
+    tracer.load_committed_tool_outcome = AsyncMock(return_value=None)
+    result = await ReActPattern(max_iterations=4, finalize_after_tool_result=True).run(
+        context=context,
+        tools=tools,
+        llm=StreamingUnavailableToolRecoveryLLM(),
+        runtime=PatternRuntime(execution_id="task-1", tracer=tracer),
+    )
+    assert result["success"]
+    starts = [
+        event["data"]
+        for event in tracer.events
+        if event["event_type"] == "action_start_tool"
+    ]
+    assert len(starts) == 2
+    for event in starts:
+        if desktop:
+            assert "computer" in event["replay_turn_context"]
+            assert "private host note" not in event["replay_turn_context"]
+        else:
+            assert "replay_turn_context" not in event
+
+
+def test_mixed_keys_preserve_csv_results_and_tool_arguments() -> None:
+    import csv
+
+    rows = list(csv.DictReader(["a,b", "1,2,extra"]))
+    result = ExecutionContext().add_tool_result("read_csv_file", rows)
+    assert "extra" in result.content
+    call = ReActPattern()._tool_call_for_context({"args": rows[0]})
+    assert json.loads(call["function"]["arguments"])["null"] == ["extra"]
 
 
 @pytest.mark.asyncio
@@ -4273,7 +4318,7 @@ async def test_react_pattern_supports_plain_function_tools(
     parameters = tool_schema["function"]["parameters"]
     assert parameters["properties"]["value"]["type"] == "integer"
     assert parameters["required"] == ["value"]
-    assert context.messages[2].content == "Tool double_number returned: {'result': 8}"
+    assert context.messages[2].content == 'Tool double_number returned: {"result": 8}'
 
 
 @pytest.mark.asyncio
@@ -12622,7 +12667,7 @@ async def test_react_survives_required_argument_tool_called_with_blank_arguments
     assert len(tool_results) >= 1
     first = tool_results[0]
     assert first.tool_call_id == "call_calc_0"
-    assert "'success': False" in first.content
+    assert '"success": false' in first.content
 
 
 @pytest.mark.asyncio

@@ -1479,7 +1479,8 @@ class ReActPattern(AgentPattern):
                 call_llm, "supports_forced_tool_choice", True
             )
             tool_names = self._schema_tool_names(tool_schemas)
-            turn_text, replay_text = self._tool_turn_facts(context, tool_names)
+            turn_text, replay_facts = self._tool_turn_facts(context, tool_names)
+            replay_text = replay_facts if "computer" in tool_names else None
             messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
@@ -1643,6 +1644,7 @@ class ReActPattern(AgentPattern):
                     (
                         normalized,
                         answer_streamer,
+                        replay_text,
                     ) = await self._retry_auto_loading(
                         auto_load=auto_load_allowed,
                         rebuild=lambda: self._normal_tool_schemas(
@@ -1847,6 +1849,7 @@ class ReActPattern(AgentPattern):
                     (
                         normalized,
                         answer_streamer,
+                        replay_text,
                     ) = await self._retry_auto_loading(
                         auto_load=recover_full_tool_set,
                         rebuild=lambda: self._normal_tool_schemas(
@@ -1952,7 +1955,7 @@ class ReActPattern(AgentPattern):
                     tool_call["tool_attempt_id"] = str(uuid4())
                     # A desktop turn may also use web or other tools. Its
                     # public facts must not depend on the first tool chosen.
-                    if "computer" in tool_names:
+                    if replay_text is not None:
                         tool_call["replay_turn_context"] = context.render_turn_context(
                             replay_text
                         )
@@ -2596,7 +2599,7 @@ class ReActPattern(AgentPattern):
         context: Any,
         tool_schemas: list[dict[str, Any]],
         **retry: Any,
-    ) -> tuple[dict[str, Any], Any]:
+    ) -> tuple[dict[str, Any], Any, str | None]:
         """The protocol retry, repeated while the provider refuses deferred tools.
 
         A provider that checks calls against the schemas it sent reports one
@@ -2610,7 +2613,11 @@ class ReActPattern(AgentPattern):
         while True:
             refused: frozenset[str] | None = None
             try:
-                normalized, streamer = await self._retry_tool_protocol_response(
+                (
+                    normalized,
+                    streamer,
+                    replay_text,
+                ) = await self._retry_tool_protocol_response(
                     context=context, tool_schemas=tool_schemas, **retry
                 )
             except LLMToolProtocolError as exc:
@@ -2634,7 +2641,7 @@ class ReActPattern(AgentPattern):
             ):
                 if error is not None:
                     raise error
-                return normalized, streamer
+                return normalized, streamer, replay_text
             attempts += 1
             tool_schemas = rebuild()
 
@@ -2651,7 +2658,7 @@ class ReActPattern(AgentPattern):
         recovery_reason: str | None = None,
         empty_final_answer: bool = False,
         require_structured_final_answer: bool = False,
-    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer]:
+    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer, str | None]:
         # tool_schemas is the repaired turn's ordinary surface. Whether that
         # turn, if forced, offered reads was decided when it was built
         # (_forced_answer_read_open), so the retry sends exactly the tools the
@@ -2670,11 +2677,16 @@ class ReActPattern(AgentPattern):
         form_answer_decision = _form_answer_decision(
             context, force_final_answer=force_final_answer
         )
+        # Recovery can restore or expand the tool set. Persist the facts
+        # from the request that actually produced the executed calls.
+        tool_names = self._schema_tool_names(tools)
+        turn_text, replay_facts = self._tool_turn_facts(context, tool_names)
         messages = self._messages_for_llm(
             context,
             has_tools=True,
             force_final_answer=force_final_answer,
-            tool_names=self._schema_tool_names(tools),
+            tool_names=tool_names,
+            turn_text=turn_text,
             form_answer_continuation=form_answer_decision.applied,
             allow_plain_text_final_answer=(
                 not getattr(llm, "supports_forced_tool_choice", True)
@@ -2886,7 +2898,11 @@ class ReActPattern(AgentPattern):
             response=response,
             metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
-        return normalized, answer_streamer
+        return (
+            normalized,
+            answer_streamer,
+            replay_facts if "computer" in tool_names else None,
+        )
 
     def _response_requires_tool_protocol_retry(
         self,
@@ -7469,17 +7485,20 @@ class ReActPattern(AgentPattern):
         )
 
     def _tool_call_for_context(self, tool_call: dict[str, Any]) -> dict[str, Any]:
+        args = tool_call.get("args", {})
+        try:
+            arguments = json.dumps(
+                args, ensure_ascii=False, sort_keys=True, default=str
+            )
+        except TypeError:
+            # Keep the previous JSON representation for mixed key types.
+            arguments = json.dumps(args, ensure_ascii=False, default=str)
         return {
             "id": tool_call.get("id"),
             "type": "function",
             "function": {
                 "name": tool_call.get("name"),
-                "arguments": json.dumps(
-                    tool_call.get("args", {}),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    default=str,
-                ),
+                "arguments": arguments,
             },
         }
 

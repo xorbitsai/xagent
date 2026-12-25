@@ -1114,9 +1114,14 @@ class ExecutionContext:
         # Event storage canonicalizes JSON keys. Render the same observation
         # regardless of whether it just arrived or was loaded from a V2 event.
         if isinstance(formatted, (dict, list)):
-            formatted = json.dumps(
-                formatted, ensure_ascii=False, sort_keys=True, default=str
-            )
+            try:
+                formatted = json.dumps(
+                    formatted, ensure_ascii=False, sort_keys=True, default=str
+                )
+            except (TypeError, ValueError, RecursionError):
+                # CSV overflow columns use None as a key. Preserve the original
+                # observation when the result cannot be represented as sorted JSON.
+                formatted = str(formatted)
         parts = [f"Tool {tool_name} returned: {formatted}"]
         notice = render_spill_notice(spill_records, style="observation")
         if notice:
@@ -1296,9 +1301,9 @@ class ExecutionContext:
             if message.role == "user" and message is not turn_anchor and previous:
                 message_dict["content"] = f"{message.content.rstrip()}\n\n{previous}"
             if message.tool_calls:
-                # A blank assistant preamble is absent from replayed calls.
-                if message.role == "assistant" and not message.content.strip():
-                    message_dict["content"] = ""
+                # Event storage trims preambles. Leave the original UI text intact.
+                if message.role == "assistant":
+                    message_dict["content"] = message.content.strip()
                 message_dict["tool_calls"] = self._tool_calls_for_provider(
                     message.tool_calls
                 )

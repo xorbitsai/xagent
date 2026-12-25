@@ -142,6 +142,7 @@ from ...context.enrichment import (
 )
 from ...context.execution import (
     CLOCK_TIMEZONE_METADATA_KEY,
+    COMPACT_TOOL_ATTEMPT_KEY,
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
@@ -6226,6 +6227,10 @@ class ReActPattern(AgentPattern):
                 tool_call.get("invocation_id")
             ),
         )
+        # Anchor only results already added to the live context. A stream
+        # head read at summary write time can include unrelated later work.
+        if attempt := tool_call.get("tool_attempt_id"):
+            context.metadata[COMPACT_TOOL_ATTEMPT_KEY] = attempt
         self._forget_tool_call_content(tool_call)
 
     async def _checkpoint_rejected_question(

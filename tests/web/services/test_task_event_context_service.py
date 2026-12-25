@@ -1024,3 +1024,36 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
         assert load_task_event_context(db, task_id).messages == [
             {"role": "assistant", "content": "Which city?"}
         ]
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.asyncio
+async def test_compact_covers_backfilled_result_but_not_later_work(canonical, prior):
+    from tests.web.services.test_execution_event_read_contract import compact_event
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.web.tracing import ExecutionEventTraceAdapter
+
+    factory, task_id = canonical
+    context = ExecutionContext(execution_id="native")
+    with factory() as db:
+        if prior:
+            accept(db, task_id, "previous")
+            apply(db, task_id, "previous")
+            db.commit()
+            context.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = (
+                load_task_event_context(db, task_id).watermark
+            )
+        tool(db, task_id, "first", "a")
+        tool(db, task_id, "first", "a", kind="tool_execution_end", result="done")
+        ReActPattern()._backfill_result(
+            {"name": "search", "id": "a", "tool_attempt_id": "a"}, "done", context
+        )
+        data = context.compact_with_llm_response({"content": "Finished a."}).metadata
+        tool(db, task_id, "later", "b")
+        tool(db, task_id, "later", "b", kind="tool_execution_end", result="new")
+        db.commit()
+    await ExecutionEventTraceAdapter(task_id).commit_event(compact_event(task_id, data))
+    with factory() as db:
+        messages = load_task_event_context(db, task_id).messages
+    assert "Finished a." in messages[0]["content"]
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["b"]

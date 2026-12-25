@@ -601,7 +601,7 @@ def test_control_tool_batch_across_the_floor(canonical):
 def sweep_live(factory, task_id):
     """``sweep`` against the full-history projection only.
 
-    The frozen oracle predates settlement facts that carry attempt identity.
+    The frozen oracle predates settlement identity and caps tool calls and images.
     """
     with factory() as db:
         top = db.get(Task, task_id).conversation_event_sequence
@@ -715,11 +715,11 @@ def test_summary_refs_and_uncompacted_images_survive_replay(canonical):
         ]
         summarize(db, task_id, "s", last_root(db, task_id), summary_context_refs=refs)
         apply(db, task_id, "late")
-        for i in range(13):
+        for i in range(17):
             accept(db, task_id, str(i), "", attachments=[image(i)])
             apply(db, task_id, str(i))
         purge_legacy(db, task_id)
-    result = messages(sweep(factory, task_id))
+    result = messages(sweep_live(factory, task_id))
     references = [r for m in result for r in m.get(CONTEXT_REFS_KEY, [])]
     # The summary replaces covered inputs, but the late input still applies.
     assert result[0][CONTEXT_REFS_KEY] == refs
@@ -727,7 +727,7 @@ def test_summary_refs_and_uncompacted_images_survive_replay(canonical):
         "image--1",
         "image--2",
         "image--3",
-        *(f"image-{i}" for i in range(13)),
+        *(f"image-{i}" for i in range(17)),
     ]
 
 

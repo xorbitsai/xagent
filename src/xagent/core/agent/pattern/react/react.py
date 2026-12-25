@@ -142,6 +142,7 @@ from ...context.enrichment import (
 )
 from ...context.execution import (
     CLOCK_TIMEZONE_METADATA_KEY,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
@@ -4483,6 +4484,10 @@ class ReActPattern(AgentPattern):
             invocation_id=record.invocation_id,
             result=result,
         )
+        if record.tool_attempt_id:
+            context.metadata.setdefault(COMPACT_TOOL_ATTEMPTS_KEY, []).append(
+                record.tool_attempt_id
+            )
         self._record_settled_tool_call(
             record=record,
             settlement=settlement,
@@ -6211,7 +6216,12 @@ class ReActPattern(AgentPattern):
         return segment, "concurrent"
 
     def _backfill_result(
-        self, tool_call: dict[str, Any], result: Any, context: Any
+        self,
+        tool_call: dict[str, Any],
+        result: Any,
+        context: Any,
+        *,
+        executed: bool = True,
     ) -> None:
         """Record one tool result into the context and drop its cached content.
 
@@ -6226,6 +6236,10 @@ class ReActPattern(AgentPattern):
                 tool_call.get("invocation_id")
             ),
         )
+        # Anchor only results already added to the live context. A stream
+        # head read at summary write time can include unrelated later work.
+        if executed and (attempt := tool_call.get("tool_attempt_id")):
+            context.metadata.setdefault(COMPACT_TOOL_ATTEMPTS_KEY, []).append(attempt)
         self._forget_tool_call_content(tool_call)
 
     async def _checkpoint_rejected_question(
@@ -6270,7 +6284,7 @@ class ReActPattern(AgentPattern):
 
         for tool_call in tool_calls:
             result = {"success": False, "status": "cancelled", "error": reason}
-            self._backfill_result(tool_call, result, context)
+            self._backfill_result(tool_call, result, context, executed=False)
             self._record_tool_call(
                 tool_call,
                 status="cancelled",
@@ -6289,7 +6303,7 @@ class ReActPattern(AgentPattern):
         is where a tool invocation is metered, and this read never ran.
         """
         result = {"success": False, "status": "refused", "error": refusal}
-        self._backfill_result(tool_call, result, context)
+        self._backfill_result(tool_call, result, context, executed=False)
         self._record_tool_call(tool_call, status="refused", result=result)
 
     async def _pause_for_tool_results(

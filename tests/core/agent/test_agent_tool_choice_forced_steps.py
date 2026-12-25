@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -21,11 +20,6 @@ from .test_dag import (
     plan_tool_response,
 )
 from .test_react import FakeLLM, FakeTool, final_answer_response
-
-
-def _call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    function = {"name": name, "arguments": json.dumps(arguments)}
-    return {"content": "", "tool_calls": [{"id": call_id, "function": function}]}
 
 
 @pytest.mark.asyncio

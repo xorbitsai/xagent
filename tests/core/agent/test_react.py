@@ -435,27 +435,6 @@ class FakeInPlaceTraceSanitizingTool(FakeTraceSanitizingTool):
         return args
 
 
-class FakeGroupedTool:
-    def __init__(self, name: str, category: str) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-        class Metadata:
-            description = "Run grouped work."
-
-        self.metadata = Metadata()
-        self.metadata.name = name
-        self.metadata.category = category
-
-    def args_type(self) -> type[BaseModel]:
-        return SearchArgs
-
-    async def run_json_async(self, args: dict[str, Any]) -> Any:
-        self.calls.append(args)
-        return {
-            "results": [{"title": self.metadata.name, "link": "https://example.com"}]
-        }
-
-
 class FakeBrowserNavigateTool:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -7803,7 +7782,10 @@ async def test_react_pattern_interrupts_at_tool_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_react_pattern_resumes_pending_tool_call_from_checkpoint() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_react_pattern_resumes_pending_tool_call_from_checkpoint(
+    legacy: bool,
+) -> None:
     first_llm = FakeLLM(
         responses=[
             {
@@ -7839,18 +7821,38 @@ async def test_react_pattern_resumes_pending_tool_call_from_checkpoint() -> None
     assert checkpoint is not None
 
     restored_context = ExecutionContext.from_dict(checkpoint["context"])
-    restored_pattern = ReActPattern(max_iterations=3)
-    restored_pattern.load_state(checkpoint["pattern_state"])
+    state = checkpoint["pattern_state"]
+    if legacy:
+        state.update(
+            repeated_tool_decision={"trigger": "same_tool_successes"},
+            repeated_tool_decision_after_consecutive_tool_calls=4,
+            repeated_tool_decision_after_consecutive_work_tool_calls=10,
+        )
+    restored_pattern = ReActPattern(
+        max_iterations=3,
+        repeated_tool_decision_after_consecutive_tool_calls=1,
+        repeated_tool_decision_after_consecutive_work_tool_calls=2,
+    )
+    restored_pattern.load_state(state)
+    assert not any(
+        key.startswith("repeated_tool_decision") for key in restored_pattern.get_state()
+    )
+    resumed_llm = FakeLLM([{"content": "The result is 8.", "done": True}])
     restored_tool = FakeTool()
     restored_runtime = PatternRuntime()
 
     result = await restored_pattern.run(
         context=restored_context,
         tools=[restored_tool],
-        llm=FakeLLM([{"content": "The result is 8.", "done": True}]),
+        llm=resumed_llm,
         runtime=restored_runtime,
     )
 
+    assert len(resumed_llm.calls) == 1
+    assert any(
+        msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1"
+        for msg in resumed_llm.calls[0]["messages"]
+    )
     assert result["success"] is True
     assert result["response"] == "The result is 8."
     assert restored_tool.calls == [{"expression": "4+4"}]
@@ -13568,22 +13570,3 @@ async def test_long_tool_sequence_uses_one_model_call_per_step(mixed: bool) -> N
     assert len(calculator.calls) + len(search.calls) == len(calls)
     assert len(llm.calls) == len(calls) + 1
     assert all("calculator" in _schema_names(call) for call in llm.calls)
-
-
-def test_legacy_repeat_decision_checkpoint_preserves_pending_actions() -> None:
-    pattern = ReActPattern(
-        repeated_tool_decision_after_consecutive_tool_calls=1,
-        repeated_tool_decision_after_consecutive_work_tool_calls=2,
-    )
-    pending = [{"id": "c1", "name": "calculator", "args": {"expression": "2+2"}}]
-    state = pattern.get_state()
-    state.update(
-        pending_tool_calls=pending,
-        repeated_tool_decision={"trigger": "same_tool_successes"},
-        repeated_tool_decision_after_consecutive_tool_calls=4,
-        repeated_tool_decision_after_consecutive_work_tool_calls=10,
-    )
-    pattern.load_state(state)
-    restored = pattern.get_state()
-    assert restored["pending_tool_calls"] == pending
-    assert not any(key.startswith("repeated_tool_decision") for key in restored)

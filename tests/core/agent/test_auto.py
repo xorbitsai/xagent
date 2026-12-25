@@ -1336,30 +1336,23 @@ async def test_auto_react_repetition_stays_in_single_react_trace() -> None:
     llm = FakeLLM(
         [
             decision_tool_response("react", "Needs current search."),
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news latest","count":5}',
-                        },
-                    }
-                ],
-            },
+            *[
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"search_{index}",
+                            "function": {
+                                "name": "zhipu_web_search",
+                                "arguments": json.dumps(
+                                    {"query": f"AI news {index}", "count": 5}
+                                ),
+                            },
+                        }
+                    ],
+                }
+                for index in range(4)
+            ],
             final_answer_tool_response(
                 "可以基于已有搜索结果回答。", "Simplified Chinese"
             ),
@@ -1369,7 +1362,7 @@ async def test_auto_react_repetition_stays_in_single_react_trace() -> None:
     runtime = PatternRuntime(tracer=tracer)
     pattern = AutoPattern(
         react_pattern=ReActPattern(
-            max_iterations=4,
+            max_iterations=6,
         )
     )
     context = ExecutionContext(execution_id="auto-react-repeat")
@@ -1386,7 +1379,9 @@ async def test_auto_react_repetition_stays_in_single_react_trace() -> None:
     event_types = [event["event_type"] for event in tracer.events]
     assert result["success"] is True
     assert result["response"] == "可以基于已有搜索结果回答。"
-    assert len(tool.calls) == 2
+    assert len(tool.calls) == 4
+    # One routing call, four searches and the answer, with no extra decision.
+    assert len(llm.calls) == 6
     assert event_types.count("task_start_react") == 1
     assert event_types.count("task_end_react") == 1
     assert "auto_child_reroute" not in [

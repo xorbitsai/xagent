@@ -2852,3 +2852,78 @@ def test_task_create_warns_for_a_plain_empty_seed_assistant_message_too(
         "normalized to" in record.message and str(task_id) in record.message
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "owner_ids", "preview", "version", "choice"),
+    [
+        (True, "", False, 2, "auto"),
+        (False, "", False, 1, None),
+        (True, "999999", False, 1, "auto"),
+        (True, "", True, 1, None),
+    ],
+)
+def test_extension_defaults_are_captured_at_creation(
+    test_db, user1_headers, monkeypatch, opt_in, owner_ids, preview, version, choice
+):
+    from xagent.web.models.task import Task
+    from xagent.web.services.task_runtime import (
+        EXTENSION_AUTO_TOOL_CHOICE_KEY,
+        register_task_extension,
+        resolve_task_tool_choice,
+        unregister_task_extension,
+    )
+
+    class OptInProvider(_TaskRuntimeProvider):
+        prefer_execution_events = True
+        prefer_auto_tool_choice = True
+
+    monkeypatch.setenv("XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES", "")
+    monkeypatch.setenv("XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS", owner_ids)
+    register_task_extension("opt_in", OptInProvider())
+    register_task_extension("ordinary", _TaskRuntimeProvider())
+    try:
+        created = client.post(
+            "/api/chat/task/create",
+            json={
+                "title": "Extension defaults",
+                "is_preview": preview,
+                "agent_config": {EXTENSION_AUTO_TOOL_CHOICE_KEY: True},
+                "runtime_extensions": {
+                    "opt_in" if opt_in else "ordinary": {"target": "one"}
+                },
+            },
+            headers=user1_headers,
+        )
+        assert created.status_code == 200, created.text
+    finally:
+        unregister_task_extension("ordinary")
+        unregister_task_extension("opt_in")
+
+    # A resumed task uses the persisted preference even after unregistration.
+    with next(get_db()) as db:
+        task = db.query(Task).filter_by(id=int(created.json()["task_id"])).one()
+        assert task.conversation_storage_version == version
+        assert resolve_task_tool_choice(None, task.agent_config) == choice
+        assert (
+            resolve_task_tool_choice({"tool_choice": "required"}, task.agent_config)
+            == "required"
+        )
+
+
+def test_extension_defaults_preserve_plain_chat_and_explicit_task_choice():
+    from xagent.web.services.task_runtime import (
+        EXTENSION_AUTO_TOOL_CHOICE_KEY,
+        resolve_task_tool_choice,
+    )
+
+    assert resolve_task_tool_choice(None, None) is None
+    assert (
+        resolve_task_tool_choice(None, {"runtime_extension_bindings": ["old"]}) is None
+    )
+    assert (
+        resolve_task_tool_choice(
+            None, {EXTENSION_AUTO_TOOL_CHOICE_KEY: True, "tool_choice": "required"}
+        )
+        == "required"
+    )

@@ -165,6 +165,7 @@ from .task_runtime import (
     mcp_runtime_authorization_policy_identity,
     mcp_runtime_authorization_policy_required,
     registered_task_extensions,
+    resolve_task_tool_choice,
 )
 from .task_setup_snapshot import (
     MemoryPolicyTaskFields,
@@ -3556,8 +3557,9 @@ class AgentServiceManager:
                             ambient_execution_scope=scope,
                         ),
                         system_prompt=system_prompt,  # Pass agent builder instructions
-                        agent_tool_choice=(
-                            agent_config.get("tool_choice") if agent_config else None
+                        agent_tool_choice=resolve_task_tool_choice(
+                            agent_config,
+                            snapshot.task.agent_config if snapshot else None,
                         ),
                         agent_reasoning_effort=(
                             agent_config.get("reasoning_effort")
@@ -5231,8 +5233,8 @@ class AgentServiceManager:
                     allowed_external_dirs=allowed_external_dirs,
                     scope_segments=scope_segments,
                     task_id=str(task_id),
-                    agent_tool_choice=(
-                        agent_config.get("tool_choice") if agent_config else None
+                    agent_tool_choice=resolve_task_tool_choice(
+                        agent_config, snapshot.task.agent_config
                     ),
                     agent_reasoning_effort=(
                         agent_config.get("reasoning_effort") if agent_config else None

@@ -94,10 +94,13 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     text: str = ""
+    response_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Usage:
+    """Incremental counters since the preceding usage event."""
+
     usage: dict[str, int]
 
 

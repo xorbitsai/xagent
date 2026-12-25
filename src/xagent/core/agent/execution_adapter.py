@@ -21,6 +21,7 @@ from .interruption import (
 )
 from .live_input import LiveInputAdmission, LiveInputOffer
 from .pattern import AutoPattern, DAGPattern, LLMPlanGenerator, ReActPattern
+from .pattern.react.duplex import DuplexOptions
 from .registry import ExecutionRegistry
 from .result import (
     COMPLETION_OUTCOMES,
@@ -92,6 +93,8 @@ class AgentExecutionConfig:
     agent_tool_choice: str | None = None
     # ``agents.reasoning_effort``: "off", "low", "medium", "high" or None.
     agent_reasoning_effort: str | None = None
+    use_duplex_loop: bool = False
+    duplex_options: DuplexOptions | None = None
 
 
 class AgentExecutionAdapter:
@@ -430,6 +433,8 @@ class AgentExecutionAdapter:
             )
         return (
             ReActPattern(
+                use_duplex_loop=self.config.use_duplex_loop,
+                duplex_options=self.config.duplex_options,
                 max_iterations=self.config.react_max_iterations,
                 tool_parallel_enabled=self.config.tool_parallel_enabled,
                 tool_max_concurrency=self.config.tool_max_concurrency,

@@ -220,6 +220,7 @@ from ..base import (
 )
 from ..final_answer_stream import ReActFinalAnswerStreamer
 from ..partial_delivery import request_partial_delivery
+from .duplex import DuplexOptions, DuplexRun
 from .duplicate_write_guard import (
     DUPLICATE_WRITE_SUPPRESSED_KEY,
     build_suppression_envelope,
@@ -961,6 +962,8 @@ class ReActPattern(AgentPattern):
         repeated_tool_decision_after_consecutive_work_tool_calls: int | None = (
             DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_WORK_TOOL_CALLS
         ),
+        use_duplex_loop: bool = False,
+        duplex_options: DuplexOptions | None = None,
         tool_parallel_enabled: bool = False,
         tool_max_concurrency: int = 3,
         user_interaction_enabled: bool = True,
@@ -1006,6 +1009,8 @@ class ReActPattern(AgentPattern):
         self.agent_reasoning_effort = agent_reasoning_effort
         self.reasoning_mode = ReActReasoningMode(reasoning_mode)
         self.finalize_after_tool_result = finalize_after_tool_result
+        self.use_duplex_loop = use_duplex_loop
+        self.duplex_options = duplex_options or DuplexOptions()
         # In-turn tool concurrency (default off). When enabled, consecutive
         # concurrency-safe tool calls in a single turn run as a concurrent
         # batch bounded by ``tool_max_concurrency``.
@@ -1157,13 +1162,24 @@ class ReActPattern(AgentPattern):
                 runtime=runtime,
             )
             await self._replay_unemitted_settlement_traces(runtime=runtime)
-            result = await self._run_tool_calling_loop(
-                context=context,
-                tools=context_tools,
-                llm=active_llm,
-                compact_llm=compact_llm,
-                runtime=runtime,
+            scope = (
+                DuplexRun(self.duplex_options, context, runtime)
+                if self.use_duplex_loop
+                else None
             )
+            async with scope if scope is not None else nullcontext():
+                if scope:
+                    await scope.start()
+                result = await self._run_tool_calling_loop(
+                    context=context,
+                    tools=context_tools,
+                    llm=active_llm,
+                    compact_llm=compact_llm,
+                    runtime=runtime,
+                    duplex=scope,
+                )
+                if scope:
+                    await scope.finish(result)
         except ExecutionInterrupted as exc:
             interrupted = await self._interrupt_if_requested(
                 runtime=runtime,
@@ -1243,6 +1259,7 @@ class ReActPattern(AgentPattern):
         llm: Any,
         compact_llm: Any | None,
         runtime: PatternRuntime,
+        duplex: DuplexRun | None = None,
     ) -> dict[str, Any]:
         self.status = "thinking"
         tools = self._tools_with_deferral(tools, context)
@@ -1373,6 +1390,7 @@ class ReActPattern(AgentPattern):
             if admit_live_input:
                 # Pending tool calls were executed at the top of this iteration,
                 # so the batch is settled here.
+                start_messages = len(context.messages) if duplex else 0
                 applied = await runtime.admit_live_user_messages(
                     context, tools_settled=not self.pending_tool_calls
                 )
@@ -1389,6 +1407,8 @@ class ReActPattern(AgentPattern):
                         "live_input_applied", context=context, pattern=self
                     )
 
+                if applied and duplex:
+                    await duplex.forward(start_messages)
             route_messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
@@ -1569,13 +1589,23 @@ class ReActPattern(AgentPattern):
                     llm_kwargs["preemptible"] = True
                 if tool_schemas:
                     answer_streamer = ReActFinalAnswerStreamer(runtime)
-                    response = await runtime.run_streaming_llm_call(
-                        call_llm,
-                        on_chunk=answer_streamer.handle_chunk,
-                        **llm_kwargs,
-                    )
-                else:
-                    response = await runtime.stream_final_answer(call_llm, **llm_kwargs)
+
+                async def invoke(
+                    request: dict[str, Any],
+                    model: Any = call_llm,
+                    streamer: ReActFinalAnswerStreamer | None = answer_streamer,
+                ) -> Any:
+                    if streamer is not None:
+                        return await runtime.run_streaming_llm_call(
+                            model, on_chunk=streamer.handle_chunk, **request
+                        )
+                    return await runtime.stream_final_answer(model, **request)
+
+                response = (
+                    await duplex.infer(llm_kwargs, invoke)
+                    if duplex
+                    else await invoke(llm_kwargs)
+                )
                 # Read before anything else can call the model again.
                 main_call_forwarded = getattr(
                     call_llm, "reasoning_effort_forwarded", None
@@ -1975,6 +2005,7 @@ class ReActPattern(AgentPattern):
                 self.status = "acting"
                 self.pending_tool_calls = list(tool_calls)
                 await runtime.checkpoint("after_llm", context=context, pattern=self)
+                first_result = len(context.messages) if duplex else 0
                 pending_result = await self._execute_pending_tool_calls(
                     context=context,
                     tools=tools,
@@ -1983,6 +2014,8 @@ class ReActPattern(AgentPattern):
                 )
                 if pending_result is not None:
                     return pending_result
+                if duplex:
+                    await duplex.forward(first_result)
                 self.current_iteration = iteration + 1
                 self.status = "thinking"
                 continue
@@ -3512,6 +3545,14 @@ class ReActPattern(AgentPattern):
         twenty times per step -- see the per-entry notes below.
         """
         return {
+            **(
+                {
+                    "execution_mode": "duplex",
+                    "native_duplex": self.duplex_options.model is not None,
+                }
+                if self.use_duplex_loop
+                else {}
+            ),
             "reasoning_mode": self.reasoning_mode.value,
             "status": self.status,
             "current_iteration": self.current_iteration,
@@ -3590,6 +3631,12 @@ class ReActPattern(AgentPattern):
 
     def load_state(self, state: dict[str, Any]) -> None:
         """Restore ReAct state from a checkpoint payload."""
+        # Old checkpoints stay on the legacy path even after rollout.
+        self.use_duplex_loop = state.get("execution_mode") == "duplex"
+        if self.use_duplex_loop and bool(state.get("native_duplex")) != (
+            self.duplex_options.model is not None
+        ):
+            raise ValueError("Resume requires the original duplex model mode")
         self.reasoning_mode = ReActReasoningMode(
             state.get("reasoning_mode", ReActReasoningMode.TOOL_CALLING.value)
         )

@@ -60,6 +60,7 @@ from ..model.chat.stream_progress import (
 from ..model.chat.token_context import extract_cached_input_tokens
 from ..model.chat.tool_protocol import TOOL_PROTOCOL_ERROR_KEY
 from ..model.chat.types import ChunkType
+from ..model.duplex.session import Decision, DuplexSession
 from ..task_runtime import (
     PREFERRED_INPUT_MODALITIES_METADATA_KEY,
     normalize_input_modalities,
@@ -791,6 +792,23 @@ class PatternRuntime:
             logger.warning("Could not deliver execution budget warning", exc_info=True)
             return False
         return True
+
+    async def await_duplex_decision(self, session: DuplexSession) -> Decision:
+        """Make a blocked decision cancellable through the normal stop path."""
+        if await self._before_work_call():
+            raise LLMCallInterrupted(self.interrupt_reason or "interrupted")
+        task = asyncio.create_task(session.decision())
+        self._active_llm_tasks.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError as exc:
+            if self._interrupt_requested:
+                raise LLMCallInterrupted(
+                    self.interrupt_reason or "interrupted"
+                ) from exc
+            raise
+        finally:
+            self._active_llm_tasks.discard(task)
 
     async def run_llm_call(
         self, llm: Any, *, preemptible: bool = False, **kwargs: Any

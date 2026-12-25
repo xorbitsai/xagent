@@ -8,13 +8,15 @@ from typing import TypeVar
 from .base import DuplexModel, SessionConfig
 from .events import (
     InputEvent,
+    InputTranscript,
     OutputEvent,
     ResponseCompleted,
     ResponseInterrupted,
     ToolCall,
+    Usage,
 )
 
-Decision = ToolCall | ResponseCompleted | ResponseInterrupted
+Decision = ToolCall | ResponseCompleted | ResponseInterrupted | InputTranscript | Usage
 T = TypeVar("T")
 
 
@@ -37,9 +39,23 @@ class DuplexSession:
 
     async def _read(self, model: DuplexModel, config: SessionConfig) -> None:
         async with aclosing(model.stream(self._receive(), config)) as outputs:
+            interrupted: set[str] = set()
             async for event in outputs:
+                # A cancelled response may still have media or tool frames in
+                # flight. Fence them before either output path can see them.
+                if isinstance(event, ResponseInterrupted):
+                    interrupted.add(event.response_id)
+                elif getattr(event, "response_id", None) in interrupted:
+                    continue
                 if isinstance(
-                    event, (ToolCall, ResponseCompleted, ResponseInterrupted)
+                    event,
+                    (
+                        ToolCall,
+                        ResponseCompleted,
+                        ResponseInterrupted,
+                        InputTranscript,
+                        Usage,
+                    ),
                 ):
                     # Never deadlock both bounded channels on a runaway provider.
                     self._decisions.put_nowait(event)

@@ -62,3 +62,25 @@ async def test_disconnect_wakes_reader() -> None:
         await session.send(TextInput("user", "progress?"))
         with pytest.raises(ConnectionError, match="disconnected"):
             await session.decision()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_response_drops_late_tool_and_text() -> None:
+    from xagent.core.model.duplex.events import ResponseInterrupted
+
+    class Interrupted:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            yield ResponseInterrupted("old")
+            yield ToolCall("late", "send", {}, response_id="old")
+            yield TextDelta("old", "stale")
+            yield ResponseCompleted("old", "stale")
+            yield ResponseCompleted("new", "OK")
+
+    emit = AsyncMock()
+    session = DuplexSession(emit)
+    async with session.open(Interrupted(), SessionConfig("")):
+        assert await session.decision() == ResponseInterrupted("old")
+        assert await session.decision() == ResponseCompleted("new", "OK")
+    emit.assert_not_awaited()

@@ -44,21 +44,27 @@ class ChatModelAdapter:
         self.tts = tts
         self.emit_text = emit_text
 
-    async def transcribe(self, audio: AudioInput) -> InputTranscript:
-        if self.asr is None:
+    @staticmethod
+    async def transcribe_audio(
+        asr: BaseASR | None, audio: AudioInput
+    ) -> InputTranscript:
+        if asr is None:
             raise ValueError("Voice input requires an ASR model")
         # The batch ASR interface takes a file, not raw PCM samples.
         data = io.BytesIO()
         with wave.open(data, "wb") as wav:
             wav.setparams((1, 2, audio.sample_rate, 0, "NONE", ""))
             wav.writeframes(audio.data)
-        transcript = await self.asr.transcribe(data.getvalue(), format="wav")
+        transcript = await asr.transcribe(data.getvalue(), format="wav")
         return InputTranscript(audio.input_id, str(transcript))
 
-    async def speak(self, response_id: str, text: str) -> AudioDelta:
-        if self.tts is None:
+    @staticmethod
+    async def synthesize_audio(
+        tts: BaseTTS | None, response_id: str, text: str
+    ) -> AudioDelta:
+        if tts is None:
             raise ValueError("Voice output requires a TTS model")
-        audio = await self.tts.synthesize(text, format="wav")
+        audio = await tts.synthesize(text, format="wav")
         if isinstance(audio, TTSResult):
             return AudioDelta(response_id, audio.audio, audio.sample_rate, audio.format)
         return AudioDelta(response_id, audio, None, "wav")
@@ -68,7 +74,7 @@ class ChatModelAdapter:
     ) -> AsyncGenerator[OutputEvent, None]:
         async for event in inputs:
             if isinstance(event, AudioInput):
-                yield await self.transcribe(event)
+                yield await self.transcribe_audio(self.asr, event)
             elif isinstance(event, Generate):
                 response = await self.invoke(event.request)
                 response_id = uuid4().hex
@@ -84,5 +90,5 @@ class ChatModelAdapter:
                     if self.emit_text:
                         yield TextDelta(response_id, text)
                     if config.audio_output and self.tts is not None:
-                        yield await self.speak(response_id, text)
+                        yield await self.synthesize_audio(self.tts, response_id, text)
                 yield ResponseCompleted(response_id, response)

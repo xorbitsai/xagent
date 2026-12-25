@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
+from pprint import pformat
 from typing import Any, Iterable
 
 from ..artifact_validation.defaults import default_registry
@@ -147,7 +149,9 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
     if not artifact_lines:
         # A failed download still reports through this path, so it has to be
         # redacted too — it carries the same signed URLs and provider payloads.
-        return str(_observation_metadata(sanitized, _UNBOUNDED_PAYLOAD_KEYS))
+        return pformat(
+            _observation_metadata(sanitized, _UNBOUNDED_PAYLOAD_KEYS), width=sys.maxsize
+        )
 
     metadata = _observation_metadata(sanitized, _OBSERVATION_EXCLUDED_KEYS)
     return (
@@ -156,7 +160,11 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
         + "\nUse the Markdown/chat form in assistant messages. "
         + "When writing HTML for Xagent preview, reference the same file_id "
         + "through the file preview service instead of local filesystem paths."
-        + (f" Sanitized result metadata: {metadata}" if metadata else "")
+        + (
+            f" Sanitized result metadata: {pformat(metadata, width=sys.maxsize)}"
+            if metadata
+            else ""
+        )
     )
 
 
@@ -289,7 +297,7 @@ def _safe_tool_result_items(value: dict[str, Any]) -> Iterable[tuple[str, Any]]:
         keys = SAFE_FILE_REF_KEYS
         if is_sandbox_local_file_id(value.get("file_id")):
             keys = keys - _UNRESOLVABLE_FILE_REF_KEYS
-        return ((key, value[key]) for key in keys if key in value)
+        return ((key, value[key]) for key in sorted(keys) if key in value)
     return ((key, item) for key, item in value.items() if key not in LOCAL_PATH_KEYS)
 
 

@@ -130,7 +130,9 @@ def test_format_tool_result_for_observation_hides_image_path_when_artifact_exist
 def test_format_tool_result_for_observation_returns_plain_string_without_artifacts():
     result = {"success": True, "output": "done"}
 
-    assert format_tool_result_for_observation("tool", result) == str(result)
+    assert format_tool_result_for_observation("tool", result) == str(
+        dict(sorted(result.items()))
+    )
 
 
 def test_format_tool_result_for_observation_strips_file_ref_paths():
@@ -450,3 +452,15 @@ def test_artifact_type_for_filename_pptx_vs_ppt_boundary():
     assert artifact_type_for_filename("DECK.PPTX") == "presentation"  # case-insensitive
     assert artifact_type_for_filename("legacy.ppt") == "file"
     assert artifact_type_for_filename("LEGACY.PPT") == "file"
+
+
+def test_artifact_observation_is_independent_of_metadata_order():
+    def render(details):
+        return format_tool_result_for_observation(
+            "python_executor",
+            {"artifacts": [{"filename": "a.csv", "file_id": "a"}], "details": details},
+        )
+
+    first = render({"b": 2, "a": 1})
+    assert "details" in first
+    assert first == render({"a": 1, "b": 2})

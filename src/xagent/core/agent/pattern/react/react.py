@@ -145,6 +145,7 @@ from ...context.execution import (
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
+    stable_tool_json,
     tool_evidence_state,
 )
 from ...context.memory_tool import build_memory_tools, mark_memory_tools
@@ -1250,7 +1251,6 @@ class ReActPattern(AgentPattern):
         self._connector_tool_sources, self._connector_tool_identities = (
             connector_tool_facts(tools)
         )
-        self._connector_tool_sources.update(self._deferred_builtin_sources())
         # Read by get_system_context to contradict skill text naming edit_image.
         context.metadata[IMAGE_EDIT_UNAVAILABLE_METADATA_KEY] = (
             "generate_image" in self._tool_decision_groups_by_name
@@ -1478,11 +1478,15 @@ class ReActPattern(AgentPattern):
             supports_forced_tool_choice = getattr(
                 call_llm, "supports_forced_tool_choice", True
             )
+            tool_names = self._schema_tool_names(tool_schemas)
+            turn_text, replay_facts = self._tool_turn_facts(context, tool_names)
+            replay_text = replay_facts if "computer" in tool_names else None
             messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
                 force_final_answer=force_final_answer_now,
-                tool_names=self._schema_tool_names(tool_schemas),
+                tool_names=tool_names,
+                turn_text=turn_text,
                 form_answer_continuation=form_answer_decision.applied,
                 allow_plain_text_final_answer=(
                     (
@@ -1640,6 +1644,7 @@ class ReActPattern(AgentPattern):
                     (
                         normalized,
                         answer_streamer,
+                        replay_text,
                     ) = await self._retry_auto_loading(
                         auto_load=auto_load_allowed,
                         rebuild=lambda: self._normal_tool_schemas(
@@ -1844,6 +1849,7 @@ class ReActPattern(AgentPattern):
                     (
                         normalized,
                         answer_streamer,
+                        replay_text,
                     ) = await self._retry_auto_loading(
                         auto_load=recover_full_tool_set,
                         rebuild=lambda: self._normal_tool_schemas(
@@ -1947,6 +1953,12 @@ class ReActPattern(AgentPattern):
                 for tool_call in tool_calls:
                     tool_call["assistant_message_id"] = batch_id
                     tool_call["tool_attempt_id"] = str(uuid4())
+                    # A desktop turn may also use web or other tools. Its
+                    # public facts must not depend on the first tool chosen.
+                    if replay_text is not None:
+                        tool_call["replay_turn_context"] = context.render_turn_context(
+                            replay_text
+                        )
             if assistant_content is not None or normalized.get("tool_calls"):
                 # A tool-protocol error response never carries tool_calls (see
                 # tool_protocol_error_response), so this guard never mistakes
@@ -2341,6 +2353,7 @@ class ReActPattern(AgentPattern):
         has_tools: bool,
         force_final_answer: bool = False,
         tool_names: list[str] | None = None,
+        turn_text: str | None = None,
         form_answer_continuation: bool = False,
         allow_plain_text_final_answer: bool = False,
     ) -> list[dict[str, Any]]:
@@ -2348,7 +2361,11 @@ class ReActPattern(AgentPattern):
             context.get_messages_for_llm(
                 form_answer_continuation=form_answer_continuation,
                 extra_turn_text=(
-                    self._tool_turn_facts(context, tool_names or [])
+                    (
+                        turn_text
+                        if turn_text is not None
+                        else self._tool_turn_facts(context, tool_names or [])[0]
+                    )
                     if has_tools and not force_final_answer
                     else ""
                 ),
@@ -2582,7 +2599,7 @@ class ReActPattern(AgentPattern):
         context: Any,
         tool_schemas: list[dict[str, Any]],
         **retry: Any,
-    ) -> tuple[dict[str, Any], Any]:
+    ) -> tuple[dict[str, Any], Any, str | None]:
         """The protocol retry, repeated while the provider refuses deferred tools.
 
         A provider that checks calls against the schemas it sent reports one
@@ -2596,7 +2613,11 @@ class ReActPattern(AgentPattern):
         while True:
             refused: frozenset[str] | None = None
             try:
-                normalized, streamer = await self._retry_tool_protocol_response(
+                (
+                    normalized,
+                    streamer,
+                    replay_text,
+                ) = await self._retry_tool_protocol_response(
                     context=context, tool_schemas=tool_schemas, **retry
                 )
             except LLMToolProtocolError as exc:
@@ -2620,7 +2641,7 @@ class ReActPattern(AgentPattern):
             ):
                 if error is not None:
                     raise error
-                return normalized, streamer
+                return normalized, streamer, replay_text
             attempts += 1
             tool_schemas = rebuild()
 
@@ -2637,7 +2658,7 @@ class ReActPattern(AgentPattern):
         recovery_reason: str | None = None,
         empty_final_answer: bool = False,
         require_structured_final_answer: bool = False,
-    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer]:
+    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer, str | None]:
         # tool_schemas is the repaired turn's ordinary surface. Whether that
         # turn, if forced, offered reads was decided when it was built
         # (_forced_answer_read_open), so the retry sends exactly the tools the
@@ -2656,11 +2677,16 @@ class ReActPattern(AgentPattern):
         form_answer_decision = _form_answer_decision(
             context, force_final_answer=force_final_answer
         )
+        # Recovery can restore or expand the tool set. Persist the facts
+        # from the request that actually produced the executed calls.
+        tool_names = self._schema_tool_names(tools)
+        turn_text, replay_facts = self._tool_turn_facts(context, tool_names)
         messages = self._messages_for_llm(
             context,
             has_tools=True,
             force_final_answer=force_final_answer,
-            tool_names=self._schema_tool_names(tools),
+            tool_names=tool_names,
+            turn_text=turn_text,
             form_answer_continuation=form_answer_decision.applied,
             allow_plain_text_final_answer=(
                 not getattr(llm, "supports_forced_tool_choice", True)
@@ -2872,7 +2898,11 @@ class ReActPattern(AgentPattern):
             response=response,
             metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
-        return normalized, answer_streamer
+        return (
+            normalized,
+            answer_streamer,
+            replay_facts if "computer" in tool_names else None,
+        )
 
     def _response_requires_tool_protocol_retry(
         self,
@@ -5089,8 +5119,8 @@ class ReActPattern(AgentPattern):
             ]
         return schemas
 
-    def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> str:
-        """This call's date, tool names and connector inventory, for the turn
+    def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> tuple[str, str]:
+        """Return live and replay-safe facts for the same turn
         context.
 
         They vary by sender and with what is loaded, and the system message
@@ -5129,13 +5159,19 @@ class ReActPattern(AgentPattern):
             f"{SPILL_READ_AVAILABLE_NOTE if self._spill_reader_present else ''}",
         ]
         access_fact = tool_access_fact(
-            self._connector_tool_sources,
+            self._connector_tool_sources | self._deferred_builtin_sources(),
             inventory_tool_names,
             self._connector_tool_identities,
         )
         if access_fact:
             parts.append(access_fact)
-        return "\n".join(parts)
+        live = "\n".join(parts)
+        # An empty inventory is public. For real connectors both names and
+        # account identities may be sender-specific, including deferred tools.
+        private = any(
+            name in self._connector_tool_sources for name in inventory_tool_names
+        )
+        return live, parts[0] if private else live
 
     def _tool_schemas_with_builtin_controls(
         self,
@@ -7449,16 +7485,14 @@ class ReActPattern(AgentPattern):
         )
 
     def _tool_call_for_context(self, tool_call: dict[str, Any]) -> dict[str, Any]:
+        args = tool_call.get("args", {})
+        arguments = stable_tool_json(args)
         return {
             "id": tool_call.get("id"),
             "type": "function",
             "function": {
                 "name": tool_call.get("name"),
-                "arguments": json.dumps(
-                    tool_call.get("args", {}),
-                    ensure_ascii=False,
-                    default=str,
-                ),
+                "arguments": arguments,
             },
         }
 

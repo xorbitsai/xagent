@@ -574,6 +574,14 @@ class AgentRunner:
                             tool_call_id=message.get("tool_call_id"),
                             context_refs=context_refs,
                         )
+                    elif role == "user" and message.get("replay_turn_context"):
+                        context.add_user_message(
+                            content,
+                            metadata={
+                                "replay_turn_context": message["replay_turn_context"]
+                            },
+                            context_refs=context_refs,
+                        )
                     elif role == "assistant" and message.get("tool_calls"):
                         context.add_assistant_message(
                             content,

@@ -4052,6 +4052,8 @@ def _pre_spill_observation(tool_name, result):
         body = format_tool_result_for_observation(tool_name, result)
     else:
         body = result.get("output", result)
+    if isinstance(body, (dict, list)):
+        body = json.dumps(body, ensure_ascii=False, sort_keys=True)
     return f"Tool {tool_name} returned: {body}"
 
 

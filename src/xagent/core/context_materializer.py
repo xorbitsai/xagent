@@ -539,23 +539,14 @@ def reduce_frames_after_rejection(
     Keep the newest screenshot and all tool text. Never replay a timeout or
     an ambiguous failure, and do not retry an unchanged request.
     """
-    if len(frames) < 2:
+    from .model.chat.basic.call_boundary import is_payload_too_large
+
+    if len(frames) < 2 or not is_payload_too_large(error):
         return False
-    cause: BaseException | None = error
-    while cause is not None:
-        response = getattr(cause, "response", None)
-        if (
-            getattr(cause, "status_code", None) == 413
-            or getattr(response, "status_code", None) == 413
-        ):
-            for part in frames[:-1]:
-                part.clear()
-                part.update(
-                    type="text", text="[Earlier screenshot omitted after HTTP 413.]"
-                )
-            return True
-        cause = cause.__cause__
-    return False
+    for part in frames[:-1]:
+        part.clear()
+        part.update(type="text", text="[Earlier screenshot omitted after HTTP 413.]")
+    return True
 
 
 async def materialize_llm_kwargs(

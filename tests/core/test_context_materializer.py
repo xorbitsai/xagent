@@ -974,13 +974,15 @@ async def test_only_explicit_payload_rejection_reduces_frames_for_one_call(
         async def stream_chat(self, **kwargs: Any) -> Any:
             yield StreamChunk(type=ChunkType.TOKEN, delta=await self.chat(**kwargs))
 
-    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    urls = {f"frame-{i}": f"data:image/png;base64,{i}AAA" for i in range(3)}
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver(urls=urls))
     model = Model()
     messages = computer_history()
     call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
     assert await call(model, messages=messages) == "ok"
     assert await call(model, messages=messages) == "ok"
     assert [data.count("data:image/") for data in attempts] == [3, 1, 3]
+    assert urls["frame-2"] in attempts[1]
     assert all(f"page {i}" in attempts[1] for i in range(3))
     assert attempts[0] == attempts[2]
 
@@ -1002,3 +1004,63 @@ async def test_no_stream_replay_after_first_chunk() -> None:
     with pytest.raises(TooLarge):
         await runtime.run_streaming_llm_call(Model(), messages=computer_history())
     assert calls == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guarded", [True, False])
+@pytest.mark.parametrize("status", [413, 400])
+async def test_reject_first_chunk_only_retries_explicit_413(guarded, status):
+    from contextlib import nullcontext
+
+    from xagent.core.model.chat.basic.call_boundary import guard_llm_calls
+
+    class Rejection(Exception):
+        response = {"ResponseMetadata": {"HTTPStatusCode": status}}
+
+    attempts = []
+
+    class Model(VisionLLM):
+        context_window = 64000
+        model_id = "test"
+
+        async def stream_chat(self, **kwargs):
+            attempts.append(json.dumps(kwargs["messages"]).count("data:image/"))
+            if len(attempts) == 1:
+                yield StreamChunk(
+                    type=ChunkType.ERROR, content="rejected", raw=Rejection()
+                )
+            else:
+                yield StreamChunk(type=ChunkType.TOKEN, delta="ok")
+
+    model = Model()
+    llm = guard_llm_calls(model, call_scope=nullcontext) if guarded else model
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    call = runtime.run_streaming_llm_call(llm, messages=computer_history())
+    if status == 413:
+        assert await call == "ok"
+        assert attempts == [3, 1]
+    else:
+        with pytest.raises(RuntimeError):
+            await call
+        assert attempts == [3]
+
+
+@pytest.mark.asyncio
+async def test_stream_retry_requires_fresh_budget_admission(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from xagent.core.agent.runtime import LLMCallInterrupted
+
+    class TooLarge(Exception):
+        status_code = 413
+
+    class Model(VisionLLM):
+        async def stream_chat(self, **kwargs):
+            yield StreamChunk(type=ChunkType.ERROR, content="rejected", raw=TooLarge())
+
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    monkeypatch.setattr(
+        runtime, "_before_work_call", AsyncMock(side_effect=[False, True])
+    )
+    with pytest.raises(LLMCallInterrupted):
+        await runtime.run_streaming_llm_call(Model(), messages=computer_history())

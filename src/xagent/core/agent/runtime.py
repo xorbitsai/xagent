@@ -1049,7 +1049,6 @@ class PatternRuntime:
             loop_completed = False
             try:
                 async for chunk in stream:
-                    started = True
                     # Buffered streams and synchronous callbacks may never suspend.
                     # Give API requests and cancellation callbacks a scheduling turn
                     # before checking interruption or provider errors. Keep this above
@@ -1058,6 +1057,7 @@ class PatternRuntime:
                     await asyncio.sleep(0)
                     await self._raise_if_interrupted("interrupted during LLM stream")
                     self._raise_for_stream_error(chunk)
+                    started = True
                     is_protocol_error = (
                         callable(getattr(chunk, "is_protocol_error", None))
                         and chunk.is_protocol_error()
@@ -1192,7 +1192,12 @@ class PatternRuntime:
             except Exception as exc:
                 if started or not reduce_frames_after_rejection(exc, frames):
                     raise
-            await self._raise_if_interrupted("interrupted before LLM stream retry")
+            if await self._before_work_call():
+                raise LLMCallInterrupted(
+                    self.interrupt_reason or "interrupted before LLM stream retry"
+                )
+            if preemptible:
+                self._raise_if_live_input_pending()
             return await consume_stream()
 
         task: asyncio.Future[Any] = self._cache_session.create_task(send_stream())
@@ -1263,6 +1268,17 @@ class PatternRuntime:
         chunk_type = getattr(chunk, "type", None)
         is_error = callable(getattr(chunk, "is_error", None)) and chunk.is_error()
         if chunk_type == ChunkType.ERROR or is_error:
+            # Unguarded adapters may report a rejection as the first chunk.
+            # Keep the status without exposing the raw provider exception.
+            from ..model.chat.basic.call_boundary import (
+                INVALID_REQUEST,
+                ProviderCallError,
+                is_payload_too_large,
+            )
+
+            raw = getattr(chunk, "raw", None)
+            if isinstance(raw, BaseException) and is_payload_too_large(raw):
+                raise ProviderCallError(INVALID_REQUEST, payload_too_large=True)
             raise RuntimeError(getattr(chunk, "content", "") or "LLM stream failed")
 
     def _chunk_text_delta(self, chunk: Any) -> str:

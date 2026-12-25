@@ -210,18 +210,21 @@ class ProviderCallError(RuntimeError):
         transient: bool = False,
         budget_sensitive: bool = False,
         retry_vetoed: bool = False,
+        payload_too_large: bool = False,
     ) -> None:
         self.code = code if code in PROVIDER_CALL_FAILURE_CODES else PROVIDER_ERROR
         self.transient = bool(transient)
         self.budget_sensitive = bool(budget_sensitive)
         self.retry_vetoed = bool(retry_vetoed)
+        self.payload_too_large = bool(payload_too_large)
         super().__init__(_SAFE_MESSAGES[self.code])
 
 
 class ProviderContextLengthError(LLMContextLengthError):
     """A context-window rejection with the provider's text removed."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, payload_too_large: bool = False) -> None:
+        self.payload_too_large = bool(payload_too_large)
         self.code = CONTEXT_LENGTH
         super().__init__(_SAFE_MESSAGES[CONTEXT_LENGTH])
 
@@ -452,21 +455,30 @@ def _retry_refused(exc: BaseException) -> bool:
         return False
 
 
+def is_payload_too_large(exc: BaseException) -> bool:
+    """Preserve only an explicit HTTP 413 across the provider privacy boundary."""
+    if isinstance(exc, (ProviderCallError, ProviderContextLengthError)):
+        return exc.payload_too_large
+    return any(_http_status(cause) == 413 for cause in _chain(exc))
+
+
 class _Failure(NamedTuple):
     code: str
     transient: bool = False
     budget_sensitive: bool = False
     retry_vetoed: bool = False
+    payload_too_large: bool = False
 
 
 def _safe_error(failure: _Failure) -> Exception:
     if failure.code == CONTEXT_LENGTH:
-        return ProviderContextLengthError()
+        return ProviderContextLengthError(payload_too_large=failure.payload_too_large)
     return ProviderCallError(
         failure.code,
         transient=failure.transient,
         budget_sensitive=failure.budget_sensitive,
         retry_vetoed=failure.retry_vetoed,
+        payload_too_large=failure.payload_too_large,
     )
 
 
@@ -610,15 +622,19 @@ class BoundaryLLM(BaseLLM):
                     getattr(exc, "transient", False) is True,
                     getattr(exc, "budget_sensitive", False) is True,
                     getattr(exc, "retry_vetoed", False) is True,
+                    exc.payload_too_large is True,
                 )
             elif isinstance(exc, ProviderContextLengthError):
-                failure = _Failure(CONTEXT_LENGTH)
+                failure = _Failure(
+                    CONTEXT_LENGTH, payload_too_large=exc.payload_too_large is True
+                )
             else:
                 failure = _Failure(
                     _classify_safely(exc),
                     _retried_as_transient(exc),
                     names_output_budget(exc),
                     _retry_refused(exc),
+                    is_payload_too_large(exc),
                 )
         except Exception:  # noqa: BLE001 - the boundary must not leak on its own failure
             pass

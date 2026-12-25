@@ -16,6 +16,7 @@ import { useI18n } from "@/contexts/i18n-context";
 import { useApp } from "@/contexts/app-context-chat";
 import type { ConnectionNotice } from "@/contexts/connection-notice";
 import { MarkdownRenderer } from "@/components/ui/markdown-renderer";
+import type { VisualizationV1 } from "@/lib/visualization";
 import {
   sanitizeFilesDisabledPresentationText,
   serializeFilesDisabledPresentation,
@@ -25,6 +26,7 @@ import { normalizeTimestampMs } from "@/lib/time-utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { toast } from "@/components/ui/sonner";
 import { FileChip } from "./FileChip";
+import { VisualizationBlock } from "./VisualizationBlock";
 import { ClarificationForm } from "./clarification-form";
 import { ConnectorResultCard } from "./connector/ConnectorResultCard";
 import type { ResultCardData } from "./connector/types";
@@ -144,6 +146,10 @@ export interface ChatMessageProps {
   interactionsActive?: boolean;
   // Persisted connector result card (metadata.result_card), shown under the content.
   resultCard?: ResultCardData;
+  // Parsed visualization payload for an assistant message. `undefined` renders
+  // ordinary Markdown; `null` marks a visualization message whose payload is
+  // unsupported or invalid, so VisualizationBlock shows fallback text only.
+  visualization?: VisualizationV1 | null;
   showEmptyStatus?: boolean;
   onOpenExecutionPlan?: () => void;
   onAgentExecutionClick?: (execution: AgentExecutionSummary) => void;
@@ -403,6 +409,7 @@ export function ChatMessage({
   interactionRequestId,
   interactionsActive = true,
   resultCard,
+  visualization,
   showEmptyStatus = true,
   onOpenExecutionPlan,
   onAgentExecutionClick,
@@ -748,6 +755,15 @@ export function ChatMessage({
                     <ExpandableMessage
                       content={visibleContent}
                       filesDisabled={filesDisabled}
+                    />
+                  ) : role === "assistant" && visualization !== undefined ? (
+                    <VisualizationBlock
+                      visualization={visualization}
+                      content={
+                        filesDisabled
+                          ? sanitizeFilesDisabledPresentationText(visibleContent)
+                          : visibleContent
+                      }
                     />
                   ) : (
                     <MarkdownRenderer

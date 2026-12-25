@@ -224,6 +224,7 @@ function StateProbe() {
             isSystemNotice: message.isSystemNotice,
             interactionRequestId: message.interactionRequestId,
             resultCard: message.resultCard,
+            visualization: message.visualization,
             status: message.status,
           }))
         )}
@@ -15658,5 +15659,241 @@ describe("connector waiting occurrence identity", () => {
       },
     })
     expect(shownQuestions()).toHaveLength(2)
+  })
+})
+
+describe("trusted visualization markers", () => {
+  const VISUALIZATION = {
+    version: 1,
+    id: "counts",
+    title: "Counts",
+    columns: [{ key: "n", label: "N", type: "integer" }],
+    rows: [[1]],
+    views: [{ type: "table" }],
+  }
+
+  beforeEach(() => {
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    apiRequestMock.mockReset()
+    localStorage.clear()
+    ;(window as typeof window & { clearDuplicateMessageCache?: () => void })
+      .clearDuplicateMessageCache?.()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.useRealTimers()
+  })
+
+  const mount = () => render(
+    <AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>,
+  )
+
+  const deliver = (frame: Record<string, unknown>) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type: "trace_event", task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...frame,
+    } as never)
+  })
+
+  const visualizationFrame = (
+    eventId: string,
+    options: {
+      message?: string
+      eventType?: string
+      data?: Record<string, unknown>
+      metadata?: Record<string, unknown>
+      frame?: Record<string, unknown>
+    } = {},
+  ) => deliver({
+    event_type: options.eventType ?? "agent_message",
+    event_id: eventId,
+    ...options.frame,
+    data: {
+      message: options.message ?? "Counts",
+      message_type: "visualization",
+      metadata: {
+        display: "visualization",
+        visualization: VISUALIZATION,
+        ...options.metadata,
+      },
+      ...options.data,
+    },
+  })
+
+  type ProbedMessage = {
+    id: string
+    role: string
+    content: string
+    isResult?: boolean
+    interactionRequestId?: string
+    visualization?: typeof VISUALIZATION | null
+  }
+
+  const messages = () => JSON.parse(
+    screen.getByTestId("messages").textContent || "[]",
+  ) as ProbedMessage[]
+
+  it("renders a validated live/replay marker verbatim without settling the task", () => {
+    mount()
+    // Fallback text that final-answer unwrapping would otherwise rewrite.
+    const fallback = '{"action":"final_answer","answer":"Counts"}'
+    visualizationFrame("viz-event-1", { message: fallback, data: { status: "completed" } })
+
+    const rendered = messages()
+    expect(rendered).toEqual([
+      expect.objectContaining({
+        role: "assistant",
+        content: fallback,
+        visualization: VISUALIZATION,
+      }),
+    ])
+    expect(rendered[0].isResult).toBeFalsy()
+    // A completed marker is transcript content only: it must not settle the
+    // running task or stop processing.
+    expect(screen.getByTestId("task-status").textContent).toBe("running")
+    expect(screen.getByTestId("processing").textContent).toBe("true")
+
+    // Live and replay with different event ids still render one bubble.
+    visualizationFrame("viz-event-2", { message: fallback, data: { status: "completed" } })
+    act(() => { vi.advanceTimersByTime(31_000) })
+    visualizationFrame("viz-event-1", { message: fallback, data: { status: "completed" } })
+    expect(messages()).toHaveLength(1)
+  })
+
+  it("dedupes by visualization id across event ids and keeps independent ids with identical text", () => {
+    mount()
+    const renderMarker = (eventId: string, id: string) => visualizationFrame(eventId, {
+      message: "Counts",
+      metadata: { visualization: { ...VISUALIZATION, id } },
+    })
+    renderMarker("event-a", "first")
+    renderMarker("event-b", "first")
+    renderMarker("event-c", "second")
+    renderMarker("event-d", "second")
+
+    const rendered = messages()
+    expect(rendered.map(message => message.visualization?.id)).toEqual(["first", "second"])
+    expect(rendered.map(message => message.content)).toEqual(["Counts", "Counts"])
+  })
+
+  it.each([
+    ["visualization first", ["visualization", "ordinary"]],
+    ["ordinary first", ["ordinary", "visualization"]],
+  ] as const)("keeps identical fallback text separate (%s)", (_label, order) => {
+    mount()
+    order.forEach((kind, index) => {
+      if (kind === "visualization") {
+        visualizationFrame(`viz-${index}`, { message: "Counts" })
+      } else {
+        deliver({
+          event_type: "agent_message",
+          event_id: `ordinary-${index}`,
+          data: { message: "Counts", status: "completed", expect_response: false },
+        })
+      }
+    })
+    const rendered = messages()
+    expect(rendered).toHaveLength(2)
+    expect(rendered.filter(message => message.visualization !== undefined)).toEqual([
+      expect.objectContaining({ content: "Counts", visualization: VISUALIZATION }),
+    ])
+    const ordinary = rendered.filter(message => message.visualization === undefined)
+    expect(ordinary).toHaveLength(1)
+    expect(ordinary[0]).not.toHaveProperty("visualization")
+  })
+
+  it("ignores interaction payloads and waiting side effects on a visualization marker", () => {
+    mount()
+    visualizationFrame("viz-interactions", {
+      data: {
+        status: "completed",
+        request_id: "inputreq_viz",
+        expect_response: false,
+      },
+      metadata: {
+        interactions: [{ type: "text_input", field: "note", label: "Note" }],
+      },
+    })
+    expect(screen.getByTestId("task-status").textContent).toBe("running")
+    expect(screen.getByTestId("processing").textContent).toBe("true")
+    expect(screen.getByTestId("waiting-interactions").textContent).toBe("[]")
+    expect(messages()).toEqual([
+      expect.objectContaining({
+        content: "Counts",
+        visualization: VISUALIZATION,
+      }),
+    ])
+    expect(messages()[0].interactionRequestId).toBeUndefined()
+  })
+
+  it("keeps hidden markers hidden and ignores other tasks' frames", () => {
+    mount()
+    visualizationFrame("viz-metadata-display-none", { metadata: { display: "none" } })
+    visualizationFrame("viz-top-display-none", { data: { display: "none" } })
+    visualizationFrame("viz-hidden", { data: { visible: false } })
+    visualizationFrame("viz-blank-fallback", { message: "" })
+    visualizationFrame("viz-other-task", { frame: { task_id: 2 } })
+    expect(messages()).toHaveLength(0)
+  })
+
+  it("degrades malformed, unsupported, ai_message and waiting markers to verbatim text", () => {
+    mount()
+    const cases: Array<{
+      eventId: string
+      message: string
+      eventType?: string
+      data?: Record<string, unknown>
+      metadata?: Record<string, unknown>
+    }> = [
+      {
+        eventId: "viz-malformed",
+        message: "Malformed fallback",
+        metadata: { visualization: { ...VISUALIZATION, rows: "bad" } },
+      },
+      {
+        eventId: "viz-version",
+        message: "Unknown version fallback",
+        metadata: { visualization: { ...VISUALIZATION, version: 2 } },
+      },
+      {
+        eventId: "viz-unsupported-view",
+        message: "Unsupported view fallback",
+        metadata: { visualization: { ...VISUALIZATION, views: [{ type: "pie" }] } },
+      },
+      {
+        eventId: "viz-unsupported-display",
+        message: "Unsupported display fallback",
+        metadata: { display: "chat" },
+      },
+      {
+        eventId: "viz-ai-message",
+        eventType: "ai_message",
+        message: "AI message fallback",
+        data: { status: "completed" },
+      },
+      {
+        eventId: "viz-waiting",
+        message: "Waiting fallback",
+        data: { expect_response: true },
+      },
+    ]
+    for (const testCase of cases) {
+      visualizationFrame(testCase.eventId, testCase)
+    }
+    expect(messages().map(message => ({
+      content: message.content,
+      visualization: message.visualization,
+    }))).toEqual(cases.map(testCase => ({
+      content: testCase.message,
+      visualization: null,
+    })))
+    expect(screen.getByTestId("task-status").textContent).toBe("running")
+    expect(screen.getByTestId("processing").textContent).toBe("true")
+    expect(screen.getByTestId("waiting-interactions").textContent).toBe("[]")
   })
 })

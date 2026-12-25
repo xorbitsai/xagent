@@ -30,6 +30,7 @@ import { useFileAccess } from "@/contexts/file-access-context"
 import { useI18n, type Translate } from "@/contexts/i18n-context"
 import { isStreamingFinalAnswerMessage } from "@/lib/streaming-final-answer"
 import { connectorOccurrenceIdentity } from "@/lib/connector-occurrence"
+import type { VisualizationV1 } from "@/lib/visualization"
 import {
   cancelTaskAutoResume,
   type CancelTaskAutoResumeFailure,
@@ -117,6 +118,7 @@ type CombinedItem = {
   interactions?: any[]
   interactionRequestId?: string
   resultCard?: ResultCardData
+  visualization?: VisualizationV1 | null
   showEmptyStatus?: boolean
   processStatus?: string
   showInterruptedStatus?: boolean
@@ -537,7 +539,7 @@ export function TaskConversationPanel({
 
   const messageItems = useMemo<CombinedItem[]>(() => {
     const items = state.messages
-      .filter((message: any) => message.role === "user" || message.isResult || message.isSystemNotice)
+      .filter((message: any) => message.role === "user" || message.isResult || message.isSystemNotice || message.visualization !== undefined)
       .map((message: any) => {
         const id = message.id || `${message.role}-${toTimestampMs(message.timestamp)}`
         return {
@@ -558,6 +560,7 @@ export function TaskConversationPanel({
           interactions: message.interactions,
           interactionRequestId: message.interactionRequestId,
           resultCard: message.resultCard,
+          visualization: message.visualization,
           isSystemNotice: message.isSystemNotice,
         }
       })
@@ -568,7 +571,7 @@ export function TaskConversationPanel({
 
   const lastMessageItem = [...messageItems]
     .reverse()
-    .find((item) => !item.isSystemNotice)
+    .find((item) => !item.isSystemNotice && item.visualization === undefined)
   const hasFinalAssistantMessage =
     !!lastMessageItem &&
     lastMessageItem.role === "assistant" &&
@@ -1111,7 +1114,7 @@ export function TaskConversationPanel({
       const normalizedPrompt = waitingPrompt.trim()
       for (let i = timelineItems.length - 1; i >= 0; i--) {
         const item = timelineItems[i]
-        if (item.role === "assistant" && typeof item.content === "string" && item.content.trim() === normalizedPrompt) {
+        if (item.role === "assistant" && typeof item.content === "string" && item.content.trim() === normalizedPrompt && item.visualization === undefined) {
           return item.id
         }
       }
@@ -1537,6 +1540,7 @@ export function TaskConversationPanel({
                         interactions={item.interactions}
                         interactionRequestId={item.interactionRequestId}
                         resultCard={item.resultCard}
+                        visualization={item.visualization}
                         interactionsActive={item.id === activeWaitingMessageId}
                         showEmptyStatus={item.showEmptyStatus}
                         contextBadges={item.role === "user" ? userMessageContextBadges : undefined}

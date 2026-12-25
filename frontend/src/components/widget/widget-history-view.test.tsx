@@ -14,6 +14,7 @@ type MessageProps = {
   rawContent?: string
   timestamp?: string
   showProcessView?: boolean
+  visualization?: { id: string; [key: string]: unknown }
 }
 const surfaces = vi.hoisted(() => ({
   input: null as null | ComposerProps,
@@ -49,8 +50,12 @@ vi.mock("@/components/chat/ChatMessage", () => ({
   ChatMessage: (props: MessageProps) => {
     surfaces.messages.push(props)
     return (
-      <div data-testid={`message-${props.role}`} data-process={String(props.showProcessView)}>
+      <div
+        data-testid={`message-${props.role}`}
+        data-process={String(props.showProcessView)}
+      >
         {props.content}
+        {props.visualization ? <span data-testid={`visualization-${props.visualization.id}`} /> : null}
       </div>
     )
   },
@@ -72,7 +77,24 @@ const message = (
   role: "user" | "assistant",
   content: string,
   attachments: Array<{ filename: string; fileSize: number | null; mimeType: string | null }> = [],
-) => ({ id, role, content, createdAt: "2026-01-02T03:04:05Z", attachments })
+  visualization?: unknown,
+) => ({
+  id,
+  role,
+  content,
+  createdAt: "2026-01-02T03:04:05Z",
+  attachments,
+  ...(visualization === undefined ? {} : { visualization }),
+})
+
+const visualizationPayload = (id: string) => ({
+  version: 1,
+  id,
+  title: "Counts",
+  columns: [{ key: "n", label: "N", type: "integer" }],
+  rows: [[1]],
+  views: [{ type: "table" }],
+})
 
 const messagePage = (messages = [message(1, "user", "Where is my order?")], nextCursor: string | null = null) => ({
   messages,
@@ -140,6 +162,48 @@ describe("WidgetHistoryView", () => {
         ["user", undefined, "2026-01-02T03:04:05Z"],
         ["assistant", "It ships today.", "2026-01-02T03:04:05Z"],
       ])
+    })
+
+    it("passes only assistant visualizations while preserving the fallback text", async () => {
+      const counts = visualizationPayload("counts")
+      history.read.mockResolvedValue(messagePage([
+        message(1, "user", "Spoofed", [], counts),
+        message(2, "assistant", "It ships today.", [], counts),
+      ]))
+      renderView()
+
+      await screen.findByText("It ships today.")
+      expect(screen.getAllByTestId("visualization-counts")).toHaveLength(1)
+      expect(surfaces.messages.map((props) => [props.role, props.content, props.visualization])).toEqual([
+        ["user", "Spoofed", undefined],
+        ["assistant", "It ships today.", counts],
+      ])
+    })
+
+    it("drops duplicate visualization rows across loaded pages and keeps distinct ids and plain text", async () => {
+      const counts = visualizationPayload("counts")
+      const totals = visualizationPayload("totals")
+      history.read
+        .mockResolvedValueOnce(messagePage([
+          message(1, "assistant", "Summary", [], counts),
+        ], "cursor-2"))
+        .mockResolvedValueOnce(messagePage([
+          message(2, "assistant", "Summary", [], counts),
+          message(3, "assistant", "Totals summary", [], totals),
+          message(4, "assistant", "Plain text"),
+        ]))
+      renderView()
+
+      await screen.findByText("Summary")
+      fireEvent.click(screen.getByRole("button", { name: "widgetSession.history.loadMore" }))
+      await screen.findByTestId("visualization-totals")
+
+      expect(screen.getAllByTestId("message-assistant")).toHaveLength(3)
+      expect(screen.getAllByText("Summary")).toHaveLength(1)
+      expect(screen.getByText("Totals summary")).toBeInTheDocument()
+      expect(screen.getByText("Plain text")).toBeInTheDocument()
+      expect(screen.getAllByTestId("visualization-counts")).toHaveLength(1)
+      expect(screen.getAllByTestId("visualization-totals")).toHaveLength(1)
     })
 
     it("reads the first page of the chosen conversation with the current auth", async () => {

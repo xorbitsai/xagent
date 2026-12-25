@@ -208,6 +208,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactions,
     failureTaskId,
     agent,
+    visualization,
   }: {
     content?: string | null
     interactionsActive?: boolean
@@ -226,6 +227,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactions?: unknown[]
     failureTaskId?: number | null
     agent?: { name: string; avatar?: string | null }
+    visualization?: unknown
   }) => (
     <div
       data-testid="chat-message"
@@ -241,6 +243,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
       data-interactions={JSON.stringify(interactions || [])}
       data-failure-task-id={failureTaskId ?? ""}
       data-agent={agent ? JSON.stringify(agent) : ""}
+      data-visualization={visualization ? JSON.stringify(visualization) : ""}
     >
       {content}
       {onOpenExecutionPlan && traceEvents?.some((event) => {
@@ -1240,6 +1243,83 @@ describe("TaskConversationPanel", () => {
     expect(screen.getByRole("button", { name: "send draft" })).toBeDisabled()
     fireEvent.click(screen.getByRole("button", { name: "send draft" }))
     expect(sendMessageMock).not.toHaveBeenCalled()
+  })
+
+  it("passes a visualization payload through to ChatMessage with its fallback text", () => {
+    const visualization = {
+      version: 1,
+      id: "counts",
+      title: "Counts",
+      columns: [{ key: "n", label: "N", type: "integer" }],
+      rows: [[1]],
+      views: [{ type: "table" }],
+    }
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      {
+        id: "msg-viz",
+        role: "assistant",
+        content: "Counts",
+        timestamp: "2000",
+        status: "completed",
+        visualization,
+      },
+    ] as any
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Task",
+      description: "Task",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    } as any
+    appState.isHistoryLoading = false
+
+    render(<TaskConversationPanel mode="page" />)
+
+    const renderedMessages = screen.getAllByTestId("chat-message")
+    expect(renderedMessages).toHaveLength(2)
+    expect(renderedMessages[1]).toHaveTextContent("Counts")
+    expect(renderedMessages[1]).toHaveAttribute("data-visualization", JSON.stringify(visualization))
+    expect(renderedMessages[0]).toHaveAttribute("data-visualization", "")
+  })
+
+  it("does not let a trailing visualization marker hide a waiting prompt", () => {
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      {
+        id: "msg-viz",
+        role: "assistant",
+        content: "Counts",
+        timestamp: "2000",
+        status: "completed",
+        visualization: {
+          version: 1,
+          id: "counts",
+          title: "Counts",
+          columns: [{ key: "n", label: "N", type: "integer" }],
+          rows: [[1]],
+          views: [{ type: "table" }],
+        },
+      },
+    ] as any
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Preview",
+      description: "Preview",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: "Which dataset should I use?",
+    } as any
+    appState.isHistoryLoading = false
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    expect(screen.getByText("Which dataset should I use?")).toBeInTheDocument()
+    expect(screen.getAllByTestId("chat-message")).toHaveLength(3)
   })
 
   it("renders waiting-for-user prompts from normal task state", () => {

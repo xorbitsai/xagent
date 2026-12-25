@@ -148,7 +148,9 @@ def restored_prompt_transform(
     context caching. It is never serialized, but its output is cached and
     checkpointed, so later restores see prior output. A host transform must
     idempotently replace or remove its own anchored section.
-    Nested scopes reset the previous transform, not the previous prompt.
+    Nested scopes replace the active transform for the inner scope and restore
+    the previous transform on exit. Contexts copied while a scope is active
+    no longer apply that transform after the scope exits.
     """
     wrapper = _PromptTransform(transform)
     token: Token[_PromptTransform | None] = _prompt_transform.set(wrapper)

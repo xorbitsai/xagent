@@ -6,7 +6,9 @@ from contextlib import aclosing, asynccontextmanager
 from typing import TypeVar
 
 from .base import DuplexModel, SessionConfig
+from .desktop import DesktopFrames, DuplexStartupError
 from .events import (
+    ImageInput,
     InputEvent,
     InputTranscript,
     OutputEvent,
@@ -28,7 +30,9 @@ class DuplexSession:
     """
 
     def __init__(self, emit: Callable[[OutputEvent], Awaitable[None]]) -> None:
-        self._inputs: asyncio.Queue[InputEvent] = asyncio.Queue(32)
+        self._inputs: asyncio.Queue[InputEvent | None] = asyncio.Queue(32)
+        self._preview: ImageInput | None = None
+        self._started = asyncio.Event()
         self._decisions: asyncio.Queue[Decision] = asyncio.Queue(16)
         self._ready = asyncio.Event()
         self._emit = emit
@@ -36,12 +40,68 @@ class DuplexSession:
 
     async def _receive(self) -> AsyncIterator[InputEvent]:
         while True:
-            yield await self._inputs.get()
+            event = await self._inputs.get()
+            self._started.set()
+            if event is None:
+                # A single queued marker preserves FIFO ordering for durable
+                # inputs while newer desktop pixels replace an unread preview.
+                assert self._preview is not None
+                event, self._preview = self._preview, None
+            yield event
+
+    async def _pump_frames(self, frames: DesktopFrames, opened: float) -> None:
+        await self._started.wait()
+        offset = int((asyncio.get_running_loop().time() - opened) * 1000)
+        async with aclosing(frames()) as stream:
+            async for frame in stream:
+                if self._preview is None:
+                    if self._inputs.full():
+                        continue
+                    self._inputs.put_nowait(None)
+                self._preview = ImageInput(
+                    data=frame.data,
+                    mime_type=frame.mime_type,
+                    timestamp_ms=offset + frame.timestamp_ms,
+                )
+        raise EOFError("Desktop preview subscription ended")
+
+    async def _read_with_frames(
+        self, model: DuplexModel, config: SessionConfig, frames: DesktopFrames
+    ) -> None:
+        # A lost grant or a failed provider ends the other side as well.
+        # Keep the original exception rather than wrapping it in a task group.
+        reader = asyncio.create_task(self._read(model, config))
+        pump = asyncio.create_task(
+            self._pump_frames(frames, asyncio.get_running_loop().time())
+        )
+        try:
+            done, _ = await asyncio.wait(
+                (reader, pump), return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader in done:
+                try:
+                    reader.result()
+                except Exception as exc:
+                    if not self._started.is_set():
+                        raise DuplexStartupError(
+                            "Desktop model failed to open"
+                        ) from exc
+                    raise
+                if not self._started.is_set():
+                    raise DuplexStartupError("Desktop model ended before opening")
+            else:
+                pump.result()
+        finally:
+            reader.cancel()
+            pump.cancel()
+            await asyncio.gather(reader, pump, return_exceptions=True)
+            self._preview = None
 
     async def _read(self, model: DuplexModel, config: SessionConfig) -> None:
         async with aclosing(model.stream(self._receive(), config)) as outputs:
             interrupted: set[str] = set()
             async for event in outputs:
+                self._started.set()
                 # A cancelled response may still have media or tool frames in
                 # flight. Fence them before either output path can see them.
                 if isinstance(event, ResponseInterrupted):
@@ -66,11 +126,19 @@ class DuplexSession:
 
     @asynccontextmanager
     async def open(
-        self, model: DuplexModel, config: SessionConfig
+        self,
+        model: DuplexModel,
+        config: SessionConfig,
+        *,
+        frames: DesktopFrames | None = None,
     ) -> AsyncIterator[None]:
         if self._reader is not None:
             raise RuntimeError("Session already opened")
-        self._reader = asyncio.create_task(self._read(model, config))
+        self._reader = asyncio.create_task(
+            self._read_with_frames(model, config, frames)
+            if frames
+            else self._read(model, config)
+        )
         try:
             yield
         finally:

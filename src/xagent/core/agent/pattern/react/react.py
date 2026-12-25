@@ -92,6 +92,7 @@ from ....model.chat.basic.reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 from ....model.chat.cache_lifecycle import tool_wait_hint
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
+from ....model.duplex.desktop import DuplexStartupError
 from ....tools.adapters.vibe.base import ToolCategory
 from ....tools.adapters.vibe.interaction_types import (
     CLARIFICATION_GUIDANCE,
@@ -1011,6 +1012,7 @@ class ReActPattern(AgentPattern):
         self.reasoning_mode = ReActReasoningMode(reasoning_mode)
         self.finalize_after_tool_result = finalize_after_tool_result
         self.use_duplex_loop = use_duplex_loop
+        self._restored_execution = False
         self.duplex_options = duplex_options or DuplexOptions()
         # In-turn tool concurrency (default off). When enabled, consecutive
         # concurrency-safe tool calls in a single turn run as a concurrent
@@ -1602,11 +1604,39 @@ class ReActPattern(AgentPattern):
                         )
                     return await runtime.stream_final_answer(model, **request)
 
-                response = (
-                    await duplex.infer(llm_kwargs, invoke)
-                    if duplex
-                    else await invoke(llm_kwargs)
-                )
+                if (
+                    duplex
+                    and duplex.options.desktop_frames
+                    and duplex.session is None
+                    and "computer" not in self._schema_tool_names(tool_schemas or [])
+                ):
+                    # A filtered tool must not grant implicit screen access.
+                    if self._restored_execution:
+                        raise ValueError(
+                            "Desktop resume requires the original computer tool"
+                        )
+                    self.use_duplex_loop = False
+                    duplex = None
+                if duplex:
+                    try:
+                        response = await duplex.infer(llm_kwargs, invoke)
+                    except DuplexStartupError:
+                        if (
+                            self._restored_execution
+                            or not duplex.options.desktop_frames
+                        ):
+                            raise
+                        # No model input, output or tool dispatch has happened.
+                        # Pin subsequent calls and checkpoints to ordinary chat.
+                        logger.warning(
+                            "Desktop duplex unavailable at startup, using chat"
+                        )
+                        await duplex.aclose()
+                        self.use_duplex_loop = False
+                        duplex = None
+                        response = await invoke(llm_kwargs)
+                else:
+                    response = await invoke(llm_kwargs)
                 # Read before anything else can call the model again.
                 main_call_forwarded = getattr(
                     call_llm, "reasoning_effort_forwarded", None
@@ -3644,6 +3674,7 @@ class ReActPattern(AgentPattern):
 
     def load_state(self, state: dict[str, Any]) -> None:
         """Restore ReAct state from a checkpoint payload."""
+        self._restored_execution = True
         # Old checkpoints stay on the legacy path even after rollout.
         self.use_duplex_loop = state.get("execution_mode") == "duplex"
         if self.use_duplex_loop and bool(state.get("native_duplex")) != (

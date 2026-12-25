@@ -6,6 +6,7 @@ from typing import Any
 
 from ...config import get_tool_max_concurrency, get_tool_parallel_enabled
 from ..context_ref import ContextReference
+from ..model.duplex import DuplexModel
 from ..task_runtime import (
     PREFERRED_INPUT_MODALITIES_METADATA_KEY,
     normalize_input_modalities,
@@ -95,6 +96,7 @@ class AgentExecutionConfig:
     agent_reasoning_effort: str | None = None
     use_duplex_loop: bool = False
     duplex_options: DuplexOptions | None = None
+    desktop_duplex_model: DuplexModel | None = None
 
 
 class AgentExecutionAdapter:
@@ -372,6 +374,25 @@ class AgentExecutionAdapter:
             execution_type,
         )
 
+    def _desktop_options(self) -> DuplexOptions | None:
+        """Require both an explicit vision adapter and a desktop-capable tool.
+
+        Chat streaming and a browser-only computer tool do not qualify.
+        """
+        model = self.config.desktop_duplex_model
+        if model is None:
+            model = getattr(self.config.llm, "desktop_duplex_model", None)
+        if model is not None:
+            for tool in self.config.tools:
+                frames = getattr(tool, "desktop_frames", None)
+                if (
+                    callable(frames)
+                    and getattr(getattr(tool, "metadata", None), "name", None)
+                    == "computer"
+                ):
+                    return DuplexOptions(model=model, desktop_frames=frames)
+        return None
+
     def _build_pattern(self) -> tuple[Any, str]:
         if self.config.pattern == "dag_plan_execute":
             return (
@@ -384,10 +405,15 @@ class AgentExecutionAdapter:
                 ),
                 "agent_dag",
             )
+        desktop = self._desktop_options() if not self.config.use_duplex_loop else None
+        options = desktop or self.config.duplex_options
+        enabled = desktop is not None or self.config.use_duplex_loop
         if self.config.pattern == "auto":
             return (
                 AutoPattern(
                     react_pattern=ReActPattern(
+                        use_duplex_loop=enabled,
+                        duplex_options=options,
                         max_iterations=self.config.react_max_iterations,
                         tool_parallel_enabled=self.config.tool_parallel_enabled,
                         tool_max_concurrency=self.config.tool_max_concurrency,
@@ -433,8 +459,8 @@ class AgentExecutionAdapter:
             )
         return (
             ReActPattern(
-                use_duplex_loop=self.config.use_duplex_loop,
-                duplex_options=self.config.duplex_options,
+                use_duplex_loop=enabled,
+                duplex_options=options,
                 max_iterations=self.config.react_max_iterations,
                 tool_parallel_enabled=self.config.tool_parallel_enabled,
                 tool_max_concurrency=self.config.tool_max_concurrency,

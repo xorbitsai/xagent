@@ -498,6 +498,7 @@ class BoundaryLLM(BaseLLM):
         self._on_failure = on_failure
         # Fixed at construction: the wrapped model is immutable for its run.
         self.context_window = inner.context_window
+        self.desktop_duplex_model = getattr(inner, "desktop_duplex_model", None)
         self._model_id = inner.model_id or None
 
     # -- BaseLLM surface ----------------------------------------------------

@@ -16,12 +16,15 @@ from tests.core.agent.test_react_tool_choice_capability import (
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
 from xagent.core.agent.checkpoint import checkpoint_tool_call_in_flight
 from xagent.core.agent.pattern.react.duplex import DuplexOptions
+from xagent.core.agent.service import AgentService
 from xagent.core.model.chat.token_context import get_token_usage
 from xagent.core.model.duplex import SessionConfig
+from xagent.core.model.duplex.desktop import DuplexStartupError
 from xagent.core.model.duplex.events import (
     AudioDelta,
     AudioInput,
     Generate,
+    ImageInput,
     InputEvent,
     InputTranscript,
     OutputEvent,
@@ -443,3 +446,129 @@ async def test_native_resume_does_not_repeat_uncertain_effects(phase: str) -> No
         assert [m.tool_call_id for m in restored.messages if m.role == "tool"] == [
             "one"
         ]
+
+
+class _Desktop(_Calculator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.metadata.name = "computer"
+        self.running = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.subscriptions = 0
+
+    async def desktop_frames(self) -> AsyncGenerator[ImageInput, None]:
+        self.subscriptions += 1
+        try:
+            await self.running.wait()
+            for tick in range(20):
+                yield ImageInput(bytes([tick]), "image/jpeg", tick * 200)
+            await asyncio.Event().wait()
+        finally:
+            self.closed.set()
+
+    async def run_json_async(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.running.set()
+        await self.release.wait()
+        return await super().run_json_async(args)
+
+
+def _desktop_service(
+    tool: _Calculator, model: Any, llm: Any, pattern: str = "react"
+) -> AgentService:
+    llm.model_name = "chat"
+    return AgentService(
+        name="desktop",
+        id="desktop",
+        pattern=pattern,
+        llm=llm,
+        tools=[tool],
+        desktop_duplex_model=model,
+        enable_default_tools=False,
+        enable_workspace=False,
+        memory_enabled=False,
+        skills_enabled=False,
+        user_interaction_enabled=False,
+        agent_tool_choice="auto",
+    )
+
+
+@pytest.mark.asyncio
+async def test_desktop_service_feeds_latest_frame_during_tool_and_closes() -> None:
+    tool = _Desktop()
+    llm = _ScriptedLLM([], supports_forced_tool_choice=False)
+
+    class Native:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            assert isinstance(await anext(inputs), Generate)
+            yield ToolCall("work", "computer", {"expression": "1"})
+            preview = await anext(inputs)
+            assert isinstance(preview, ImageInput)
+            assert preview.data == bytes([19]) and preview.timestamp_ms >= 3800
+            assert preview.frame_id is None
+            tool.release.set()
+            result = await anext(inputs)
+            assert isinstance(result, ToolResult) and result.call_id == "work"
+            yield ResponseCompleted("answer", "Done.")
+
+    service = _desktop_service(tool, Native(), llm)
+    result = await asyncio.wait_for(service.execute_task("Look at the screen."), 8)
+    assert result["success"], result
+    assert tool.closed.is_set() and tool.subscriptions == 1
+    assert len(tool.calls) == 1 and not llm.calls
+
+
+@pytest.mark.parametrize("mode", ["react", "auto"])
+def test_desktop_selection_needs_both_capabilities(mode: str) -> None:
+    llm = _ScriptedLLM([], supports_forced_tool_choice=False)
+    native = AsyncMock()
+    for tool, model, expected in [
+        (_Desktop(), None, False),
+        (_Calculator(), native, False),
+        (_Desktop(), native, True),
+    ]:
+        service = _desktop_service(tool, model, llm, mode)
+        pattern, _ = service._build_execution_adapter()._build_pattern()
+        child = pattern.react_pattern if mode == "auto" else pattern
+        assert child.use_duplex_loop is expected
+        if expected:
+            assert child.duplex_options.model is native
+            assert "desktop_frames" not in json.dumps(child.get_state())
+    llm.desktop_duplex_model = native
+    service = _desktop_service(_Desktop(), None, llm, mode)
+    pattern, _ = service._build_execution_adapter()._build_pattern()
+    child = pattern.react_pattern if mode == "auto" else pattern
+    assert child.duplex_options.model is native
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["missing", "startup", "active", "resume"])
+async def test_desktop_fallback_is_only_for_new_unstarted_sessions(mode: str) -> None:
+    class Unavailable:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            if mode == "active":
+                await anext(inputs)
+            raise ConnectionError("native offline")
+            yield ResponseCompleted("unreachable", "unreachable")
+
+    llm = _ScriptedLLM([{"content": "chat answer"}], supports_forced_tool_choice=False)
+    tool = _Desktop()
+    service = _desktop_service(tool, None if mode == "missing" else Unavailable(), llm)
+    pattern, _ = service._build_execution_adapter()._build_pattern()
+    ctx = ExecutionContext(execution_id="fallback")
+    ctx.add_user_message("Look at the screen.")
+    if mode == "resume":
+        pattern.load_state(pattern.get_state())
+    if mode in {"active", "resume"}:
+        with pytest.raises((ConnectionError, DuplexStartupError)):
+            await pattern.run(context=ctx, tools=[tool], llm=llm)
+        assert not llm.calls
+    else:
+        result = await pattern.run(context=ctx, tools=[tool], llm=llm)
+        assert result["output"] == "chat answer"
+        assert len(llm.calls) == 1 and not tool.subscriptions
+        assert "execution_mode" not in pattern.get_state()

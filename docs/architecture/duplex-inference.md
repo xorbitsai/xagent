@@ -57,6 +57,33 @@ new input during execution, and the result on a single model stream.
   producer waits for capacity. Overflow of the bounded decision channel fails
   the stream rather than silently dropping a tool call.
 
+## Desktop previews
+
+For automatic selection, pass a vision-capable native adapter as
+`AgentService(..., desktop_duplex_model=native)` or expose it on the selected
+chat model as `desktop_duplex_model`. The service argument takes precedence.
+The authorized `computer` tool must also expose a zero-argument
+`desktop_frames()` method returning a fresh async generator. For example,
+a tool backed by a relay environment can return `self.environment.frames()`
+directly. Each frame provides JPEG bytes in `data`, a `mime_type` and a
+subscription-relative `timestamp_ms`. The tool owns authorization and must
+end the stream when sharing stops.
+
+ReAct (including the ReAct child of Auto) checks that the tool is visible
+in the initial request. Ordinary chat streaming alone never opens a preview.
+Explicit duplex configuration takes precedence over automatic selection.
+
+Previews start after the first native input or output. Only the latest unread
+preview is retained, including while a tool runs. Previews have no durable
+frame ID and are excluded from checkpoints. Tool results still travel through
+the normal tool protocol. Closing the session closes the generator.
+
+A fresh task can fall back to chat if the native connection fails before
+the model consumes input or emits output. Once started, a provider error or
+loss of the preview stream ends the session. Resume preserves the saved
+execution mode and requires the host to supply the native adapter again for
+native tasks.
+
 ## Live tool scheduling
 
 A native model can dispatch standalone `ToolCall` events for advertised work

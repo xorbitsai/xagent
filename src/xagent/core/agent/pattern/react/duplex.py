@@ -15,6 +15,7 @@ from uuid import uuid4
 from ....model.asr.base import BaseASR
 from ....model.duplex import DuplexModel, SessionConfig
 from ....model.duplex.chat import ChatCall, ChatModelAdapter
+from ....model.duplex.desktop import DesktopFrames
 from ....model.duplex.events import (
     AudioInput,
     Generate,
@@ -45,6 +46,7 @@ class DuplexOptions:
     asr: BaseASR | None = None
     tts: BaseTTS | None = None
     utterance: AudioInput | None = None
+    desktop_frames: DesktopFrames | None = None
 
 
 class DuplexRun(AsyncExitStack):
@@ -165,7 +167,9 @@ class DuplexRun(AsyncExitStack):
                 audio_output=self.options.emit is not None,
             )
             self.session = DuplexSession(self.emit)
-            await self.enter_async_context(self.session.open(model, config))
+            await self.enter_async_context(
+                self.session.open(model, config, frames=self.options.desktop_frames)
+            )
             if self.options.utterance:
                 await self.session.send(self.options.utterance)
             if self.options.on_open:

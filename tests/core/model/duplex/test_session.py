@@ -6,6 +6,7 @@ import pytest
 
 from xagent.core.model.duplex import SessionConfig
 from xagent.core.model.duplex.events import (
+    ImageInput,
     InputEvent,
     OutputEvent,
     ResponseCompleted,
@@ -99,3 +100,42 @@ async def test_cancelled_readiness_does_not_consume_decision() -> None:
         await asyncio.gather(ready, return_exceptions=True)
         async with asyncio.timeout(2):
             assert await session.decision() == ResponseCompleted("two", "ok")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_preview_lifetime_follows_provider_and_source(disconnect: bool) -> None:
+    subscribed = asyncio.Event()
+    provider_closed = asyncio.Event()
+    source_closed = asyncio.Event()
+
+    async def frames() -> AsyncGenerator[ImageInput, None]:
+        try:
+            subscribed.set()
+            yield ImageInput(b"image", "image/jpeg", 0)
+            if disconnect:
+                raise ConnectionError("target detached")
+            await asyncio.Event().wait()
+        finally:
+            source_closed.set()
+
+    class Native:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            try:
+                async for event in inputs:
+                    if isinstance(event, ImageInput):
+                        yield TextDelta("turn", "frame received")
+            finally:
+                provider_closed.set()
+
+    session = DuplexSession(AsyncMock())
+    async with asyncio.timeout(3):
+        async with session.open(Native(), SessionConfig(""), frames=frames):
+            await session.send(TextInput("user", "begin"))
+            await subscribed.wait()
+            if disconnect:
+                with pytest.raises(ConnectionError, match="target detached"):
+                    await session.decision()
+    assert source_closed.is_set() and provider_closed.is_set()

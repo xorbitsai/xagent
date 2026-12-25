@@ -378,12 +378,14 @@ async def test_a_failure_that_does_not_move_keeps_its_own_context(
 
 
 @pytest.mark.asyncio
-async def test_a_call_with_no_fallback_keeps_running(monkeypatch):
+async def test_a_call_with_no_fallback_still_has_a_total_deadline(monkeypatch):
     monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.05")
     primary = _SlowLLM("primary", delay=0.3)
     router = _router(monkeypatch, {PRIMARY: primary}, fallback=None)
 
-    assert await router.chat(MESSAGES) == "primary"
+    with pytest.raises(AutoCallDeadlineExceeded):
+        await router.chat(MESSAGES)
+    assert primary.cancelled
 
 
 @pytest.mark.asyncio

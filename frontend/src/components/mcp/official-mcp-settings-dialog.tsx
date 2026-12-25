@@ -78,6 +78,12 @@ interface OfficialMcpSettingsDialogProps {
   // the flow its only visible progress state — the catalog card spinner is
   // occluded by this dialog.
   isConnecting?: boolean
+  // True only when the agent builder owns this dialog. For the exact
+  // google/gmail pair it sends the connect to the builder's dedicated
+  // endpoint, and a connected Composio-backed Gmail grant is disconnected by
+  // the credential-only route instead of the generic server DELETE (which
+  // would remove the association and its definition).
+  builderGmail?: boolean
 }
 
 export function OfficialMcpSettingsDialog({
@@ -92,7 +98,8 @@ export function OfficialMcpSettingsDialog({
   onConfigure,
   onManageKey,
   onPickerOpenChange,
-  isConnecting = false
+  isConnecting = false,
+  builderGmail = false
 }: OfficialMcpSettingsDialogProps) {
   const { inTeam, teamRole } = useAuth()
   const { t } = useI18n()
@@ -170,6 +177,7 @@ export function OfficialMcpSettingsDialog({
 
     const popup = openOAuthAuthorizationPopup({
       provider, appId: appToConnect.id, account,
+      builderGmail: builderGmail && provider === "google" && appToConnect.id === "gmail",
       name: `${provider} OAuth`,
       features: `width=${width},height=${height},left=${left},top=${top},scrollbars=yes`,
     });
@@ -325,10 +333,22 @@ export function OfficialMcpSettingsDialog({
     try {
       const serverId = appToDisconnect.server_id || appToDisconnect.id; // Use server_id if available
       const isCustomApi = appToDisconnect.transport === 'custom_api';
+      // The builder's Gmail row is an ordinary Composio grant, not a
+      // connector to delete: the generic server DELETE would take the
+      // association and its definition with it. Drop only that credential,
+      // and only when the listing says the exact connected Gmail grant is
+      // Composio-backed; a native credential keeps the existing path.
+      const builderGmailCredential = builderGmail
+        && !appToDisconnect.is_custom
+        && appToDisconnect.provider === "google"
+        && appToDisconnect.id === "gmail"
+        && appToDisconnect.connected_credential_backend === "composio";
 
-      const url = isCustomApi
-        ? `${getApiUrl()}/api/custom-apis/${serverId}`
-        : `${getApiUrl()}/api/mcp/servers/${serverId}`;
+      const url = builderGmailCredential
+        ? `${getApiUrl()}/api/mcp/apps/gmail/builder-credential`
+        : isCustomApi
+          ? `${getApiUrl()}/api/custom-apis/${serverId}`
+          : `${getApiUrl()}/api/mcp/servers/${serverId}`;
 
       const response = await apiRequest(url, {
         method: 'DELETE',

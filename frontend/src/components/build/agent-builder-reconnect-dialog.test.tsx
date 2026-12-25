@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const refreshMock = vi.hoisted(() => vi.fn(async () => {}))
-const serverStatus = vi.hoisted(() => ({ current: "needs_reconnect" as string }))
+const serverStatus = vi.hoisted(() => ({ current: "needs_reconnect" as string | null }))
 const authUser = vi.hoisted(() => ({ current: { id: "1", is_admin: false } as { id: string; is_admin: boolean } }))
 
 vi.mock("@/lib/api-wrapper", async () => {
@@ -77,9 +77,35 @@ const zendeskApp = {
   is_connected: false,
 }
 
+const gmailApp = {
+  id: "gmail",
+  name: "Gmail",
+  description: "Mailbox",
+  icon: "",
+  users: "",
+  transport: "oauth",
+  provider: "google",
+  category: "Communication",
+  auth_type: "builtin_oauth" as const,
+  is_connected: false,
+}
+
+// Per test: the catalog entries, the saved agent's mcp: selector and the
+// server row the builder reads the connector's persisted state from.
+const catalog = {
+  apps: [zendeskApp] as Array<typeof zendeskApp>,
+  toolCategory: "mcp:Zendesk",
+  server: {
+    id: 9,
+    name: "zendesk-row",
+    app_id: "zendesk",
+    description: "Zendesk row",
+  },
+}
+
 vi.mock("@/contexts/mcp-apps-context", () => ({
   useMcpApps: () => ({
-    apps: [zendeskApp],
+    apps: catalog.apps,
     getAppIcon: () => null,
     refresh: refreshMock,
   }),
@@ -159,7 +185,7 @@ function agentResponse() {
     models: { general: 1, small_fast: null, visual: null, compact: null },
     knowledge_bases: [],
     skills: [],
-    tool_categories: ["mcp:Zendesk"],
+    tool_categories: [catalog.toolCategory],
     suggested_prompts: [],
     logo_url: null,
     status: "draft",
@@ -178,6 +204,7 @@ function installApi() {
   apiRequestMock.mockImplementation((url: string) => {
     const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))
     if (url.endsWith("/api/auth/zendesk/login")) return json({ authorization_url: "/api/auth/zendesk/login?ticket=proof", callback_origin: "http://api.local" })
+    if (url.endsWith("/api/mcp/apps/gmail/builder-login")) return json({ authorization_url: "/api/auth/google/login?ticket=builder-proof", callback_origin: "http://api.local" })
     if (url.endsWith("/api/kb/collections")) return json({ collections: [] })
     if (url.endsWith("/api/skills/")) return json([])
     if (url.endsWith("/api/tools/available?include_usage=false")) return json({ tools: [] })
@@ -187,10 +214,7 @@ function installApi() {
     if (url.includes("/api/mcp/servers")) {
       return json([
         {
-          id: 9,
-          name: "zendesk-row",
-          app_id: "zendesk",
-          description: "Zendesk row",
+          ...catalog.server,
           connection_status: serverStatus.current,
         },
       ])
@@ -210,6 +234,14 @@ describe("AgentBuilder reconnect dialog", () => {
     apiRequestMock.mockReset()
     refreshMock.mockClear()
     serverStatus.current = "needs_reconnect"
+    catalog.apps = [zendeskApp]
+    catalog.toolCategory = "mcp:Zendesk"
+    catalog.server = {
+      id: 9,
+      name: "zendesk-row",
+      app_id: "zendesk",
+      description: "Zendesk row",
+    }
     authUser.current = { id: "1", is_admin: false }
     ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn()
     openSpy = vi.spyOn(window, "open").mockReturnValue({ closed: false, close: vi.fn(), location: { replace: vi.fn() } } as unknown as Window)
@@ -248,5 +280,40 @@ describe("AgentBuilder reconnect dialog", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
     expect(serversCalls()).toBeGreaterThan(callsBefore)
     expect(refreshMock).toHaveBeenCalled()
+  })
+
+  it("reconnects the builder's saved Gmail when its linked row has no status", async () => {
+    catalog.apps = [gmailApp]
+    catalog.toolCategory = "mcp:Gmail"
+    catalog.server = {
+      id: 12,
+      name: "gmail-row",
+      app_id: "gmail",
+      description: "Gmail row",
+    }
+    // The credential-only disconnect keeps the connector's server link, so
+    // the row survives with no persisted status while the catalog reports
+    // Gmail not connected: the builder must still offer its reconnect entry.
+    serverStatus.current = null
+    installApi()
+    render(<AgentBuilder agentId={AGENT_ID} />)
+
+    await waitFor(() => expect(screen.getByText(BADGE)).toBeInTheDocument())
+    fireEvent.click(screen.getByRole("button", { name: RECONNECT }))
+
+    const dialog = within(screen.getByRole("dialog"))
+    fireEvent.click(dialog.getByRole("button", { name: RECONNECT }))
+
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(apiRequestMock).toHaveBeenCalledWith(
+      "http://api.local/api/mcp/apps/gmail/builder-login",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ redirect: window.location.origin }),
+      }),
+    ))
+    // The dedicated POST still hands the popup the ordinary ticket GET.
+    await waitFor(() => expect((openSpy.mock.results[0].value as Window).location.replace)
+      .toHaveBeenCalledWith("http://api.local/api/auth/google/login?ticket=builder-proof"))
   })
 })

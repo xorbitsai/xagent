@@ -12,5 +12,8 @@ export function openOAuthPopupDouble(options: Parameters<typeof openOAuthAuthori
   const url = new URL(`http://api.local/api/auth/${options.provider}/login`)
   if (options.appId !== undefined) url.searchParams.set("app_id", options.appId)
   if (options.account !== undefined) url.searchParams.set("account", options.account)
+  // Records the builder option for dialog assertions; the double does not
+  // reproduce the dedicated POST (oauth-launch.test.ts covers that).
+  if (options.builderGmail === true) url.searchParams.set("builder_gmail", "1")
   return window.open(url.href, options.name, options.features)
 }

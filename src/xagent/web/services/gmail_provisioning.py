@@ -55,6 +55,7 @@ from .user_oauth import (
     GMAIL_OAUTH_PROVIDER,
     get_scoped_user_oauth_account,
     get_user_oauth_account_by_id,
+    is_native_gmail_credential,
     is_ordinary_gmail,
     ordinary_gmail_clause,
     scoped_user_oauth_query,
@@ -1233,6 +1234,12 @@ def ensure_gmail_mailbox_provisioned(
         raise GmailProvisioningError(
             "Gmail watch provisioning requires an ordinary Gmail account"
         )
+    if not is_native_gmail_credential(oauth_account):
+        # Watch registration calls Google's own API with this row's
+        # access_token; a Composio-backed row holds no Google token.
+        raise GmailProvisioningError(
+            "Gmail watch provisioning requires a native Gmail connection"
+        )
     if not oauth_account.access_token:
         raise GmailOAuthReconnectRequiredError()
 
@@ -1251,6 +1258,10 @@ def ensure_gmail_mailbox_provisioned(
         )
         if transition_account is None or not is_ordinary_gmail(transition_account):
             raise GmailProvisioningError("ordinary Gmail account not found")
+        if not is_native_gmail_credential(transition_account):
+            raise GmailProvisioningError(
+                "Gmail watch provisioning requires a native Gmail connection"
+            )
         if not transition_account.access_token:
             raise GmailOAuthReconnectRequiredError()
         state = _ensure_gmail_mailbox_provisioned_locked(
@@ -1482,7 +1493,14 @@ def _provisioning_account(
             account_id=account_id,
             resource_owner_key=None,
         )
-        return account if account is not None and is_ordinary_gmail(account) else None
+        # Native-only, like every watch caller: a Composio-backed grant's
+        # token is a connected account id. Rows with a NULL token_type are
+        # historical native connections and stay eligible.
+        return (
+            account
+            if account is not None and is_native_gmail_credential(account)
+            else None
+        )
 
     if not is_legacy_gmail_binding(trigger.config):
         return None
@@ -1504,7 +1522,11 @@ def _provisioning_account(
         .order_by(UserOAuth.id)
         .all()
     )
-    matches = [account for account in matches if account.access_token]
+    matches = [
+        account
+        for account in matches
+        if account.access_token and is_native_gmail_credential(account)
+    ]
     return matches[0] if len(matches) == 1 else None
 
 

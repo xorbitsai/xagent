@@ -73,6 +73,7 @@ from .trigger_providers.schemas import (
 )
 from .user_oauth import (
     get_scoped_user_oauth_account,
+    is_native_gmail_credential,
     is_ordinary_gmail,
     normalize_user_oauth_resource_owner_key,
 )
@@ -632,6 +633,10 @@ def _resolve_gmail_resource(
         raise TriggerServiceError("Gmail account not found")
     if not is_ordinary_gmail(account):
         raise TriggerServiceError("Selected account is not a Gmail account")
+    if not is_native_gmail_credential(account):
+        # Gmail triggers run against Google's own API; a Composio-backed
+        # grant's access token is a connected account id and cannot be used.
+        raise TriggerServiceError("Selected account is not a native Gmail connection")
     if not account.access_token:
         raise TriggerServiceError(
             "Gmail OAuth credentials are unavailable; reconnect required"

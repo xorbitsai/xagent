@@ -1,7 +1,8 @@
 import React from "react"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 
+import { apiRequest } from "@/lib/api-wrapper"
 import { OfficialMcpSettingsDialog } from "./official-mcp-settings-dialog"
 import type { AppIntegration } from "./types"
 
@@ -46,6 +47,7 @@ const NOTICE = "tools.mcp.dialog.reconnectNotice"
 const RECONNECT = "tools.mcp.dialog.reconnect"
 const CONFIGURE = "tools.mcp.dialog.configure"
 const CONNECT = "tools.mcp.dialog.connect"
+const DISCONNECT = "tools.mcp.dialog.disconnect"
 
 function app(overrides: Partial<AppIntegration> = {}): AppIntegration {
   return {
@@ -167,5 +169,39 @@ describe("OfficialMcpSettingsDialog needs_reconnect", () => {
 
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "tools.mcp.dialog.manageKey" })).toBeInTheDocument()
+  })
+
+  it("drops the builder's Composio Gmail credential through the MCP entry", async () => {
+    vi.mocked(apiRequest).mockResolvedValue(new Response(null, { status: 200 }))
+    renderDialog({
+      app: app({ is_owner: true, server_id: 12, connected_credential_backend: "composio" }),
+      isGloballyConnected: true,
+      builderGmail: true,
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: DISCONNECT }))
+
+    // The generic server DELETE would take the association and definition
+    // with it; the credential-only operation lives on the mounted MCP router.
+    await waitFor(() => expect(apiRequest).toHaveBeenCalledWith(
+      "http://api.local/api/mcp/apps/gmail/builder-credential",
+      { method: "DELETE" },
+    ))
+  })
+
+  it("keeps the generic server DELETE for a native Gmail credential", async () => {
+    vi.mocked(apiRequest).mockResolvedValue(new Response(null, { status: 200 }))
+    renderDialog({
+      app: app({ is_owner: true, server_id: 12, connected_credential_backend: "native" }),
+      isGloballyConnected: true,
+      builderGmail: true,
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: DISCONNECT }))
+
+    await waitFor(() => expect(apiRequest).toHaveBeenCalledWith(
+      "http://api.local/api/mcp/servers/12",
+      { method: "DELETE" },
+    ))
   })
 })

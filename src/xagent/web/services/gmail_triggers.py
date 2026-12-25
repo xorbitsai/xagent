@@ -33,6 +33,7 @@ from ..oauth_provider_quirks import is_google_revoked_refresh_error
 from .time_utils import coerce_utc as _coerce_utc
 from .user_oauth import (
     get_scoped_user_oauth_account,
+    is_native_gmail_credential,
     is_ordinary_gmail,
     ordinary_gmail_clause,
 )
@@ -276,6 +277,13 @@ def build_gmail_service(db: Session, oauth_account: UserOAuth) -> Any:
         raise GmailWatchConfigurationError(
             "Gmail watch access requires an ordinary Gmail account"
         )
+    if not is_native_gmail_credential(oauth_account):
+        # A Composio-backed grant holds a connected account id, not a Google
+        # token; building native Credentials from it would send that id to
+        # Google. Gmail triggers stay native-only.
+        raise GmailWatchConfigurationError(
+            "Gmail trigger access requires a native Gmail connection"
+        )
     if not oauth_account.access_token:
         raise GmailWatchConfigurationError(
             "Gmail OAuth credentials are unavailable; reconnect required"
@@ -475,7 +483,11 @@ def scan_due_gmail_watch_renewals(
     rows = [
         (oauth_account, state)
         for oauth_account, state in candidate_rows
-        if oauth_account.access_token
+        # A Composio-backed Gmail grant holds a connected account id, not a
+        # Google token, so it cannot renew a native watch. Exclude it before
+        # the batch slice: otherwise repeated rows could crowd a native
+        # account out of one scan without it ever being retried.
+        if oauth_account.access_token and is_native_gmail_credential(oauth_account)
     ][:batch_size]
 
     renewed = 0

@@ -21,7 +21,11 @@ from xagent.web.services.gmail_provisioning import (
     GmailProvisioningError,
     ensure_gmail_mailbox_provisioned,
 )
-from xagent.web.services.gmail_triggers import GmailOAuthReconnectRequiredError
+from xagent.web.services.gmail_triggers import (
+    GmailOAuthReconnectRequiredError,
+    GmailWatchConfigurationError,
+    build_gmail_service,
+)
 from xagent.web.services.google_oauth_grants import (
     create_google_oauth_grant_association,
 )
@@ -287,3 +291,100 @@ def test_gmail_trigger_binding_rejects_a_non_gmail_row(oauth_rows) -> None:
             user_id=int(user.id),
             oauth_account_id=int(ordinary.id),
         )
+
+
+def _composio_gmail(db, user) -> UserOAuth:
+    row = UserOAuth(
+        user_id=int(user.id),
+        provider="gmail",
+        resource_owner_key=None,
+        provider_user_id="composio-subject",
+        email="composio@gmail.example",
+        access_token="ca_composio_gmail",
+        token_type="composio",
+        instance_url="composio-user-id",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def _native_gmail(db, user) -> UserOAuth:
+    row = UserOAuth(
+        user_id=int(user.id),
+        provider="gmail",
+        resource_owner_key=None,
+        provider_user_id="native-subject",
+        email="native@gmail.example",
+        access_token="native-gmail-token",
+        token_type="Bearer",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@pytest.mark.asyncio
+async def test_gmail_trigger_account_choices_exclude_a_composio_grant(
+    oauth_rows,
+) -> None:
+    db, user, _ordinary, _actor, _actor_gmail = oauth_rows
+    native = _native_gmail(db, user)
+    composio = _composio_gmail(db, user)
+
+    every_gmail = await list_connected_accounts(provider="gmail", db=db, user=user)
+    trigger_choices = await list_connected_accounts(
+        provider="gmail", purpose="gmail_trigger", db=db, user=user
+    )
+
+    assert {account["id"] for account in every_gmail} == {
+        int(native.id),
+        int(composio.id),
+    }
+    assert [account["id"] for account in trigger_choices] == [int(native.id)]
+
+
+@pytest.mark.asyncio
+async def test_cloud_account_listing_refuses_an_unknown_purpose(oauth_rows) -> None:
+    db, user, *_ = oauth_rows
+
+    with pytest.raises(HTTPException) as exc_info:
+        await list_connected_accounts(
+            provider="gmail", purpose="something_else", db=db, user=user
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+def test_gmail_trigger_binding_rejects_a_composio_grant(oauth_rows) -> None:
+    db, user, *_ = oauth_rows
+    composio = _composio_gmail(db, user)
+
+    with pytest.raises(TriggerServiceError, match="native Gmail connection"):
+        _resolve_gmail_resource(
+            db,
+            user_id=int(user.id),
+            oauth_account_id=int(composio.id),
+        )
+
+
+def test_gmail_watch_provisioning_rejects_a_composio_grant_before_google(
+    oauth_rows,
+) -> None:
+    db, user, *_ = oauth_rows
+    composio = _composio_gmail(db, user)
+
+    with pytest.raises(GmailProvisioningError, match="native Gmail connection"):
+        ensure_gmail_mailbox_provisioned(db, composio)
+
+
+def test_gmail_watch_service_rejects_a_composio_grant_before_credentials(
+    oauth_rows,
+) -> None:
+    db, user, *_ = oauth_rows
+    composio = _composio_gmail(db, user)
+
+    with pytest.raises(GmailWatchConfigurationError, match="native Gmail connection"):
+        build_gmail_service(db, composio)

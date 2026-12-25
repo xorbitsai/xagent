@@ -67,7 +67,7 @@ import {
   type PromptContextFieldDraft,
 } from "@/lib/prompt-context-fields"
 import { findMatchingMcpApp, findMatchingMcpServer, mcpNameMatches, resolveMcpToolSelector } from "@/lib/mcp-lookup"
-import { isMcpSelectionConnected, needsReconnect } from "@/lib/mcp-connection-status"
+import { isMcpSelectionConnected, needsReconnect, type McpConnectionStatus } from "@/lib/mcp-connection-status"
 import { BuildFilePreviewSheet } from "./build-file-preview-sheet"
 import { TaskConversationPanel } from "@/components/task/task-conversation-panel"
 import { AgentTriggersDialog } from "./agent-triggers-dialog"
@@ -2286,6 +2286,47 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     }
   }
 
+  type McpSelectionEntry = {
+    connection_status?: McpConnectionStatus | null
+  }
+  type McpSelectionApp = {
+    id?: string
+    provider?: string
+    auth_type?: string
+    is_connected?: boolean
+  }
+  // The builder's credential-only Gmail disconnect keeps the connector's
+  // server link (the association and definition stay), so the saved row can
+  // outlive its Gmail grant and report no persisted status. Only in this
+  // personal, editable view, for the exact builtin google/gmail catalog entry
+  // the listing already reports as not connected, does the linked row mean
+  // "no ordinary Gmail grant" and keep its reconnect entry. Every other
+  // connector, owner-scoped view and the existing readOnly gate is unchanged.
+  const selectionWithoutGmailGrant = (
+    server: McpSelectionEntry | null | undefined,
+    catalogApp: McpSelectionApp | null | undefined
+  ): boolean =>
+    Boolean(server)
+    && server?.connection_status == null
+    && catalogApp?.id === "gmail"
+    && catalogApp.provider === "google"
+    && catalogApp.auth_type === "builtin_oauth"
+    && catalogApp.is_connected === false
+  const mcpSelectionNeedsReconnect = (
+    server: McpSelectionEntry | null | undefined,
+    catalogApp: McpSelectionApp | null | undefined
+  ): boolean =>
+    needsReconnect(server)
+    || (!ownerScopedMcpRef.current
+      && !readOnly
+      && selectionWithoutGmailGrant(server, catalogApp))
+  const mcpSelectionConnected = (
+    server: McpSelectionEntry | null | undefined,
+    catalogApp: McpSelectionApp | null | undefined
+  ): boolean =>
+    isMcpSelectionConnected(server, catalogApp)
+    && !mcpSelectionNeedsReconnect(server, catalogApp)
+
   const isTemplateEntry = Boolean(templateId) && !isEditMode
   // Of the catalog lists, only MCP feeds the requirement checks below.
   const isTemplateRequirementsPending = isTemplateEntry && (!mcpSettled || loadingAgent || !templateRequirements)
@@ -2309,7 +2350,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       const isSelected = selectedMcpServers.some((name) => mcpNameMatches(name, serverName))
       const connectedServer = findMatchingMcpServer(mcpServers, serverName)
       const connectedApp = findMatchingMcpApp(officialApps, serverName)
-      const isConnected = isMcpSelectionConnected(connectedServer, connectedApp)
+      const isConnected = mcpSelectionConnected(connectedServer, connectedApp)
       return !isSelected || !isConnected
     })
   )
@@ -3302,8 +3343,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               // The row stays listed after its grant stops working, so its
               // presence alone is not "connected". Display only: the row must
               // stay in mcpServers, which resolves the saved mcp: selector.
-              const reconnectNeeded = needsReconnect(connectedServer)
-              const isConnected = isMcpSelectionConnected(connectedServer, matchingApp)
+              const reconnectNeeded = mcpSelectionNeedsReconnect(connectedServer, matchingApp)
+              const isConnected = mcpSelectionConnected(connectedServer, matchingApp)
               const isSupported = Boolean(matchingApp)
               // An admin viewing another user's agent sees the owner's rows; a
               // login started here would reconnect the admin's own account.
@@ -3360,7 +3401,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                         variant="outline"
                         size="sm"
                         className="h-8 text-xs"
-                        onClick={() => setReconnectApp({ ...matchingApp, connection_status: connectedServer.connection_status })}
+                        onClick={() => setReconnectApp({
+                          ...matchingApp,
+                          // The builder's own Gmail row can lose its grant and
+                          // keep a null status; the dialog still opens as a
+                          // reconnect rather than a first connect.
+                          connection_status: reconnectNeeded
+                            ? (connectedServer.connection_status ?? "needs_reconnect")
+                            : connectedServer.connection_status,
+                        })}
                       >
                         {t("tools.mcp.dialog.reconnect")}
                       </Button>
@@ -3876,6 +3925,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             setSelectedMcpServers(selectedApps)
           }}
           onSuccess={refreshConnectors}
+          builderGmail
         />
       )}
       {!readOnly && !loadingAgent && (
@@ -3884,6 +3934,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           onOpenChange={(nextOpen) => { if (!nextOpen) setReconnectApp(null) }}
           app={reconnectApp}
           onSuccess={refreshConnectors}
+          builderGmail
         />
       )}
     </div>

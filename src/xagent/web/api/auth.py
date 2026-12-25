@@ -7586,7 +7586,19 @@ def redeem_oauth_launch(
     from .. import composio_auth
     from ..models.oauth_provider import OAuthProvider
 
-    composio_app = composio_auth.composio_web_app(provider, options.app_id)
+    # The intent is signed into the ticket by the dedicated builder endpoint
+    # (or by the regional handoff below). An absent field is the ordinary flow;
+    # a malformed one cannot select anything.
+    launch_intent = payload.get("launch_intent")
+    if launch_intent is not None and not isinstance(launch_intent, str):
+        raise HTTPException(
+            401,
+            "Invalid or expired authorization ticket",
+            headers=_OAUTH_LAUNCH_HEADERS,
+        )
+    composio_app = composio_auth.composio_builder_gmail_app(
+        provider, options.app_id, launch_intent
+    ) or composio_auth.composio_web_app(provider, options.app_id)
     db_provider = (
         db.query(OAuthProvider).filter(OAuthProvider.provider_name == provider).first()
     )
@@ -7625,8 +7637,6 @@ def start_oauth_authorization(
     user: User = Depends(get_current_user),
 ) -> Any:
     """Issue a single-use navigation proof, never a reusable access credential."""
-    from ..models.oauth_provider import OAuthProvider
-
     private_headers = _OAUTH_LAUNCH_HEADERS
     if "token" in request.query_params or "access_token" in request.query_params:
         raise HTTPException(
@@ -7653,9 +7663,100 @@ def start_oauth_authorization(
         raise HTTPException(
             400, "Invalid authorization options", headers=private_headers
         ) from None
+    return _start_oauth_launch(provider, request, payload, db, user)
+
+
+class BuilderGmailLaunchRequest(BaseModel):
+    """The agent builder's Gmail entry, bound to google/gmail by its route.
+
+    Only the return origin is accepted. The connector pair, the user, the
+    credential owner and the auth backend are all decided server-side, so no
+    caller-supplied identity or backend choice can reach the launch ticket.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    redirect: str | None = Field(default=None, max_length=4096)
+
+
+# Registered by ``api/mcp.py`` on the mounted MCP router as
+# ``POST /api/mcp/apps/gmail/builder-login``. It stays off the shared auth
+# router on purpose: the SaaS registry contract reconciles the complete core
+# auth_router route set against its own ownership list, and a new auth route
+# would fail that reconciliation even though it runs. The callback and ticket
+# paths this starts are the same ordinary ones (_start_oauth_launch).
+def start_builder_gmail_authorization(
+    request: Request,
+    payload: BuilderGmailLaunchRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Any:
+    """Start the builder's approved Gmail connect on the exact google/gmail pair.
+
+    The ticket carries a signed launch intent, so the ordinary redemption and
+    the regional handoff pick the Composio web flow only for this app and only
+    when the Gmail backend switch says so. The intent grants no access by
+    itself: the connect still stores the authenticated user's ordinary grant
+    (owner NULL), through the same begin/verify authorization as every other
+    ordinary Composio web start.
+    """
     from .. import composio_auth
 
-    composio_app = composio_auth.composio_web_app(provider, payload.app_id)
+    private_headers = _OAUTH_LAUNCH_HEADERS
+    if "token" in request.query_params or "access_token" in request.query_params:
+        raise HTTPException(
+            status_code=400,
+            detail="Login credentials must not be included in the URL.",
+            headers=private_headers,
+        )
+    # The route binds the connector; nothing else may be supplied alongside it.
+    if any(
+        name in request.query_params for name in ("app_id", "account", "auth_backend")
+    ):
+        raise HTTPException(
+            400, "The builder Gmail entry fixes its connector", headers=private_headers
+        )
+    payload = payload or BuilderGmailLaunchRequest()
+    options = OAuthLaunchRequest(
+        app_id=composio_auth.GMAIL_APP_ID,
+        redirect=payload.redirect,
+        account=None,
+    )
+    return _start_oauth_launch(
+        composio_auth.GOOGLE_PROVIDER,
+        request,
+        options,
+        db,
+        user,
+        launch_intent=composio_auth.BUILDER_GMAIL_LAUNCH_INTENT,
+    )
+
+
+def _start_oauth_launch(
+    provider: str,
+    request: Request,
+    payload: OAuthLaunchRequest,
+    db: Session,
+    user: User,
+    *,
+    launch_intent: str | None = None,
+) -> Any:
+    """Issue a launch ticket for validated connector options.
+
+    ``launch_intent`` is minted only by a server route and rides the signed
+    ticket (or the signed regional handoff resource); it selects an approved
+    web flow for one exact app and never widens the grants the flow can touch.
+    """
+    from .. import composio_auth
+    from ..models.oauth_provider import OAuthProvider
+
+    private_headers = _OAUTH_LAUNCH_HEADERS
+    builder_app = composio_auth.composio_builder_gmail_app(
+        provider, payload.app_id, launch_intent
+    )
+    composio_app = builder_app or composio_auth.composio_web_app(
+        provider, payload.app_id
+    )
     db_provider = (
         db.query(OAuthProvider).filter(OAuthProvider.provider_name == provider).first()
     )
@@ -7710,14 +7811,17 @@ def start_oauth_authorization(
         alias_origin = oauth_alias_entry_origin(callback_url)
         if alias_origin is not None:
             completion_origin = alias_origin
+        resource: dict[str, Any] = {
+            "provider": provider,
+            "options": payload.model_dump(),
+        }
+        if launch_intent is not None:
+            resource["launch_intent"] = launch_intent
         result = issue_handoff(
             request,
             user,
             kind="builtin",
-            resource={
-                "provider": provider,
-                "options": payload.model_dump(),
-            },
+            resource=resource,
             authorization_entry_origin=alias_origin,
         )
         result["callback_origin"] = completion_origin
@@ -7726,15 +7830,18 @@ def start_oauth_authorization(
 
     from urllib.parse import quote, urlencode
 
+    claims: dict[str, Any] = {
+        **user_session_claims(user),
+        **browser_idle.request_session_claims(user),
+        "type": "oauth_launch",
+        "provider": provider,
+        "jti": secrets.token_urlsafe(24),
+        "options": payload.model_dump(),
+    }
+    if launch_intent is not None:
+        claims["launch_intent"] = launch_intent
     ticket = create_access_token(
-        {
-            **user_session_claims(user),
-            **browser_idle.request_session_claims(user),
-            "type": "oauth_launch",
-            "provider": provider,
-            "jti": secrets.token_urlsafe(24),
-            "options": payload.model_dump(),
-        },
+        claims,
         expires_delta=timedelta(seconds=_OAUTH_LAUNCH_TTL_SECONDS),
     )
     # Relative to the configured API base, resolved by the frontend. Do not
@@ -7748,6 +7855,75 @@ def start_oauth_authorization(
         },
         headers=private_headers,
     )
+
+
+# Registered by ``api/mcp.py`` on the mounted MCP router as
+# ``DELETE /api/mcp/apps/gmail/builder-credential``: see the note on the launch
+# function above for why this does not live on the shared auth router.
+def disconnect_builder_gmail_credential(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Disconnect only the caller's ordinary Composio Gmail credential.
+
+    The connector association, its definition and every actor-owned grant stay
+    in place: this removes the local ``UserOAuth`` row whose token type is
+    Composio for ``provider == "gmail"`` and owner NULL, and leaves any native
+    Google/Drive row, Toby's actor row, and the generic server DELETE path
+    untouched. The row is looked up from the authenticated user; no id, owner
+    key or backend is accepted from the caller. The Composio connected account
+    is deleted only after this local delete commits.
+    """
+    from ...db.sqlite import begin_sqlite_write_transaction
+    from ..models.user_oauth import COMPOSIO_TOKEN_TYPE, UserOAuth
+    from ..services.user_oauth import delete_scoped_user_oauth_accounts
+
+    user_id = int(user.id)
+
+    def ordinary_composio_gmail_rows() -> list[UserOAuth]:
+        return (
+            db.query(UserOAuth)
+            .filter(
+                UserOAuth.user_id == user_id,
+                UserOAuth.provider == "gmail",
+                UserOAuth.resource_owner_key.is_(None),
+                UserOAuth.token_type == COMPOSIO_TOKEN_TYPE,
+            )
+            .all()
+        )
+
+    # Take the write lock in the same order as the ordinary Composio callback
+    # (_store_grant): finish the reads this request already made, take SQLite's
+    # write lock as the next statement, then lock the user row. The credential
+    # lookup and the delete then see one state, whichever path wins a race
+    # with a concurrent callback storing a fresh grant.
+    db.rollback()
+    begin_sqlite_write_transaction(db)
+    db.query(User.id).filter(User.id == user_id).with_for_update().one()
+    rows = ordinary_composio_gmail_rows()
+    if not rows:
+        db.rollback()
+        raise HTTPException(
+            404,
+            "No Composio Gmail credential is connected",
+            headers=_OAUTH_LAUNCH_HEADERS,
+        )
+    deleted = delete_scoped_user_oauth_accounts(
+        db,
+        user_id=user_id,
+        resource_owner_key=None,
+        providers=["gmail"],
+        account_ids=[int(row.id) for row in rows],
+    )
+    if not deleted:
+        db.rollback()
+        raise HTTPException(
+            404,
+            "No Composio Gmail credential is connected",
+            headers=_OAUTH_LAUNCH_HEADERS,
+        )
+    db.commit()
+    return {"provider": "gmail", "disconnected": True}
 
 
 @auth_router.get("/composio/callback")

@@ -102,6 +102,11 @@ interface ConnectMcpDialogProps {
   onConnectSelected?: (selectedApps: string[]) => void
   customContent?: React.ReactNode
   onSuccess?: () => void
+  // True only when the agent builder opened this picker. It switches the
+  // exact google/gmail connect to the builder's dedicated endpoint (the
+  // shared popup helper keeps its ordinary POST for every other app) and
+  // lets the settings sub-dialog use the credential-only Gmail disconnect.
+  builderGmail?: boolean
 }
 
 export function ConnectMcpDialog({
@@ -111,7 +116,8 @@ export function ConnectMcpDialog({
   selectedMcpServers = EMPTY_SELECTED_MCP_SERVERS,
   onConnectSelected,
   customContent,
-  onSuccess
+  onSuccess,
+  builderGmail = false
 }: ConnectMcpDialogProps) {
   const { t } = useI18n()
   const { inTeam } = useAuth()
@@ -1131,6 +1137,7 @@ export function ConnectMcpDialog({
 
     const popup = openOAuthAuthorizationPopup({
       provider, appId: app.id, account,
+      builderGmail: builderGmail && provider === "google" && app.id === "gmail",
       name: `${provider} OAuth`,
       features: `width=${width},height=${height},left=${left},top=${top},scrollbars=yes`,
     });
@@ -1846,6 +1853,7 @@ export function ConnectMcpDialog({
         app={selectedApp}
         isGloballyConnected={selectedApp ? isAppConnected(selectedApp) : false}
         canConfigure={selectedApp ? canConfigure(selectedApp) : false}
+        builderGmail={builderGmail}
         isConnecting={!!selectedApp && loadingApps.has(selectedApp.id)}
         onSuccess={() => {
           if (onSuccess) onSuccess();

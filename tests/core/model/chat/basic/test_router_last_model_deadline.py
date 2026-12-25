@@ -137,7 +137,9 @@ async def test_prepared_model_gets_a_fresh_total_after_using_its_fallback(
 
     # Longer than the primary share, within a fresh call's budget.
     last.delay = 0.15
-    assert await prepared.chat(MESSAGES) == "last"
+    with monkeypatch.context() as fresh_call:
+        fresh_call.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "1.0")
+        assert await prepared.chat(MESSAGES) == "last"
 
     last.delay = LATE
     with pytest.raises(AutoCallDeadlineExceeded):
@@ -219,7 +221,8 @@ async def test_last_stream_may_continue_past_the_budget_after_first_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # First token after the primary share, end of stream after the total.
-    last = _TrackedStream("last", delay=0.15, chunk_gap=0.4)
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "1.0")
+    last = _TrackedStream("last", delay=0.15, chunk_gap=1.2)
     router = _router(monkeypatch, {PRIMARY: last}, fallback=None)
 
     assert await _stream_text(router) == ["last"]

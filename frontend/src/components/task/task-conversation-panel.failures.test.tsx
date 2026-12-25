@@ -111,6 +111,36 @@ describe("provider failures in the conversation timeline", () => {
     expect(screen.queryByText(/common.errors.(unknown|modelUnavailable|modelAccess)/)).toBeNull()
   })
 
+  it("shows the selected process failure after a completed clarification", () => {
+    state.messages = [request, {
+      id: "question", role: "assistant", isResult: true, timestamp: "1400", status: "completed",
+      content: "Which station?", interactions: [{ type: "text", field: "station", label: "Station" }],
+    }]
+    state.traceEvents = [tool, outage]
+    render(<TaskConversationPanel mode="embedded-preview" toolCallsOnly />)
+
+    expect(screen.getByText("agent.layout.status.failed")).toBeInTheDocument()
+    expect(screen.getByText("common.errors.taskFailed")).toBeInTheDocument()
+    expect(screen.getByTestId("task-failure-reference")).toHaveTextContent("common.errors.taskIdReference(42)")
+  })
+
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    "hides a stopped stream failure (latest %s, stopped bubble %s)", (latest, withBubble) => {
+      state.currentTask.status = latest ? "failed" : "running"
+      state.stoppedTurnAnchorIds = [request.id]
+      state.messages = [request, failedStream]
+      if (withBubble) state.messages.push({
+        id: "stopped", role: "assistant", content: "Stopped", timestamp: "1400", status: "completed", isResult: true,
+      })
+      if (!latest) state.messages.push(followUp)
+      render(<TaskConversationPanel mode="embedded-preview" toolCallsOnly />)
+
+      if (withBubble) expect(screen.getByText("Stopped")).toBeInTheDocument()
+      expect(screen.queryByText(/private exception|common.errors.taskFailed/)).toBeNull()
+      expect(screen.queryByTestId("task-failure-reference")).toBeNull()
+    },
+  )
+
   it("keeps process steps visible and copies only the displayed failure with its task reference", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("navigator", { clipboard: { writeText } })

@@ -1062,6 +1062,7 @@ export function TaskConversationPanel({
     // A row with no translation override keeps its existing failure text.
     const failureRows = new Map<string, ProviderFailureKey | undefined>()
     let turn: CombinedItem[] = []
+    let visitorStopped = false
     let lastTurnHasReference = false
     const closeTurn = (latest = false) => {
       // A failed stream is an attempt. Wait for settlement before exposing a
@@ -1069,7 +1070,7 @@ export function TaskConversationPanel({
       const recovered = turn.findLast(item =>
         !item.traceEvents && (item.status === "completed" || item.status === "failed")
       )?.status === "completed"
-      const streamFailed = latest ? state.currentTask?.status === "failed" : !recovered
+      const streamFailed = !visitorStopped && (latest ? state.currentTask?.status === "failed" : !recovered)
       const failed = turn.filter(item => isAssistantFailure(item) && (!item.isStreamingFinalAnswer || streamFailed))
       const resultRows = failed.filter((item) => !Array.isArray(item.traceEvents))
       const chosen = resultRows.findLast((item) => !item.isStreamingFinalAnswer)
@@ -1087,13 +1088,14 @@ export function TaskConversationPanel({
       if (item.isSystemNotice) return
       if (item.role === "user") {
         closeTurn()
+        visitorStopped = state.stoppedTurnAnchorIds.includes(item.id)
         return
       }
       turn.push(item)
     })
     closeTurn(true)
     return { failureRows, lastTurnHasFailureReference: lastTurnHasReference }
-  }, [timelineItems, state.currentTask?.status])
+  }, [timelineItems, state.currentTask?.status, state.stoppedTurnAnchorIds])
 
   const currentTurnTraceEvents = useMemo(() => {
     if (managerTraceEvents.length === 0) {
@@ -1577,7 +1579,7 @@ export function TaskConversationPanel({
                         interactionRequestId={item.interactionRequestId}
                         resultCard={item.resultCard}
                         interactionsActive={item.id === activeWaitingMessageId}
-                        showEmptyStatus={item.showEmptyStatus}
+                        showEmptyStatus={failureRows.get(item.id) !== undefined || item.showEmptyStatus}
                         contextBadges={item.role === "user" ? userMessageContextBadges : undefined}
                         taskRuntimeExtensionMetadata={item.role === "user" ? {
                           bindings:

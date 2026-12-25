@@ -233,11 +233,13 @@ function StateProbe() {
       <div data-testid="trace-events">
         {JSON.stringify(
           allTraceEvents.map((event) => {
-            const data = event.data as { message?: string } | undefined
+            const data = event.data as { message?: string; error_code?: string; error?: string; error_message?: string } | undefined
             return {
               event_type: event.event_type,
               message: data?.message,
-              error_code: (event.data as { error_code?: string })?.error_code,
+              error: data?.error,
+              error_message: data?.error_message,
+              error_code: data?.error_code,
             }
           })
         )}
@@ -3103,6 +3105,7 @@ describe("AppProvider websocket message routing", () => {
       } },
     }))
     expect(screen.getByTestId("trace-events")).toHaveTextContent("model_error")
+    expect(screen.getByTestId("trace-events")).not.toHaveTextContent(/"(error|error_message|message)":|503 private/)
     expect(screen.getByTestId("task-status")).toHaveTextContent("running")
   })
 

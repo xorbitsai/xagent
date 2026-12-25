@@ -12,12 +12,16 @@ from typing import Any, Protocol
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, ImageContent, TextContent
+from packaging.version import InvalidVersion, Version
 
 from ...config import (
     get_browser_cua_driver_command,
     get_browser_cua_driver_socket,
     get_browser_cua_driver_timeout_seconds,
 )
+
+# Tested window-scoped action and structured AX observation contract.
+_MIN_DRIVER_VERSION = Version("0.82.1")
 
 
 class CuaDriverError(RuntimeError):
@@ -250,7 +254,20 @@ class CuaDriverMCPClient:
                         read_timeout_seconds=timedelta(seconds=self.timeout_seconds),
                     ) as session,
                 ):
-                    await session.initialize()
+                    # Readiness and task execution share this handshake. Reject
+                    # unsupported drivers before any session is restored.
+                    info = await session.initialize()
+                    version = info.serverInfo.version
+                    try:
+                        supported = Version(version) >= _MIN_DRIVER_VERSION
+                    except InvalidVersion:
+                        supported = False
+                    if not supported:
+                        failure = CuaDriverError(
+                            f"Unsupported cua-driver version {version!r}. "
+                            f"Upgrade cua-driver to {_MIN_DRIVER_VERSION} or later."
+                        )
+                        return
                     await self._restore_active_sessions(session)
                     if not ready.done():
                         ready.set_result(None)

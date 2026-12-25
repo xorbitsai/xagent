@@ -69,6 +69,10 @@ class FakeCuaDriver:
         if name == "list_windows":
             return CuaDriverResult(structured={"windows": self.windows})
         if name == "get_window_state":
+            if payload.get("include_screenshot") is False:
+                for element in self.elements:
+                    if element.get("element_index") == 6:
+                        element["element_token"] = "snapshot-2:6"
             structured: dict[str, Any] = {
                 "window_id": payload["window_id"],
                 "pid": payload["pid"],
@@ -1277,7 +1281,15 @@ async def test_local_browser_falls_back_to_address_field_when_keyboard_is_safe()
     assert set_value["element_token"] == "snapshot-1:6"
     assert set_value["value"] == "https://example.com/account"
     press_key = next(payload for name, payload in driver.calls if name == "press_key")
-    assert press_key["element_token"] == "snapshot-1:6"
+    names = [name for name, _ in driver.calls]
+    start = names.index("set_value")
+    assert names[start : start + 3] == ["set_value", "get_window_state", "press_key"]
+    refresh = driver.calls[start + 1][1]
+    assert refresh["include_screenshot"] is False
+    assert refresh["tree_format"] == "elements"
+    for key in ("pid", "window_id", "session"):
+        assert refresh[key] == set_value[key] == press_key[key]
+    assert press_key["element_token"] == "snapshot-2:6"
     assert press_key["scope"] == "window"
     assert press_key["key"] == "return"
     assert "scope" not in set_value

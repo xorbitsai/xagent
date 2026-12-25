@@ -1817,7 +1817,11 @@ class PatternRuntime:
         """
 
         identity = _visualization_identity(message_source)
-        validated = VisualizationSpec.model_validate(spec)
+        validated = (
+            spec
+            if isinstance(spec, VisualizationSpec)
+            else VisualizationSpec.model_validate(spec)
+        )
         visualization = VisualizationV1(
             id=_visualization_server_id(identity),
             version=1,

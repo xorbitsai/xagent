@@ -106,7 +106,10 @@ def _ensure_compact_json_size(payload: dict[str, Any]) -> None:
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         raise ValueError("visualization must be valid compact JSON") from exc
     if len(encoded) > MAX_VISUALIZATION_JSON_BYTES:
-        raise ValueError("visualization compact UTF-8 JSON must not exceed 32 KiB")
+        raise ValueError(
+            "Wrapped VisualizationV1 compact UTF-8 JSON including id and version "
+            "must not exceed 32 KiB"
+        )
 
 
 class VisualizationColumn(BaseModel):
@@ -198,7 +201,6 @@ class VisualizationSpec(BaseModel):
                 if y_column is None or y_column.type not in ("integer", "number"):
                     raise ValueError("bar y must name a numeric column")
 
-        _ensure_compact_json_size(self.model_dump(mode="json"))
         return self
 
 
@@ -220,6 +222,11 @@ class VisualizationV1(VisualizationSpec):
         if not value.strip():
             raise ValueError("id must be nonblank")
         return value
+
+    @model_validator(mode="after")
+    def _validate_wrapped_payload_size(self) -> "VisualizationV1":
+        _ensure_compact_json_size(self.model_dump(mode="json"))
+        return self
 
 
 def _safe_user_text(value: str) -> str:

@@ -7,7 +7,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.agent.visualization import (
+    VisualizationSpec,
     VisualizationV1,
     visualization_fallback,
     visualization_metadata,
@@ -74,7 +76,9 @@ def test_invalid_columns(weekly: dict[str, Any], case: str) -> None:
         VisualizationV1.model_validate(weekly)
 
 
-def test_payload_limit_uses_compact_utf8_bytes(weekly: dict[str, Any]) -> None:
+@pytest.mark.asyncio
+async def test_payload_limit_uses_compact_utf8_bytes(weekly: dict[str, Any]) -> None:
+    weekly["id"] = "0" * 36
     weekly["columns"][0]["type"] = "string"
     weekly["columns"][1]["type"] = "string"
     weekly["views"] = [{"type": "table"}]
@@ -86,10 +90,36 @@ def test_payload_limit_uses_compact_utf8_bytes(weekly: dict[str, Any]) -> None:
     weekly["rows"] = [chunks[index : index + 2] for index in range(0, 200, 2)]
     encoded = json.dumps(weekly, ensure_ascii=False, separators=(",", ":")).encode()
     assert len(encoded) == MAX_PAYLOAD_BYTES
-    VisualizationV1.model_validate(weekly)
-    weekly["rows"][-1][-1] = "x"
-    with pytest.raises(ValidationError):
-        VisualizationV1.model_validate(weekly)
+
+    business = {key: weekly[key] for key in ("title", "columns", "rows", "views")}
+    spec = VisualizationSpec.model_validate(business)
+    events: list[dict[str, Any]] = []
+    runtime = PatternRuntime(execution_id="run", outbound_message_handler=events.append)
+    await runtime.send_visualization(spec, message_source={"tool_attempt_id": "a"})
+    assert len(events) == 1
+    visualization = events[0]["metadata"]["visualization"]
+    assert len(visualization["id"]) == 36
+    assert (
+        len(
+            json.dumps(
+                visualization, ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        )
+        == MAX_PAYLOAD_BYTES
+    )
+
+    weekly["rows"][-1][-1] += "x"
+    business = {key: weekly[key] for key in ("title", "columns", "rows", "views")}
+    short_viz = VisualizationV1.model_validate({**business, "id": "x", "version": 1})
+    with pytest.raises(ValidationError, match=r"VisualizationV1.*32 KiB"):
+        await runtime.send_visualization(
+            short_viz, message_source={"tool_attempt_id": "b"}
+        )
+    assert len(events) == 1
+    with pytest.raises(ValidationError, match=r"VisualizationV1.*32 KiB"):
+        VisualizationV1.model_validate(
+            {**business, "id": visualization["id"], "version": 1}
+        )
 
 
 def test_fallback_previews_ten_rows(weekly: dict[str, Any]) -> None:

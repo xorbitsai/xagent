@@ -798,7 +798,7 @@ class PatternRuntime:
         if await self._before_work_call():
             raise LLMCallInterrupted(self.interrupt_reason or "interrupted")
 
-    def record_duplex_usage(self, response: Any, model: Any) -> None:
+    def record_duplex_usage(self, response: Any, model: Any) -> tuple[int, int] | None:
         """Native adapters report usage here instead of charging via BaseLLM."""
         usage = self._extract_token_usage(response)
         if usage:
@@ -809,6 +809,8 @@ class PatternRuntime:
                 call_type="stream_chat",
                 cached_input_tokens=self._extract_cached_tokens(response),
             )
+
+        return usage
 
     async def await_duplex_decision(self, session: DuplexSession) -> Decision:
         """Make a blocked decision cancellable through the normal stop path."""

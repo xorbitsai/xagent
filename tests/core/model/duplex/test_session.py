@@ -84,3 +84,18 @@ async def test_interrupted_response_drops_late_tool_and_text() -> None:
         assert await session.decision() == ResponseInterrupted("old")
         assert await session.decision() == ResponseCompleted("new", "OK")
     emit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_readiness_does_not_consume_decision() -> None:
+    session = DuplexSession(AsyncMock())
+    async with session.open(MockDuplex(), SessionConfig("")):
+        await session.decision()
+        await session.decision()
+        ready = asyncio.create_task(session.wait_readable())
+        await asyncio.sleep(0)
+        await session.send(ToolResult("two", "ok"))
+        ready.cancel()
+        await asyncio.gather(ready, return_exceptions=True)
+        async with asyncio.timeout(2):
+            assert await session.decision() == ResponseCompleted("two", "ok")

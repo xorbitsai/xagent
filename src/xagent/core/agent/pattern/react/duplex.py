@@ -56,6 +56,10 @@ class DuplexRun(AsyncExitStack):
         self.context = context
         self.runtime = runtime
         self.session: DuplexSession | None = None
+        self.deferred: ToolCall | ResponseCompleted | None = None
+        self.transcripts: dict[str, InputTranscript] = {}
+        self.usage: dict[str, int] = {}
+        self.standalone = False
         self.completed: set[str] = set()
         self.calls: set[str] = set()
 
@@ -99,6 +103,41 @@ class DuplexRun(AsyncExitStack):
                     )
                 )
 
+    def add_usage(self, event: Usage) -> None:
+        for key, value in event.usage.items():
+            self.usage[key] = self.usage.get(key, 0) + value
+
+    async def read_tool(self, allowed: set[str]) -> ToolCall | None:
+        """Read one ready event. Keep turn boundaries for the ordinary loop."""
+        assert self.session is not None
+        event = await self.session.decision()
+        if isinstance(event, InputTranscript):
+            # Never split an assistant/tool envelope with a user message.
+            self.transcripts.setdefault(event.input_id, event)
+        elif isinstance(event, Usage):
+            self.add_usage(event)
+        elif isinstance(event, ResponseInterrupted):
+            self.completed.add(event.response_id)
+        elif isinstance(event, ToolCall) and event.call_id in self.calls:
+            return None
+        elif isinstance(event, ToolCall) and event.name in allowed:
+            self.calls.add(event.call_id)
+            if self.usage:
+                usage = self.runtime.record_duplex_usage(
+                    {"usage": self.usage}, self.options.model
+                )
+                if usage:
+                    self.context.record_llm_usage(
+                        input_tokens=usage[0],
+                        output_tokens=usage[1],
+                        prompt_message_count=len(self.context.messages),
+                    )
+                self.usage = {}
+            return event
+        else:
+            self.deferred = event
+        return None
+
     async def infer(self, request: dict[str, Any], invoke: ChatCall) -> Any:
         model = self.options.model
         if model is None:
@@ -131,18 +170,23 @@ class DuplexRun(AsyncExitStack):
                 await self.session.send(self.options.utterance)
             if self.options.on_open:
                 await self.options.on_open(self.session)
-        # Each Generate grants one decision. A continuous provider can already
-        # be speaking while ReAct waits for the previous tool to settle.
-        await self.session.send(Generate(request))
-        usage: dict[str, int] = {}
+        # A control call or answer may already have arrived during a tool.
+        self.standalone = False
+        for transcript in self.transcripts.values():
+            self.commit_transcript(transcript)
+        self.transcripts.clear()
+        if self.deferred is None:
+            await self.session.send(Generate(request))
         while True:
-            event = await self.runtime.await_duplex_decision(self.session)
+            event = self.deferred or await self.runtime.await_duplex_decision(
+                self.session
+            )
+            self.deferred = None
             if isinstance(event, InputTranscript):
                 self.commit_transcript(event)
                 continue
             if isinstance(event, Usage):
-                for key, value in event.usage.items():
-                    usage[key] = usage.get(key, 0) + value
+                self.add_usage(event)
                 continue
             if isinstance(event, ResponseInterrupted):
                 self.completed.add(event.response_id)
@@ -151,6 +195,7 @@ class DuplexRun(AsyncExitStack):
                 if event.call_id in self.calls:
                     continue
                 self.calls.add(event.call_id)
+                self.standalone = True
                 response: dict[str, Any] = {
                     "content": event.text,
                     "tool_calls": [
@@ -170,8 +215,9 @@ class DuplexRun(AsyncExitStack):
                     if isinstance(event.response, str)
                     else event.response
                 )
-            if usage and "usage" not in response:
-                response = {**response, "usage": usage}
+            if self.usage and "usage" not in response:
+                response = {**response, "usage": self.usage}
+            self.usage = {}
             self.runtime.record_duplex_usage(response, model)
             return response
 

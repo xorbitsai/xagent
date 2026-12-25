@@ -30,6 +30,7 @@ class DuplexSession:
     def __init__(self, emit: Callable[[OutputEvent], Awaitable[None]]) -> None:
         self._inputs: asyncio.Queue[InputEvent] = asyncio.Queue(32)
         self._decisions: asyncio.Queue[Decision] = asyncio.Queue(16)
+        self._ready = asyncio.Event()
         self._emit = emit
         self._reader: asyncio.Task[None] | None = None
 
@@ -59,6 +60,7 @@ class DuplexSession:
                 ):
                     # Never deadlock both bounded channels on a runaway provider.
                     self._decisions.put_nowait(event)
+                    self._ready.set()
                 else:
                     await self._emit(event)
 
@@ -101,7 +103,16 @@ class DuplexSession:
             return
         await self._until_closed(asyncio.create_task(self._inputs.put(event)))
 
+    async def wait_readable(self) -> None:
+        """Race tool completion without removing a decision on cancellation."""
+        if self._decisions.empty():
+            await self._until_closed(asyncio.create_task(self._ready.wait()))
+
     async def decision(self) -> Decision:
-        if not self._decisions.empty():
-            return self._decisions.get_nowait()
-        return await self._until_closed(asyncio.create_task(self._decisions.get()))
+        # Only the ReAct writer consumes decisions. No other coroutine can
+        # drain the queue between the readiness check and get_nowait().
+        await self.wait_readable()
+        event = self._decisions.get_nowait()
+        if self._decisions.empty():
+            self._ready.clear()
+        return event

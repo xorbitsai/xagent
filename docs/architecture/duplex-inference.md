@@ -1,7 +1,7 @@
 # Duplex inference in ReAct
 
-The opt-in path reuses the existing ReAct loop. Only the inference boundary
-changes. The default remains off. For a direct Core execution with a normal
+The opt-in path reuses the existing ReAct loop and tool executor. The default
+remains off. For a direct Core execution with a normal
 chat provider, construct the pattern with `ReActPattern(use_duplex_loop=True)`.
 The same flag on `AgentExecutionConfig` applies to the direct ReAct pattern.
 
@@ -13,6 +13,8 @@ from xagent.core.agent.pattern.react.duplex import DuplexOptions
 
 pattern = ReActPattern(
     use_duplex_loop=True,
+    tool_parallel_enabled=True,
+    tool_max_concurrency=3,
     duplex_options=DuplexOptions(
         model=duplex_model,
         emit=consume_media,
@@ -41,7 +43,8 @@ new input during execution, and the result on a single model stream.
   the same input ID to include it in history. Deltas, external notifications
   and raw media are transient. The host owns access control for the optional
   media sink. It receives live model output before a final answer is committed.
-- Emit one decision per step. Use a complete `ToolCall` for a standalone action,
+- A continuous provider can emit consecutive actions before any result arrives.
+  Use a complete `ToolCall` for a standalone action,
   or a `ResponseCompleted` carrying the entire chat envelope for a batch. Do
   not emit both for the same action. Use session-unique IDs. Include the full
   text in the decision. The reader delivers media concurrently, but only
@@ -54,6 +57,24 @@ new input during execution, and the result on a single model stream.
   block. Task cancellation uses the normal runtime stop path. A blocked input
   producer waits for capacity. Overflow of the bounded decision channel fails
   the stream rather than silently dropping a tool call.
+
+## Live tool scheduling
+
+With parallel execution enabled, each standalone `ToolCall` for an advertised
+tool marked `concurrency_safe` can start while earlier safe calls are running.
+A free slot can be reused immediately up to `tool_max_concurrency`. Each
+additional action consumes one iteration. An adapter needing a result before
+its next action must wait for the corresponding `ToolResult.call_id`.
+
+ReAct keeps the calls in issue order in one assistant message. It checkpoints
+each result in completion order before forwarding it. If B finishes before A,
+the model can use B to issue C while A runs. A checkpoint taken after B only
+has A pending. The model receives no extra `Generate` between these actions.
+
+Control calls, unsafe tools and final responses wait for outstanding work.
+Forced answer turns and complete chat envelopes use the existing scheduler.
+Disabling tool parallelism or setting the concurrency limit to one preserves
+serial execution. Interrupting a run cancels its active tools and reader.
 
 ## Ordinary chat and recovery
 

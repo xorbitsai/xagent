@@ -1,6 +1,6 @@
 """ReAct execution pattern for the agent runtime.
 
-In-turn tool concurrency (off by default; gated by ``tool_parallel_enabled``)
+For chat envelopes, in-turn concurrency (gated by ``tool_parallel_enabled``)
 lets consecutive concurrency-safe tool calls in a single turn run as a bounded
 concurrent batch instead of strictly serially. The implementation preserves
 these invariants — referenced as I1–I6 in the code below — so that enabling the
@@ -2005,18 +2005,33 @@ class ReActPattern(AgentPattern):
                 self.status = "acting"
                 self.pending_tool_calls = list(tool_calls)
                 await runtime.checkpoint("after_llm", context=context, pattern=self)
-                first_result = len(context.messages) if duplex else 0
-                pending_result = await self._execute_pending_tool_calls(
-                    context=context,
-                    tools=tools,
-                    llm=llm,
-                    runtime=runtime,
-                )
+                if (
+                    duplex
+                    and duplex.standalone
+                    and self.tool_parallel_enabled
+                    and self.tool_max_concurrency > 1
+                    and not force_final_answer_now
+                    and not protocol_retry_performed
+                    and len(tool_calls) == 1
+                    and tool_calls[0]["name"] not in self._control_tool_names()
+                    and self._tool_is_concurrency_safe(tool_calls[0]["name"], tools)
+                ):
+                    pending_result = await self._run_live_tools(
+                        duplex, tools, self._schema_tool_names(tool_schemas), counter
+                    )
+                else:
+                    first_result = len(context.messages) if duplex else 0
+                    pending_result = await self._execute_pending_tool_calls(
+                        context=context,
+                        tools=tools,
+                        llm=llm,
+                        runtime=runtime,
+                    )
+                    if pending_result is None and duplex:
+                        await duplex.forward(first_result)
                 if pending_result is not None:
                     return pending_result
-                if duplex:
-                    await duplex.forward(first_result)
-                self.current_iteration = iteration + 1
+                self.current_iteration += 1
                 self.status = "thinking"
                 continue
 
@@ -6477,6 +6492,152 @@ class ReActPattern(AgentPattern):
             },
         )
         return waiting_result
+
+    async def _run_live_tools(
+        self,
+        duplex: DuplexRun,
+        tools: list[Any],
+        names: list[str],
+        counter: _IterationCounter,
+    ) -> dict[str, Any] | None:
+        """Multiplex standalone actions and completions on the ReAct writer.
+
+        The assistant envelope grows in issue order. Each completion is durable
+        before the model sees it, even when an older sibling is still running.
+        Only safe calls can join, so interrupted work remains replayable.
+        """
+        session = duplex.session
+        assert session is not None
+        runtime, context = duplex.runtime, duplex.context
+        allowed = {
+            name
+            for name in names
+            if name not in self._control_tool_names()
+            and self._tool_is_concurrency_safe(name, tools)
+        }
+        envelope = len(context.messages) - 1
+        batch = list(self.pending_tool_calls)
+        running: dict[asyncio.Task[Any], dict[str, Any]] = {}
+        ready: asyncio.Task[None] | None = None
+        waiting: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        successful = False
+
+        async def checkpoint() -> None:
+            # Keep the in-flight marker until the last outstanding call settles.
+            await runtime.checkpoint(
+                "before_tool_batch" if self.pending_tool_calls else "after_tool_batch",
+                context=context,
+                pattern=self,
+                metadata={"tool_calls": list(self.pending_tool_calls or batch)},
+            )
+
+        async def launch(call: dict[str, Any]) -> None:
+            await checkpoint()
+            task = asyncio.create_task(
+                self._execute_tool_safely(call, tools, runtime, context=context)
+            )
+            running[task] = call
+
+        try:
+            await launch(batch[0])
+            while running:
+                if (
+                    ready is None
+                    and not waiting
+                    and duplex.deferred is None
+                    and len(running) < self.tool_max_concurrency
+                    and self.current_iteration + 1 < self._iteration_cap()
+                ):
+                    ready = asyncio.create_task(session.wait_readable())
+                tasks = [*running]
+                if ready is not None and not waiting:
+                    tasks.append(ready)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                # Reconcile completed siblings before surfacing an interruption.
+                # A resumed run must not replay their committed results.
+                failure: BaseException | None = None
+                for task in done:
+                    if task is ready:
+                        continue
+                    call = running.pop(task)
+                    try:
+                        result = task.result()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if failure is None or isinstance(failure, ToolCallInterrupted):
+                            failure = exc
+                        continue
+                    start = len(context.messages)
+                    self._backfill_result(call, result, context)
+                    self.pending_tool_calls = [
+                        c for c in self.pending_tool_calls if c is not call
+                    ]
+                    self._reorder_ledger_for_batch(batch)
+                    if tool_result_waits_for_user(result):
+                        waiting.append((call, result))
+                    successful |= self._tool_result_success(result)
+                    await checkpoint()
+                    if not waiting:
+                        await duplex.forward(start)
+                if failure is not None:
+                    raise failure
+                if ready is None or ready not in done or waiting or not running:
+                    continue
+                ready.result()
+                ready = None
+                event = await duplex.read_tool(allowed)
+                if event is None:
+                    continue
+                self.current_iteration = next(counter)
+                call = self._normalize_tool_calls(
+                    [
+                        {
+                            "id": event.call_id,
+                            "name": event.name,
+                            "args": event.arguments,
+                        }
+                    ],
+                    tools=tools,
+                )[0]
+                if "assistant_message_id" in batch[0]:
+                    call["assistant_message_id"] = batch[0]["assistant_message_id"]
+                    call["tool_attempt_id"] = str(uuid4())
+                self._remember_tool_call_content([call], event.text)
+                batch.append(call)
+                self.pending_tool_calls = [*self.pending_tool_calls, call]
+                message = context.messages[envelope]
+                context.messages[envelope] = replace(
+                    message,
+                    content=message.content + event.text,
+                    tool_calls=[
+                        *(message.tool_calls or []),
+                        *context._sanitize_tool_calls_for_context(
+                            [self._tool_call_for_context(call)]
+                        ),
+                    ],
+                )
+                await launch(call)
+        finally:
+            remaining = [*running]
+            if ready is not None:
+                remaining.append(ready)
+            for task in remaining:
+                task.cancel()
+            await asyncio.gather(*remaining, return_exceptions=True)
+
+        if waiting:
+            return await self._pause_for_tool_results(
+                waiting_pairs=waiting, context=context, runtime=runtime
+            )
+        await self._request_repeated_tool_decision_if_needed(
+            tool_call=batch[-1], context=context, runtime=runtime
+        )
+        if (
+            self.finalize_after_tool_result
+            and successful
+            and not self.repeated_tool_decision
+        ):
+            self.force_final_answer_next = True
+        return None
 
     async def _run_concurrent_batch(
         self,

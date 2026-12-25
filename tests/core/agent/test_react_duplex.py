@@ -1,6 +1,7 @@
 """Compare the actual ReAct paths, including the tool/checkpoint boundary."""
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock
@@ -155,8 +156,6 @@ async def test_model_receives_input_during_tool_without_overwriting_checkpoint()
 
 @pytest.mark.asyncio
 async def test_voice_is_persisted_as_text_only() -> None:
-    import json
-
     asr, tts, emit = AsyncMock(), AsyncMock(), AsyncMock()
     asr.transcribe.return_value = "Say hello"
     tts.synthesize.return_value = b"spoken audio"
@@ -221,3 +220,163 @@ async def test_stop_closes_blocked_native_session() -> None:
     assert not result["success"]
     assert closed.is_set()
     assert all(m.role != "assistant" for m in ctx.messages)
+
+
+@pytest.mark.asyncio
+async def test_live_tool_completion_frees_slot_before_first_tool_finishes() -> None:
+    """B and C must both finish and reach the model before A can return."""
+    started, release = asyncio.Event(), asyncio.Event()
+    runtime = PatternRuntime(execution_id="live")
+    ctx = ExecutionContext(execution_id="live")
+    ctx.add_user_message("Calculate three expressions.")
+    results: list[str] = []
+    snapshots: list[str] = []
+
+    class Calculator(_Calculator):
+        async def run_json_async(self, args: dict[str, Any]) -> dict[str, Any]:
+            if args["expression"] == "1":
+                started.set()
+                await release.wait()
+            return await super().run_json_async(args)
+
+    class Model:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            assert isinstance(await anext(inputs), Generate)
+            yield ToolCall("a", "calculator", {"expression": "1"})
+            await started.wait()
+            yield Usage({"input_tokens": 7, "output_tokens": 3})
+            yield ToolCall("b", "calculator", {"expression": "2"})
+            yield ToolCall("b", "calculator", {"expression": "2"})
+            async for event in inputs:
+                if isinstance(event, ToolResult):
+                    results.append(event.call_id)
+                    if event.call_id in ("b", "c"):
+                        snap = runtime.last_checkpoint
+                        assert checkpoint_tool_call_in_flight(snap)
+                        assert snap is not None
+                        snapshots.append(json.dumps(snap))
+                        assert [
+                            c["id"] for c in snap["pattern_state"]["pending_tool_calls"]
+                        ] == ["a"]
+                    if event.call_id == "b":
+                        yield ToolCall("c", "calculator", {"expression": "3"})
+                    elif event.call_id == "c":
+                        release.set()
+                    else:
+                        yield ResponseCompleted("answer", "Done.")
+
+    tool = Calculator()
+    setattr(tool.metadata, "concurrency_safe", True)
+    pattern = ReActPattern(
+        use_duplex_loop=True,
+        tool_choice="auto",
+        tool_parallel_enabled=True,
+        tool_max_concurrency=2,
+        duplex_options=DuplexOptions(model=Model()),
+    )
+    async with asyncio.timeout(5):
+        result = await pattern.run(
+            context=ctx,
+            tools=[tool],
+            runtime=runtime,
+            llm=_ScriptedLLM([], supports_forced_tool_choice=False),
+        )
+    assert result["output"] == "Done."
+    assert results == ["b", "c", "a"]
+    assert [c["id"] for c in ctx.messages[1].tool_calls or []] == ["a", "b", "c"]
+    assert [m.tool_call_id for m in ctx.messages if m.role == "tool"] == results
+    assert len(tool.calls) == 3
+
+    assert ctx.get_total_token_usage()["total"] == 10
+    # Resume the checkpoint taken after B. Only A was outstanding then.
+    snapshot = json.loads(snapshots[0])
+    restored = ExecutionContext.from_dict(snapshot["context"])
+
+    class Resume:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            assert isinstance(await anext(inputs), Generate)
+            yield ResponseCompleted("resumed", "Resumed.")
+            await asyncio.Event().wait()
+
+    resumed = ReActPattern(duplex_options=DuplexOptions(model=Resume()))
+    resumed.load_state(snapshot["pattern_state"])
+    retry = _Calculator()
+    result = await resumed.run(
+        context=restored,
+        tools=[retry],
+        runtime=PatternRuntime(execution_id="live"),
+        llm=_ScriptedLLM([], supports_forced_tool_choice=False),
+    )
+    assert result["output"] == "Resumed."
+    assert retry.calls == [{"expression": "1"}]
+    assert [m.tool_call_id for m in restored.messages if m.role == "tool"] == ["b", "a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_live_tools_drain_before_final_or_cancel_on_stop(stop: bool) -> None:
+    started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    final_sent = asyncio.Event()
+    runtime = PatternRuntime(execution_id="drain")
+    ctx = ExecutionContext(execution_id="drain")
+    ctx.add_user_message("Calculate.")
+
+    class SlowTool(_Calculator):
+        async def run_json_async(self, args: dict[str, Any]) -> dict[str, Any]:
+            started.set()
+            try:
+                await release.wait()
+                return await super().run_json_async(args)
+            finally:
+                closed.set()
+
+    class Model:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            await anext(inputs)
+            yield ToolCall("slow", "calculator", {"expression": "1"})
+            await started.wait()
+            yield ResponseCompleted("final", "Done.")
+            final_sent.set()
+            async for event in inputs:
+                assert isinstance(event, ToolResult)
+
+    tool = SlowTool()
+    setattr(tool.metadata, "concurrency_safe", True)
+    pattern = ReActPattern(
+        use_duplex_loop=True,
+        tool_choice="auto",
+        tool_parallel_enabled=True,
+        duplex_options=DuplexOptions(model=Model()),
+    )
+    async with asyncio.timeout(5):
+        job = asyncio.create_task(
+            pattern.run(
+                context=ctx,
+                tools=[tool],
+                runtime=runtime,
+                llm=_ScriptedLLM([], supports_forced_tool_choice=False),
+            )
+        )
+        await final_sent.wait()
+        assert not job.done()
+        if stop:
+            runtime.request_interrupt("stop")
+        else:
+            release.set()
+        result = await job
+    assert closed.is_set()
+    assert result["success"] is not stop
+    if not stop:
+        assert result["output"] == "Done."
+        assert [m.role for m in ctx.messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]

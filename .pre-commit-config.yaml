@@ -79,6 +79,8 @@ repos:
           # 3.0.0, which uses PEP 695 `type` syntax that fails under
           # python_version = 3.11 and aborts the whole mypy run.
           - deprecated==1.3.1
+          # Newer rpds-py stubs require 3.12 syntax; mypy targets Python 3.11.
+          - rpds-py==0.30.0
           - google-genai==1.66.0
           - elevenlabs==2.56.0
           # Pin google-auth/google-api-core to versions that ship py.typed;

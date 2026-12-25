@@ -564,6 +564,7 @@ import type { SessionUploadedFile } from "@/lib/widget-session-upload"
 import { useI18n, type Translate } from "@/contexts/i18n-context"
 import { normalizeTimestampMs } from "@/lib/time-utils"
 import { unwrapFinalAnswerContent } from "@/lib/final-answer"
+import { parseVisualization, type VisualizationV1 } from "@/lib/visualization"
 import { normalizeCompletionOutcome, normalizeTaskCompletedMessage, type TaskCompletionOutcome } from "@/lib/task-completion"
 import { emitTaskError } from "@/lib/task-error-events"
 import { isStoppedTaskStatus, normalizeTaskStatus, type TaskStatus } from "@/lib/task-status"
@@ -918,6 +919,8 @@ interface Message {
   isOptimistic?: boolean
   /** Persisted connector result card (metadata.display === "result_card"). */
   resultCard?: ResultCardData
+  /** Trusted persisted visualization payload (metadata.display === "visualization"). */
+  visualization?: VisualizationV1 | null
 }
 
 export type TaskRuntimeExtensions = Record<string, Record<string, unknown>>
@@ -2047,6 +2050,16 @@ export function projectAppState(state: AppState, action: AppAction): AppState {
 
     case "ADD_MESSAGE": {
       const newMessage = action.payload
+      // One bubble per visualization id while the task is viewed, even when
+      // live delivery and replay carry different event ids. Text is never the
+      // identity here: distinct visualizations (and ordinary messages) may
+      // share the same fallback wording.
+      if (newMessage.visualization) {
+        const visualizationId = newMessage.visualization.id
+        if (state.messages.some(message => message.visualization?.id === visualizationId)) {
+          return state
+        }
+      }
       let messageToAdd = newMessage
       let newTraceEvents = state.traceEvents
 
@@ -4811,6 +4824,52 @@ export function AppProvider({
               addDelegatedChildTraceEvent()
               return
             }
+            // Visualization markers take a dedicated path so invalid, waiting,
+            // or hidden markers never become questions, trace events, or task
+            // completion signals.
+            if (
+              eventData.message_type === "visualization" ||
+              eventData.metadata?.display === "visualization"
+            ) {
+              const rawFallbackContent = eventData.message || eventData.content
+              if (
+                eventData.visible === false ||
+                eventData.display === "timeline" ||
+                eventData.display === "none" ||
+                eventData.metadata?.display === "timeline" ||
+                eventData.metadata?.display === "none" ||
+                typeof rawFallbackContent !== "string" ||
+                rawFallbackContent.trim().length === 0
+              ) {
+                return
+              }
+              const visualization =
+                eventType === "agent_message" &&
+                eventData.message_type === "visualization" &&
+                eventData.metadata?.display === "visualization" &&
+                (eventData.expect_response === undefined || eventData.expect_response === false) &&
+                (eventData.visible === undefined || eventData.visible === true) &&
+                (eventData.role === undefined || eventData.role === "assistant")
+                  ? parseVisualization(eventData.metadata?.visualization) ?? null
+                  : null
+              dispatch({
+                type: "ADD_MESSAGE",
+                payload: {
+                  id:
+                    stableAssistantMessageId(
+                      message.event_id || traceEventData.event_id || eventData.event_id,
+                    ) ?? generateMessageId("msg-agent"),
+                  role: "assistant",
+                  content: rawFallbackContent,
+                  rawContent: rawFallbackContent,
+                  timestamp: message.timestamp,
+                  visualization,
+                },
+              })
+              return
+            }
+            const isAgentMessage = eventType === "agent_message"
+            const isAiMessage = eventType === "ai_message"
             const rawMessageContent = eventData.message || eventData.content || ""
             const messageContent =
               typeof rawMessageContent === "string"
@@ -4826,11 +4885,9 @@ export function AppProvider({
               return
             }
             const interactions = normalizeInteractions(eventData.metadata?.interactions)
-            const interactionRequestId = typeof eventData.request_id === "string"
-              ? eventData.request_id
-              : undefined
-            const isAgentMessage = eventType === "agent_message"
-            const isAiMessage = eventType === "ai_message"
+            const interactionRequestId = typeof eventData.request_id !== "string"
+              ? undefined
+              : eventData.request_id
             const expectsUserResponse =
               isAgentMessage &&
               eventData.expect_response === true

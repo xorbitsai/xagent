@@ -161,6 +161,13 @@ export function WidgetHistoryView({
   }
 
   const composerGone = endsTheView(sendFailure) || (firstPage === "failed" && endsTheView(readFailure))
+  const seenVisualizationIds = new Set<string>()
+  const renderedMessages = messages.filter((message) => {
+    if (message.role !== "assistant" || !message.visualization) return true
+    if (seenVisualizationIds.has(message.visualization.id)) return false
+    seenVisualizationIds.add(message.visualization.id)
+    return true
+  })
   const retry = reloadOnly(readFailure) ? null : (
     <button
       type="button"
@@ -212,12 +219,13 @@ export function WidgetHistoryView({
       ) : (
         <>
           <div className="flex flex-col gap-4">
-            {messages.map((message) => (
+            {renderedMessages.map((message) => (
               <ChatMessage
                 key={message.id}
                 role={message.role}
                 content={messageContent(message)}
                 rawContent={message.role === "assistant" ? message.content : undefined}
+                visualization={message.role === "assistant" ? message.visualization : undefined}
                 showProcessView={false}
                 timestamp={message.createdAt}
               />

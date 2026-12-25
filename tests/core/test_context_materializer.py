@@ -912,3 +912,93 @@ async def test_agent_runner_supplies_workspace_resolver(tmp_path: Path) -> None:
 
     assert result["success"] is True
     assert isinstance(captured[0], WorkspaceContextReferenceResolver)
+
+
+def computer_history() -> list[dict[str, Any]]:
+    return [
+        {
+            "role": "tool",
+            "content": f"page {index}",
+            CONTEXT_REFS_KEY: [
+                ContextReference(
+                    file_ref={
+                        "file_id": f"frame-{index}",
+                        "filename": f"{index}.png",
+                        "mime_type": "image/png",
+                        "internal": True,
+                    },
+                    metadata={
+                        "computer_session_id": "session",
+                        "computer_frame_id": str(index),
+                    },
+                ).durable_dict()
+            ],
+        }
+        for index in range(3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_computer_frames_use_context_compaction_not_upload_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(context_materializer, "_MAX_CONTEXT_IMAGE_BYTES_PER_REQUEST", 1)
+    monkeypatch.setattr(context_materializer, "_DEFAULT_CONTEXT_REF_TOKEN_BUDGET", 1)
+    messages = computer_history()
+    resolver = RecordingResolver()
+    materialized = await materialize_messages(
+        llm=VisionLLM(), messages=messages, resolver=resolver
+    )
+    assert resolver.file_ids == ["frame-2", "frame-1", "frame-0"]
+    assert json.dumps(materialized).count("data:image/") == 3
+    assert all(CONTEXT_REFS_KEY in message for message in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_only_explicit_payload_rejection_reduces_frames_for_one_call(
+    streaming: bool,
+) -> None:
+    class TooLarge(Exception):
+        status_code = 413
+
+    attempts = []
+
+    class Model(VisionLLM):
+        async def chat(self, *, messages: list[dict[str, Any]], **_: Any) -> str:
+            attempts.append(json.dumps(messages))
+            if len(attempts) == 1:
+                raise TooLarge()
+            return "ok"
+
+        async def stream_chat(self, **kwargs: Any) -> Any:
+            yield StreamChunk(type=ChunkType.TOKEN, delta=await self.chat(**kwargs))
+
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    model = Model()
+    messages = computer_history()
+    call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
+    assert await call(model, messages=messages) == "ok"
+    assert await call(model, messages=messages) == "ok"
+    assert [data.count("data:image/") for data in attempts] == [3, 1, 3]
+    assert all(f"page {i}" in attempts[1] for i in range(3))
+    assert attempts[0] == attempts[2]
+
+
+@pytest.mark.asyncio
+async def test_no_stream_replay_after_first_chunk() -> None:
+    class TooLarge(Exception):
+        status_code = 413
+
+    calls = []
+
+    class Model(VisionLLM):
+        async def stream_chat(self, **kwargs: Any) -> Any:
+            calls.append(1)
+            yield StreamChunk(type=ChunkType.TOKEN, delta="started")
+            raise TooLarge()
+
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    with pytest.raises(TooLarge):
+        await runtime.run_streaming_llm_call(Model(), messages=computer_history())
+    assert calls == [1]

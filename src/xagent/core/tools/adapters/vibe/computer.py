@@ -25,10 +25,7 @@ from ....computer.schema import (
     ComputerTarget,
     NormalizedPoint,
 )
-from ....context_ref import (
-    CONTEXT_REFS_KEY,
-    SUPERSEDES_SCOPE_KEY,
-)
+from ....context_ref import CONTEXT_REFS_KEY
 from ....file_ref import (
     build_file_id_ref,
     build_workspace_file_ref,
@@ -511,18 +508,19 @@ class ComputerTool(BrowserTaskSessionMixin, AbstractBaseTool):
                 else (
                     "Private computer observation captured for frame "
                     f"{observation.frame_id}. It is model context only, not a "
-                    "user-visible image or delivered artifact. Use this exact "
-                    "frame_id for the next state-changing action. If the user "
+                    "user-visible image or delivered artifact. Only the latest "
+                    "observation supplies a valid frame_id and element IDs for actions. If the user "
                     "needs the current view as an output, call screenshot next."
                 )
             ),
         ).model_dump(mode="json", exclude_none=True)
+        # Earlier frames are evidence for reading and comparison. Only
+        # ComputerEnvironment's current frame can authorize a new action.
         result[CONTEXT_REFS_KEY] = (
             []
             if observation.metadata.get("screenshot_fresh") is False
             else [observation.screenshot.durable_dict()]
         )
-        result[SUPERSEDES_SCOPE_KEY] = f"{self.name}:{session_id}"
         return result
 
     def _publish_screenshot(

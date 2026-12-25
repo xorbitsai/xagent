@@ -330,6 +330,7 @@ async def materialize_messages(
     llm: Any,
     messages: list[dict[str, Any]],
     resolver: ContextReferenceResolver | None,
+    frame_parts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Materialize durable context refs without mutating persisted messages."""
 
@@ -374,6 +375,15 @@ async def materialize_messages(
                 return None
 
         for position in (*current_positions, *historical_positions):
+            # Internal computer captures belong to the live transcript.
+            # Apply the separate upload budgets only to ordinary attachments.
+            if _is_computer_frame(position.reference):
+                url = await resolve(position)
+                if url is not None:
+                    resolved_images[
+                        (position.message_index, position.reference_index)
+                    ] = url
+                continue
             estimated_tokens = position.reference.estimated_tokens()
             if materialized_tokens + estimated_tokens > token_budget:
                 fallback_reasons[(position.message_index, position.reference_index)] = (
@@ -467,12 +477,10 @@ async def materialize_messages(
             )
             if detail != "auto":
                 image_url["detail"] = detail
-            content_parts.append(
-                {
-                    "type": "image_url",
-                    "image_url": image_url,
-                }
-            )
+            part = {"type": "image_url", "image_url": image_url}
+            content_parts.append(part)
+            if frame_parts is not None and _is_computer_frame(reference):
+                frame_parts.append(part)
 
         if unresolved:
             fallback = "\n".join(
@@ -514,11 +522,39 @@ async def materialize_messages(
     return result
 
 
+def _is_computer_frame(reference: ContextReference) -> bool:
+    return (
+        reference.file_ref.get("internal") is True
+        and "computer_frame_id" in reference.metadata
+        and "computer_session_id" in reference.metadata
+    )
+
+
+def reduce_frames_after_rejection(
+    error: Exception, frames: list[dict[str, Any]]
+) -> bool:
+    """Reduce only this rejected provider payload. Durable messages are untouched.
+
+    These parts were created during materialization in chronological order.
+    Keep the newest screenshot and all tool text. Never replay a timeout or
+    an ambiguous failure, and do not retry an unchanged request.
+    """
+    from .model.chat.basic.call_boundary import is_payload_too_large
+
+    if len(frames) < 2 or not is_payload_too_large(error):
+        return False
+    for part in frames[:-1]:
+        part.clear()
+        part.update(type="text", text="[Earlier screenshot omitted after HTTP 413.]")
+    return True
+
+
 async def materialize_llm_kwargs(
     *,
     llm: Any,
     kwargs: dict[str, Any],
     resolver: ContextReferenceResolver | None,
+    frame_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     messages = kwargs.get("messages")
     if not isinstance(messages, list):
@@ -528,5 +564,6 @@ async def materialize_llm_kwargs(
         llm=llm,
         messages=messages,
         resolver=resolver,
+        frame_parts=frame_parts,
     )
     return materialized

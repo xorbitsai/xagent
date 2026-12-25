@@ -28,7 +28,6 @@ _MIME_SUFFIXES = {
     "image/png": ".png",
     "image/webp": ".webp",
 }
-_DEFAULT_RETENTION = 40
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _EXECUTION_RETENTION_POLICY = "execution"
 _INCOMPLETE_FILE_GRACE_SECONDS = 5 * 60
@@ -49,9 +48,9 @@ class ObservationStore:
     """Persist immutable screenshots as task-workspace FileRefs.
 
     ``save_screenshot`` offloads blocking disk and workspace registration from
-    the event loop. A bounded per-session retention window keeps old durable
-    references safe to persist while allowing their image bytes to expire and
-    fall back to the reference's text description.
+    the event loop. Keep frames for the execution by default: the active
+    context and compaction checkpoints may still reference old screenshots.
+    Callers can explicitly opt into bounded file retention.
     """
 
     def __init__(
@@ -76,7 +75,7 @@ class ObservationStore:
         if max_image_bytes < 1:
             raise ValueError("max_image_bytes must be positive")
         self.workspace = workspace
-        self.retention = _DEFAULT_RETENTION if retention is None else retention
+        self.retention = retention
         self.max_image_bytes = max_image_bytes
         workspace_temp = Path(workspace.temp_dir).resolve()
         # The reserved hidden parent keeps a just-published frame out of
@@ -294,6 +293,8 @@ class ObservationStore:
                             exc_info=True,
                         )
                 continue
+            if self.retention is None:
+                continue
             try:
                 path_stat = path.stat()
             except OSError:
@@ -301,6 +302,8 @@ class ObservationStore:
                 continue
             if stat.S_ISREG(path_stat.st_mode):
                 entries.append((path_stat.st_mtime_ns, path.name, path))
+        if self.retention is None:
+            return
         entries.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
         frames = [entry[2] for entry in entries]
         ordered_frames = [keep, *(frame for frame in frames if frame != keep)]

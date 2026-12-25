@@ -30,6 +30,7 @@ from ..agent.trace import (
 from ..context_materializer import (
     ContextReferenceResolver,
     materialize_llm_kwargs,
+    reduce_frames_after_rejection,
 )
 from ..guardrails.output import (
     BLOCKED_OUTPUT,
@@ -802,11 +803,23 @@ class PatternRuntime:
         :meth:`request_llm_preempt` is called while it runs.
         """
 
+        frames: list[dict[str, Any]] = []
         kwargs = await materialize_llm_kwargs(
             llm=llm,
             kwargs=budget_llm_kwargs(kwargs),
             resolver=self.context_ref_resolver,
+            frame_parts=frames,
         )
+        try:
+            return await self._send_llm_call(llm, kwargs, preemptible)
+        except Exception as exc:
+            if not reduce_frames_after_rejection(exc, frames):
+                raise
+        return await self._send_llm_call(llm, kwargs, preemptible)
+
+    async def _send_llm_call(
+        self, llm: Any, kwargs: dict[str, Any], preemptible: bool
+    ) -> Any:
         # Setup may yield before a provider task exists for cancellation.
         if await self._before_work_call():
             raise LLMCallInterrupted(
@@ -1005,10 +1018,12 @@ class PatternRuntime:
         stream_chat = getattr(llm, "stream_chat", None)
         if not callable(stream_chat) or not self._has_native_stream_chat(llm):
             return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
+        frames: list[dict[str, Any]] = []
         kwargs = await materialize_llm_kwargs(
             llm=llm,
             kwargs=budget_llm_kwargs(kwargs),
             resolver=self.context_ref_resolver,
+            frame_parts=frames,
         )
         if await self._before_work_call():
             raise LLMCallInterrupted(
@@ -1019,7 +1034,10 @@ class PatternRuntime:
 
         sample = inference_diagnostics.start("llm")
 
+        started = False
+
         async def consume_stream() -> Any:
+            nonlocal started
             content_parts: list[str] = []
             tool_call_chunks: dict[int, dict[str, Any]] = {}
             usage_payload: dict[str, Any] = {}
@@ -1039,6 +1057,7 @@ class PatternRuntime:
                     await asyncio.sleep(0)
                     await self._raise_if_interrupted("interrupted during LLM stream")
                     self._raise_for_stream_error(chunk)
+                    started = True
                     is_protocol_error = (
                         callable(getattr(chunk, "is_protocol_error", None))
                         and chunk.is_protocol_error()
@@ -1167,7 +1186,21 @@ class PatternRuntime:
                 return stamp_stream_markers({"content": content, **provider_payload})
             return content
 
-        task: asyncio.Future[Any] = self._cache_session.create_task(consume_stream())
+        async def send_stream() -> Any:
+            try:
+                return await consume_stream()
+            except Exception as exc:
+                if started or not reduce_frames_after_rejection(exc, frames):
+                    raise
+            if await self._before_work_call():
+                raise LLMCallInterrupted(
+                    self.interrupt_reason or "interrupted before LLM stream retry"
+                )
+            if preemptible:
+                self._raise_if_live_input_pending()
+            return await consume_stream()
+
+        task: asyncio.Future[Any] = self._cache_session.create_task(send_stream())
         self._active_llm_tasks.add(task)
         if preemptible:
             self._preemptible_llm_tasks.add(task)
@@ -1235,6 +1268,17 @@ class PatternRuntime:
         chunk_type = getattr(chunk, "type", None)
         is_error = callable(getattr(chunk, "is_error", None)) and chunk.is_error()
         if chunk_type == ChunkType.ERROR or is_error:
+            # Unguarded adapters may report a rejection as the first chunk.
+            # Keep the status without exposing the raw provider exception.
+            from ..model.chat.basic.call_boundary import (
+                INVALID_REQUEST,
+                ProviderCallError,
+                is_payload_too_large,
+            )
+
+            raw = getattr(chunk, "raw", None)
+            if isinstance(raw, BaseException) and is_payload_too_large(raw):
+                raise ProviderCallError(INVALID_REQUEST, payload_too_large=True)
             raise RuntimeError(getattr(chunk, "content", "") or "LLM stream failed")
 
     def _chunk_text_delta(self, chunk: Any) -> str:

@@ -1413,7 +1413,7 @@ def test_compact_with_llm_omits_tool_notice_without_tool_results() -> None:
 def test_compact_with_llm_excludes_superseded_tool_results_from_notice() -> None:
     """A superseded observation lost its raw result before compaction ran.
 
-    ``ComputerTool`` stamps a supersedes scope on every result, so counting
+    Legacy computer results can carry a supersedes scope, so counting
     superseded messages would report a whole browser session as dropped
     evidence when only the newest observation actually carried any.
     """

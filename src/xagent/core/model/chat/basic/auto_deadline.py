@@ -1,4 +1,4 @@
-"""Wall-clock deadline for a configured Auto call that can fail over (#4246).
+"""Wall-clock deadline for every configured Auto call (#4246).
 
 Nothing else bounds how long one model call runs. The provider timeout is per
 read, so a model that answers slowly never trips it. The retry loop's own

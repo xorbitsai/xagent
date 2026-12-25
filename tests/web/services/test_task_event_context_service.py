@@ -1027,8 +1027,11 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
 
 
 @pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("case", ["serial", "concurrent", "settled", "cancelled"])
 @pytest.mark.asyncio
-async def test_compact_covers_backfilled_result_but_not_later_work(canonical, prior):
+async def test_compact_covers_backfilled_result_but_not_later_work(
+    canonical, prior, case
+):
     from tests.web.services.test_execution_event_read_contract import compact_event
     from xagent.core.agent.pattern.react.react import ReActPattern
     from xagent.web.tracing import ExecutionEventTraceAdapter
@@ -1043,11 +1046,36 @@ async def test_compact_covers_backfilled_result_but_not_later_work(canonical, pr
             context.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = (
                 load_task_event_context(db, task_id).watermark
             )
+        pattern = ReActPattern()
+        call = {"name": "search", "id": "a", "tool_attempt_id": "a"}
+        sibling = {"name": "search", "id": "c", "tool_attempt_id": "c"}
         tool(db, task_id, "first", "a")
+        if case == "concurrent":
+            tool(db, task_id, "first", "c")
+            tool(db, task_id, "first", "c", kind="tool_execution_end", result="early")
+        if case == "settled":
+            fact(
+                db,
+                task_id,
+                "tool_execution_end",
+                "waiting",
+                {
+                    "data": {
+                        "result": {"status": "waiting_for_user"},
+                        "tool_name": "search",
+                        "tool_call_id": "a",
+                    }
+                },
+                tool_attempt_id="a",
+                assistant_message_id="first",
+                scope_id="root",
+            )
         tool(db, task_id, "first", "a", kind="tool_execution_end", result="done")
-        ReActPattern()._backfill_result(
-            {"name": "search", "id": "a", "tool_attempt_id": "a"}, "done", context
-        )
+        pattern._backfill_result(call, "done", context)
+        if case == "concurrent":
+            pattern._backfill_result(sibling, "early", context)
+        if case == "cancelled":
+            pattern._cancel_tool_calls([sibling], context, reason="invalid question")
         data = context.compact_with_llm_response({"content": "Finished a."}).metadata
         tool(db, task_id, "later", "b")
         tool(db, task_id, "later", "b", kind="tool_execution_end", result="new")

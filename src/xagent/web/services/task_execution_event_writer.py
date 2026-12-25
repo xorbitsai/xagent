@@ -18,7 +18,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from ...core.agent.context.execution import (
     COMPACT_SUMMARY_METADATA_KEY,
-    COMPACT_TOOL_ATTEMPT_KEY,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     COMPACT_WATERMARK_METADATA_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
 )
@@ -419,8 +419,8 @@ def compact_transcript_event_watermark(
         if anchor is None:
             raise ValueError("Native model context watermark has no root event")
     summary = data.get(COMPACT_SUMMARY_METADATA_KEY)
-    attempt = data.get(COMPACT_TOOL_ATTEMPT_KEY)
-    if attempt and isinstance(summary, str) and summary.strip():
+    attempts = data.get(COMPACT_TOOL_ATTEMPTS_KEY)
+    if attempts and isinstance(summary, str) and summary.strip():
         # The setup snapshot predates this turn and can be empty on turn one.
         # A missing terminal fact cannot justify advancing its coverage.
         outcome = db.execute(
@@ -428,12 +428,14 @@ def compact_transcript_event_watermark(
             .where(
                 TaskExecutionEvent.task_id == task_id,
                 TaskExecutionEvent.scope_id == "root",
-                TaskExecutionEvent.tool_attempt_id == attempt,
+                TaskExecutionEvent.tool_attempt_id.in_(attempts),
                 TaskExecutionEvent.kind.in_(
                     ("tool_execution_end", "tool_execution_failed")
                 ),
             )
-            .order_by(TaskExecutionEvent.sequence)
+            # Completion order can differ from backfill order. A resumed
+            # settlement also supersedes the initial waiting outcome.
+            .order_by(TaskExecutionEvent.sequence.desc())
             .limit(1)
         ).first()
         if outcome is not None and (

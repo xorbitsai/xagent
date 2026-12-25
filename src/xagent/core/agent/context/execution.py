@@ -150,7 +150,7 @@ SPILL_REGISTRY_MAX_RECORDS = 64
 TRANSCRIPT_WATERMARK_METADATA_KEY = "transcript_watermark"
 # Explicit root event-history prefix; never a legacy transcript row id.
 MODEL_CONTEXT_WATERMARK_METADATA_KEY = "model_context_watermark"
-COMPACT_TOOL_ATTEMPT_KEY = "compact_tool_attempt_id"
+COMPACT_TOOL_ATTEMPTS_KEY = "compact_tool_attempt_ids"
 # Wire name: ``to_dict`` writes ``self.metadata`` unfiltered, so renaming this
 # strands every checkpoint written before the rename, and request_context keys
 # reach this dict verbatim, which is why AgentRunner refuses this one there.
@@ -1990,7 +1990,7 @@ class ExecutionContext:
         child_metadata = dict(self.metadata)
         child_metadata.pop(ACCEPTED_TURN_IDS_METADATA_KEY, None)
         child_metadata.pop(MODEL_CONTEXT_WATERMARK_METADATA_KEY, None)
-        child_metadata.pop(COMPACT_TOOL_ATTEMPT_KEY, None)
+        child_metadata.pop(COMPACT_TOOL_ATTEMPTS_KEY, None)
         if metadata:
             child_metadata.update(metadata)
         if task:
@@ -2522,8 +2522,8 @@ class ExecutionContext:
                 ],
             },
         )
-        if attempt := self.metadata.get(COMPACT_TOOL_ATTEMPT_KEY):
-            result.metadata[COMPACT_TOOL_ATTEMPT_KEY] = attempt
+        if attempts := self.metadata.get(COMPACT_TOOL_ATTEMPTS_KEY):
+            result.metadata[COMPACT_TOOL_ATTEMPTS_KEY] = list(attempts)
         event_watermark = self.metadata.get(MODEL_CONTEXT_WATERMARK_METADATA_KEY)
         if event_watermark is not None:
             result.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = dict(

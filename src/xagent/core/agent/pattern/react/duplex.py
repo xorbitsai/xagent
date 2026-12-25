@@ -31,6 +31,7 @@ from ....model.duplex.events import (
 from ....model.duplex.session import DuplexSession
 from ....model.tts.base import BaseTTS
 from ...context.execution import ExecutionContext
+from ...result import tool_result_succeeded
 from ...runtime import PatternRuntime
 
 
@@ -87,7 +88,7 @@ class DuplexRun(AsyncExitStack):
         for message in self.context.messages[start:]:
             if message.role == "tool" and message.tool_call_id:
                 result = message.metadata.get("raw_result")
-                failed = isinstance(result, dict) and result.get("success") is False
+                failed = not tool_result_succeeded(result)
                 await self.session.send(
                     ToolResult(message.tool_call_id, message.content, failed)
                 )
@@ -113,6 +114,7 @@ class DuplexRun(AsyncExitStack):
                     return event.response
             raise EOFError("Chat adapter returned no response")
 
+        await self.runtime.admit_duplex_request()
         if self.session is None:
             messages = request["messages"]
             config = SessionConfig(
@@ -170,6 +172,7 @@ class DuplexRun(AsyncExitStack):
                 )
             if usage and "usage" not in response:
                 response = {**response, "usage": usage}
+            self.runtime.record_duplex_usage(response, model)
             return response
 
     async def finish(self, result: dict[str, Any]) -> None:

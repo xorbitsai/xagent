@@ -57,7 +57,7 @@ from ..model.chat.stream_progress import (
     NO_PAYLOAD_STREAM_FALLBACK,
     STREAM_ABORTED_KEY,
 )
-from ..model.chat.token_context import extract_cached_input_tokens
+from ..model.chat.token_context import add_token_usage, extract_cached_input_tokens
 from ..model.chat.tool_protocol import TOOL_PROTOCOL_ERROR_KEY
 from ..model.chat.types import ChunkType
 from ..model.duplex.session import Decision, DuplexSession
@@ -793,9 +793,26 @@ class PatternRuntime:
             return False
         return True
 
+    async def admit_duplex_request(self) -> None:
+        """Apply the normal quota and stop checks before opening or sending."""
+        if await self._before_work_call():
+            raise LLMCallInterrupted(self.interrupt_reason or "interrupted")
+
+    def record_duplex_usage(self, response: Any, model: Any) -> None:
+        """Native adapters report usage here instead of charging via BaseLLM."""
+        usage = self._extract_token_usage(response)
+        if usage:
+            add_token_usage(
+                *usage,
+                model=getattr(model, "model_name", type(model).__name__),
+                model_id=str(getattr(model, "model_id", "") or ""),
+                call_type="stream_chat",
+                cached_input_tokens=self._extract_cached_tokens(response),
+            )
+
     async def await_duplex_decision(self, session: DuplexSession) -> Decision:
         """Make a blocked decision cancellable through the normal stop path."""
-        if await self._before_work_call():
+        if self._interrupt_requested:
             raise LLMCallInterrupted(self.interrupt_reason or "interrupted")
         task = asyncio.create_task(session.decision())
         self._active_llm_tasks.add(task)

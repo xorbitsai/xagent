@@ -1,0 +1,71 @@
+# Duplex inference in ReAct
+
+The opt-in path reuses the existing ReAct loop. Only the inference boundary
+changes. The default remains off. For a direct Core execution with a normal
+chat provider, construct the pattern with `ReActPattern(use_duplex_loop=True)`.
+The same flag on `AgentExecutionConfig` applies to the direct ReAct pattern.
+
+## Connecting a model
+
+```python
+from xagent.core.agent import ReActPattern
+from xagent.core.agent.pattern.react.duplex import DuplexOptions
+
+pattern = ReActPattern(
+    use_duplex_loop=True,
+    duplex_options=DuplexOptions(
+        model=duplex_model,
+        emit=consume_media,
+        on_open=attach_session,
+    ),
+)
+result = await pattern.run(context=context, tools=tools, llm=chat_model)
+```
+
+The host still supplies its regular chat model for prompt preparation, routing
+and auxiliary ReAct calls such as protocol repair. Leave `model` unset to run
+normal chat inference. No native service or credentials are bundled. The
+executable mock in `tests/core/agent/test_react_duplex.py` exercises a tool,
+new input during execution, and the result on a single model stream.
+
+- A native adapter implements `DuplexModel.stream(inputs, config)` as an async
+  generator. Initialize from the prepared history and instructions once. The
+  first and subsequent `Generate` events contain the current prepared request,
+  including allowed tools. Treat it as a snapshot, not additional messages.
+- The host's async `on_open` callback attaches the session and returns promptly.
+  A producer can then await `session.send(event)`. Supply stable input IDs and
+  session-relative monotonic timestamps. Audio is mono S16LE PCM. Image frames
+  are ephemeral previews and grant no desktop action authority.
+- Use the runner's normal admission path for durable user messages. An adapter
+  receiving direct media or text must return a final `InputTranscript` with
+  the same input ID to include it in history. Deltas, external notifications
+  and raw media are transient. The host owns access control for the optional
+  media sink. It receives live model output before a final answer is committed.
+- Emit one decision per step. Use a complete `ToolCall` for a standalone action,
+  or a `ResponseCompleted` carrying the entire chat envelope for a batch. Do
+  not emit both for the same action. Use session-unique IDs. Include the full
+  text in the decision. The reader delivers media concurrently, but only
+  ReAct commits decisions and advances tool checkpoints.
+- Report incremental `Usage` before the decision or supply the aggregate in the
+  response. The aggregate takes precedence. ReAct charges native usage once.
+  The chat provider continues to own ordinary chat metering.
+- On interruption emit `ResponseInterrupted` and tag late events with the same
+  response ID, including tool calls. Close provider resources in a finally
+  block. Task cancellation uses the normal runtime stop path. A blocked input
+  producer waits for capacity. Overflow of the bounded decision channel fails
+  the stream rather than silently dropping a tool call.
+
+## Ordinary chat and recovery
+
+The chat adapter uses a fresh generator per prepared request, preserving
+the existing streaming callbacks, preemption, retries and tool batch order.
+An optional `utterance` and `asr` transcribe one complete input before the
+loop. Supplying `tts` and `emit` synthesizes the completed text answer.
+This path does not provide continuous audiovisual inference.
+
+Only committed text, tool calls, observations and existing provider metadata
+are recoverable. Checkpoints without an execution mode select legacy behavior.
+A duplex checkpoint restores the duplex path even if the rollout flag changed.
+The host must supply the same native or chat mode at resume. Do not resubmit
+a recorded utterance on resume. Disable new duplex starts and drain existing
+executions on compatible workers before rolling back to an older binary.

@@ -2630,8 +2630,8 @@ async def test_dag_pattern_streams_overall_completion_not_step_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dag_child_react_repeated_decision_can_finalize() -> None:
-    class RepeatedDecisionLLM:
+async def test_dag_child_react_can_finalize_after_repeated_calls() -> None:
+    class SequentialToolLLM:
         def __init__(self) -> None:
             self.calls: list[dict[str, Any]] = []
             self.tool_call_count = 0
@@ -2640,25 +2640,7 @@ async def test_dag_child_react_repeated_decision_can_finalize() -> None:
             self.calls.append(kwargs)
             if has_tool(kwargs, DAG_COMPLETION_TOOL_NAME):
                 return default_completion_assessment_response(kwargs)
-            if has_tool(kwargs, "react_decision"):
-                return {
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "decision_1",
-                            "function": {
-                                "name": "react_decision",
-                                "arguments": json.dumps(
-                                    {
-                                        "action": "final_answer",
-                                        "reason": "Enough repeated tool results.",
-                                    }
-                                ),
-                            },
-                        }
-                    ],
-                }
-            if len(kwargs.get("tools") or []) == 1 and has_tool(kwargs, "final_answer"):
+            if self.tool_call_count == 4:
                 return {
                     "content": "",
                     "tool_calls": [
@@ -2678,10 +2660,6 @@ async def test_dag_child_react_repeated_decision_can_finalize() -> None:
                 }
 
             self.tool_call_count += 1
-            if self.tool_call_count > 4:
-                raise AssertionError(
-                    "expected repeated decision final step before another tool call"
-                )
             return {
                 "content": "",
                 "tool_calls": [
@@ -2697,7 +2675,7 @@ async def test_dag_child_react_repeated_decision_can_finalize() -> None:
                 ],
             }
 
-    llm = RepeatedDecisionLLM()
+    llm = SequentialToolLLM()
     pattern = DAGPattern(
         lambda **_: build_plan(
             PlanStep(
@@ -2708,12 +2686,12 @@ async def test_dag_child_react_repeated_decision_can_finalize() -> None:
         ),
         react_max_iterations=6,
     )
-    context = ExecutionContext(execution_id="dag-repeated-decision")
+    context = ExecutionContext(execution_id="dag-sequential-tools")
     context.add_user_message("Use DAG and calculate.")
     tool = FakeTool()
     outbound = OutboundCollector()
     runtime = PatternRuntime(
-        execution_id="dag-repeated-decision",
+        execution_id="dag-sequential-tools",
         outbound_message_handler=outbound,
     )
 
@@ -2722,14 +2700,7 @@ async def test_dag_child_react_repeated_decision_can_finalize() -> None:
     assert result["success"] is True
     assert result["output"] == "DAG child answer."
     assert len(tool.calls) == 4
-    assert len(llm.calls) == 7
-    assert [schema["function"]["name"] for schema in llm.calls[4]["tools"]] == [
-        "react_decision"
-    ]
-    assert [schema["function"]["name"] for schema in llm.calls[5]["tools"]] == [
-        "final_answer"
-    ]
-    assert llm.calls[5]["tool_choice"] == "required"
+    assert len(llm.calls) == 6
     assert [event["type"] for event in outbound.events] == [
         "final_answer_start",
         "final_answer_delta",

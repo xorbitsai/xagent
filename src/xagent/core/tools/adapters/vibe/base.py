@@ -98,8 +98,8 @@ class ToolMetadata(BaseModel):
     # or ``"custom_api"`` (a user-defined Custom API), or ``None`` when the
     # tool has no connector origin. The same name can exist in both kinds.
     source_kind: Optional[str] = None
-    # Optional logical group used by generic agent-control heuristics that
-    # should treat related tools as one repeated action stream.
+    # Retained for adapter compatibility. ReAct no longer groups calls
+    # to trigger separate repetition decisions.
     decision_group: Optional[str] = None
     # Host-built account identity of this connector's authorization; opaque to
     # core and shown only beside the source in the connector inventory.

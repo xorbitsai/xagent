@@ -23,8 +23,6 @@ _IDLE = {"pending_tool_calls": []}
 
 def _pattern(**kwargs: Any):
     pattern = make_react(
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
         **kwargs,
     )
     pattern.task_text = "t"

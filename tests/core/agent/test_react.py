@@ -436,27 +436,6 @@ class FakeInPlaceTraceSanitizingTool(FakeTraceSanitizingTool):
         return args
 
 
-class FakeGroupedTool:
-    def __init__(self, name: str, category: str) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-        class Metadata:
-            description = "Run grouped work."
-
-        self.metadata = Metadata()
-        self.metadata.name = name
-        self.metadata.category = category
-
-    def args_type(self) -> type[BaseModel]:
-        return SearchArgs
-
-    async def run_json_async(self, args: dict[str, Any]) -> Any:
-        self.calls.append(args)
-        return {
-            "results": [{"title": self.metadata.name, "link": "https://example.com"}]
-        }
-
-
 class FakeBrowserNavigateTool:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -1105,78 +1084,6 @@ class StreamingAnswerThenWorkToolLLM:
                 }
             ],
         )
-        yield StreamChunk(type=ChunkType.END)
-
-
-class StreamingRepeatedGuardFinalAnswerLLM:
-    def __init__(self) -> None:
-        self.stream_calls: list[dict[str, Any]] = []
-
-    async def chat(self, **kwargs: Any) -> Any:
-        raise AssertionError("streaming repeated guard path should not call chat()")
-
-    async def stream_chat(self, **kwargs: Any) -> Any:
-        self.stream_calls.append(kwargs)
-        call_index = len(self.stream_calls) - 1
-        if call_index == 0:
-            yield StreamChunk(
-                type=ChunkType.TOOL_CALL,
-                tool_calls=[
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news","count":10}',
-                        },
-                    }
-                ],
-            )
-        elif call_index == 1:
-            yield StreamChunk(
-                type=ChunkType.TOOL_CALL,
-                tool_calls=[
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news latest","count":5}',
-                        },
-                    }
-                ],
-            )
-        elif call_index == 2:
-            yield StreamChunk(
-                type=ChunkType.TOOL_CALL,
-                tool_calls=[
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"已有搜索结果足够回答。",'
-                                '"missing_verification":"None"}'
-                            ),
-                        },
-                    }
-                ],
-            )
-        else:
-            yield StreamChunk(
-                type=ChunkType.TOOL_CALL,
-                tool_calls=[
-                    {
-                        "id": "call_final",
-                        "function": {
-                            "name": "final_answer",
-                            "arguments": (
-                                '{"response_language":"English",'
-                                '"answer":"Fallback answer."}'
-                            ),
-                        },
-                    }
-                ],
-            )
         yield StreamChunk(type=ChunkType.END)
 
 
@@ -3406,823 +3313,6 @@ async def test_react_pattern_finalizes_with_completion_evidence() -> None:
 
 
 @pytest.mark.asyncio
-async def test_react_pattern_uses_decision_for_repeated_tools() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"已有结果足够回答。"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("可以基于已有搜索结果回答。", "Simplified Chinese"),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=3,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    tool = FakeSearchTool()
-    context = ExecutionContext()
-    context.add_user_message("最近 AI 新闻")
-
-    result = await pattern.run(context=context, tools=[tool], llm=llm)
-
-    assert result["success"] is True
-    assert result["response"] == "可以基于已有搜索结果回答。"
-    assert len(llm.calls) == 4
-    assert len(tool.calls) == 2
-    tool_names = [schema["function"]["name"] for schema in llm.calls[2]["tools"]]
-    assert tool_names == ["react_decision"]
-    decision_prompt = llm.calls[2]["messages"][-1]["content"]
-    assert "Latest user request text" in decision_prompt
-    assert "最近 AI 新闻" in decision_prompt
-    assert "Do not put user-facing final answer text in this decision" in (
-        decision_prompt
-    )
-    assert "private observations are evidence for reasoning" in decision_prompt
-    assert "requested computer screenshot" in decision_prompt
-    assert "artifact, file_ref, or markdown_link" in decision_prompt
-    assert "future tool action" in decision_prompt
-    assert "response_language" not in decision_prompt
-    decision_schema = llm.calls[2]["tools"][0]["function"]["parameters"]
-    assert "response_language" not in decision_schema["properties"]
-    assert "response_language" not in decision_schema["required"]
-    assert [schema["function"]["name"] for schema in llm.calls[3]["tools"]] == [
-        "final_answer"
-    ]
-    final_prompt = "\n".join(
-        str(message.get("content") or "") for message in llm.calls[3]["messages"]
-    )
-    assert "Completion assessment JSON" not in final_prompt
-    assert pattern.pending_tool_calls == []
-
-
-def test_react_repeated_decision_anchors_latest_user_text_not_cached_task() -> None:
-    pattern = ReActPattern()
-    pattern.task_text = "search AI news"
-    context = ExecutionContext()
-    context.add_user_message("search AI news")
-    tail = "TAIL_SHOULD_NOT_BE_IN_LANGUAGE_ANCHOR"
-    context.add_user_message(f"请用简体中文回答 {'x' * 430}{tail}")
-
-    messages = pattern._messages_for_repeated_tool_decision(
-        context,
-        {
-            "tool_name": "zhipu_web_search",
-            "latest_tool_name": "zhipu_web_search",
-            "consecutive_tool_calls": 2,
-        },
-    )
-
-    prompt = messages[-1]["content"]
-    anchor_start = prompt.index("Latest user request text")
-    anchor_end = prompt.index("Use this as the controlling request", anchor_start)
-    anchor = prompt[anchor_start:anchor_end]
-    assert "请用简体中文回答" in anchor
-    assert "search AI news" not in anchor
-    assert "... [truncated]" in anchor
-    assert tail not in anchor
-    assert "response_language" not in prompt
-
-
-@pytest.mark.asyncio
-async def test_react_repeated_decision_drains_current_tool_call_batch() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":10}',
-                        },
-                    },
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"OpenAI news May 2026","count":5}',
-                        },
-                    },
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"The current batch is enough.",'
-                                '"supported_findings":["Both searches completed."],'
-                                '"missing_verification":""}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("Both pending searches were executed."),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=3,
-        repeated_tool_decision_after_consecutive_tool_calls=1,
-    )
-    tool = FakeSearchTool()
-    context = ExecutionContext()
-    context.add_user_message("最近 AI 新闻")
-
-    result = await pattern.run(context=context, tools=[tool], llm=llm)
-
-    assert result["success"] is True
-    assert result["response"] == "Both pending searches were executed."
-    assert len(tool.calls) == 2
-    assert len(llm.calls) == 3
-    tool_result_ids = [
-        message.tool_call_id
-        for message in context.messages
-        if message.role == "tool"
-        and (message.metadata or {}).get("tool_name") == "zhipu_web_search"
-    ]
-    assert tool_result_ids[-2:] == ["search_1", "search_2"]
-    tool_names = [schema["function"]["name"] for schema in llm.calls[1]["tools"]]
-    assert tool_names == ["react_decision"]
-    assert [schema["function"]["name"] for schema in llm.calls[2]["tools"]] == [
-        "final_answer"
-    ]
-    final_prompt = "\n".join(
-        str(message.get("content") or "") for message in llm.calls[2]["messages"]
-    )
-    assert "Both searches completed." in final_prompt
-    assert "constrain only interpretive or causal claims" in final_prompt
-    assert "not an exhaustive list of source facts or requested records" in final_prompt
-    assert "report every requested item" in final_prompt
-    assert "answer-scope ceiling" not in final_prompt
-    assert pattern.pending_tool_calls == []
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_uses_decision_after_cross_tool_attempts() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "failed_1",
-                        "function": {
-                            "name": "failing_result",
-                            "arguments": '{"input":"bad image ref"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"Vadim Nicolai xinference","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "browser_1",
-                        "function": {
-                            "name": "browser_navigate",
-                            "arguments": '{"url":"https://example.com/profile"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"Enough cross-tool attempts."}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("已有跨工具结果，直接回答。", "Simplified Chinese"),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=4,
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=3,
-    )
-    search_tool = FakeSearchTool()
-    browser_tool = FakeBrowserNavigateTool()
-    context = ExecutionContext()
-    context.add_user_message("判断这封邮件是不是广撒网")
-
-    result = await pattern.run(
-        context=context,
-        tools=[FailingResultTool(), search_tool, browser_tool],
-        llm=llm,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "已有跨工具结果，直接回答。"
-    assert len(llm.calls) == 5
-    assert len(search_tool.calls) == 1
-    assert len(browser_tool.calls) == 1
-    tool_names = [schema["function"]["name"] for schema in llm.calls[3]["tools"]]
-    assert tool_names == ["react_decision"]
-    decision_prompt = llm.calls[3]["messages"][-1]["content"]
-    assert "3 consecutive work-tool calls without a final answer" in decision_prompt
-    assert "latest work tool was browser_navigate" in decision_prompt
-    assert [schema["function"]["name"] for schema in llm.calls[4]["tools"]] == [
-        "final_answer"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_uses_decision_after_tool_group_successes() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "search_source",
-                            "arguments": '{"query":"AirPods 4 charging port"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "fetch_1",
-                        "function": {
-                            "name": "fetch_source",
-                            "arguments": '{"query":"Apple AirPods 4 page"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "search_source",
-                            "arguments": '{"query":"AirPods 4 USB-C"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"Enough web research."}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("AirPods 4 uses USB-C."),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=4,
-        repeated_tool_decision_after_consecutive_tool_calls=3,
-        repeated_tool_decision_after_consecutive_work_tool_calls=10,
-    )
-    search_tool = FakeGroupedTool("search_source", "research")
-    fetch_tool = FakeGroupedTool("fetch_source", "research")
-    context = ExecutionContext()
-    context.add_user_message("airpods 4 是什么接口")
-
-    result = await pattern.run(
-        context=context,
-        tools=[search_tool, fetch_tool],
-        llm=llm,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "AirPods 4 uses USB-C."
-    assert len(llm.calls) == 5
-    assert len(search_tool.calls) == 2
-    assert len(fetch_tool.calls) == 1
-    tool_names = [schema["function"]["name"] for schema in llm.calls[3]["tools"]]
-    assert tool_names == ["react_decision"]
-    decision_prompt = llm.calls[3]["messages"][-1]["content"]
-    assert (
-        "3 consecutive successful calls in the research tool group" in decision_prompt
-    )
-    assert "latest tool was search_source" in decision_prompt
-    assert [schema["function"]["name"] for schema in llm.calls[4]["tools"]] == [
-        "final_answer"
-    ]
-    assert pattern.pending_tool_calls == []
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_accepts_legacy_auto_reroute_kwarg() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"已有结果足够回答。"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("可以基于已有搜索结果回答。", "Simplified Chinese"),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=3,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    tool = FakeSearchTool()
-    context = ExecutionContext()
-    context.add_user_message("最近 AI 新闻")
-
-    result = await pattern.run(
-        context=context,
-        tools=[tool],
-        llm=llm,
-        allow_auto_reroute=True,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "可以基于已有搜索结果回答。"
-    assert len(llm.calls) == 4
-    assert len(tool.calls) == 2
-    next_tool_names = [
-        tool_schema["function"]["name"] for tool_schema in llm.calls[2]["tools"]
-    ]
-    assert next_tool_names == ["react_decision"]
-    assert (
-        "action must be final_answer or tool_call"
-        in (llm.calls[2]["messages"][-1]["content"])
-    )
-    assert llm.calls[2]["tool_choice"] == "required"
-    assert [schema["function"]["name"] for schema in llm.calls[3]["tools"]] == [
-        "final_answer"
-    ]
-    assert pattern.repeated_tool_decision is None
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_repeated_guard_can_switch_to_non_repeated_tool() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"Google AI news May 2026","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"tool_call",'
-                                '"reason":"Need to write the output file.",'
-                                '"missing_verification":"write summarized search results"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "write_1",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": (
-                                '{"file_path":"ai_news.md",'
-                                '"content":"summarized search results"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "final_1",
-                        "function": {
-                            "name": "final_answer",
-                            "arguments": (
-                                '{"response_language":"Simplified Chinese",'
-                                '"answer":"搜索后已写入文件。"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=5,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    search_tool = FakeSearchTool()
-    write_tool = FakeWriteFileTool()
-    context = ExecutionContext()
-    context.add_user_message("最近 AI 新闻")
-
-    result = await pattern.run(
-        context=context,
-        tools=[search_tool, write_tool],
-        llm=llm,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "搜索后已写入文件。"
-    assert len(search_tool.calls) == 2
-    assert len(write_tool.calls) == 1
-    assert len(llm.calls) == 5
-    decision_tool_names = [
-        schema["function"]["name"] for schema in llm.calls[2]["tools"]
-    ]
-    assert decision_tool_names == ["react_decision"]
-    normal_tool_names = [schema["function"]["name"] for schema in llm.calls[3]["tools"]]
-    assert "zhipu_web_search" in normal_tool_names
-    assert "write_file" in normal_tool_names
-    assert "write summarized search results" in "\n".join(
-        str(message.get("content") or "") for message in llm.calls[3]["messages"]
-    )
-    final_tool_names = [schema["function"]["name"] for schema in llm.calls[4]["tools"]]
-    assert "final_answer" in final_tool_names
-    assert "react_decision" not in final_tool_names
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_repeated_guard_can_fire_twice_in_single_run() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"AI news May 2026","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"Google AI news May 2026","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"tool_call",'
-                                '"reason":"Need one more source.",'
-                                '"missing_verification":"official source"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_3",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": (
-                                '{"query":"OpenAI news May 2026 official","count":3}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_2",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"final_answer",'
-                                '"reason":"Now enough sources."}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            final_answer_response("第三次搜索后信息足够。", "Simplified Chinese"),
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=5,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    tool = FakeSearchTool()
-    context = ExecutionContext()
-    context.add_user_message("最近 AI 新闻")
-
-    result = await pattern.run(context=context, tools=[tool], llm=llm)
-
-    assert result["success"] is True
-    assert result["response"] == "第三次搜索后信息足够。"
-    assert len(tool.calls) == 3
-    assert len(llm.calls) == 6
-    assert [schema["function"]["name"] for schema in llm.calls[2]["tools"]] == [
-        "react_decision"
-    ]
-    assert "official source" in "\n".join(
-        str(message.get("content") or "") for message in llm.calls[3]["messages"]
-    )
-    assert [schema["function"]["name"] for schema in llm.calls[4]["tools"]] == [
-        "react_decision"
-    ]
-    assert [schema["function"]["name"] for schema in llm.calls[5]["tools"]] == [
-        "final_answer"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_defers_repeated_final_decision_to_normal_loop() -> None:
-    llm = FakeLLM(
-        responses=[
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_1",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"locate source file","count":10}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "search_2",
-                        "function": {
-                            "name": "zhipu_web_search",
-                            "arguments": '{"query":"find pptx input path","count":5}',
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "decision_1",
-                        "function": {
-                            "name": "react_decision",
-                            "arguments": (
-                                '{"action":"tool_call",'
-                                '"reason":"Need to perform the actual file edit.",'
-                                '"missing_verification":"remove the NotebookLM watermark from the PPTX"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "write_1",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": (
-                                '{"file_path":"MegaCube_Infinite_AI2.pptx",'
-                                '"content":"watermark removed"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "final_1",
-                        "function": {
-                            "name": "final_answer",
-                            "arguments": (
-                                '{"response_language":"Simplified Chinese",'
-                                '"answer":"已完成处理。"}'
-                            ),
-                        },
-                    }
-                ],
-            },
-        ]
-    )
-    pattern = ReActPattern(
-        max_iterations=5,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    search_tool = FakeSearchTool()
-    write_tool = FakeWriteFileTool()
-    context = ExecutionContext()
-    context.add_user_message("去除右下角 notebooklm 水印")
-    runtime = PatternRuntime()
-
-    result = await pattern.run(
-        context=context,
-        tools=[search_tool, write_tool],
-        llm=llm,
-        runtime=runtime,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "已完成处理。"
-    assert len(search_tool.calls) == 2
-    assert len(write_tool.calls) == 1
-    assistant_messages = [
-        message.content for message in context.messages if message.role == "assistant"
-    ]
-    assert "已找到源文件路径。正在处理去除水印，请稍候..." not in assistant_messages
-    assert assistant_messages[-1] == "已完成处理。"
-    continue_checkpoints = [
-        checkpoint
-        for checkpoint in runtime.checkpoints
-        if checkpoint["label"] == "repeated_tool_decision_continue"
-    ]
-    assert len(continue_checkpoints) == 1
-    assert any(
-        message.role == "system"
-        and "Repeated tool decision continuation guidance" in message.content
-        and "remove the NotebookLM watermark from the PPTX" in message.content
-        for message in context.messages
-    )
-
-
-@pytest.mark.asyncio
-async def test_react_pattern_streams_final_answer_after_repeated_guard() -> None:
-    llm = StreamingRepeatedGuardFinalAnswerLLM()
-    pattern = ReActPattern(
-        max_iterations=4,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-    tool = FakeSearchTool()
-    context = ExecutionContext(execution_id="task-1")
-    context.add_user_message("Search AI news")
-    outbound = OutboundCollector()
-    runtime = PatternRuntime(execution_id="task-1", outbound_message_handler=outbound)
-
-    result = await pattern.run(
-        context=context,
-        tools=[tool],
-        llm=llm,
-        runtime=runtime,
-    )
-
-    assert result["success"] is True
-    assert result["response"] == "Fallback answer."
-    assert _schema_names(llm.stream_calls[-1]) == ["final_answer"]
-    assert [event["type"] for event in outbound.events] == [
-        "final_answer_start",
-        "final_answer_delta",
-        "final_answer_end",
-    ]
-    assert outbound.events[-1]["content"] == "Fallback answer."
-
-
-@pytest.mark.asyncio
 async def test_react_pattern_supports_plain_function_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5263,15 +4353,6 @@ def _empty_answer() -> dict[str, Any]:
     return _tool_call_response("call_empty", "final_answer", '{"answer": ""}')
 
 
-def _decision_response(action: str) -> dict[str, Any]:
-    """A repeated-tool decision response choosing the given action."""
-    return _tool_call_response(
-        "call_decision",
-        "react_decision",
-        json.dumps({"action": action, "reason": "more"}),
-    )
-
-
 def _read_call(call_id: str, path: str | None = _STORED_PATH, **extra: Any) -> Any:
     """A model response with one read_tool_result call; path=None omits it."""
     args: dict[str, Any] = dict(extra)
@@ -5577,9 +4658,7 @@ async def test_invalid_protocol_exit_only_closes_the_forced_turn_reads() -> None
     assert _forced_read_state(state) == (2, 1, False, 3)
 
 
-# Recorded on the parent commit with the same scripts: the checkpoint labels
-# with force_final_answer_next at each, and the tool names each model call
-# received. A run whose registry stays empty must reproduce both exactly.
+# Expected checkpoint flags and tool schemas for runs with an empty registry.
 _ORDINARY_TOOLS = ["calculator", "final_answer", "send_message", "ask_user_question"]
 # The checkpoints of a first turn that calls the calculator once.
 _FIRST_TOOL_TURN = [
@@ -5589,27 +4668,23 @@ _FIRST_TOOL_TURN = [
     ("after_tool", False),
 ]
 _EMPTY_REGISTRY_BASELINES: dict[str, dict[str, Any]] = {
-    "derived_forced_turn": {
+    "forced_turn": {
         "pattern": {
             "max_iterations": 2,
             "finalize_after_tool_result": True,
-            "repeated_tool_decision_after_consecutive_tool_calls": 1,
         },
         "responses": [
             _tool_call_response("c1", "calculator", '{"expression": "1+1"}'),
-            _decision_response("tool_call"),
             _tool_call_response("f1", "final_answer", '{"answer": "2"}'),
         ],
         "checkpoints": [
             *_FIRST_TOOL_TURN,
-            ("repeated_tool_decision_requested", False),
-            ("repeated_tool_decision_continue", False),
-            ("before_llm", False),
-            ("after_llm", False),
+            ("before_llm", True),
+            ("after_llm", True),
             ("final", False),
             ("completed", False),
         ],
-        "tools": [_ORDINARY_TOOLS, ["react_decision"], ["final_answer"]],
+        "tools": [_ORDINARY_TOOLS, ["final_answer"]],
         "status": "completed",
     },
     "invalid_protocol": {
@@ -5726,11 +4801,7 @@ def _set_point_run(set_point: str) -> tuple[ReActPattern, list[Any], int]:
     if set_point == "finalize_after_tool_result":
         pattern = _react(max_iterations=4, finalize_after_tool_result=True)
         return pattern, [_calculator_call(), _final_call()], 1
-    pattern = _react(
-        max_iterations=4, repeated_tool_decision_after_consecutive_tool_calls=1
-    )
-    script = [_calculator_call(), _decision_response("final_answer"), _final_call()]
-    return pattern, script, 2
+    raise AssertionError(set_point)
 
 
 @pytest.mark.asyncio
@@ -5740,7 +4811,6 @@ def _set_point_run(set_point: str) -> tuple[ReActPattern, list[Any], int]:
         "disabled_control_tool",
         "empty_final_answer",
         "finalize_after_tool_result",
-        "repeated_tool_decision",
     ],
 )
 async def test_forced_turn_exposes_read_tool_result(set_point: str) -> None:
@@ -5872,33 +4942,6 @@ async def test_forced_turn_final_answer_schema_with_tool_choice_none() -> None:
     )
 
     assert run.tools(0) == [pattern._final_answer_tool_schema()]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("stored", "latched"), [(True, True), (False, False)])
-async def test_forced_answer_latch_only_when_reads_are_open(
-    stored: bool, latched: bool
-) -> None:
-    """A forced turn reached only through the flash-mode derived condition
-    (the flag itself is False) latches the flag when it offers reads, and
-    leaves it as it was when the registry is empty."""
-    run = await _run_pattern(
-        _react(
-            max_iterations=2,
-            finalize_after_tool_result=True,
-            repeated_tool_decision_after_consecutive_tool_calls=1,
-        ),
-        [_calculator_call("c1"), _decision_response("tool_call"), _final_call("2")],
-        stored=stored,
-    )
-
-    assert run.result["success"] is True
-    before_llm = run.states("before_llm")
-    assert len(before_llm) == 2
-    assert before_llm[0]["force_final_answer_next"] is False
-    assert before_llm[1]["force_final_answer_next"] is latched
-    assert before_llm[1]["forced_answer_read_open"] is latched
-    assert (SPILL_READ_TOOL_NAME in run.names(2)) is stored
 
 
 @pytest.mark.asyncio
@@ -6410,85 +5453,6 @@ async def test_a_read_interrupted_while_running_is_counted_once(
     assert resumed.forced_answer_extra_iterations == reads
 
 
-def _successful_reads_ledger(pattern: ReActPattern, count: int) -> dict[str, Any]:
-    """Record count completed reads in the ledger; return the last call."""
-    call: dict[str, Any] = {}
-    for index in range(count):
-        call = {
-            "id": f"call_read_{index}",
-            "name": SPILL_READ_TOOL_NAME,
-            "args": {"path": _SPILL_PATH},
-        }
-        pattern._record_tool_call(call, status="completed", result={"items": []})
-    return call
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("cell", "read_open", "force_flag", "fires"),
-    [
-        ("flash_after_a_forced_turn_with_nothing_stored", False, True, True),
-        ("forced_turn_offering_reads", True, True, False),
-        ("forced_turn_with_the_allowance_used_up", False, True, True),
-    ],
-)
-async def test_repeated_tool_decision_still_fires_after_a_forced_turn(
-    cell: str, read_open: bool, force_flag: bool, fires: bool
-) -> None:
-    """Only the turn that actually offers reads skips the repeated-tool
-    decision; the force flag alone does not."""
-    pattern = ReActPattern(finalize_after_tool_result=True)
-    pattern.force_final_answer_next = force_flag
-    pattern._forced_answer_read_open = read_open
-    last_call = _successful_reads_ledger(pattern, 4)
-    stored = cell != "flash_after_a_forced_turn_with_nothing_stored"
-
-    requested = await pattern._request_repeated_tool_decision_if_needed(
-        tool_call=last_call,
-        context=_forced_turn_context(stored=stored),
-        runtime=PatternRuntime(execution_id="decision"),
-    )
-
-    assert requested is fires
-
-
-@pytest.mark.asyncio
-async def test_repeated_reads_on_ordinary_turns_still_ask_for_a_decision() -> None:
-    """With stored results, four reads in a row on ordinary turns still ask
-    the repeated-tool decision."""
-    reader = RecordingReadToolResultTool()
-    reads = [
-        _read_call(f"call_read_{index}", _SPILL_PATH, start=index + 1)
-        for index in range(4)
-    ]
-
-    run = await _run_pattern(
-        _react(max_iterations=8),
-        [*reads, _decision_response("final_answer"), _final_call()],
-        context=_forced_turn_context(True, _SPILL_PATH),
-        tools=[FakeTool(), reader],
-    )
-
-    assert run.result["success"] is True
-    assert len(reader.calls) == 4
-    assert run.names(4) == ["react_decision"]
-    assert run.pattern.forced_answer_reads_used == 0
-
-
-@pytest.mark.asyncio
-async def test_forced_turn_reads_do_not_ask_for_a_decision() -> None:
-    """Reads admitted on a forced turn do not trigger the repeated-tool
-    decision, even past its threshold."""
-    run, reader = await _run_forced_reads(
-        [_read_batch([{"path": _SPILL_PATH}] * 3)],
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-    )
-
-    assert run.result["success"] is True
-    assert len(reader.calls) == 3
-    assert "repeated_tool_decision_requested" not in run.labels()
-
-
 # --- forced-answer turn: prompt tiers ----------------------------------------
 
 _UNREAD_ITEMS_SENTENCE = "State in your answer which items you did not read."
@@ -6705,12 +5669,6 @@ async def test_single_call_forced_turn_reads_then_answers(
     assert (SPILL_READ_TOOL_NAME in run.names(-1)) is (reads < 3)
 
 
-_NO_REPEATED_TOOL_DECISION = {
-    "repeated_tool_decision_after_consecutive_tool_calls": None,
-    "repeated_tool_decision_after_consecutive_work_tool_calls": None,
-}
-
-
 def _visited_iterations(run: _ForcedRun) -> list[int]:
     """current_iteration at every before_llm checkpoint, in order."""
     return [state["current_iteration"] for state in run.states("before_llm")]
@@ -6735,7 +5693,7 @@ async def test_iterations_match_the_fixed_range_without_forced_reads(
     range(current_iteration, max_iterations): extra iterations that reads
     earned do not extend it for ordinary turns. The iteration-limit failure
     reports them next to max_iterations."""
-    pattern = _react(max_iterations=max_iterations, **_NO_REPEATED_TOOL_DECISION)
+    pattern = _react(max_iterations=max_iterations)
     pattern.current_iteration = start
     pattern.forced_answer_extra_iterations = extra
 
@@ -6760,8 +5718,7 @@ async def test_extra_iterations_are_bounded_per_run() -> None:
     handed the full tool set stops instead, so the work tool runs only on
     the first turn. The same model on the base commit runs it twice there,
     because its forced turn at the last counted iteration recovers the full
-    tool set; here that turn is spent on reads. The repeated-tool decision
-    is switched off, because it is not a hard stop."""
+    tool set; here that turn is spent on reads."""
     extra_cap = 6
     calls_cap = 2 * (2 + extra_cap) + 1
     safety_stop = 200
@@ -6783,7 +5740,6 @@ async def test_extra_iterations_are_bounded_per_run() -> None:
         _react(
             max_iterations=2,
             finalize_after_tool_result=True,
-            **_NO_REPEATED_TOOL_DECISION,
         ),
         _RespondingLLM(respond),
         tools=[calculator, RecordingReadToolResultTool()],
@@ -6817,7 +5773,7 @@ async def test_ordinary_turn_after_a_recovery_stops_at_max_iterations() -> None:
         return _calculator_call(f"call_calc_{call_number}")
 
     run = await _run_pattern(
-        _forced_turn_pattern(max_iterations=2, **_NO_REPEATED_TOOL_DECISION),
+        _forced_turn_pattern(max_iterations=2),
         _RespondingLLM(respond),
         tools=[calculator, RecordingReadToolResultTool()],
     )
@@ -6932,183 +5888,6 @@ async def test_react_pattern_final_answer_clears_trailing_pending_before_checkpo
     )
     assert final_checkpoint["pattern_state"]["status"] == "completed"
     assert final_checkpoint["pattern_state"]["pending_tool_calls"] == []
-
-
-def test_react_decision_schema_assesses_work_before_choosing_action() -> None:
-    schema = ReActPattern()._react_decision_tool_schema()
-    parameters = schema["function"]["parameters"]
-
-    assert list(parameters["properties"]) == [
-        "reason",
-        "supported_findings",
-        "missing_verification",
-        "action",
-    ]
-    assert parameters["required"] == [
-        "reason",
-        "missing_verification",
-        "action",
-    ]
-    assert parameters["additionalProperties"] is False
-
-
-@pytest.mark.parametrize("action", ["final_answer", "tool_call"])
-@pytest.mark.parametrize(
-    "placeholder", ["None", " NONE ", "None.", "N/A", "null", "nothing", "无。"]
-)
-def test_react_decision_treats_missing_verification_placeholders_as_empty(
-    action: str, placeholder: str
-) -> None:
-    response = {
-        "tool_calls": [
-            {
-                "id": "decision_placeholder",
-                "function": {
-                    "name": "react_decision",
-                    "arguments": json.dumps(
-                        {
-                            "reason": "No verification is pending.",
-                            "missing_verification": placeholder,
-                            "action": action,
-                        }
-                    ),
-                },
-            }
-        ]
-    }
-
-    decision = ReActPattern()._parse_react_decision(response)
-
-    assert decision == {
-        "action": action,
-        "reason": "No verification is pending.",
-        "supported_findings": [],
-        "missing_verification": "",
-    }
-
-
-def test_react_decision_does_not_finalize_with_missing_work() -> None:
-    response = {
-        "tool_calls": [
-            {
-                "id": "decision_contradictory",
-                "function": {
-                    "name": "react_decision",
-                    "arguments": json.dumps(
-                        {
-                            "reason": "One more audio clip must be synthesized.",
-                            "missing_verification": "Synthesize the final audio clip.",
-                            "action": "final_answer",
-                        }
-                    ),
-                },
-            }
-        ]
-    }
-
-    decision = ReActPattern()._parse_react_decision(response)
-
-    assert decision == {
-        "action": "tool_call",
-        "reason": "One more audio clip must be synthesized.",
-        "supported_findings": [],
-        "missing_verification": "Synthesize the final audio clip.",
-    }
-
-
-@pytest.mark.parametrize(
-    ("raw_findings", "expected"),
-    [
-        ("not-a-list", []),
-        ([None, 7, {}, "", "  ", "\n", "  verified finding  "], ["verified finding"]),
-    ],
-)
-def test_react_decision_normalizes_supported_findings(
-    raw_findings: object,
-    expected: list[str],
-) -> None:
-    response = {
-        "tool_calls": [
-            {
-                "id": "decision_findings",
-                "function": {
-                    "name": "react_decision",
-                    "arguments": json.dumps(
-                        {
-                            "reason": "Enough evidence is available.",
-                            "supported_findings": raw_findings,
-                            "missing_verification": "",
-                            "action": "final_answer",
-                        }
-                    ),
-                },
-            }
-        ]
-    }
-
-    decision = ReActPattern()._parse_react_decision(response)
-
-    assert decision is not None
-    assert decision["supported_findings"] == expected
-
-
-def test_react_decision_bounds_supported_findings_during_parsing() -> None:
-    response = {
-        "tool_calls": [
-            {
-                "id": "decision_many_findings",
-                "function": {
-                    "name": "react_decision",
-                    "arguments": json.dumps(
-                        {
-                            "reason": "Enough evidence is available.",
-                            "supported_findings": [
-                                " ",
-                                "x" * 600,
-                                *[f" finding {index} " for index in range(12)],
-                            ],
-                            "missing_verification": "",
-                            "action": "final_answer",
-                        }
-                    ),
-                },
-            }
-        ]
-    }
-
-    decision = ReActPattern()._parse_react_decision(response)
-
-    assert decision is not None
-    assert len(decision["supported_findings"]) == 12
-    assert decision["supported_findings"][0].endswith("... [truncated]")
-    assert decision["supported_findings"][-1] == "finding 10"
-
-
-def test_react_decision_discards_supported_findings_when_continuing() -> None:
-    response = {
-        "tool_calls": [
-            {
-                "id": "decision_continue",
-                "function": {
-                    "name": "react_decision",
-                    "arguments": json.dumps(
-                        {
-                            "reason": "One more source is required.",
-                            "supported_findings": ["Do not carry this forward."],
-                            "missing_verification": "Fetch the next source.",
-                            "action": "tool_call",
-                        }
-                    ),
-                },
-            }
-        ]
-    }
-
-    decision = ReActPattern()._parse_react_decision(response)
-
-    assert decision is not None
-    assert decision["action"] == "tool_call"
-    assert decision["supported_findings"] == []
 
 
 @pytest.mark.asyncio
@@ -9004,7 +7783,10 @@ async def test_react_pattern_interrupts_at_tool_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_react_pattern_resumes_pending_tool_call_from_checkpoint() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_react_pattern_resumes_pending_tool_call_from_checkpoint(
+    legacy: bool,
+) -> None:
     first_llm = FakeLLM(
         responses=[
             {
@@ -9040,18 +7822,38 @@ async def test_react_pattern_resumes_pending_tool_call_from_checkpoint() -> None
     assert checkpoint is not None
 
     restored_context = ExecutionContext.from_dict(checkpoint["context"])
-    restored_pattern = ReActPattern(max_iterations=3)
-    restored_pattern.load_state(checkpoint["pattern_state"])
+    state = checkpoint["pattern_state"]
+    if legacy:
+        state.update(
+            repeated_tool_decision={"trigger": "same_tool_successes"},
+            repeated_tool_decision_after_consecutive_tool_calls=4,
+            repeated_tool_decision_after_consecutive_work_tool_calls=10,
+        )
+    restored_pattern = ReActPattern(
+        max_iterations=3,
+        repeated_tool_decision_after_consecutive_tool_calls=1,
+        repeated_tool_decision_after_consecutive_work_tool_calls=2,
+    )
+    restored_pattern.load_state(state)
+    assert not any(
+        key.startswith("repeated_tool_decision") for key in restored_pattern.get_state()
+    )
+    resumed_llm = FakeLLM([{"content": "The result is 8.", "done": True}])
     restored_tool = FakeTool()
     restored_runtime = PatternRuntime()
 
     result = await restored_pattern.run(
         context=restored_context,
         tools=[restored_tool],
-        llm=FakeLLM([{"content": "The result is 8.", "done": True}]),
+        llm=resumed_llm,
         runtime=restored_runtime,
     )
 
+    assert len(resumed_llm.calls) == 1
+    assert any(
+        msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1"
+        for msg in resumed_llm.calls[0]["messages"]
+    )
     assert result["success"] is True
     assert result["response"] == "The result is 8."
     assert restored_tool.calls == [{"expression": "4+4"}]
@@ -9066,7 +7868,6 @@ async def test_react_pattern_resumes_pending_tool_call_from_checkpoint() -> None
 def test_react_pattern_state_roundtrip() -> None:
     pattern = ReActPattern(
         max_iterations=5,
-        repeated_tool_decision_after_consecutive_work_tool_calls=7,
     )
     pattern.status = "acting"
     pattern.current_iteration = 2
@@ -9085,7 +7886,6 @@ def test_react_pattern_state_roundtrip() -> None:
     assert restored.status == "acting"
     assert restored.current_iteration == 2
     assert restored.max_iterations == 5
-    assert restored.repeated_tool_decision_after_consecutive_work_tool_calls == 7
     assert restored.task_text == "Original task"
     assert restored.memory_input_text == "Clean original task"
     assert restored.reasoning_mode == ReActReasoningMode.TOOL_CALLING
@@ -9100,19 +7900,6 @@ def test_react_pattern_loads_legacy_state_without_overwriting_memory_input() -> 
 
     assert restored.task_text == "Augmented execution task"
     assert restored.memory_input_text == "Clean task from the rebuilt root context"
-
-
-def test_react_pattern_state_roundtrip_preserves_disabled_decision_thresholds() -> None:
-    pattern = ReActPattern(
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
-    )
-
-    restored = ReActPattern()
-    restored.load_state(pattern.get_state())
-
-    assert restored.repeated_tool_decision_after_consecutive_tool_calls is None
-    assert restored.repeated_tool_decision_after_consecutive_work_tool_calls is None
 
 
 def test_tool_call_record_from_dict_handles_null_args() -> None:
@@ -10280,13 +9067,6 @@ async def test_resumed_settlement_replaces_original_tool_result_after_rebuild() 
         == first_pattern._record_for_tool_call_id("original-publish-call").step_id
     )
     assert record.result == {"success": True, "post_urn": "urn:li:share:123"}
-    assert (
-        len(
-            restored_pattern._consecutive_successful_tool_group_records("approval_gate")
-        )
-        == 1
-    )
-    assert restored_pattern._consecutive_work_tool_call_count() == 1
     projected_messages = [
         message
         for message in restored_context.messages
@@ -10700,8 +9480,6 @@ async def test_non_successful_settlement_fails_the_original_tool_call(
     assert pattern.force_final_answer_next is guarded
     assert pattern.settlement_final_answer_fence is guarded
     assert pattern.settlement_fence_turn_id == ("approval-turn" if guarded else None)
-    assert len(pattern._consecutive_successful_tool_group_records("approval_gate")) == 0
-    assert pattern._consecutive_work_tool_call_count() == 1
     assert _settlement_trace_events(tracer, "call-1") == [
         "action_start_tool",
         "action_error_tool",
@@ -13866,7 +12644,7 @@ def test_react_get_state_snapshots_in_place_mutated_containers() -> None:
       all.
     * ``last_response`` -- only ever reassigned.
     * ``pending_tool_calls`` -- always rebound (``= list(...)``, slices).
-    * ``repeated_tool_decision`` / ``waiting_for_user_request`` -- rebound to
+    * ``waiting_for_user_request`` -- rebound to
       a fresh dict (see the "Rebind rather than mutate" comment in react.py).
     """
 
@@ -13876,7 +12654,6 @@ def test_react_get_state_snapshots_in_place_mutated_containers() -> None:
     ]
     pattern.pending_tool_calls = [{"id": "tc1", "function": {"arguments": "{}"}}]
     pattern.pending_tool_call_content = {"a": {"b": [1]}}
-    pattern.repeated_tool_decision = {"d": {"deep": 1}}
     pattern.waiting_for_user_request = {"w": {"deep": 1}}
     pattern.last_response = {"r": {"deep": 1}}
     pattern._store_tool_record(
@@ -13905,7 +12682,6 @@ def test_react_get_state_snapshots_in_place_mutated_containers() -> None:
         [
             state["last_response"],
             state["pending_tool_calls"],
-            state["repeated_tool_decision"],
             state["waiting_for_user_request"],
             [
                 [record.get("args"), record.get("result")]
@@ -14328,7 +13104,6 @@ def test_provider_compatible_consumers_ignore_overwritten_invocations() -> None:
     )
     retry_of_overwritten["turn_id"] = "same-turn"
 
-    assert pattern._consecutive_work_tool_call_count() == 1
     assert (
         pattern._suppressed_duplicate_write_result(
             retry_of_overwritten,
@@ -14669,23 +13444,6 @@ async def test_skipped_checkpoint_reports_the_queued_request_identity() -> None:
     assert skipped["invocation_id"] == "queued-invocation"
 
 
-def _record_completed_calls(
-    pattern: ReActPattern, calls: list[tuple[str, dict[str, Any]]]
-) -> None:
-    for index, (tool_name, args) in enumerate(calls):
-        record = ToolCallRecord(
-            tool_call_id=f"call_{index}",
-            invocation_id=f"inv_{index}",
-            tool_name=tool_name,
-            args=args,
-            args_hash=f"hash_{index}",
-            status="completed",
-            result={"content": [{"text": "ok"}], "is_error": False},
-        )
-        pattern.tool_ledger[record.invocation_id] = record
-        pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
-
-
 # One page of the fake document the paging tests read, in characters; the
 # number of pages it holds is _PAGE_TOTAL // _PAGE_SIZE.
 _PAGE_SIZE = 4_000
@@ -14706,56 +13464,6 @@ def _document_page(index: int) -> str:
         unseen=_PAGE_TOTAL - end,
         incomplete=False,
     )
-
-
-def _record_document_read(
-    pattern: ReActPattern,
-    index: int,
-    *,
-    file_path: str = "report.md",
-    offset: int | None = None,
-    tool_call_id: str | None = None,
-) -> None:
-    """Record one read_file call of page ``index``, as the loop records it."""
-    position = len(pattern.tool_ledger)
-    args: dict[str, Any] = {"file_path": file_path}
-    page_offset = index * _PAGE_SIZE if offset is None else offset
-    if page_offset:
-        args["offset"] = page_offset
-    record = ToolCallRecord(
-        tool_call_id=tool_call_id or f"call_{position}",
-        invocation_id=f"inv_{position}",
-        tool_name="read_file",
-        args=args,
-        args_hash=f"hash_{position}",
-        status="completed",
-        result=_document_page(index),
-    )
-    pattern.tool_ledger[record.invocation_id] = record
-    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
-
-
-def _record_read_result(
-    pattern: ReActPattern,
-    *,
-    offset: int,
-    result: Any,
-    status: str = "completed",
-    tool_call_id: str | None = None,
-) -> None:
-    """Record one read_file call of "report.md" that ended as ``result`` says."""
-    position = len(pattern.tool_ledger)
-    record = ToolCallRecord(
-        tool_call_id=tool_call_id or f"call_{position}",
-        invocation_id=f"inv_{position}",
-        tool_name="read_file",
-        args={"file_path": "report.md", "offset": offset},
-        args_hash=f"hash_{position}",
-        status=status,
-        result=result,
-    )
-    pattern.tool_ledger[record.invocation_id] = record
-    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
 
 
 class _FakeDocumentReadTool:
@@ -14779,462 +13487,6 @@ class _FakeDocumentReadTool:
         return self.pages[(args.get("offset") or 0) // _PAGE_SIZE]
 
 
-def _paging_pattern() -> ReActPattern:
-    """A pattern whose read_file and list_files counts share one tool group."""
-    pattern = ReActPattern()
-    pattern._tool_decision_groups_by_name = {"read_file": "file", "list_files": "file"}
-    return pattern
-
-
-def _react_mcp_tool_adapter(tool_name: str):
-    from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
-
-    return MCPToolAdapter(
-        mcp_tool=SimpleNamespace(
-            name=tool_name,
-            description=tool_name,
-            inputSchema={"type": "object", "properties": {}},
-        ),
-        connection={"transport": "stdio", "command": "python", "args": []},
-        name_prefix="mcp_Xero_",
-        source_server="xero",
-    )
-
-
-@pytest.mark.asyncio
-async def test_react_mixed_basic_helpers_do_not_request_a_repeat_decision() -> None:
-    from xagent.core.tools.adapters.vibe.current_time_tool import (
-        CurrentTimeTool,
-        ValidateLocalTimeTool,
-    )
-
-    tools = [CurrentTimeTool(), ValidateLocalTimeTool()]
-    calls = [
-        ("get_current_time", {"timezone": "Asia/Singapore"}),
-        (
-            "validate_local_time",
-            {"local_time": "2026-11-07 09:00:00", "timezone": "Asia/Singapore"},
-        ),
-        ("get_current_time", {"timezone": "Asia/Shanghai"}),
-        (
-            "validate_local_time",
-            {"local_time": "2026-11-07 10:00:00", "timezone": "Asia/Shanghai"},
-        ),
-    ]
-    llm = FakeLLM(
-        [
-            *[
-                _tool_call_response(f"helper_{index}", name, json.dumps(args))
-                for index, (name, args) in enumerate(calls)
-            ],
-            final_answer_response("The time checks are complete."),
-        ]
-    )
-    pattern = ReActPattern(max_iterations=8)
-    context = ExecutionContext()
-    context.add_user_message("Check the current and specified times in both cities.")
-
-    result = await pattern.run(context=context, tools=tools, llm=llm)
-
-    assert result["success"] is True
-    assert len(llm.calls) == 5
-    assert all(_schema_names(call) != ["react_decision"] for call in llm.calls)
-    helper_records = [
-        record
-        for record in pattern.tool_ledger.values()
-        if record.tool_name in {tool.name for tool in tools}
-    ]
-    assert [record.tool_name for record in helper_records] == [
-        name for name, _ in calls
-    ]
-    assert all(tool_result_succeeded(record.result) for record in helper_records)
-
-
-def test_react_repeated_basic_helper_still_requests_a_repeat_decision() -> None:
-    from xagent.core.tools.adapters.vibe.current_time_tool import CurrentTimeTool
-
-    pattern = ReActPattern()
-    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
-        [CurrentTimeTool()]
-    )
-    _record_completed_calls(pattern, [("get_current_time", {}) for _ in range(4)])
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "get_current_time"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-    assert metadata["tool_name"] == "get_current_time"
-    assert metadata["consecutive_tool_calls"] == 4
-
-
-def test_react_repeated_guard_counts_each_decision_group_separately() -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=4)
-    tools = [
-        _react_mcp_tool_adapter("list_invoices"),
-        _react_mcp_tool_adapter("list_aged_receivables"),
-    ]
-    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
-        tools
-    )
-    _record_completed_calls(
-        pattern,
-        [
-            ("mcp_Xero_list_invoices", {"page": 2}),
-            ("mcp_Xero_list_invoices", {"page": 3}),
-            ("mcp_Xero_list_invoices", {"page": 4}),
-            ("mcp_Xero_list_aged_receivables", {"contactId": "c1"}),
-        ],
-    )
-
-    assert (
-        pattern._repeated_tool_call_metadata(
-            {"name": "mcp_Xero_list_aged_receivables", "args": {}}
-        )
-        is None
-    )
-
-
-def test_react_repeated_guard_marks_paged_runs() -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=3)
-    _record_completed_calls(
-        pattern,
-        [("list_invoices", {"page": page}) for page in (1, 2, 3)],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "list_invoices"})
-
-    assert metadata is not None
-    assert metadata["paginated"] is True
-    messages = pattern._messages_for_repeated_tool_decision(
-        ExecutionContext(), metadata
-    )
-    prompt = messages[-1]["content"]
-    assert "paging through a list" in prompt
-    assert (
-        "The tool's own pagination and truncation guidance takes precedence over "
-        "this paragraph" in prompt
-    )
-    assert (
-        "to fetch the next page only while the latest user request needs data the "
-        "results in context do not hold yet and more pages exist or may exist" in prompt
-    )
-    assert (
-        "A request for the whole list or document, such as a summary of it, needs "
-        "every page" in prompt
-    )
-    assert (
-        "once the results hold what the request needs, such as a requested sample "
-        "or first N items, stop paging and go on with any other work it asks for"
-        in prompt
-    )
-    assert (
-        "More pages exist when the latest result's paging fields or notes give a "
-        "next offset, cursor, or page, or say more follows, even if the page is "
-        "short or states a total, unless they also say there is no next page" in prompt
-    )
-    assert (
-        "a short or empty page, a no-next-page marker, or a total the results have "
-        "reached means no more pages exist" in prompt
-    )
-    assert "a full page with no paging fields means more pages may exist" in prompt
-    assert "comes first" not in prompt
-    assert "explicit total" not in prompt
-    assert "no total or last-page marker" not in prompt
-
-
-@pytest.mark.parametrize(
-    ("argument", "values"),
-    [
-        ("page", (1, 2, 3, 4)),
-        ("cursor", ("a", "b", "c", "d")),
-        ("offset", (0, 50, 100, 150)),
-        ("page_token", ("a", "b", "c", "d")),
-        ("skip", (0, 50, 100, 150)),
-        ("next_skip", (0, 50, 100, 150)),
-        ("starting_after", ("a", "b", "c", "d")),
-        ("page_index", (0, 1, 2, 3)),
-    ],
-)
-def test_react_repeated_guard_marks_advancing_paged_runs(
-    argument: str, values: tuple[Any, ...]
-) -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=4)
-    _record_completed_calls(
-        pattern,
-        [("mcp_Xero_list_overdue_invoices", {argument: value}) for value in values],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata(
-        {"name": "mcp_Xero_list_overdue_invoices"}
-    )
-
-    assert metadata is not None
-    assert metadata["paginated"] is True
-    prompt = pattern._messages_for_repeated_tool_decision(ExecutionContext(), metadata)[
-        -1
-    ]["content"]
-    assert "offset, or skip" in prompt
-
-
-def test_react_repeated_guard_does_not_mark_identical_page_arguments() -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=4)
-    _record_completed_calls(
-        pattern,
-        [("list_invoices", {"page": 1}) for _ in range(4)],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "list_invoices"})
-
-    assert metadata is not None
-    assert "paginated" not in metadata
-
-
-def test_react_repeated_guard_marks_cursor_added_after_first_page() -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=2)
-    _record_completed_calls(
-        pattern,
-        [
-            ("list_invoices", {"status": "open"}),
-            ("list_invoices", {"status": "open", "cursor": "next-page"}),
-        ],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "list_invoices"})
-
-    assert metadata is not None
-    assert metadata["paginated"] is True
-
-
-def test_react_work_attempt_guard_marks_pagination_after_failed_page() -> None:
-    pattern = ReActPattern(
-        repeated_tool_decision_after_consecutive_tool_calls=4,
-        repeated_tool_decision_after_consecutive_work_tool_calls=3,
-    )
-    _record_completed_calls(
-        pattern,
-        [("list_invoices", {"page": 1}), ("list_invoices", {"page": 2})],
-    )
-    failed = ToolCallRecord(
-        tool_call_id="call_failed",
-        invocation_id="inv_failed",
-        tool_name="list_invoices",
-        args={"page": 3},
-        args_hash="hash_failed",
-        status="failed",
-        result={
-            "content": [{"text": "Error listing invoices: boom"}],
-            "is_error": True,
-        },
-    )
-    pattern.tool_ledger[failed.invocation_id] = failed
-    pattern.tool_call_id_index[failed.tool_call_id] = failed.invocation_id
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "list_invoices"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "work_tool_attempts"
-    assert metadata["paginated"] is True
-
-
-def test_react_work_attempt_guard_ignores_other_tools_pagination() -> None:
-    pattern = ReActPattern(
-        repeated_tool_decision_after_consecutive_tool_calls=4,
-        repeated_tool_decision_after_consecutive_work_tool_calls=3,
-    )
-    _record_completed_calls(
-        pattern,
-        [
-            ("list_invoices", {"page": 1}),
-            ("list_invoices", {"page": 2}),
-            ("send_reminder", {"invoice_id": "inv-1"}),
-        ],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "send_reminder"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "work_tool_attempts"
-    assert "paginated" not in metadata
-
-
-def test_react_repeated_guard_leaves_unpaged_runs_unmarked() -> None:
-    pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=2)
-    _record_completed_calls(
-        pattern,
-        [("web_search", {"query": "a"}), ("web_search", {"query": "b"})],
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "web_search"})
-
-    assert metadata is not None
-    assert "paginated" not in metadata
-    messages = pattern._messages_for_repeated_tool_decision(
-        ExecutionContext(), metadata
-    )
-    prompt = messages[-1]["content"]
-    assert "paging through a list" not in prompt
-
-
-@pytest.mark.parametrize("reads", [4, 5, 9], ids=["fourth", "fifth", "ninth"])
-def test_react_reading_the_pages_in_order_asks_for_no_decision(reads: int) -> None:
-    """A document read page after page is not a loop to break."""
-    pattern = _paging_pattern()
-    for index in range(reads):
-        _record_document_read(pattern, index)
-
-    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
-
-
-def test_react_the_work_tool_threshold_still_asks_about_a_tenth_page() -> None:
-    pattern = _paging_pattern()
-    for index in range(10):
-        _record_document_read(pattern, index)
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "work_tool_attempts"
-    assert metadata["paginated"] is True
-
-
-def test_react_listing_a_directory_between_pages_asks_for_no_decision() -> None:
-    pattern = _paging_pattern()
-    for index in range(3):
-        _record_document_read(pattern, index)
-    listed = ToolCallRecord(
-        tool_call_id="call_list",
-        invocation_id="inv_list",
-        tool_name="list_files",
-        args={"directory_path": "."},
-        args_hash="hash_list",
-        status="completed",
-        result={"files": []},
-    )
-    pattern.tool_ledger[listed.invocation_id] = listed
-    pattern.tool_call_id_index[listed.tool_call_id] = listed.invocation_id
-    for index in range(3, 6):
-        _record_document_read(pattern, index)
-
-    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
-
-
-def test_react_two_documents_read_alternately_ask_for_no_decision() -> None:
-    pattern = _paging_pattern()
-    for index in range(4):
-        _record_document_read(pattern, index, file_path="report.md")
-        _record_document_read(pattern, index, file_path="appendix.md")
-
-    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
-
-
-@pytest.mark.parametrize(
-    "last_read",
-    [
-        {"index": 2},
-        {"index": 4},
-        {"index": 3, "offset": 12_001},
-        {"index": 0},
-        {"index": 3, "file_path": "input/report.md"},
-    ],
-    ids=["reread", "skipped", "off_by_one", "from_the_start", "other_name"],
-)
-def test_react_a_read_that_is_not_the_next_page_still_asks_for_a_decision(
-    last_read: dict[str, Any],
-) -> None:
-    pattern = _paging_pattern()
-    for index in range(3):
-        _record_document_read(pattern, index)
-    _record_document_read(pattern, **last_read)
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-
-def test_react_a_look_alike_page_at_offset_zero_still_asks_for_a_decision() -> None:
-    """A footer that continues at 0 asks for a read that starts the file over."""
-    pattern = _paging_pattern()
-    page = format_page(
-        "body text",
-        0,
-        100,
-        200,
-        100,
-        delivered=100,
-        unseen=100,
-        incomplete=False,
-    )
-    look_alike = page.rsplit("\n", 1)[0] + "\n[continues: next_offset=0] x"
-    for _ in range(4):
-        _record_read_result(pattern, offset=0, result=look_alike)
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-
-def test_react_reading_the_first_page_again_after_the_last_still_asks() -> None:
-    """A read with no offset after the last page starts the file over."""
-    pattern = _paging_pattern()
-    for index in range(12, _PAGE_TOTAL // _PAGE_SIZE):
-        _record_document_read(pattern, index)
-    _record_document_read(pattern, 0)
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-
-@pytest.mark.parametrize(
-    ("reread_index", "reused_id"),
-    [(1, "A"), (3, "D")],
-    ids=["first_id", "last_id"],
-)
-def test_react_a_page_reread_under_a_reused_provider_id_still_asks_for_a_decision(
-    reread_index: int, reused_id: str
-) -> None:
-    """A reused provider id hides earlier calls; the run is still not in order."""
-    pattern = _paging_pattern()
-    for index, call_id in enumerate(("A", "B", "C", "D")):
-        _record_document_read(pattern, index, tool_call_id=call_id)
-    for _ in range(2):
-        _record_document_read(pattern, reread_index, tool_call_id=reused_id)
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-
-def test_react_a_failed_read_never_continues_a_document() -> None:
-    """A failed page read is not the read a continuation is measured from."""
-    pattern = _paging_pattern()
-    for index, call_id in enumerate(("A", "B", "C", "D", "E")):
-        _record_document_read(pattern, index, tool_call_id=call_id)
-    _record_read_result(
-        pattern,
-        offset=5 * _PAGE_SIZE,
-        result={"success": False, "error": "the page could not be read"},
-        status="failed",
-        tool_call_id="A",
-    )
-
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-    # The read after it succeeds, but the read it would continue from failed.
-    _record_document_read(pattern, 6, tool_call_id="F")
-    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-    assert metadata is not None
-    assert metadata["trigger"] == "same_tool_successes"
-
-
 @pytest.mark.asyncio
 async def test_react_five_pages_in_a_row_never_ask_whether_to_continue() -> None:
     """The model reads five pages and answers, with no decision turn between."""
@@ -15256,7 +13508,7 @@ async def test_react_five_pages_in_a_row_never_ask_whether_to_continue() -> None
 
     assert result["success"] is True
     assert len(tool.calls) == 5
-    assert all(_schema_names(call) != ["react_decision"] for call in llm.calls)
+    assert len(llm.calls) == 6
 
 
 @pytest.mark.asyncio
@@ -15331,6 +13583,35 @@ async def test_tool_call_observation_keeps_the_existing_execution_path(
         llm.calls[int(protocol_retry)]["tools"]
     )
     assert observations[1]["finding_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True], ids=["same-tool", "mixed-tools"])
+async def test_long_tool_sequence_uses_one_model_call_per_step(mixed: bool) -> None:
+    """Cross both former thresholds without a separate model decision."""
+    calls = [
+        _tool_call_response(
+            f"search_{index}",
+            "zhipu_web_search",
+            json.dumps({"query": str(index), "count": 1}),
+        )
+        if mixed and index % 2
+        else _tool_call_response(
+            f"calc_{index}", "calculator", json.dumps({"expression": f"{index}+1"})
+        )
+        for index in range(12)
+    ]
+    llm = FakeLLM([*calls, final_answer_response("Done.")])
+    context = ExecutionContext()
+    context.add_user_message("Complete the sequence.")
+    calculator, search = FakeTool(), FakeSearchTool()
+    result = await ReActPattern(max_iterations=15).run(
+        context=context, tools=[calculator, search], llm=llm
+    )
+    assert result["success"] is True
+    assert len(calculator.calls) + len(search.calls) == len(calls)
+    assert len(llm.calls) == len(calls) + 1
+    assert all("calculator" in _schema_names(call) for call in llm.calls)
 
 
 def _control_batch(*calls: tuple[str, Any]) -> dict[str, Any]:
@@ -15586,3 +13867,22 @@ async def test_react_sends_a_message_ahead_of_an_empty_question_once() -> None:
     assert result["response"] == "Done."
     assert [e["message"] for e in outbound.events].count("Working on it.") == 1
     assert not [e for e in outbound.events if e.get("expect_response")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [False, True])
+async def test_forced_answer_latch_only_when_reads_are_open(stored: bool) -> None:
+    """Resume after a successful tool checkpoint, before the explicit latch."""
+    context = _forced_turn_context(stored)
+    context.add_tool_result(
+        tool_name="calculator", result={"result": 2}, tool_call_id="c1"
+    )
+    pattern = _react(finalize_after_tool_result=True)
+    pattern.load_state(pattern.get_state())
+    assert not pattern.force_final_answer_next
+    run = await _run_pattern(pattern, [_final_call("2")], context=context)
+    assert run.result["success"]
+    (state,) = run.states("before_llm")
+    assert state["force_final_answer_next"] is stored
+    assert state["forced_answer_read_open"] is stored
+    assert (SPILL_READ_TOOL_NAME in run.names(0)) is stored

@@ -731,14 +731,6 @@ def _react_forced(context: ExecutionContext) -> str:
     )
 
 
-def _react_decision(context: ExecutionContext) -> str:
-    # The prompt this builder writes is the last message; the ones before it
-    # are history, which gap 8 covers and this cell does not.
-    return ReActPattern()._messages_for_repeated_tool_decision(
-        context, {"tool_name": "list_clients", "consecutive_tool_calls": 6}
-    )[-1]["content"]
-
-
 def _dag_assessment(context: ExecutionContext) -> str:
     return DAGPattern(lambda **_: None)._completion_assessment_messages(context)[0][
         "content"
@@ -769,14 +761,6 @@ MAIN_FORCED_ANSWER_OPENING = (
     "final answer must cover only that subset — leave out anything outside "
     "it even if an earlier tool call already returned data about it. "
 )
-MAIN_DECISION_COMPLETION_CLAUSE = (
-    "Use this as the controlling request when deciding whether the "
-    "accumulated tool results have completed the user's requested work."
-)
-MAIN_DECISION_SUFFICIENCY_CLAUSE = (
-    "Choose final_answer when the conversation and accumulated tool results "
-    "are sufficient to answer the latest user request."
-)
 # For these two the quote is not the whole prompt but main's two sentences
 # that sit adjacent across this change's insertion point: whatever the marker
 # renders goes between them, so the pair is present verbatim exactly when the
@@ -795,12 +779,6 @@ MAIN_AUTO_DECISION_SPLICE = (
 CONSUMERS = [
     pytest.param(
         _react_forced, (MAIN_FORCED_ANSWER_OPENING,), True, id="react_forced_answer"
-    ),
-    pytest.param(
-        _react_decision,
-        (MAIN_DECISION_COMPLETION_CLAUSE, MAIN_DECISION_SUFFICIENCY_CLAUSE),
-        False,
-        id="react_repeated_tool_decision",
     ),
     pytest.param(
         _dag_assessment,
@@ -928,55 +906,6 @@ def test_the_outcome_rule_stays_a_conditional(state: str) -> None:
     else:
         assert "that was removed" in text
         assert "you cannot read in this context" not in text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["removed", "intact", "unknown"])
-async def test_the_guidance_written_into_the_context_matches_the_marker(
-    state: str,
-) -> None:
-    """This guidance is history, so it must agree with the next prompt."""
-    context = build_context(observations=2, threshold=500)
-    apply_state(context, state)
-    pattern = ReActPattern()
-    pattern.repeated_tool_decision = {
-        "tool_name": "list_clients",
-        "consecutive_tool_calls": 6,
-    }
-    decision = tool_call(
-        "react_decision",
-        '{"action": "final_answer", "reason": "r", "missing_verification": ""}',
-    )
-    await pattern._run_repeated_tool_decision(
-        context=context,
-        llm=ScriptedLLM([decision]),
-        runtime=PatternRuntime(execution_id=context.execution_id),
-    )
-    guidance = context.messages[-1].content
-    assert guidance.startswith("Repeated tool decision completion guidance")
-    if state == "removed":
-        assert "accumulated" not in guidance
-        assert "Compaction has removed tool observations from this run" in guidance
-        # End to end: the forced turn that reads this message back must not
-        # find main's claim sitting in its own payload.
-        _, llm = await run_one_turn(context=context, forced=True)
-        assert "accumulated" not in prompt_text(llm.calls[0]["messages"])
-    elif state == "unknown":
-        assert "accumulated" not in guidance
-        assert "cannot be determined" in guidance
-        assert "Compaction has removed" not in guidance
-        _, llm = await run_one_turn(context=context, forced=True)
-        assert "accumulated" not in prompt_text(llm.calls[0]["messages"])
-    else:
-        assert guidance.endswith(
-            "The repeated-tool decision selected final_answer, so the next "
-            "normal ReAct step must produce the final user-facing answer from "
-            "the accumulated conversation and tool results. Do not call more "
-            "tools in that final step. Do not send a progress update or "
-            "promise future work as the final answer; if the accumulated "
-            "results are insufficient or show the task is incomplete, say "
-            "that directly."
-        )
 
 
 @pytest.mark.asyncio

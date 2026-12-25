@@ -432,39 +432,6 @@ async def test_forced_capable_blank_plain_text_retry_requires_tool_call() -> Non
 
 
 @pytest.mark.asyncio
-async def test_auto_only_repeated_tool_decision_uses_auto_choice() -> None:
-    llm = _ScriptedLLM(
-        [
-            _tool_call(
-                "react_decision",
-                {
-                    "action": "final_answer",
-                    "reason": "Enough work has been completed.",
-                    "missing_verification": "",
-                },
-                "decision",
-            )
-        ],
-        supports_forced_tool_choice=False,
-    )
-    pattern = ReActPattern()
-    pattern.repeated_tool_decision = {
-        "tool_name": "calculator",
-        "consecutive_tool_calls": 4,
-    }
-    context = ExecutionContext(execution_id="auto-only-repeated-decision")
-    context.add_user_message("Calculate several values.")
-
-    await pattern._run_repeated_tool_decision(
-        context=context,
-        llm=llm,
-        runtime=PatternRuntime(execution_id=context.execution_id),
-    )
-
-    assert llm.calls[0]["tool_choice"] == "auto"
-
-
-@pytest.mark.asyncio
 async def test_other_provider_keeps_required_tool_choice() -> None:
     llm = _ScriptedLLM(
         [

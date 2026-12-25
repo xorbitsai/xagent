@@ -1,0 +1,91 @@
+"""One RX producer channel and one TX reader per execution."""
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager
+from typing import TypeVar
+
+from .base import DuplexModel, SessionConfig
+from .events import (
+    InputEvent,
+    OutputEvent,
+    ResponseCompleted,
+    ResponseInterrupted,
+    ToolCall,
+)
+
+Decision = ToolCall | ResponseCompleted | ResponseInterrupted
+T = TypeVar("T")
+
+
+class DuplexSession:
+    """Keep consuming live output even while ReAct is executing a tool.
+
+    Only complete decisions go to the state-owning ReAct loop. Media delivery
+    applies backpressure independently of the durable tool scheduler.
+    """
+
+    def __init__(self, emit: Callable[[OutputEvent], Awaitable[None]]) -> None:
+        self._inputs: asyncio.Queue[InputEvent] = asyncio.Queue(32)
+        self._decisions: asyncio.Queue[Decision] = asyncio.Queue(16)
+        self._emit = emit
+        self._reader: asyncio.Task[None] | None = None
+
+    async def _receive(self) -> AsyncIterator[InputEvent]:
+        while True:
+            yield await self._inputs.get()
+
+    async def _read(self, model: DuplexModel, config: SessionConfig) -> None:
+        async with aclosing(model.stream(self._receive(), config)) as outputs:
+            async for event in outputs:
+                if isinstance(
+                    event, (ToolCall, ResponseCompleted, ResponseInterrupted)
+                ):
+                    # Never deadlock both bounded channels on a runaway provider.
+                    self._decisions.put_nowait(event)
+                else:
+                    await self._emit(event)
+
+    @asynccontextmanager
+    async def open(
+        self, model: DuplexModel, config: SessionConfig
+    ) -> AsyncIterator[None]:
+        if self._reader is not None:
+            raise RuntimeError("Session already opened")
+        self._reader = asyncio.create_task(self._read(model, config))
+        try:
+            yield
+        finally:
+            self._reader.cancel()
+            await asyncio.gather(self._reader, return_exceptions=True)
+
+    async def _until_closed(self, operation: asyncio.Task[T]) -> T:
+        """Wake blocked producers and consumers on disconnect or model failure."""
+        assert self._reader is not None
+        try:
+            await asyncio.wait(
+                (operation, self._reader), return_when=asyncio.FIRST_COMPLETED
+            )
+            if operation.done():
+                return operation.result()
+            self._reader.result()
+            raise EOFError("Model stream ended before a decision")
+        finally:
+            if not operation.done():
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+
+    async def send(self, event: InputEvent) -> None:
+        if self._reader is None or self._reader.done():
+            if self._reader is not None and not self._reader.cancelled():
+                self._reader.result()
+            raise EOFError("Model stream is closed")
+        if not self._inputs.full():
+            self._inputs.put_nowait(event)
+            return
+        await self._until_closed(asyncio.create_task(self._inputs.put(event)))
+
+    async def decision(self) -> Decision:
+        if not self._decisions.empty():
+            return self._decisions.get_nowait()
+        return await self._until_closed(asyncio.create_task(self._decisions.get()))

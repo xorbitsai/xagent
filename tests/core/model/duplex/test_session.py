@@ -1,0 +1,64 @@
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator
+from unittest.mock import AsyncMock
+
+import pytest
+
+from xagent.core.model.duplex import SessionConfig
+from xagent.core.model.duplex.events import (
+    InputEvent,
+    OutputEvent,
+    ResponseCompleted,
+    TextDelta,
+    TextInput,
+    ToolCall,
+    ToolResult,
+)
+from xagent.core.model.duplex.session import DuplexSession
+
+
+class MockDuplex:
+    closed = False
+
+    async def stream(
+        self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+    ) -> AsyncGenerator[OutputEvent, None]:
+        try:
+            yield ToolCall("one", "lookup", {})
+            yield ToolCall("two", "lookup", {})
+            async for event in inputs:
+                if isinstance(event, TextInput):
+                    yield TextDelta("r", event.text)
+                elif isinstance(event, ToolResult):
+                    yield ResponseCompleted(event.call_id, event.content)
+        finally:
+            self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_live_input_and_out_of_order_results() -> None:
+    model = MockDuplex()
+    emit = AsyncMock()
+    session = DuplexSession(emit)
+    async with asyncio.timeout(3), session.open(model, SessionConfig("hello")):
+        assert await session.decision() == ToolCall("one", "lookup", {})
+        assert await session.decision() == ToolCall("two", "lookup", {})
+        await session.send(TextInput("user", "progress?"))
+        for key in ("two", "one"):
+            await session.send(ToolResult(key, "ok"))
+            assert await session.decision() == ResponseCompleted(key, "ok")
+        emit.assert_awaited_once_with(TextDelta("r", "progress?"))
+    assert model.closed
+    with pytest.raises(EOFError):
+        await session.send(TextInput("late", "ignored"))
+
+
+@pytest.mark.asyncio
+async def test_disconnect_wakes_reader() -> None:
+    session = DuplexSession(AsyncMock(side_effect=ConnectionError("disconnected")))
+    async with asyncio.timeout(3), session.open(MockDuplex(), SessionConfig("")):
+        await session.decision()
+        await session.decision()
+        await session.send(TextInput("user", "progress?"))
+        with pytest.raises(ConnectionError, match="disconnected"):
+            await session.decision()

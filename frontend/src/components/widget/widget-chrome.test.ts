@@ -4,6 +4,7 @@ import { MAX_INITIAL_MESSAGE_LENGTH, type WidgetParentMessageType } from "@/lib/
 import { evaluateWidgetScript, stubWidgetFetch, widgetScript } from "@/test-utils/widget-script"
 
 const HOST = "https://chat.example"
+const voiceStop = { xagent: true, v: 1, type: "widget_voice_stop" }
 
 function runWidget(attributes: Record<string, string> = { "data-widget-key": "widget-secret" }) {
   const script = document.createElement("script")
@@ -318,18 +319,20 @@ describe("widget chrome", () => {
       expect(postToIframe).toHaveBeenCalledTimes(1)
 
       // Closing and reopening does not repost without a new request.
+      const greeting = [initialMessage("hello agent"), HOST]
+      const stop = [voiceStop, HOST]
       fabEl()?.click()
       fabEl()?.click()
-      expect(postToIframe).toHaveBeenCalledTimes(1)
+      expect(postToIframe.mock.calls).toEqual([greeting, stop])
 
       fromIframe("initial_message_request")
-      expect(postToIframe).toHaveBeenCalledTimes(2)
+      expect(postToIframe.mock.calls).toEqual([greeting, stop, greeting])
 
       fromIframe("initial_message_ack")
       fromIframe("initial_message_request")
       fabEl()?.click()
       fabEl()?.click()
-      expect(postToIframe).toHaveBeenCalledTimes(2)
+      expect(postToIframe.mock.calls).toEqual([greeting, stop, greeting, stop])
     })
 
     it("accepts a message of exactly the length cap", () => {
@@ -615,7 +618,7 @@ describe("widget chrome", () => {
 
       expect(panelEl()).toHaveClass("open")
       expect(panelEl()).not.toHaveClass("expanded")
-      expect(postToIframe.mock.calls).toEqual([[expandState(false), HOST]])
+      expect(postToIframe.mock.calls).toEqual([[expandState(false), HOST], [voiceStop, HOST]])
     })
 
     it("applies only to the first open of the page view", () => {

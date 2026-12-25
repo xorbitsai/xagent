@@ -82,10 +82,15 @@ from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
 from .. import zoho_desk_oauth
 from ..composio_apps import (
+    QUICKBOOKS_ACCOUNTING_SCOPE,
     QUICKBOOKS_APP_ID,
+    QUICKBOOKS_MANAGED_ID,
+    QUICKBOOKS_READ_ONLY_ENV,
     QUICKBOOKS_REALM_ID_ENV,
+    QUICKBOOKS_WRITES_ENV,
     is_multi_account_app,
 )
+from ..connector_scope_policy import InvalidSelection, policy_for
 from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
     ActorMCPStdioSessionIdentity,
@@ -94,6 +99,11 @@ from ..services.actor_mcp_runtime import (
 from ..services.mcp_runtime import (
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
+)
+from ..services.personal_scope_guard import (
+    DispatchGuard,
+    dispatch_guard,
+    saved_decision,
 )
 from ..services.shopify_store_locks import shopify_store_of
 from ..services.slack_actor_runtime import (
@@ -285,8 +295,11 @@ class _LegacyOAuthTokenResolution:
     # (the one ``access_token`` names) first; empty for every other grant.
     composio_accounts: tuple[ConnectedAccount, ...] = ()
     # The grant's UserOAuth.provider_user_id: the identity its connect
-    # verified (QuickBooks' realm, which its subprocess needs).
+    # verified (the QuickBooks account ID, or a legacy company ID).
     provider_user_id: str | None = None
+    grant_scope: str | None = None
+    scope_guard: DispatchGuard | None = None
+    scope_tools: frozenset[str] | None = None
 
 
 TokenResolverResult = ResolvedToken | Awaitable[ResolvedToken | None] | None
@@ -484,6 +497,7 @@ def _composio_grant_env(
     composio_user_id: str | None,
     connected_accounts: tuple[ConnectedAccount, ...] = (),
     provider_user_id: str | None = None,
+    grant_scope: str | None = None,
 ) -> dict[str, str]:
     """Env for a Composio-backed grant, which replaces the launch config's
     env_mapping: the grant holds Composio ids, not a provider token.
@@ -494,9 +508,8 @@ def _composio_grant_env(
     on the account it names. Every other grant passes none and launches
     exactly as before.
 
-    QuickBooks also gets the realm its connect verified (the grant's
-    ``provider_user_id``) as ``QUICKBOOKS_REALM_ID``: every QuickBooks path
-    is under that company, and a grant without it cannot run.
+    QuickBooks grants marked as managed use managed tools. Numeric
+    company grants retain the existing proxy and write operations.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -536,7 +549,13 @@ def _composio_grant_env(
     if app_id == QUICKBOOKS_APP_ID:
         if not provider_user_id:
             raise _OAuthInstanceUrlRequired(env_key=QUICKBOOKS_REALM_ID_ENV)
-        env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
+        if provider_user_id == QUICKBOOKS_MANAGED_ID:
+            if grant_scope == QUICKBOOKS_ACCOUNTING_SCOPE:
+                env[QUICKBOOKS_WRITES_ENV] = "1"
+            else:
+                env[QUICKBOOKS_READ_ONLY_ENV] = "1"
+        else:
+            env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
     return env
 
 
@@ -1546,6 +1565,12 @@ async def refresh_oauth_token_if_needed(
         )
         return False
 
+    try:
+        decision = saved_decision(oauth_account)
+    except InvalidSelection as exc:
+        raise _OAuthRefreshPermanentlyInvalid() from exc
+    if decision and decision.provider != provider_name:
+        raise _OAuthRefreshPermanentlyInvalid()
     if not _oauth_token_expiring(oauth_account):
         return True  # No expiry set, or not expiring within the skew
 
@@ -1594,6 +1619,8 @@ async def refresh_oauth_token_if_needed(
             redirect_uri=getattr(oauth_account, "redirect_uri", None),
             user_id=oauth_account.user_id,
         )
+        if decision and normalized_provider == "microsoft":
+            request.kwargs["data"]["scope"] = " ".join(sorted(decision.requested))
         async with _oauth_refresh_http_client() as client:
             response = await _request_oauth_refresh_with_retries(
                 lambda: send_oauth_refresh_request(client, request),
@@ -1626,6 +1653,11 @@ async def refresh_oauth_token_if_needed(
         if response.status_code == 200:
             data = response.json()
             if "access_token" in data:
+                # A refresh must prove the same grant. Preserve its original
+                # scope text: equivalent orderings or separators must not
+                # change the binding of a pending approval.
+                if decision is not None and not decision.accepts(data.get("scope")):
+                    raise _OAuthRefreshPermanentlyInvalid()
                 oauth_account.access_token = data["access_token"]
                 if "refresh_token" in data:
                     oauth_account.refresh_token = data["refresh_token"]
@@ -2389,6 +2421,7 @@ class WebToolConfig(BaseToolConfig):
         # actor and lifecycle identity on every secret read.
         self._mcp_actor_stdio_connection_adapter = mcp_actor_stdio_connection_adapter
         self._mcp_actor_execution_identity = mcp_actor_execution_identity
+        self._mcp_actor_stdio_catalog_ids: dict[str, str] = {}
         self._mcp_actor_stdio_session_identities: dict[
             str, ActorMCPStdioSessionIdentity
         ] = {}
@@ -2832,6 +2865,10 @@ class WebToolConfig(BaseToolConfig):
             }
             for server_name in sorted(scoped)
         ]
+
+    def get_actor_mcp_stdio_catalog_ids(self) -> Dict[str, str]:
+        """Return resolver-verified catalog IDs outside transport data."""
+        return dict(self._mcp_actor_stdio_catalog_ids)
 
     def get_actor_mcp_stdio_session_identities(
         self,
@@ -4589,6 +4626,7 @@ class WebToolConfig(BaseToolConfig):
         grant_token_type: str | None = None,
         composio_accounts: tuple[ConnectedAccount, ...] = (),
         provider_user_id: str | None = None,
+        grant_scope: str | None = None,
     ) -> Dict[str, Any]:
         from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -4610,6 +4648,7 @@ class WebToolConfig(BaseToolConfig):
                         composio_user_id=instance_url,
                         connected_accounts=composio_accounts,
                         provider_user_id=provider_user_id,
+                        grant_scope=grant_scope,
                     )
                 )
                 # The subprocess runs on Composio's grant, so its tool calls are
@@ -5094,6 +5133,20 @@ class WebToolConfig(BaseToolConfig):
         instance_url = getattr(oauth_account, "instance_url", None)
         token_type = getattr(oauth_account, "token_type", None)
         provider_user_id = getattr(oauth_account, "provider_user_id", None)
+        grant_scope = getattr(oauth_account, "scope", None)
+        guard = None
+        decision = saved_decision(oauth_account)
+        scoped_actor = (
+            isinstance(actor_app_id, str)
+            and bool(resource_owner_key)
+            and policy_for(actor_app_id, str(provider_name)) is not None
+        )
+        if decision and (not scoped_actor or actor_app_id != oauth_account.provider):
+            return _LegacyOAuthTokenResolution(access_token=None, refresh_failed=True)
+        if scoped_actor:
+            guard = dispatch_guard(
+                self._legacy_oauth_session_factory(), oauth_account, decision
+            )
         oauth_db.commit()
         return _LegacyOAuthTokenResolution(
             access_token=access_token,
@@ -5101,6 +5154,9 @@ class WebToolConfig(BaseToolConfig):
             credential_present=True,
             token_type=token_type,
             provider_user_id=provider_user_id,
+            grant_scope=grant_scope,
+            scope_guard=guard,
+            scope_tools=decision.tools if decision else None,
         )
 
     def _resolve_shared_google_oauth_account(
@@ -5734,6 +5790,7 @@ class WebToolConfig(BaseToolConfig):
             actor_catalog_app_info is not None
             and actor_catalog_app_info.get("auth_type") == "builtin_oauth"
         )
+        scope_tools = None
         actor_private = actor_private_owner_key is not None
         if actor_private:
             from ..services.actor_private_mcp import actor_private_row_refused
@@ -5987,7 +6044,49 @@ class WebToolConfig(BaseToolConfig):
                         grant_token_type=legacy_token.token_type,
                         composio_accounts=legacy_token.composio_accounts,
                         provider_user_id=legacy_token.provider_user_id,
+                        grant_scope=legacy_token.grant_scope,
                     )
+                    from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
+
+                    # Only native direct-token launches get a fixed-endpoint builtin
+                    # fingerprint; Composio-backed grants may route through hosted
+                    # actions (e.g. Drive) or multi-account defaults (e.g. Gmail).
+                    if (
+                        slack_runtime_refresh_args is None
+                        and legacy_token.token_type != COMPOSIO_TOKEN_TYPE
+                        and not transport_config.get("composio")
+                    ):
+                        from ...core.tools.adapters.vibe.connector_runtime import (
+                            BUILTIN_OAUTH_APP_ID_KEY,
+                        )
+                        from ...web.mcp_apps import (
+                            canonical_fixed_endpoint_builtin_oauth_app_id,
+                        )
+
+                        canonical_builtin_app_id = (
+                            canonical_fixed_endpoint_builtin_oauth_app_id(
+                                server, app_info
+                            )
+                        )
+                        if canonical_builtin_app_id is not None:
+                            transport_config[BUILTIN_OAUTH_APP_ID_KEY] = (
+                                canonical_builtin_app_id
+                            )
+                    if legacy_token.scope_guard is not None:
+                        env_mapping = _oauth_launch_config_env_mapping(
+                            _oauth_launch_config_mapping(app_info.get("launch_config"))
+                            or {}
+                        )
+                        token_keys = tuple(
+                            key
+                            for key, value in env_mapping.items()
+                            if value == "access_token"
+                            and not transport_config.get("composio")
+                        )
+                        transport_config["_personal_scope_guard"] = partial(
+                            legacy_token.scope_guard, token_keys=token_keys
+                        )
+                        scope_tools = legacy_token.scope_tools
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[
                             SLACK_CHANNEL_ACCESS_POLICY_ENV
@@ -6427,6 +6526,17 @@ class WebToolConfig(BaseToolConfig):
                 owner_allowed_tools is not None
             ):
                 transport_config["read_only_tools"] = owner_allowed_tools
+            if scope_tools is not None:
+                # The existing allowlist is enforced by both discovery paths.
+                # Intersect it, never replace a more restrictive owner policy.
+                from ...core.tools.adapters.vibe.mcp_tool_allowlist import (
+                    read_only_tool_names,
+                )
+
+                existing = read_only_tool_names(transport_config)
+                transport_config["read_only_tools"] = sorted(
+                    scope_tools if existing is None else scope_tools & existing
+                )
         except _CatalogIdentityUnresolved:
             logger.warning(
                 "MCP server '%s' claims a catalog identity that does not resolve",
@@ -6663,6 +6773,7 @@ class WebToolConfig(BaseToolConfig):
         connector outside a task (services/mcp_connector_session.py). Tasks
         never pass it."""
         self._mcp_oauth_diagnostics = []
+        self._mcp_actor_stdio_catalog_ids = {}
         self._mcp_actor_stdio_session_identities = {}
         self._reset_mcp_config_load_cache_state()
 
@@ -6855,6 +6966,7 @@ class WebToolConfig(BaseToolConfig):
             actor_stdio_block_reasons = dict(
                 actor_stdio_resolution.blocked_server_reasons
             )
+            self._mcp_actor_stdio_catalog_ids = dict(actor_stdio_resolution.catalog_ids)
             self._mcp_actor_stdio_session_identities = dict(
                 actor_stdio_resolution.session_identities
             )

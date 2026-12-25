@@ -12,6 +12,7 @@ on:
       - 'src/xagent/migrations/**'
       - 'tests/migrations/**'
       - 'tests/alembic/**'
+      - 'tests/shared/ci_postgresql.py'
       - '.github/workflows/test-migrations.yml'
       - 'src/xagent/db/**'
       - 'src/xagent/web/models/generation.py'
@@ -188,6 +189,7 @@ on:
       - 'src/xagent/web/models/expired_task.py'
       - 'tests/web/services/test_task_retention_purge.py'
       - 'src/xagent/web/services/task_deletion.py'
+      - 'src/xagent/web/api/admin_users.py'
       - 'src/xagent/web/models/task_command.py'
       - 'tests/web/services/test_task_retention_purge_postgresql.py'
       - 'tests/web/services/test_task_retention_anchor_postgresql.py'
@@ -228,6 +230,13 @@ on:
       - 'src/xagent/web/api/v1/skills.py'
       - 'src/xagent/web/schemas/skill_version.py'
       - 'tests/web/api/test_skill_history_api.py'
+      - 'src/xagent/web/services/task_clarification_draft.py'
+      - 'src/xagent/web/services/interaction_rollout.py'
+      - 'src/xagent/web/services/task_interaction_anchor.py'
+      - 'tests/web/services/test_finalizer_marker_residue_postgresql.py'
+      - 'tests/web/services/interaction_rollout_policy_shared.py'
+      - 'tests/web/services/test_finalizer_publication.py'
+      - 'src/xagent/web/services/task_clarification_publication.py'
   pull_request:
     branches: [main]
   # An approval starts the migration tests of a pull request that has only had
@@ -258,8 +267,9 @@ jobs:
       # full verdict.
       pull-requests: read
       checks: read
+      actions: read
     outputs:
-      should-test: ${{ steps.changes.outputs.should-test }}
+      should-test: ${{ steps.changes.outputs.should-test != 'false' }}
       # 'true' for a full run, 'false' for the quick run of a pull request
       # that is not approved yet, which skips both migration jobs and reports
       # `Migrations Quick Summary`. Same rule as ci.yml; see
@@ -332,16 +342,50 @@ jobs:
           echo "full=${full}" >> "$GITHUB_OUTPUT"
           echo "Full CI: ${full}"
 
+      # A successful summary alone can mean "no relevant changes". Reuse
+      # only a queue run that actually exercised both databases on this SHA.
+      - name: Check migration coverage in the merge queue
+        id: queue
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          if run=$(gh api "$api/workflows/test-migrations.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" |
+              jq -er --arg sha "$GITHUB_SHA" '
+                first(.workflow_runs[] | select(.head_sha == $sha and
+                  .event == "merge_group" and .conclusion == "success") | .id | numbers)') &&
+             gh api "$api/runs/$run/jobs?filter=latest&per_page=100" |
+              jq -e --arg sha "$GITHUB_SHA" '
+                def covered($name):
+                  any(.jobs[]; .name == $name and .head_sha == $sha and
+                    .conclusion == "success" and
+                    all(.steps[] | select(.name | startswith("Test ")); .conclusion == "success") and
+                    (["Test migration upgrade", "Test migration idempotence",
+                      "Test incremental upgrades", "Test migration downgrade"] -
+                      [.steps[] | select(.conclusion == "success") | .name] == []));
+                covered("Test SQLite Migrations") and covered("Test PostgreSQL Migrations")' >/dev/null; then
+            echo "Merge queue run $run tested both databases on $GITHUB_SHA."
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No verified queue result for $GITHUB_SHA. Running migrations."
+          fi
+
       - name: Checkout code
+        if: steps.scope.outputs.full == 'true' && github.event_name != 'push' && github.event_name != 'workflow_dispatch'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Detect relevant changes
         id: changes
+        if: steps.scope.outputs.full == 'true'
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          QUEUE_TESTED: ${{ steps.queue.outputs.tested }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
@@ -360,6 +404,7 @@ jobs:
             src/xagent/migrations
             tests/migrations
             tests/alembic
+            tests/shared/ci_postgresql.py
             .github/workflows/test-migrations.yml
             src/xagent/db
             src/xagent/web/models/generation.py
@@ -536,6 +581,7 @@ jobs:
             src/xagent/web/models/expired_task.py
             tests/web/services/test_task_retention_purge.py
             src/xagent/web/services/task_deletion.py
+            src/xagent/web/api/admin_users.py
             src/xagent/web/models/task_command.py
             tests/web/services/test_task_retention_purge_postgresql.py
             tests/web/services/test_task_retention_anchor_postgresql.py
@@ -576,7 +622,19 @@ jobs:
             src/xagent/web/api/v1/skills.py
             src/xagent/web/schemas/skill_version.py
             tests/web/api/test_skill_history_api.py
+            src/xagent/web/services/task_clarification_draft.py
+            src/xagent/web/services/interaction_rollout.py
+            src/xagent/web/services/task_interaction_anchor.py
+            tests/web/services/test_finalizer_marker_residue_postgresql.py
+            tests/web/services/interaction_rollout_policy_shared.py
+            tests/web/services/test_finalizer_publication.py
+            src/xagent/web/services/task_clarification_publication.py
           )
+
+          if [[ "$EVENT_NAME" == push && "$QUEUE_TESTED" == true ]]; then
+            echo "should-test=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           case "$EVENT_NAME" in
             # An approval run tests the same pull request diff as its push.
@@ -614,7 +672,7 @@ jobs:
     steps:
       - name: Skip migration tests
         if: needs.detect-migration-changes.outputs.should-test != 'true'
-        run: echo "No migration-related changes detected."
+        run: echo "No pending migration checks for this revision."
 
       - name: Checkout code
         if: needs.detect-migration-changes.outputs.should-test == 'true'
@@ -688,7 +746,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17-bookworm
+        image: ${{ needs.detect-migration-changes.outputs.should-test == 'true' && 'postgres:17-bookworm' || '' }}
         env:
           POSTGRES_USER: xagent
           POSTGRES_PASSWORD: xagent
@@ -704,7 +762,7 @@ jobs:
     steps:
       - name: Skip migration tests
         if: needs.detect-migration-changes.outputs.should-test != 'true'
-        run: echo "No migration-related changes detected."
+        run: echo "No pending migration checks for this revision."
 
       - name: Checkout code
         if: needs.detect-migration-changes.outputs.should-test == 'true'
@@ -792,368 +850,64 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test shared execution foundations (Postgres-only)
+      # Keep the database operations serial. The plugin fails on skipped
+      # tests or a file with no passing cases, even if its peers pass.
+      - name: Test schema and version migrations (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/migrations/test_shared_execution_foundations.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/migrations/test_shared_execution_foundations.py
+          tests/alembic/test_20261009_expand_model_api_key_ciphertext.py
+          tests/alembic/test_20261119_migrate_shopify_to_oauth.py
+          tests/alembic/test_20261119_add_agent_versions.py
+          tests/migrations/test_20261201_user_oauth_account_prefs.py
+          tests/web/services/test_agent_versions.py
+          tests/alembic/test_20261209_add_config_operations.py
+          tests/alembic/test_20261209_add_skill_versions.py
+          tests/alembic/test_20261217_add_tool_call_durations.py
+          tests/alembic/test_20261221_connector_scopes.py
+          tests/alembic/test_20261221_tool_duration_task_id.py
+          tests/migrations/test_kb_web_recrawl_schedules_migration.py
+          tests/alembic/test_20261212_add_agent_version_restored_from.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test model API key ciphertext migration (Postgres-only)
+      - name: Test version recording and rollback (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/alembic/test_20261009_expand_model_api_key_ciphertext.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_agent_rollback.py
+          tests/web/services/test_config_operations.py
+          tests/web/services/test_skill_versions.py
+          tests/web/api/test_skill_history_api.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test Shopify OAuth switch migration (Postgres-only)
+      - name: Test dispatch, checkpoint and OAuth migrations (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261119_migrate_shopify_to_oauth.py -m postgresql 2>&1 | tee pg-shopify.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-shopify.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-shopify.log
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/alembic/test_20261026_auto_sequential_failover.py
+          tests/alembic/test_20261014_task_command_claimable_kind_index.py
+          tests/alembic/test_20261015_task_command_claimable_id_index.py
+          tests/alembic/test_ddl_lock_retry.py
+          tests/alembic/test_20261022_task_command_claimable_fair_index.py
+          tests/alembic/test_20261026_task_command_unfinished_task_index.py
+          tests/alembic/test_20261026_task_requested_dispatch_class.py
+          tests/alembic/test_20261027_task_dispatch_priority.py
+          tests/alembic/test_20261031_task_checkpoint_pointer_index.py
+          tests/alembic/test_20261031_task_sdk_credential_kind.py
+          tests/alembic/test_20261105_task_structured_output_record.py
+          tests/alembic/test_20261105_add_mcp_oauth_flow_access_path.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test agent versions migration (Postgres-only)
+      - name: Test settlement and dispatch queries (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261119_add_agent_versions.py -m postgresql 2>&1 | tee pg-agent-versions-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-agent-versions-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-agent-versions-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test user OAuth account preferences migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/migrations/test_20261201_user_oauth_account_prefs.py -m postgresql 2>&1 | tee pg-user-oauth-account-prefs.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-user-oauth-account-prefs.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-user-oauth-account-prefs.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test agent version recording (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_agent_versions.py -m postgresql 2>&1 | tee pg-agent-versions.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-agent-versions.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-agent-versions.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test config operations migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261209_add_config_operations.py -m postgresql 2>&1 | tee pg-config-operations-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-config-operations-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-config-operations-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test skill versions migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261209_add_skill_versions.py -m postgresql 2>&1 | tee pg-skill-versions-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-skill-versions-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-skill-versions-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test tool call durations migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261217_add_tool_call_durations.py -m postgresql 2>&1 | tee pg-tool-call-durations-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-tool-call-durations-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-tool-call-durations-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test KB web recrawl schedules migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/migrations/test_kb_web_recrawl_schedules_migration.py -m postgresql 2>&1 | tee pg-kb-web-recrawl-schedules-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-kb-web-recrawl-schedules-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-kb-web-recrawl-schedules-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test agent version restored-from migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261212_add_agent_version_restored_from.py -m postgresql 2>&1 | tee pg-agent-version-restored-migration.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-agent-version-restored-migration.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-agent-version-restored-migration.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test agent rollback (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_agent_rollback.py -m postgresql 2>&1 | tee pg-agent-rollback.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-agent-rollback.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-agent-rollback.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test agent operation recording (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_config_operations.py -m postgresql 2>&1 | tee pg-config-operations.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-config-operations.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-config-operations.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test skill version recording (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_skill_versions.py -m postgresql 2>&1 | tee pg-skill-versions.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-skill-versions.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-skill-versions.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test skill version history endpoints (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/api/test_skill_history_api.py -m postgresql 2>&1 | tee pg-skill-history.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-skill-history.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-skill-history.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test ordered Auto binding migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261026_auto_sequential_failover.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task command claimable-kind index migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261014_task_command_claimable_kind_index.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task command claimable-id index migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261015_task_command_claimable_id_index.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test DDL lock-timeout retry helper (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_ddl_lock_retry.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task command claimable-fair index migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261022_task_command_claimable_fair_index.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task command unfinished-task index migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261026_task_command_unfinished_task_index.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task requested dispatch class migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261026_task_requested_dispatch_class.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task dispatch priority migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261027_task_dispatch_priority.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task checkpoint pointer index migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261031_task_checkpoint_pointer_index.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task SDK credential kind migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261031_task_sdk_credential_kind.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test task structured output record migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261105_task_structured_output_record.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test MCP OAuth flow access path migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/alembic/test_20261105_add_mcp_oauth_flow_access_path.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test structured output settlement (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_structured_output_settlement.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test fair-share dispatch queries use the tenant index (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_dispatch_fair_selection_postgresql.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_structured_output_settlement.py
+          tests/web/services/test_dispatch_fair_selection_postgresql.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
@@ -1199,31 +953,15 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test heartbeat and settlement lock isolation (Postgres-only)
+      - name: Test leases and failure recovery (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_lease_heartbeat_batch.py tests/web/services/test_task_settlement_locking.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test lease-expiry interruption recording (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_lease_expiry_interruption.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test persistence-failure pause settlement (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_persistence_failure_pause.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test provider and model-output failure pause settlement (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_provider_failure_pause.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_task_lease_heartbeat_batch.py
+          tests/web/services/test_task_settlement_locking.py
+          tests/web/services/test_task_lease_expiry_interruption.py
+          tests/web/services/test_persistence_failure_pause.py
+          tests/web/services/test_provider_failure_pause.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
@@ -1242,267 +980,111 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      # -m postgresql because this file is mixed: the PostgreSQL cells need a
-      # live server, and the non-PostgreSQL cells pin the check being skipped
-      # outright and already run in the ordinary suite. Each PostgreSQL cell
-      # creates and drops its own disposable database, so this step has no
-      # ordering dependency on the others -- and dropping/recreating the
-      # taskstatus type, which several of the cells do, never reaches the
-      # base database this URL names.
-      - name: Test taskstatus enum drift startup guard (Postgres-only)
+      # The taskstatus tests create disposable databases so dropping the
+      # enum in one case cannot affect the other cases or the base database.
+      - name: Test status and interaction request schemas (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_status_enum_drift.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_task_status_enum_drift.py
+          tests/migrations/test_20260901_add_task_status_waiting_for_user_enum_label.py
+          tests/alembic/test_20260809_add_task_interaction_requests.py
+          tests/migrations/test_task_interaction_requests_schema_parity.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test taskstatus enum repair migration (Postgres-only)
+      - name: Test monitoring and tool usage (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/migrations/test_20260901_add_task_status_waiting_for_user_enum_label.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_tool_durations.py
+          tests/web/api/test_monitor_postgresql.py
+          tests/web/api/test_tool_listing_usage_isolation.py
+          tests/web/api/test_tool_usage_stats.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test task_interaction_requests migration (Postgres-only)
+      - name: Test interaction protocol and persistence (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/alembic/test_20260809_add_task_interaction_requests.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_interaction_staging_postgresql.py
+          tests/alembic/test_20260810_add_task_interaction_protocol_version.py
+          tests/migrations/test_task_interaction_protocol_version_parity.py
+          tests/web/services/test_task_interaction_service_postgresql.py
+          tests/migrations/test_20260813_trace_json_columns_to_jsonb.py
+          tests/web/services/test_task_interaction_close_postgresql.py
+          tests/web/services/test_marker_residue_postgresql.py
+          tests/web/services/test_finalizer_marker_residue_postgresql.py
+          tests/web/services/test_supersede_savepoint_postgresql.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test task_interaction_requests create_all/migration parity (Postgres-only)
+      - name: Test connector and API locking (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/migrations/test_task_interaction_requests_schema_parity.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/api/test_custom_api_edit_lock_postgresql.py
+          tests/web/api/test_mcp_server_edit_lock_postgresql.py
+          tests/web/api/test_v1_mcp_servers_lock_postgresql.py
+          tests/web/services/test_connector_hook_session_boundary.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test tool duration statistics (Postgres-only)
+      - name: Test trace storage, retention and attachments (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_tool_durations.py -m postgresql 2>&1 | tee pg-tool-durations.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-tool-durations.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg-tool-durations.log
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_trace_blob_upsert_postgresql.py
+          tests/web/services/test_trace_database_postgresql.py
+          tests/web/services/test_task_retention.py
+          tests/web/services/test_task_retention_anchor_postgresql.py
+          tests/alembic/test_20260922_task_last_activity_at.py
+          tests/alembic/test_20260929_task_attachment_detachment.py
+          tests/web/services/test_detached_file_concurrency.py
+          tests/alembic/test_20260930_task_identity.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test monitoring JSON extraction (Postgres-only)
+      # Keep the two mixed-dialect files with intentional SQLite-only
+      # skips outside the strict batches. Run each in its own process.
+      - name: Test retention purge behavior on PostgreSQL
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/api/test_monitor_postgresql.py -m postgresql -q
+        run: pytest tests/web/services/test_task_retention_purge.py -m postgresql -q
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test tool listing usage statistics (Postgres-only)
+      - name: Test retention locks and overrides (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/api/test_tool_listing_usage_isolation.py tests/web/api/test_tool_usage_stats.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_task_retention_purge_postgresql.py
+          tests/web/services/test_task_retention_overrides.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test interaction staging primitives (Postgres-only)
+      - name: Test delivery and pause fences (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_interaction_staging_postgresql.py -m postgresql -q
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/web/services/test_injection_atomicity_postgresql.py
+          tests/web/services/test_turn_dedup_jsonb_postgresql.py
+          tests/web/services/test_unknown_delivery_postgresql.py
+          tests/web/services/test_pause_lease_fence_postgresql.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test task_interaction_protocol_version migration (Postgres-only)
+      - name: Test automatic resumption on PostgreSQL
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/alembic/test_20260810_add_task_interaction_protocol_version.py -m postgresql -q
+        run: pytest tests/web/services/test_task_auto_resume.py -m postgresql -q
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
-      - name: Test task_interaction_protocol_version create_all/migration parity (Postgres-only)
+      - name: Test user OAuth issuer migration (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/migrations/test_task_interaction_protocol_version_parity.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test interaction lifecycle service compatibility view (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_interaction_service_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The json -> jsonb conversion and its row cleanup only exist on
-      # PostgreSQL; the SQLite half of this file pins a no-op and runs in the
-      # ordinary suite.
-      - name: Test trace payload json to jsonb migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/migrations/test_20260813_trace_json_columns_to_jsonb.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test legacy resume interaction close rowcount grid (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_interaction_close_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test interaction marker pairing on close and compensation paths (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/web/services/test_marker_residue_postgresql.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # This step's fixture creates and drops its own disposable schema (see
-      # test_supersede_savepoint_postgresql.py), so it has no ordering
-      # dependency on the other steps in this job.
-      - name: Test legacy-question supersede savepoint isolation (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_supersede_savepoint_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test Custom API edit row lock (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/api/test_custom_api_edit_lock_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test MCP server edit row lock (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/api/test_mcp_server_edit_lock_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test v1 MCP server edit row lock (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/api/test_v1_mcp_servers_lock_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # -m postgresql because this file is mixed: the PostgreSQL cells need a
-      # live server, and the SQLite cells pin the same grid on the default
-      # backend and already run in the ordinary suite.
-      - name: Test connector hook session boundary (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_connector_hook_session_boundary.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test checkpoint blob upserts (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_trace_blob_upsert_postgresql.py -m postgresql -q
-          pytest tests/web/services/test_trace_database_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test retention anchor and eligibility (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_retention.py -m postgresql -q
-          pytest tests/web/services/test_task_retention_anchor_postgresql.py -m postgresql -q
-          pytest tests/alembic/test_20260922_task_last_activity_at.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      - name: Test attachment detachment and migration (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/alembic/test_20260929_task_attachment_detachment.py tests/web/services/test_detached_file_concurrency.py -m postgresql -q
-          pytest tests/alembic/test_20260930_task_identity.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The purge's fence is a claim about PostgreSQL row locks -- that a
-      # command insert's FOR KEY SHARE on tasks blocks against the purge's
-      # FOR UPDATE. Nothing on SQLite can check it, so this step is the only
-      # place that claim is ever tested.
-      - name: Test retention purge paths and locking (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_retention_purge.py -m postgresql -q
-          pytest tests/web/services/test_task_retention_purge_postgresql.py -m postgresql -q
-          pytest tests/web/services/test_task_retention_overrides.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The unknown-input read-back and pause settle against PostgreSQL's
-      # commit visibility and FOR UPDATE settlement lock; SQLite takes a
-      # different lock path and cannot check either.
-      - name: Test atomic injection against PostgreSQL (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_injection_atomicity_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # JSONB reorders object keys, so the accepted-turn record's eviction
-      # order is only observable through a real PostgreSQL round-trip.
-      - name: Test accepted-turn record order through JSONB (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_turn_dedup_jsonb_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # Orphaned-delivery reconciliation and recovered outcome-unknown
-      # settlement depend on PostgreSQL row locks and READ COMMITTED
-      # re-evaluation (a sweep must neither block on nor see an uncommitted
-      # new turn); SQLite serializes writers and cannot check either.
-      - name: Test unknown delivery settlement against PostgreSQL (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_unknown_delivery_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The live-control pause and resume-handoff fences are single UPDATEs
-      # whose WHERE clause PostgreSQL re-evaluates after waiting on a
-      # concurrent takeover's row lock; SQLite serializes writers and cannot
-      # show that re-check.
-      - name: Test live-control lease fences against PostgreSQL (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_pause_lease_fence_postgresql.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The sweeper's in-flight count nests scalar subqueries; PostgreSQL
-      # rejects one that returns several rows, SQLite returns the first.
-      - name: Test task auto-resume sweeper against PostgreSQL (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        run: |
-          pytest tests/web/services/test_task_auto_resume.py -m postgresql -q
-        env:
-          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
-
-      # The issuer backfill decodes the catalog audit trail's JSON snapshots,
-      # which each dialect stores and returns differently.
-      - name: Test UserOAuth issuer backfill (Postgres-only)
-        if: needs.detect-migration-changes.outputs.should-test == 'true'
-        shell: bash
-        run: |
-          pytest tests/migrations/test_20261115_user_oauth_issuer.py -m postgresql 2>&1 | tee pg.log
-          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg.log; then
-            echo "::error::Postgres-only cells were skipped; skipped is not passed"
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' pg.log
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -m postgresql -q
+          tests/migrations/test_20261115_user_oauth_issuer.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

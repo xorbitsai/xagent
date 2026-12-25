@@ -632,6 +632,12 @@ def _slack_checks() -> ConnectorChecks:
                 "and holds nothing seeded; the checked tools carry over 80% of "
                 f"Slack's calls, as decided in {_SLACK_TIER_1}",
             ),
+            ToolExemption(
+                "slack_lookup_user",
+                "read left unchecked: the seed has no human member fixture and a "
+                "channel grant cannot search the workspace directory; Slack's "
+                f"Tier 1 coverage was decided in {_SLACK_TIER_1}",
+            ),
             ToolExemption("slack_post_message", WRITE_WITHOUT_CLEANUP),
             ToolExemption("slack_upload_file", WRITE_WITHOUT_CLEANUP),
             ToolExemption(
@@ -1438,6 +1444,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
             reads=(
                 "google_calendar_get_event",
                 "google_calendar_meeting_time",
+                "google_calendar_find_free_slots",
             ),
             writes=(
                 "google_calendar_create_events",

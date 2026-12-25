@@ -4,21 +4,25 @@ import logging
 import os
 import urllib.parse
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import cache
 from importlib import resources
 from pathlib import Path
 from typing import Any, cast
-from zoneinfo import TZPATH, available_timezones
+from zoneinfo import TZPATH, ZoneInfo, available_timezones
 
 from dateutil import parser as _date_parser
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore
 from googleapiclient.errors import HttpError  # type: ignore
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import StrictInt
 
 from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
+from .calendar_free_slots import free_slots as _free_slots
+from .calendar_free_slots import parse_instant as _parse_instant
+from .calendar_free_slots import window_bounds as _free_slots_window
 from .calendar_meeting_time import (
     EXCLUSIONS,
     basis_line,
@@ -1306,6 +1310,332 @@ def google_calendar_meeting_time(
     except Exception as e:
         logger.error(f"Error computing meeting time: {e}")
         return json.dumps({"status": "error", "message": str(e)})
+
+
+_FREE_SLOTS_DEFAULT_DURATION_MINUTES = 30
+_FREE_SLOTS_DEFAULT_SLOT_COUNT = 3
+_FREE_SLOTS_MAX_SLOT_COUNT = 20
+
+
+class _FreeSlotsUnverified(Exception):
+    """Google Calendar did not return complete free/busy evidence."""
+
+
+class _FreeSlotsInsufficientScope(_FreeSlotsUnverified):
+    """Google confirmed that the connector's access token lacks a scope."""
+
+
+def _free_slots_read_error(
+    exc: Exception, fallback: str, permission: str
+) -> _FreeSlotsUnverified:
+    if (
+        isinstance(exc, HttpError)
+        and exc.resp.status == 403
+        and _is_insufficient_scope_error(exc)
+    ):
+        return _FreeSlotsInsufficientScope(
+            f"Google Calendar is missing permission to {permission}. "
+            "Reconnect the Google Calendar connector, then try again."
+        )
+    return _FreeSlotsUnverified(fallback)
+
+
+def _free_slots_request(duration_minutes: Any, slot_count: Any) -> tuple[int, int]:
+    """The two numeric limits, or a ValueError naming the wrong one."""
+    if (
+        not isinstance(duration_minutes, int)
+        or isinstance(duration_minutes, bool)
+        or duration_minutes <= 0
+    ):
+        raise ValueError(
+            "duration_minutes must be a whole number of minutes greater than 0."
+        )
+    if (
+        not isinstance(slot_count, int)
+        or isinstance(slot_count, bool)
+        or not 1 <= slot_count <= _FREE_SLOTS_MAX_SLOT_COUNT
+    ):
+        raise ValueError(
+            f"slot_count must be a whole number from 1 to {_FREE_SLOTS_MAX_SLOT_COUNT}."
+        )
+    return duration_minutes, slot_count
+
+
+def _free_slots_meta_timezone(ctx: Any) -> str | None:
+    """The host-trusted `toby_requester_timezone` of this request, if any.
+
+    Read from `ctx.request_context.meta`, which only the MCP host fills in;
+    the model cannot write it. Absent when the tool runs without a request
+    context (as the standalone calendar server does), or when the host sends
+    no such metadata, so the calendar's own time zone stays the fallback.
+    """
+    if ctx is None:
+        return None
+    try:
+        meta = ctx.request_context.meta
+    except Exception:
+        return None
+    if meta is None:
+        return None
+    if isinstance(meta, dict):
+        value = meta.get("toby_requester_timezone")
+    else:
+        value = getattr(meta, "toby_requester_timezone", None)
+        if value is None:
+            extra = getattr(meta, "model_extra", None)
+            if isinstance(extra, dict):
+                value = extra.get("toby_requester_timezone")
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    return name or None
+
+
+def _free_slots_zone(timezone: str | None, ctx: Any) -> tuple[str, ZoneInfo] | None:
+    """The explicit argument, else the trusted requester time zone.
+
+    An empty string means the caller did not name one; None is tolerated
+    for direct Python callers. Anything else that cannot be resolved is a
+    ValueError (the caller named it); an unresolvable trusted value is
+    logged and skipped rather than reported as the user's time zone.
+    """
+    if timezone not in (None, ""):
+        if not isinstance(timezone, str) or not timezone.strip():
+            raise ValueError(
+                "timezone must be an IANA time zone name such as Europe/Berlin."
+            )
+        name = timezone.strip()
+        return name, resolve_zoneinfo(name)
+    requester_zone = _free_slots_meta_timezone(ctx)
+    if requester_zone is None:
+        return None
+    try:
+        return requester_zone, resolve_zoneinfo(requester_zone)
+    except ValueError:
+        logger.warning(
+            "Ignoring an unrecognized requester timezone: %r", requester_zone
+        )
+        return None
+
+
+def _free_slots_calendar_zone(service: Any) -> tuple[str, ZoneInfo]:
+    """The calendar's own time zone from the events.list response.
+
+    This is the same read google_calendar_meeting_time uses; it reports the
+    zone the calendar itself runs in. A missing or unusable value is
+    unverified, never a made-up UTC.
+    """
+    try:
+        response = (
+            service.events()
+            .list(calendarId="primary", maxResults=1, fields="timeZone")
+            .execute()
+        )
+    except Exception as exc:
+        raise _free_slots_read_error(
+            exc, "Could not read the calendar's time zone.", "read calendar events"
+        ) from exc
+    name = response.get("timeZone") if isinstance(response, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise _FreeSlotsUnverified(
+            "No time zone is available for this calendar; pass the user's time "
+            "zone to find free slots."
+        )
+    name = name.strip()
+    try:
+        return name, resolve_zoneinfo(name)
+    except ValueError as exc:
+        raise _FreeSlotsUnverified(
+            "The calendar reports a time zone that cannot be used; pass the "
+            "user's time zone to find free slots."
+        ) from exc
+
+
+def _free_slots_primary_id(service: Any) -> str:
+    """The connected account's actual primary calendar id.
+
+    FreeBusy is queried with this id and its response is read under the same
+    id, so an alias ("primary") or another calendar can never be mistaken for
+    the user's own calendar. A read failure, an empty id or only the alias is
+    unverified.
+    """
+    try:
+        info = service.calendars().get(calendarId="primary").execute()
+    except Exception as exc:
+        raise _free_slots_read_error(
+            exc,
+            "Could not read the primary calendar id.",
+            "read primary calendar details",
+        ) from exc
+    calendar_id = info.get("id") if isinstance(info, dict) else None
+    if (
+        not isinstance(calendar_id, str)
+        or not calendar_id.strip()
+        or calendar_id.strip().lower() == "primary"
+    ):
+        raise _FreeSlotsUnverified(
+            "The connected account has no readable primary calendar id."
+        )
+    return calendar_id.strip()
+
+
+def _free_slots_busy(
+    service: Any, calendar_id: str, start: datetime, end: datetime
+) -> list[tuple[datetime, datetime]]:
+    """The primary calendar's busy ranges, only from a complete response.
+
+    Every piece of evidence is checked before any slot is computed: the
+    response must cover [start, end), must name `calendar_id` itself rather
+    than the "primary" alias or another calendar, must have no per-calendar
+    error, must carry a `busy` list, and every busy range must be an
+    offset-bearing range of positive length. Anything less is unverified, so
+    missing data can never read as a free calendar.
+    """
+    try:
+        response = (
+            service.freebusy()
+            .query(
+                body={
+                    "timeMin": start.isoformat(),
+                    "timeMax": end.isoformat(),
+                    "items": [{"id": calendar_id}],
+                }
+            )
+            .execute()
+        )
+    except Exception as exc:
+        raise _free_slots_read_error(
+            exc,
+            "The Google Calendar free/busy query failed.",
+            "read calendar availability",
+        ) from exc
+
+    if not isinstance(response, dict):
+        raise _FreeSlotsUnverified("The free/busy response could not be read.")
+    response_min = _parse_instant(response.get("timeMin"))
+    response_max = _parse_instant(response.get("timeMax"))
+    if response_min is None or response_max is None:
+        raise _FreeSlotsUnverified(
+            "The free/busy response did not cover the whole requested window."
+        )
+    response_min = response_min.astimezone(UTC)
+    response_max = response_max.astimezone(UTC)
+    if response_min > start or response_max < end:
+        raise _FreeSlotsUnverified(
+            "The free/busy response did not cover the whole requested window."
+        )
+
+    calendars = response.get("calendars")
+    if not isinstance(calendars, dict):
+        raise _FreeSlotsUnverified("The free/busy response has no calendars.")
+    if calendar_id not in calendars:
+        raise _FreeSlotsUnverified(
+            "The free/busy response does not include the primary calendar."
+        )
+    entry = calendars[calendar_id]
+    if not isinstance(entry, dict):
+        raise _FreeSlotsUnverified(
+            "The primary calendar's free/busy data could not be read."
+        )
+    if entry.get("errors", []) != []:
+        raise _FreeSlotsUnverified(
+            "Google Calendar reported an error for the primary calendar."
+        )
+    busy = entry.get("busy")
+    if not isinstance(busy, list):
+        raise _FreeSlotsUnverified(
+            "The free/busy response has no busy list for the primary calendar."
+        )
+
+    intervals: list[tuple[datetime, datetime]] = []
+    for item in busy:
+        item_start = _parse_instant(
+            item.get("start") if isinstance(item, dict) else None
+        )
+        item_end = _parse_instant(item.get("end") if isinstance(item, dict) else None)
+        if item_start is None or item_end is None:
+            raise _FreeSlotsUnverified(
+                "The free/busy response contains a busy interval that could not "
+                "be read."
+            )
+        item_start = item_start.astimezone(UTC)
+        item_end = item_end.astimezone(UTC)
+        if item_end <= item_start:
+            raise _FreeSlotsUnverified(
+                "The free/busy response contains a busy interval that could not "
+                "be read."
+            )
+        intervals.append((item_start, item_end))
+    return intervals
+
+
+@mcp.tool(annotations=READ_ONLY)
+def google_calendar_find_free_slots(
+    window_start: str,
+    window_end: str,
+    duration_minutes: StrictInt = _FREE_SLOTS_DEFAULT_DURATION_MINUTES,
+    slot_count: StrictInt = _FREE_SLOTS_DEFAULT_SLOT_COUNT,
+    timezone: str = "",
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """
+    Find free appointment slots on the user's primary Google Calendar inside a named window. Use this tool for a standalone request to find free time.
+
+    Pass window_start and window_end as explicit local ISO 8601 date-times with a time of day, such as 2026-12-22T09:00, in the user's time zone. Resolve a weekday the user names (such as Thursday) to its explicit date using the trusted current date of this conversation. Ask when the request has no date or clock time, or when the day it means is ambiguous; never guess a missing day or time. When the window crosses a daylight-saving fold, pass the matching UTC offset to say which side of the fold is meant; a bare local time that is skipped or repeated is rejected.
+
+    timezone is only for a time zone the user states in this conversation. Otherwise the host's trusted requester time zone is used, then the calendar's own time zone; the returned timezone says which one was used. duration_minutes is how long each slot must be (default 30) and slot_count the most slots to return (default 3, at most 20).
+
+    Returns status "success" with slots as local start/end pairs, earliest first, plus timezone, window_start, window_end, duration_minutes and slot_count. A window with fewer free slots than requested is still success with the slots that fit, so tell the user how many were actually found. status "unverified" means Google Calendar did not return complete free/busy data or could not be read: tell the user availability could not be verified, and never say the user is free. If reason is "insufficient_scope", ask the user to reconnect the Google Calendar connector. status "invalid" means an argument is wrong: fix what the message names and call again.
+    """
+    unverified = {"status": "unverified", "slots": []}
+    try:
+        duration_minutes, slot_count = _free_slots_request(duration_minutes, slot_count)
+        zone_choice = _free_slots_zone(timezone, ctx)
+    except ValueError as exc:
+        return {"status": "invalid", "message": str(exc), "slots": []}
+
+    try:
+        service = get_calendar_service()
+        if zone_choice is None:
+            zone_name, zone = _free_slots_calendar_zone(service)
+        else:
+            zone_name, zone = zone_choice
+        try:
+            start, end = _free_slots_window(window_start, window_end, zone)
+        except ValueError as exc:
+            return {"status": "invalid", "message": str(exc), "slots": []}
+        calendar_id = _free_slots_primary_id(service)
+        busy = _free_slots_busy(service, calendar_id, start, end)
+        found = _free_slots(start, end, busy, duration_minutes, slot_count)
+        return {
+            "status": "success",
+            "timezone": zone_name,
+            "window_start": start.astimezone(zone).isoformat(),
+            "window_end": end.astimezone(zone).isoformat(),
+            "duration_minutes": duration_minutes,
+            "slot_count": slot_count,
+            "slots": [
+                {
+                    "start": slot_start.astimezone(zone).isoformat(),
+                    "end": slot_end.astimezone(zone).isoformat(),
+                }
+                for slot_start, slot_end in found
+            ],
+        }
+
+    except _FreeSlotsInsufficientScope as exc:
+        return {**unverified, "message": str(exc), "reason": "insufficient_scope"}
+    except _FreeSlotsUnverified as exc:
+        logger.warning("Free/busy evidence is incomplete: %s", exc)
+        return {**unverified, "message": str(exc)}
+
+    except Exception as exc:
+        logger.error(f"Error finding free slots: {exc}")
+        return {
+            "status": "unverified",
+            "message": "Google Calendar could not be read for free slots.",
+            "slots": [],
+        }
 
 
 def _add_conference_request(event: dict[str, Any]) -> None:

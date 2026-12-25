@@ -44,9 +44,15 @@ from xagent.core.tools.adapters.vibe.agent_tool import (
     _DelegatedAgentDatabaseTraceHandler,
 )
 from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
+from xagent.web.api.admin_users import _purge_user_task_rows
+from xagent.web.models.task import Task
 from xagent.web.models.task import TraceEvent as StoredTraceEvent
 from xagent.web.models.tool_call_duration import ToolCallDuration
+from xagent.web.models.user import User
 from xagent.web.services import generation, tool_durations
+from xagent.web.services.task_deletion import purge_task_rows, redact_task_rows
+from xagent.web.services.task_file_lifecycle import lock_attachment_task
+from xagent.web.services.task_retention_purge import _purge_trace_rows
 from xagent.web.services.tool_durations import (
     ToolDurationStats,
     delete_expired_tool_durations,
@@ -99,6 +105,15 @@ def _rows(factory: sessionmaker[Session]) -> list[tuple[str, int, bool]]:
         ]
 
 
+def _task_ids(factory: sessionmaker[Session]) -> list[int | None]:
+    with factory() as db:
+        return list(
+            db.scalars(
+                sa.select(ToolCallDuration.task_id).order_by(ToolCallDuration.id)
+            )
+        )
+
+
 def _stored_events(factory: sessionmaker[Session]) -> int:
     with factory() as db:
         return db.query(StoredTraceEvent).count()
@@ -111,10 +126,12 @@ def _add(
     tool_name: str = "search",
     success: bool = True,
     finished_at: datetime = NOW,
+    task_id: int | None = 1,
 ) -> None:
     with factory() as db:
         db.add_all(
             ToolCallDuration(
+                task_id=task_id,
                 tool_name=tool_name,
                 duration_ms=duration,
                 success=success,
@@ -169,6 +186,7 @@ async def test_a_finished_call_leaves_one_row(
         await trace_runtime.close()
 
     assert _rows(factory) == [("search", 850, stored)]
+    assert _task_ids(factory) == [task_id]
     with factory() as db:
         finished_at = db.scalars(sa.select(ToolCallDuration.finished_at)).one()
         event_time = db.scalars(sa.select(StoredTraceEvent.timestamp)).one()
@@ -294,6 +312,8 @@ async def test_a_tool_call_of_a_delegated_agent_leaves_one_row(canonical: Any) -
     await handler.commit_event(_finish_event(task_id, duration_ms=5))
 
     assert _rows(factory) == [("search", 5, True)]
+    # The delegated agent's call belongs to the parent task.
+    assert _task_ids(factory) == [task_id]
 
 
 # --- statistics ------------------------------------------------------------
@@ -409,17 +429,21 @@ def test_a_tool_name_with_a_nul_character_is_refused_before_the_query() -> None:
 # --- expiry ----------------------------------------------------------------
 
 
-def test_only_rows_older_than_the_retention_are_deleted(
+def test_only_expired_and_task_less_rows_are_deleted(
     factory: sessionmaker[Session],
 ) -> None:
     cutoff = NOW - timedelta(days=30)
     _add(factory, [1, 2, 3, 4, 5], finished_at=cutoff - MICROSECOND)
     _add(factory, [6], finished_at=cutoff)
+    # A fresh row without a task: written before the column existed, or by a
+    # release that does not write it.
+    _add(factory, [7, 8], task_id=None)
     now = NOW.astimezone(timezone(timedelta(hours=8)))
 
-    assert delete_expired_tool_durations(factory, now=now, batch_size=2) == 5
+    assert delete_expired_tool_durations(factory, now=now, batch_size=2) == 7
 
     assert _rows(factory) == [("search", 6, True)]
+    assert _task_ids(factory) == [1]
 
 
 def test_a_stop_takes_effect_before_the_next_batch(
@@ -967,3 +991,153 @@ def test_postgres_refresh_limits_are_transaction_local(factory, monkeypatch):
     waits.ToolWaitHistory(factory).refresh(NOW.timestamp())
     with factory() as db:
         assert timeouts(db) == before
+
+
+# --- deletion together with the task ---------------------------------------
+
+
+def _trace_row(task_id: int, event_id: str) -> StoredTraceEvent:
+    return StoredTraceEvent(
+        task_id=task_id,
+        event_id=event_id,
+        event_type="tool_execution_end",
+        timestamp=NOW,
+        data={},
+    )
+
+
+def _duration_row(task_id: int) -> ToolCallDuration:
+    return ToolCallDuration(
+        task_id=task_id,
+        tool_name="search",
+        duration_ms=5,
+        success=True,
+        finished_at=NOW,
+    )
+
+
+@pytest.fixture
+def two_tasks(engine: sa.Engine, task_id: int) -> tuple[int, int, int]:
+    """The fixture's task and one of another user, each with a trace and a row.
+
+    Returns ``(user_id, task_id, other_task_id)``.
+    """
+    with Session(engine) as db:
+        user_id = db.scalars(sa.select(Task.user_id).where(Task.id == task_id)).one()
+        other_user = User(username="other-owner", password_hash="unused")
+        db.add(other_user)
+        db.flush()
+        other_task = Task(user_id=other_user.id, title="Other task")
+        db.add(other_task)
+        db.flush()
+        for owner in (task_id, other_task.id):
+            db.add(_trace_row(owner, f"event-{owner}"))
+            db.add(_duration_row(owner))
+        db.commit()
+        return int(user_id), task_id, int(other_task.id)
+
+
+def _purge_task(db: Session, user_id: int, task_id: int) -> None:
+    purge_task_rows(db, task_id=task_id, detached_reason="task_deleted")
+
+
+def _redact_task(db: Session, user_id: int, task_id: int) -> None:
+    task = lock_attachment_task(db, task_id, deleting=True)
+    assert task is not None
+    redact_task_rows(db, task, now=NOW)
+
+
+def _purge_user(db: Session, user_id: int, task_id: int) -> None:
+    _purge_user_task_rows(db, user_id=user_id)
+
+
+def _expire_trace(db: Session, user_id: int, task_id: int) -> None:
+    # One task row update and one trace row; the duration row is not counted.
+    assert _purge_trace_rows(db, task_id, now=NOW) == 2
+
+
+@pytest.mark.parametrize(
+    "delete_rows",
+    [_purge_task, _redact_task, _purge_user, _expire_trace],
+    ids=["purge_task_rows", "redact_task_rows", "purge_user", "purge_trace_rows"],
+)
+def test_every_path_that_deletes_a_trace_deletes_its_duration_rows(
+    engine: sa.Engine, two_tasks: tuple[int, int, int], delete_rows: Any
+) -> None:
+    user_id, task_id, other_task_id = two_tasks
+
+    with Session(engine) as db:
+        delete_rows(db, user_id, task_id)
+        db.commit()
+
+    with Session(engine) as db:
+        assert list(db.scalars(sa.select(ToolCallDuration.task_id))) == [other_task_id]
+        assert list(db.scalars(sa.select(StoredTraceEvent.task_id))) == [other_task_id]
+
+
+def test_clearing_content_with_only_a_duration_row_expires_no_trace(
+    engine: sa.Engine, task_id: int
+) -> None:
+    with Session(engine) as db:
+        db.add(_duration_row(task_id))
+        db.commit()
+
+    with Session(engine) as db:
+        _redact_task(db, 0, task_id)
+        db.commit()
+
+    with Session(engine) as db:
+        assert db.scalars(sa.select(ToolCallDuration.id)).first() is None
+        assert db.get(Task, task_id).traces_expired_at is None
+
+
+def test_a_row_committed_while_a_user_is_deleted_is_never_orphaned(
+    engine: sa.Engine, two_tasks: tuple[int, int, int]
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer at a time")
+    user_id, task_id, _ = two_tasks
+    late = threading.Event()
+
+    def commit_a_late_call(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if late.is_set() or not statement.startswith("DELETE FROM tool_call_durations"):
+            return
+        late.set()
+        # A writer whose trace event and duration row commit after the purge's
+        # duration delete. It writes directly: the authoritative path locks the
+        # task row first, which would wait on this thread's own transaction.
+        with engine.begin() as other:
+            other.execute(sa.text("SET LOCAL lock_timeout = '2s'"))
+            other.execute(
+                sa.insert(StoredTraceEvent.__table__).values(
+                    task_id=task_id,
+                    event_id="late",
+                    event_type="tool_execution_end",
+                    timestamp=NOW,
+                    data={},
+                )
+            )
+            other.execute(
+                sa.insert(ToolCallDuration.__table__).values(
+                    task_id=task_id,
+                    tool_name="late",
+                    duration_ms=1,
+                    success=True,
+                    finished_at=NOW,
+                )
+            )
+
+    sa.event.listen(engine, "after_cursor_execute", commit_a_late_call)
+    try:
+        with Session(engine) as db:
+            with pytest.raises(sa.exc.IntegrityError):
+                _purge_user_task_rows(db, user_id=user_id)
+                db.commit()
+            db.rollback()
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", commit_a_late_call)
+
+    assert late.is_set()
+    with Session(engine) as db:
+        assert db.get(Task, task_id) is not None
+        assert "late" in set(db.scalars(sa.select(ToolCallDuration.tool_name)))

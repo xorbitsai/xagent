@@ -7,8 +7,9 @@ import json
 import logging
 import os
 import tempfile
+import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from ..core.exceptions import ProgressPersistenceError
 from ..core.schemas import DocumentProcessingStatus, TaskProgress
@@ -21,6 +22,18 @@ class ProgressPersistence:
     """Handles persistence of progress data to various storage backends."""
 
     MAX_FILENAME_BYTES = 255
+    _dir_locks: Dict[Path, threading.RLock] = {}
+    _dir_locks_guard = threading.Lock()
+
+    @classmethod
+    def _lock_for_dir(cls, storage_dir: Path) -> threading.RLock:
+        key = storage_dir.resolve()
+        with cls._dir_locks_guard:
+            lock = cls._dir_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                cls._dir_locks[key] = lock
+            return lock
 
     def __init__(self, storage_dir: Optional[str] = None):
         """Initialize persistence layer.
@@ -42,6 +55,7 @@ class ProgressPersistence:
                 self.storage_dir = Path("data/progress")
 
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = self._lock_for_dir(self.storage_dir)
 
     def save_task_progress(self, task_progress: TaskProgress) -> None:
         """Save task progress to persistent storage.
@@ -71,13 +85,14 @@ class ProgressPersistence:
             # cleanup_old_tasks can never date, and so never remove. mkstemp
             # rather than a name derived from file_path: two writers racing on
             # one task id would share that name, and it has no byte budget left.
-            fd, tmp_name = tempfile.mkstemp(dir=self.storage_dir, suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
-                os.replace(tmp_name, file_path)
-            finally:
-                Path(tmp_name).unlink(missing_ok=True)
+            with self._lock:
+                fd, tmp_name = tempfile.mkstemp(dir=self.storage_dir, suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=2, ensure_ascii=False)
+                    os.replace(tmp_name, file_path)
+                finally:
+                    Path(tmp_name).unlink(missing_ok=True)
 
         except Exception as e:
             location = self.storage_dir if file_path is None else file_path
@@ -133,10 +148,11 @@ class ProgressPersistence:
         """
         try:
             file_path = self._get_task_file_path(task_id)
-            if file_path.exists():
-                file_path.unlink()
-                return True
-            return False
+            with self._lock:
+                if file_path.exists():
+                    file_path.unlink()
+                    return True
+                return False
         except Exception as e:
             logger.error("Failed to delete task progress for %r: %s", task_id, e)
             return False
@@ -247,24 +263,29 @@ class ProgressPersistence:
         cleaned_count = 0
         cutoff_time = time.time() - (max_age_hours * 3600)
 
+        def _is_expired(path: Path) -> bool:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            task = TaskProgress(**data)
+            return task.status in (
+                DocumentProcessingStatus.SUCCESS,
+                DocumentProcessingStatus.FAILED,
+                DocumentProcessingStatus.CANCELLED,
+            ) and bool(task.end_time and task.end_time < cutoff_time)
+
         try:
             for file_path in self.storage_dir.glob("*.json"):
                 try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-
-                    task = TaskProgress(**data)
-
-                    # Only cleanup completed/failed/cancelled tasks
-                    if task.status not in (
-                        DocumentProcessingStatus.SUCCESS,
-                        DocumentProcessingStatus.FAILED,
-                        DocumentProcessingStatus.CANCELLED,
-                    ):
+                    if not _is_expired(file_path):
                         continue
 
-                    # Check if task ended long enough ago
-                    if task.end_time and task.end_time < cutoff_time:
+                    # Recheck under the directory lock so a concurrent save that
+                    # reuses this task_id cannot be deleted using stale metadata.
+                    with self._lock:
+                        if not file_path.exists():
+                            continue
+                        if not _is_expired(file_path):
+                            continue
                         file_path.unlink()
                         cleaned_count += 1
 

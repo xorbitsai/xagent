@@ -323,7 +323,9 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
     ):
         tools = await ToolFactory._create_mcp_tools_from_configs(
             configs,
-            actor_stdio_session_identities={"chrome": object()},
+            actor_stdio_session_identities={
+                "chrome": SimpleNamespace(connection=SimpleNamespace(app_id="chrome"))
+            },
             actor_stdio_session_consumer=consumer,
         )
 
@@ -335,6 +337,7 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
     assert tools[0] is not target
     assert tools[0].target is target
     assert tools[0]._connector_ref == ConnectorRef("mcp", 31)
+    assert tools[0]._catalog_app_id == "chrome"
     assert tools[0].metadata.account_identity == "Chrome — signed in as Acme"
 
 
@@ -511,3 +514,45 @@ async def test_configured_identity_reaches_the_tool_access_fact() -> None:
     fact = tool_access_fact(sources, [tool.name for tool in tools], identities)
     assert line in fact
     assert '"math":' in fact
+
+
+@pytest.mark.asyncio
+async def test_per_call_stdio_policy_uses_trusted_app_id_only() -> None:
+    from xagent.core.tools.adapters.vibe.mcp_approval_gate import mcp_dispatch_policy
+
+    target = _McpTarget()
+    config = {
+        "name": "alias",
+        "transport": "stdio",
+        "config": {"command": "python", "args": []},
+    }
+    seen = []
+
+    def check(ref, app_id, hint):
+        seen.append((ref, app_id))
+        return "blocked"
+
+    with (
+        patch(
+            "xagent.core.tools.adapters.vibe.mcp_adapter._load_direct_mcp_tools",
+            new=AsyncMock(return_value=MagicMock(tools=(target,), failures=())),
+        ),
+        patch(
+            "xagent.core.tools.adapters.vibe.mcp_adapter.should_sandbox_mcp_connection",
+            return_value=False,
+        ),
+    ):
+        (personal,) = await ToolFactory._create_mcp_tools_from_configs(
+            [config], actor_stdio_catalog_ids={"alias": "posthog"}
+        )
+        (ordinary,) = await ToolFactory._create_mcp_tools_from_configs(
+            [dict(config, name="posthog", catalog_app_id="posthog")]
+        )
+    token = mcp_dispatch_policy.set(check)
+    try:
+        for tool in (personal, ordinary):
+            assert (await tool.run_json_async({}))["status"] == "denied"
+        assert seen == [(None, "posthog"), (None, None)]
+        assert target.calls == []
+    finally:
+        mcp_dispatch_policy.reset(token)

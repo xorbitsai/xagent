@@ -10,7 +10,17 @@ from sqlalchemy import create_engine, inspect, text
 
 from xagent.db import try_upgrade_db
 from xagent.db.config import create_alembic_config
+from xagent.db.migration import database_startup_lock
 from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
+
+
+def test_alembic_config_preserves_encoded_connection_options():
+    engine = create_engine("postgresql://localhost/test?options=-csearch_path%3Dtenant")
+    try:
+        config = create_alembic_config(engine)
+        assert config.get_main_option("sqlalchemy.url") == str(engine.url)
+    finally:
+        engine.dispose()
 
 
 class TestTryUpgradeDb:
@@ -42,14 +52,14 @@ class TestTryUpgradeDb:
         connection = MagicMock()
         connection.in_transaction.return_value = False
         engine.connect.return_value.__enter__.return_value = connection
-        connection.execute.side_effect = lambda statement, *_args, **_kwargs: (
+
+        def execute(statement, *_args, **_kwargs):
             events.append(
-                "lock"
-                if "pg_advisory_lock" in str(statement)
-                and "unlock" not in str(statement)
-                else "unlock"
+                "lock" if "pg_try_advisory_lock" in str(statement) else "unlock"
             )
-        )
+            return MagicMock()
+
+        connection.execute.side_effect = execute
 
         def get_revision(connectable):
             assert connectable is connection
@@ -75,6 +85,49 @@ class TestTryUpgradeDb:
 
         assert events == ["lock", "revision", "upgrade", "unlock"]
         assert connection.commit.call_count == 2
+
+    def test_postgresql_waits_for_the_startup_lock_outside_a_transaction(
+        self,
+        monkeypatch,
+    ):
+        events: list[str] = []
+        attempts = iter([False, True])
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        connection = MagicMock()
+        connection.in_transaction.return_value = False
+        connection.commit.side_effect = lambda: events.append("commit")
+        engine.connect.return_value.__enter__.return_value = connection
+
+        def execute(statement, *_args, **_kwargs):
+            result = MagicMock()
+            if "pg_try_advisory_lock" in str(statement):
+                events.append("try")
+                result.scalar_one.side_effect = lambda: next(attempts)
+            elif "lock_timeout" in str(statement):
+                result.scalar_one.return_value = None
+            else:
+                events.append("unlock")
+            return result
+
+        connection.execute.side_effect = execute
+        monkeypatch.setattr(
+            "xagent.db.migration.time.sleep", lambda _seconds: events.append("sleep")
+        )
+
+        with database_startup_lock(engine):
+            events.append("owned")
+
+        assert events == [
+            "try",
+            "commit",
+            "sleep",
+            "try",
+            "commit",
+            "owned",
+            "unlock",
+            "commit",
+        ]
 
     def test_database_startup_lock_covers_fresh_schema_creation_and_seed(
         self,
@@ -183,7 +236,7 @@ class TestTryUpgradeDb:
         assert (
             connection.execute.call_args_list[0]
             .args[0]
-            .text.startswith("SELECT pg_advisory_lock")
+            .text.startswith("SELECT pg_try_advisory_lock")
         )
         assert (
             connection.execute.call_args_list[-1]

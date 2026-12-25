@@ -15430,3 +15430,233 @@ describe("assistant answer identity across live delivery and replay", () => {
     expect(shown(SECOND)).toHaveLength(1)
   })
 })
+
+describe("connector waiting occurrence identity", () => {
+  const QUESTION = "Connect DeepWiki to continue."
+
+  beforeEach(() => {
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    apiRequestMock.mockReset()
+    localStorage.clear()
+    ;(window as typeof window & { clearDuplicateMessageCache?: () => void })
+      .clearDuplicateMessageCache?.()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.useRealTimers()
+  })
+
+  const mount = () => render(
+    <AppProvider token="token"><SeedRunningTask /><StateProbe /></AppProvider>,
+  )
+
+  const connectorInteractions = (interactionId: string) => [{
+    type: "connect_connector",
+    field: "connect_connector",
+    label: QUESTION,
+    interaction_id: interactionId,
+    connector: { app_id: "deepwiki", name: "DeepWiki", route: "custom_mcp", fields: [] },
+  }]
+
+  const deliver = (frame: Record<string, unknown>) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type: "trace_event", task_id: 1, timestamp: "2026-05-27T05:00:00Z", ...frame,
+    } as never)
+  })
+
+  const agentQuestion = (eventId: string, interactionId: string) => deliver({
+    event_type: "agent_message",
+    event_id: eventId,
+    data: {
+      message: QUESTION,
+      expect_response: true,
+      metadata: { interactions: connectorInteractions(interactionId) },
+    },
+  })
+
+  // Older backends included the full result payload (status, message and
+  // interactions). Current public projections keep only success/status for a
+  // waiting end, so this fixture covers those compatible frames only.
+  const compatReactTaskEnd = (eventId: string, interactionId: string) => deliver({
+    event_type: "react_task_end",
+    event_id: eventId,
+    data: {
+      result: {
+        status: "waiting_for_user",
+        message: QUESTION,
+        interactions: connectorInteractions(interactionId),
+      },
+    },
+  })
+
+  // The public websocket projection of a pattern end that pauses for the user
+  // carries only ``result.success``/``result.status`` (see
+  // public_trace_events.py), so waiting is a failure-shaped result with
+  // ``status: "waiting_for_user"``.
+  const publicWaitingReactTaskEnd = (eventId: string) => deliver({
+    event_type: "react_task_end",
+    event_id: eventId,
+    data: { result: { success: false, status: "waiting_for_user" } },
+  })
+
+  const taskWaitingForUser = (interactionId: string) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type: "task_waiting_for_user",
+      task_id: 1,
+      timestamp: "2026-05-27T05:00:17Z",
+      data: {
+        question: QUESTION,
+        interactions: connectorInteractions(interactionId),
+      },
+    } as never)
+  })
+
+  const shownQuestions = () => (
+    JSON.parse(screen.getByTestId("messages").textContent || "[]") as Array<{
+      role: string; content: string
+    }>
+  ).filter((message) => message.role === "assistant" && message.content === QUESTION)
+
+  const waitingIds = () => (
+    JSON.parse(screen.getByTestId("waiting-interactions").textContent || "[]") as Array<{
+      interaction_id?: string
+    }>
+  ).map((interaction) => interaction.interaction_id)
+  const elapse = (ms: number) => act(() => { vi.advanceTimersByTime(ms) })
+
+  it("shows a reissued card with a new interaction id even when its text repeats", () => {
+    mount()
+
+    agentQuestion("connect-question-a", "interaction-a")
+    expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
+    expect(waitingIds()).toEqual(["interaction-a"])
+    expect(shownQuestions()).toHaveLength(1)
+
+    // The user answers in the normal composer instead of the card. That turn
+    // does not settle the card; the backend retires it later.
+    deliver({
+      event_type: "user_message",
+      event_id: "user-url-turn",
+      data: { message: "https://deepwiki.test/repo", turn_id: "user-url-turn" },
+    })
+
+    // The backend retired A and reissued the same wording for B. The new
+    // occurrence must not be swallowed by the text-only dedup window.
+    agentQuestion("connect-question-b", "interaction-b")
+    expect(waitingIds()).toEqual(["interaction-b"])
+    expect(shownQuestions()).toHaveLength(2)
+
+    // A replay of the retired frame after the dedup window must not take the
+    // pending state back to A. The end frame keeps its trace but must not
+    // append its retired card, which would make the later replay look current.
+    elapse(31_000)
+    compatReactTaskEnd("connect-react-end-a-replay", "interaction-a")
+    agentQuestion("connect-question-a-replay", "interaction-a")
+    expect(waitingIds()).toEqual(["interaction-b"])
+    expect(shownQuestions()).toHaveLength(2)
+  })
+
+  it("compatibility: renders one card for the three producers of a full-payload occurrence", () => {
+    mount()
+
+    agentQuestion("connect-question-a", "interaction-a")
+    agentQuestion("connect-question-b", "interaction-b")
+    expect(shownQuestions()).toHaveLength(2)
+
+    // The full-payload react_task_end and task frame both describe occurrence
+    // B. Only the first one adds a bubble; the paired frames settle the same
+    // occurrence.
+    compatReactTaskEnd("connect-react-end-b", "interaction-b")
+    taskWaitingForUser("interaction-b")
+    expect(shownQuestions()).toHaveLength(2)
+    expect(waitingIds()).toEqual(["interaction-b"])
+  })
+
+  it("keeps a real public waiting react_task_end trace without adding a card", () => {
+    render(<AppProvider token="token"><SeedRunningTask /><StateProbe /><SessionControlsProbe /></AppProvider>)
+
+    const beforeMessages = JSON.parse(screen.getByTestId("messages").textContent || "[]") as unknown[]
+    const beforeTrace = JSON.parse(screen.getByTestId("trace-events").textContent || "[]") as Array<{
+      event_type?: string
+    }>
+    expect(shownQuestions()).toHaveLength(0)
+
+    publicWaitingReactTaskEnd("connect-public-waiting")
+
+    expect(shownQuestions()).toHaveLength(0)
+    expect(waitingIds()).toEqual([])
+    expect(JSON.parse(screen.getByTestId("messages").textContent || "[]")).toHaveLength(
+      beforeMessages.length,
+    )
+    const afterTrace = JSON.parse(screen.getByTestId("trace-events").textContent || "[]") as Array<{
+      event_type?: string
+    }>
+    expect(afterTrace).toHaveLength(beforeTrace.length + 1)
+    expect(afterTrace.filter((event) => event.event_type === "react_task_end")).toHaveLength(1)
+    const { state } = getSessionControls()
+    const endEvent = state.traceEvents.find((event) => event.event_type === "react_task_end")
+    expect(endEvent?.data).toMatchObject({
+      result: { success: false, status: "waiting_for_user" },
+    })
+  })
+
+  it("distinguishes a batch by its connector ids, not by interaction order", () => {
+    mount()
+
+    deliver({
+      event_type: "agent_message",
+      event_id: "batch-question-1",
+      data: {
+        message: QUESTION,
+        expect_response: true,
+        metadata: {
+          interactions: [
+            ...connectorInteractions("interaction-a"),
+            ...connectorInteractions("interaction-b"),
+          ],
+        },
+      },
+    })
+    expect(shownQuestions()).toHaveLength(1)
+
+    // Same batch, different order: still one occurrence.
+    deliver({
+      event_type: "agent_message",
+      event_id: "batch-question-1-replay",
+      data: {
+        message: QUESTION,
+        expect_response: true,
+        metadata: {
+          interactions: [
+            ...connectorInteractions("interaction-b"),
+            ...connectorInteractions("interaction-a"),
+          ],
+        },
+      },
+    })
+    expect(shownQuestions()).toHaveLength(1)
+
+    // A reissued batch with a new member is a new occurrence.
+    deliver({
+      event_type: "agent_message",
+      event_id: "batch-question-2",
+      data: {
+        message: QUESTION,
+        expect_response: true,
+        metadata: {
+          interactions: [
+            ...connectorInteractions("interaction-a"),
+            ...connectorInteractions("interaction-c"),
+          ],
+        },
+      },
+    })
+    expect(shownQuestions()).toHaveLength(2)
+  })
+})

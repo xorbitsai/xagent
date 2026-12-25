@@ -1194,6 +1194,12 @@ async def test_web_loader_appends_synthetic_config_without_env_source_queries(
     result = await config._load_mcp_server_configs()
 
     assert [item["name"] for item in result] == [APP_ID]
+    assert config.get_actor_mcp_stdio_catalog_ids() == {"posthog": APP_ID}
+    assert not config.get_actor_mcp_stdio_session_identities()
+    assert "catalog_app_id" not in result[0]
+    monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "false")
+    await config._load_mcp_server_configs()
+    assert config.get_actor_mcp_stdio_catalog_ids() == {}
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY
+from unittest.mock import ANY, Mock
 
 import pytest
 from langchain_core.tools import tool as langchain_tool
@@ -56,6 +56,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     _gated_interaction_source,
     current_tool_call_execution_context,
     gate_mcp_tools,
+    mcp_dispatch_policy,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
@@ -8632,7 +8633,18 @@ async def _never_called_gate(*_: Any, **__: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> None:
+@pytest.mark.parametrize(
+    ("governed", "restore_policy"),
+    [
+        pytest.param(False, False, id="legacy"),
+        pytest.param(True, False, id="missing-resolver"),
+        pytest.param(True, True, id="restored-allow"),
+    ],
+)
+async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes(
+    governed: bool,
+    restore_policy: bool,
+) -> None:
     """The PR's core scenario, end to end, across a full runtime rebuild.
 
     gated call -> require_approval -> real checkpoint -> rebuild every
@@ -8650,6 +8662,9 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
     (gated,) = gate_mcp_tools([target], connection={"id": 41})
 
     async def gate(call: GatedCall) -> GateDecision:
+        if governed and mcp_dispatch_policy.get() is None:
+            # A fresh request on the rebuilt worker would be allowed.
+            return GateDecision.allow()
         return GateDecision.require_approval("host-1", message="Publish this?")
 
     async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
@@ -8657,9 +8672,16 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             await executor({"expression": "2+2"})
         )
 
+    requester_policy = Mock(return_value=None)
+    resolver = Mock(return_value=requester_policy)
     registration = register_mcp_approval_gate(
-        task_source="slack", gate=gate, resume=resume, timeout_seconds=30
+        task_source="slack",
+        gate=gate,
+        resume=resume,
+        timeout_seconds=30,
+        resolve_replay_policy=resolver if restore_policy else None,
     )
+    binding = mcp_dispatch_policy.set((lambda *_: None) if governed else None)
     try:
         first_context = ExecutionContext(
             execution_id="gated-rebuild-task",
@@ -8702,9 +8724,12 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
             if checkpoint["label"] == "waiting_for_user"
         )
 
+        # The rebuilt worker has no request-local policy binding.
+        mcp_dispatch_policy.reset(binding)
+        binding = mcp_dispatch_policy.set(None)
         # Rebuild every runtime-owned object from the durable checkpoint.
         restored_context = ExecutionContext.from_dict(checkpoint["context"])
-        restored_context.add_user_message("approve")
+        restored_context.add_user_message("approve", metadata={"turn_id": "turn-2"})
         restored_pattern = ReActPattern(max_iterations=3)
         restored_pattern.load_state(checkpoint["pattern_state"])
 
@@ -8713,37 +8738,54 @@ async def test_gated_call_survives_a_real_checkpoint_rebuild_and_resumes() -> No
         assert restored_record.result["interaction_id"] == stamped_id
         assert restored_record.step_id == paused_record.step_id
 
+        # Simulate a model that retries the write after a policy refusal,
+        # even when only the final answer should be available.
+        denied = governed and not restore_policy
+        responses = [
+            final_answer_response("Access denied." if denied else "Published.")
+        ]
+        if denied:
+            responses.insert(
+                0,
+                {
+                    "tool_calls": [
+                        {
+                            "id": "retry-after-denial",
+                            "function": {
+                                "name": target.name,
+                                "arguments": '{"expression":"2+2"}',
+                            },
+                        }
+                    ]
+                },
+            )
+        continuation = FakeLLM(responses)
         resumed = await restored_pattern.run(
             context=restored_context,
             tools=[gated],
-            llm=FakeLLM(
-                [
-                    {
-                        "tool_calls": [
-                            {
-                                "id": "final-call",
-                                "function": {
-                                    "name": "final_answer",
-                                    "arguments": (
-                                        '{"response_language":"English",'
-                                        '"answer":"Published.",'
-                                        '"outcome":"completed"}'
-                                    ),
-                                },
-                            }
-                        ]
-                    }
-                ]
-            ),
+            llm=continuation,
             runtime=PatternRuntime(execution_id="gated-rebuild-task"),
         )
     finally:
+        mcp_dispatch_policy.reset(binding)
         unregister_mcp_approval_gate(registration)
 
     assert resumed["success"] is True
-    # The approved write ran exactly once, on the rebuilt runtime.
-    assert target.calls == [{"expression": "2+2"}]
     settled = restored_pattern._record_for_tool_call_id("gated-call-1")
+    if denied:
+        assert continuation.calls
+        assert target.calls == []
+        assert settled.settlement_status == "rejected"
+        assert "not sent" in settled.result["error"]
+        assert restored_pattern.pending_tool_interaction_responses == []
+        return
+    if restore_policy:
+        resolver.assert_called_once_with("host-1", ANY)
+        replay_context = resolver.call_args.args[1]
+        assert replay_context.task_id == "gated-rebuild-task"
+        assert replay_context.tool_call_id == "gated-call-1"
+        requester_policy.assert_called_once()
+    assert target.calls == [{"expression": "2+2"}]
     assert settled.status == "completed"
     assert settled.settlement_status == "succeeded"
     assert restored_pattern.pending_tool_interaction_responses == []
@@ -13570,3 +13612,277 @@ async def test_long_tool_sequence_uses_one_model_call_per_step(mixed: bool) -> N
     assert len(calculator.calls) + len(search.calls) == len(calls)
     assert len(llm.calls) == len(calls) + 1
     assert all("calculator" in _schema_names(call) for call in llm.calls)
+
+
+def _control_batch(*calls: tuple[str, Any]) -> dict[str, Any]:
+    return _batch_response(
+        *(
+            (f"call_{index}_{name}", name, args)
+            for index, (name, args) in enumerate(calls)
+        )
+    )
+
+
+_LABELLED_FIELD = {
+    "type": "text_input",
+    "field": "country",
+    "label": "Which country?",
+}
+
+_EMPTY_QUESTIONS: list[dict[str, Any]] = [
+    {},
+    {"message": " \n", "interactions": []},
+    {"message": None},
+    # Control characters show the user nothing.
+    {"message": "\x07 \x07"},
+    {"message": "", "interactions": [{**_LABELLED_FIELD, "label": "\x07"}]},
+    {
+        "interactions": [
+            {"type": "select_one", "options": [{"label": "\x07", "value": "a"}]}
+        ]
+    },
+    # Interactions serialized as a string publish no field at all.
+    {"interactions": json.dumps([_LABELLED_FIELD])},
+    {"message": "", "interactions": [{"type": "text_input", "field": "country"}]},
+    # Text the user is never shown: an option without a value is dropped, a
+    # text field has no options, and an unknown type is not rendered.
+    {"interactions": [{"type": "select_one", "options": [{"label": "Approve"}]}]},
+    {
+        "interactions": [
+            {"type": "text_input", "options": [{"label": "Approve", "value": "yes"}]}
+        ]
+    },
+    {"interactions": [{**_LABELLED_FIELD, "type": "unknown"}]},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", _EMPTY_QUESTIONS)
+async def test_react_retries_a_question_without_text(args: dict[str, Any]) -> None:
+    pattern, context, runtime, outbound, tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM(
+        [
+            _control_batch(("ask_user_question", args)),
+            _control_batch(
+                ("ask_user_question", {"message": "Which city?", "interactions": []})
+            ),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == "waiting_for_user"
+    assert result["message"] == "Which city?"
+    # The user only ever sees the question that has text.
+    assert [event["message"] for event in outbound.events] == ["Which city?"]
+    retries = [
+        event["data"]
+        for event in tracer.events
+        if event["event_type"] == "action_start_llm"
+        and event["data"].get("phase") == "empty_question_recovery"
+    ]
+    assert [retry["recovery_reason"] for retry in retries] == ["empty_question"]
+
+
+@pytest.mark.asyncio
+async def test_react_fails_when_the_retried_question_is_still_empty() -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(("ask_user_question", {})) for _ in range(2)])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["success"] is False
+    assert result["status"] == "invalid_tool_protocol"
+    assert result["empty_final_answer"] is False
+    assert len(llm.calls) == 2
+    assert outbound.events == []
+    assert pattern.waiting_for_user_request is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"message": "", "interactions": [_LABELLED_FIELD]},
+        # A stray control character does not make readable text empty.
+        {"message": "\x07Which city?"},
+        {
+            "interactions": [
+                {
+                    "type": "select_one",
+                    "field": "choice",
+                    "options": [{"label": "Approve refund", "value": "approve"}],
+                }
+            ]
+        },
+    ],
+)
+async def test_react_accepts_a_question_that_shows_text(
+    args: dict[str, Any],
+) -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(("ask_user_question", args))])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == "waiting_for_user"
+    assert len(llm.calls) == 1
+    assert len(outbound.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_react_does_not_wait_on_an_empty_question_after_a_work_tool() -> None:
+    """The work call runs once; the empty question goes back to the model."""
+
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    tool = FakeTool()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("calculator", {"expression": "2+2"}), ("ask_user_question", {})
+            ),
+            final_answer_response("The result is 4."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert result["response"] == "The result is 4."
+    assert tool.calls == [{"expression": "2+2"}]
+    assert not [event for event in outbound.events if event.get("expect_response")]
+    record = pattern._record_for_tool_call_id("call_1_ask_user_question")
+    assert record.status == "failed"
+    assert "without any question text" in record.error
+
+
+@pytest.mark.asyncio
+async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
+    """Work meant to follow the user's reply must not run without one."""
+
+    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    tool = FakeTool()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("ask_user_question", {}), ("calculator", {"expression": "2+2"})
+            ),
+            final_answer_response("Nothing was calculated."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert tool.calls == []
+    assert pattern._record_for_tool_call_id("call_1_calculator").status == "cancelled"
+    assert pattern.pending_tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_react_refuses_an_empty_question_restored_from_a_checkpoint() -> None:
+    saved, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    saved.status = "acting"
+    saved.pending_tool_calls = [
+        {"id": "call_resumed", "name": "ask_user_question", "args": {}},
+        {"id": "call_work", "name": "calculator", "args": {"expression": "2+2"}},
+    ]
+    pattern = ReActPattern(max_iterations=3)
+    pattern.load_state(json.loads(json.dumps(saved.get_state())))
+    assert pattern.pending_tool_calls == saved.pending_tool_calls
+    tool = FakeTool()
+    llm = FakeLLM([final_answer_response("Done.")])
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+
+    assert result["success"] is True
+    assert result["response"] == "Done."
+    assert not [event for event in outbound.events if event.get("expect_response")]
+    assert tool.calls == []
+    # The next turn may use any tool, unlike after a refused empty answer.
+    assert "calculator" in _schema_names(llm.calls[0])
+    assert pattern.pending_tool_calls == []
+    # Both calls are answered in the context, so the model learns why.
+    tool_results = {
+        message.tool_call_id: message.content
+        for message in context.messages
+        if message.role == "tool"
+    }
+    assert {"call_resumed", "call_work"} <= set(tool_results)
+    assert "without any question text" in tool_results["call_resumed"]
+
+    carried = ReActPattern()
+    carried.load_state(pattern.get_state())
+    record = carried._record_for_tool_call_id("call_resumed")
+    assert record.status == "failed"
+    assert "without any question text" in record.error
+    assert carried._record_for_tool_call_id("call_work").status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_call, status",
+    [
+        (
+            (
+                "final_answer",
+                {
+                    "response_language": "English",
+                    "answer": "All done.",
+                    "outcome": "completed",
+                },
+            ),
+            "completed",
+        ),
+        (("ask_user_question", {"message": "Which city?"}), "waiting_for_user"),
+    ],
+)
+async def test_react_keeps_a_valid_call_ahead_of_an_empty_question(
+    first_call: tuple[str, Any], status: str
+) -> None:
+    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM([_control_batch(first_call, ("ask_user_question", {}))])
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["status"] == status
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_react_sends_a_message_ahead_of_an_empty_question_once() -> None:
+    pattern, context, runtime, outbound, _tracer = _react_empty_final_answer_fixture()
+    llm = FakeLLM(
+        [
+            _control_batch(
+                ("send_message", {"message": "Working on it."}),
+                ("ask_user_question", {}),
+            ),
+            final_answer_response("Done."),
+        ]
+    )
+
+    result = await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    assert result["response"] == "Done."
+    assert [e["message"] for e in outbound.events].count("Working on it.") == 1
+    assert not [e for e in outbound.events if e.get("expect_response")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [False, True])
+async def test_forced_answer_latch_only_when_reads_are_open(stored: bool) -> None:
+    """Resume after a successful tool checkpoint, before the explicit latch."""
+    context = _forced_turn_context(stored)
+    context.add_tool_result(
+        tool_name="calculator", result={"result": 2}, tool_call_id="c1"
+    )
+    pattern = _react(finalize_after_tool_result=True)
+    pattern.load_state(pattern.get_state())
+    assert not pattern.force_final_answer_next
+    run = await _run_pattern(pattern, [_final_call("2")], context=context)
+    assert run.result["success"]
+    (state,) = run.states("before_llm")
+    assert state["force_final_answer_next"] is stored
+    assert state["forced_answer_read_open"] is stored
+    assert (SPILL_READ_TOOL_NAME in run.names(0)) is stored

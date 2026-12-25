@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -699,9 +700,10 @@ def _search_documents_impl(
         raise
 
     current_step = "initialize"
-    task_id = f"search_{collection}_{hash(query_text) % 10000:04d}"
-    progress_tracker = ProgressTracker(progress_manager, task_id)
-    progress_manager.create_task(
+    task_id = (
+        f"search_{collection}_{hash(query_text) % 10000:04d}_{uuid.uuid4().hex[:8]}"
+    )
+    task_id = progress_manager.create_task(
         task_type="search",
         task_id=task_id,
         user_id=user_id,
@@ -710,6 +712,7 @@ def _search_documents_impl(
             "query": query_text[:100],
         },
     )
+    progress_tracker = ProgressTracker(progress_manager, task_id)
 
     try:
         # A bare model name resolves only among models this user may use.
@@ -850,7 +853,7 @@ def _search_documents_impl(
             )
         warnings.extend(rerank_warnings)
 
-        return _build_pipeline_result(
+        result = _build_pipeline_result(
             status=status,
             search_type=actual_type,
             results=results,
@@ -859,8 +862,13 @@ def _search_documents_impl(
             used_rerank=used_rerank,
             cfg=cfg,
         )
+        progress_manager.complete_task(
+            task_id, success=result.status not in ("error", "failed")
+        )
+        return result
 
     except (RagCoreException, Exception) as exc:
+        progress_manager.complete_task(task_id, success=False)
         return _handle_search_error(
             exc=exc,
             current_step=current_step,

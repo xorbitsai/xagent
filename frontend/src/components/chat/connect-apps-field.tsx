@@ -520,6 +520,9 @@ export function ConnectAppsField({
               <RowIcon url={grouped ? undefined : app.icon} fallbackName={displayName} connected={connected} />
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-semibold text-foreground">{displayName}</div>
+                {!connected && app.connect_guidance?.before_connect && (
+                  <div className="text-xs text-muted-foreground">{app.connect_guidance.before_connect}</div>
+                )}
                 {grouped && <div className="text-xs text-muted-foreground">{row.group.apps.map((item) => item.name).join(" · ")}</div>}
               </div>
               {connected ? (

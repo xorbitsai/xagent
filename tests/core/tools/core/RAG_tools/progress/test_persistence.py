@@ -207,6 +207,54 @@ class TestProgressPersistence:
         assert self.persistence.load_task_progress("old_completed") is None
         assert self.persistence.load_task_progress("recent_completed") is not None
 
+    def test_cleanup_old_tasks_keeps_file_replaced_after_initial_read(
+        self, monkeypatch
+    ):
+        """A task replaced with the same id during cleanup must not be unlinked."""
+        import time
+
+        base_time = time.time()
+        expired = TaskProgress(
+            task_id="shared_reused_id",
+            user_id=1,
+            task_type="search",
+            status=DocumentProcessingStatus.SUCCESS,
+            end_time=base_time - (25 * 3600),
+        )
+        self.persistence.save_task_progress(expired)
+
+        real_task_progress = TaskProgress
+        replaced = False
+
+        def intercepting_task_progress(**kwargs):
+            nonlocal replaced
+            task = real_task_progress(**kwargs)
+            if not replaced and task.task_id == "shared_reused_id":
+                replaced = True
+                self.persistence.save_task_progress(
+                    real_task_progress(
+                        task_id="shared_reused_id",
+                        user_id=2,
+                        task_type="search",
+                        status=DocumentProcessingStatus.PENDING,
+                    )
+                )
+            return task
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.RAG_tools.progress.persistence.TaskProgress",
+            intercepting_task_progress,
+        )
+
+        deleted_count = self.persistence.cleanup_old_tasks(max_age_hours=24)
+
+        assert replaced is True
+        assert deleted_count == 0
+        loaded = self.persistence.load_task_progress("shared_reused_id")
+        assert loaded is not None
+        assert loaded.user_id == 2
+        assert loaded.status == DocumentProcessingStatus.PENDING
+
     def test_long_task_id_roundtrip(self):
         """Overlong task IDs must still save, load and delete."""
         long_source = (

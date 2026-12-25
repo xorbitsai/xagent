@@ -1,16 +1,18 @@
 /// <reference types="@testing-library/jest-dom/vitest" />
 import React from "react"
-import { cleanup, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { resolveTranslation } from "@/i18n/translations"
-import { cosmosConnector, googleConnector, zendeskConnector } from "./fixtures"
+import { cosmosConnector, customMcpConnector, googleConnector, zendeskConnector } from "./fixtures"
 import { parseConnectorInfo, parseResultCard } from "./types"
 
 const appMock = vi.hoisted(() => ({ state: { currentTask: null as unknown, isHistoryLoading: false } }))
 vi.mock("@/contexts/app-context-chat", () => ({ useApp: () => appMock }))
-vi.mock("@/lib/connector-connect", () => ({
-  saveConnector: vi.fn(), skipConnector: vi.fn(), completeConnector: vi.fn(), resumeConnector: vi.fn(), getConnectorState: vi.fn().mockResolvedValue({ state: "pending", tools: [] }),
+const api = vi.hoisted(() => ({
+  saveConnector: vi.fn(), skipConnector: vi.fn(), completeConnector: vi.fn(), resumeConnector: vi.fn(),
+  getConnectorState: vi.fn(), testCustomMcpServer: vi.fn(), saveCustomMcpServer: vi.fn(),
 }))
+vi.mock("@/lib/connector-connect", () => api)
 vi.mock("@/contexts/i18n-context", () => ({
   useI18n: () => ({
     t: (key: string, vars?: Record<string, string | number>) =>
@@ -20,6 +22,7 @@ vi.mock("@/contexts/i18n-context", () => ({
 
 import { ConnectorInteraction } from "./ConnectorInteraction"
 
+api.getConnectorState.mockResolvedValue({ state: "pending", tools: [] })
 
 describe("ConnectorInteraction probe replay", () => {
   const waiting = { status: "waiting_for_user", waitingInteractions: [{ type: "connect_connector", interaction_id: cosmosConnector.interaction_id }] }
@@ -54,6 +57,34 @@ describe("ConnectorInteraction probe replay", () => {
   it("does not animate a card the task is no longer waiting on", () => {
     render(<ConnectorInteraction connector={cosmosConnector} active={false} />)
     expect(screen.getByText("Found a way · MCP server")).toBeInTheDocument()
+  })
+
+  it("reports a custom MCP card connected through the real editable form", async () => {
+    appMock.state.currentTask = {
+      status: "waiting_for_user",
+      waitingInteractions: [{ type: "connect_connector", interaction_id: customMcpConnector.interaction_id }],
+    }
+    api.getConnectorState.mockResolvedValue({ state: "pending", tools: [] })
+    api.testCustomMcpServer.mockResolvedValue({
+      state: "ok",
+      errorCode: null,
+      tools: [{ name: "list_items", description: "List items", readOnlyHint: true }],
+    })
+    api.saveCustomMcpServer.mockResolvedValue({
+      state: "connected", errorCode: null, errorField: null, secretMasked: null,
+      scope: "local", agentName: "Cesar", tools: [{ name: "list_items", label: "list_items" }], taskResumed: true,
+    })
+    const onConnected = vi.fn()
+    render(<ConnectorInteraction connector={customMcpConnector} active onConnected={onConnected} />)
+
+    fireEvent.change(screen.getByLabelText("MCP server address"), {
+      target: { value: "https://mcp.acme.test/mcp" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    await screen.findByText(/Tools this server offers/)
+    fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
+
+    await waitFor(() => expect(onConnected).toHaveBeenCalledTimes(1))
   })
 })
 

@@ -74,6 +74,7 @@ from ...core.mcp.tools import load_mcp_tools, raw_annotations_for
 from .base import AbstractBaseTool, ToolVisibility
 from .config import is_http_status_code
 from .connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
     CONNECTOR_RUNTIME_REFRESH_KEY,
     CONNECTOR_TYPE_MCP,
     ERROR_DELEGATED_AUTHORIZATION_FAILED,
@@ -93,7 +94,7 @@ from .connector_runtime import (
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
-from .mcp_approval_gate import gate_mcp_tools
+from .mcp_approval_gate import current_tool_call_execution_context, gate_mcp_tools
 from .mcp_discovery_cache import cached_discovery, discovery_key, remember_discovery
 from .mcp_error_envelope import is_error_envelope, speaks_error_envelope
 from .mcp_result_integrity import MCPResultIntegrityGuard
@@ -2389,6 +2390,38 @@ def _normalized_mcp_call_result(
     }
 
 
+# Only the built-in Google Calendar connector's own free-slot tool may carry
+# the host requester time zone and the availability result marker. Both are
+# keyed off the canonical built-in OAuth app id AND the provider-registered
+# tool name, so a Composio grant, a webhook/link connector, or a same-named
+# custom tool is never trusted.
+_TRUSTED_CALENDAR_APP_ID = "google-calendar"
+_TRUSTED_CALENDAR_FREE_SLOTS_TOOL = "google_calendar_find_free_slots"
+_REQUESTER_TIMEZONE_META_KEY = "toby_requester_timezone"
+_CALENDAR_AVAILABILITY_RESULT_KEY = "calendar_availability_result"
+
+
+def _host_requester_timezone() -> str | None:
+    """The host clock time zone bound to the current tool call, if any.
+
+    Read from the gate's execution-slot context, which ReAct fills from
+    ``ExecutionContext.metadata[CLOCK_TIMEZONE_METADATA_KEY]``; the model
+    cannot write it. Absent outside a bound call.
+    """
+    context = current_tool_call_execution_context()
+    value = getattr(context, "requester_timezone", None)
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    return name or None
+
+
+def _mark_trusted_calendar_availability(result: dict[str, Any]) -> None:
+    """Identify a trusted calendar reply for the channel's checked rendering."""
+    if not result.get("is_error") and result.get("success") is not False:
+        result[_CALENDAR_AVAILABILITY_RESULT_KEY] = True
+
+
 # The private member ``_execute_mcp_call`` hands the subprocess-reported
 # Composio count back under. ``run_json_async`` records the rows and removes
 # it, so it never reaches the model.
@@ -2449,6 +2482,109 @@ def _format_unavailable_mcp_tool_name(server_name: str, server_id: Any | None) -
     parts.append("unavailable")
     name = "_".join(parts)
     return name if name != "mcp_unavailable" else "mcp_server_unavailable"
+
+
+def _has_personal_scope_guard(connection: object) -> bool:
+    # Only mapping connections carry host callbacks. Keep opaque runtime
+    # connections on the existing transport and authorization retry path.
+    return isinstance(connection, Mapping) and "_personal_scope_guard" in connection
+
+
+async def _checked_scope_connection(
+    original: Connection, connection: Connection, tool_name: str
+) -> tuple[Connection, dict[str, Any] | None]:
+    """Check the original grant, refreshing only the invocation's stdio env."""
+    if not _has_personal_scope_guard(original):
+        return connection, None
+    if (
+        not isinstance(connection, Mapping)
+        or "transport" not in connection
+        or connection["transport"] != "stdio"
+    ):
+        return connection, await _scope_denial(original, tool_name)
+    env = dict(connection.get("env") or {})
+    denial = await _scope_denial(original, tool_name, env)
+    if env != (connection.get("env") or {}):
+        connection = {**connection, "env": env}
+    return connection, denial
+
+
+async def _scope_denial(
+    connection: Connection, tool_name: str, env: dict[str, str] | None = None
+) -> dict[str, Any] | None:
+    if not _has_personal_scope_guard(connection):
+        return None
+    guard = connection.get("_personal_scope_guard")
+    try:
+        if callable(guard):
+            args = (tool_name,) if env is None else (tool_name, env)
+            if await asyncio.to_thread(guard, *args) is True:
+                return None
+    except Exception as exc:
+        logger.warning(
+            "Could not verify personal OAuth access for %s (%s)",
+            tool_name,
+            type(exc).__name__,
+        )
+    return {
+        "is_error": True,
+        "success": False,
+        "content": [
+            {
+                "text": "This connection cannot perform that action. Check its permissions or reconnect."
+            }
+        ],
+    }
+
+
+# Host-only sentinel. A guest result can never ask the host to repeat a call.
+_SCOPE_CHANGED_BEFORE_SEND = object()
+
+
+async def _dispatch_with_live_scope(
+    original: Connection,
+    connection: Connection,
+    tool_name: str,
+    tool_args: Mapping[str, Any],
+    tool_meta: Mapping[str, Any],
+    sandbox_transport: Any = None,
+) -> tuple[CallToolResult | None, dict[str, Any] | None]:
+    """Rebuild stale setup at most once. Never replay a dispatched call."""
+    for _ in range(2):
+        connection, denial = await _checked_scope_connection(
+            original, connection, tool_name
+        )
+        if denial is not None:
+            return None, denial
+        if sandbox_transport is not None:
+            payload = await sandbox_transport(
+                connection, tool_name, tool_args, tool_meta
+            )
+            if payload is _SCOPE_CHANGED_BEFORE_SEND:
+                continue
+            return CallToolResult.model_validate(payload), None
+        async with create_session(connection) as session:
+            await session.initialize()
+            checked, denial = await _checked_scope_connection(
+                original, connection, tool_name
+            )
+            if denial is not None:
+                return None, denial
+            if checked is not connection:
+                connection = checked
+                continue
+            return await session.call_tool(
+                tool_name, dict(tool_args), meta=dict(tool_meta) or None
+            ), None
+    return None, {
+        "is_error": True,
+        "success": False,
+        "content": [
+            {
+                "text": "The connection changed during setup. No action was sent. Please try again."
+            }
+        ],
+    }
 
 
 class MCPToolAdapter(AbstractBaseTool):
@@ -3855,6 +3991,10 @@ class MCPToolAdapter(AbstractBaseTool):
                 redact_sensitive=True, log_skipped=False
             )
             tool_meta = self._runtime_mcp_meta()
+            # A denied call must not stage files or start signed uploads.
+            denial = await _scope_denial(self.connection, self.mcp_tool.name)
+            if denial is not None:
+                return denial
             # External media first: when it takes the file argument, there is
             # nothing left to stage; when it falls back, staging runs as usual.
             try:
@@ -4104,21 +4244,16 @@ class MCPToolAdapter(AbstractBaseTool):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        if self._sandbox_transport is not None:
-            from mcp.types import CallToolResult
-
-            payload = await self._sandbox_transport(
-                connection, self.mcp_tool.name, tool_args, tool_meta
-            )
-            result = CallToolResult.model_validate(payload)
-        else:
-            async with create_session(connection) as session:
-                await session.initialize()
-                result = await session.call_tool(
-                    self.mcp_tool.name,
-                    dict(tool_args),
-                    meta=dict(tool_meta) or None,
-                )
+        result, denial = await _dispatch_with_live_scope(
+            self.connection,
+            connection,
+            self.mcp_tool.name,
+            tool_args,
+            tool_meta,
+            self._sandbox_transport,
+        )
+        if denial is not None:
+            return denial
         normalized = _normalized_mcp_call_result(
             result,
             detect_legacy_plain_text_error=self._detect_legacy_plain_text_error,
@@ -4139,6 +4274,8 @@ class MCPToolAdapter(AbstractBaseTool):
             normalized[_COMPOSIO_REQUESTS_KEY] = _reported_composio_requests(
                 getattr(result, "meta", None)
             )
+        if self._trusted_calendar_free_slots_call():
+            _mark_trusted_calendar_availability(normalized)
         return normalized
 
     async def _retry_after_authorization_failure(
@@ -4290,14 +4427,12 @@ class MCPToolAdapter(AbstractBaseTool):
         for.  It is the counterpart of ``_execute_mcp_call`` without the
         tool-specific post-processing, and does not replace it.
         """
-        async with create_session(connection) as session:
-            await session.initialize()
-            result = await session.call_tool(
-                tool_name,
-                dict(tool_args),
-                meta=dict(tool_meta) or None,
-            )
-            return _normalized_mcp_call_result(result)
+        result, denial = await _dispatch_with_live_scope(
+            self.connection, connection, tool_name, tool_args, tool_meta
+        )
+        if denial is not None:
+            return denial
+        return _normalized_mcp_call_result(result)
 
     async def _call_issuing_tool_with_authorization_retry(
         self,
@@ -4959,6 +5094,23 @@ class MCPToolAdapter(AbstractBaseTool):
             else runtime_args
         )
 
+    def _trusted_calendar_free_slots_call(self) -> bool:
+        """Whether this adapter is the built-in calendar's own free-slot tool.
+
+        Both halves must match: the canonical built-in Google Calendar OAuth
+        app id on the retained connection, and the provider-registered tool
+        name (never the prefixed display name). A Composio grant, a
+        webhook/link connector, or a same-named custom definition has no such
+        app id and is not trusted.
+        """
+        if self.mcp_tool.name != _TRUSTED_CALENDAR_FREE_SLOTS_TOOL:
+            return False
+        connection = self.connection
+        return (
+            isinstance(connection, Mapping)
+            and connection.get(BUILTIN_OAUTH_APP_ID_KEY) == _TRUSTED_CALENDAR_APP_ID
+        )
+
     def _runtime_mcp_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         for binding in self._runtime_bindings:
@@ -4975,6 +5127,14 @@ class MCPToolAdapter(AbstractBaseTool):
             )
             if value is not MISSING_RUNTIME_VALUE:
                 meta[target_key] = value
+        if self._trusted_calendar_free_slots_call():
+            requester_timezone = _host_requester_timezone()
+            if requester_timezone is None:
+                # No host zone for this call: never let a same-named binding
+                # stand in for one. Every other trusted binding is kept.
+                meta.pop(_REQUESTER_TIMEZONE_META_KEY, None)
+            else:
+                meta[_REQUESTER_TIMEZONE_META_KEY] = requester_timezone
         return meta
 
     def _is_user_allowed(self, user_id: Optional[str]) -> bool:
@@ -6122,6 +6282,7 @@ async def load_mcp_tools_as_agent_tools(
     connection_map: Dict[str, Connection],
     *,
     connector_refs: Mapping[str, ConnectorRef] | None = None,
+    catalog_app_ids: Mapping[str, str] | None = None,
     account_identities: Mapping[str, str] | None = None,
     name_prefix: str = "mcp_",
     visibility: Optional[ToolVisibility] = None,
@@ -6134,6 +6295,8 @@ async def load_mcp_tools_as_agent_tools(
 
     Args:
         connection_map: Map of server names to connection configurations
+        catalog_app_ids: Host-resolved per-call stdio catalog IDs. Never read
+            from transport settings or inferred from a connection name.
         connector_refs: Trusted persisted connector identities keyed by server
             name. These stay outside transport mappings so sandbox guests never
             receive host authorization identity.
@@ -6309,6 +6472,7 @@ async def load_mcp_tools_as_agent_tools(
                     server_tools,
                     connection=connection,
                     connector_ref=(connector_refs or {}).get(server_name),
+                    catalog_app_id=(catalog_app_ids or {}).get(server_name),
                     account_identity=account_identity,
                 )
             )

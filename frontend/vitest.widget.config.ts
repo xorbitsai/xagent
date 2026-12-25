@@ -28,6 +28,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/widget/public-agent-chat-page.tsx",
         "src/components/widget/session-agent-chat-page.tsx",
         "src/components/widget/use-first-message-driver.ts",
+        "src/components/widget/use-host-voice-call.ts",
         "src/components/widget/use-history-continue.ts",
         "src/components/widget/use-paged-history.ts",
         "src/components/widget/use-session-attachments.ts",
@@ -112,6 +113,9 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         },
         "src/components/widget/use-first-message-driver.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
+        },
+        "src/components/widget/use-host-voice-call.ts": {
+          statements: 95, branches: 90, functions: 95, lines: 95,
         },
         "src/components/widget/use-history-continue.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
@@ -331,8 +335,11 @@ export default defineConfig({
       "src/components/widget/widget-history-list.test.tsx",
       "src/components/widget/widget-history-view.test.tsx",
       "src/components/widget/widget-open.test.ts",
+      "src/components/widget/widget-start-voice.test.ts",
+      "src/components/widget/widget-host-voice.test.tsx",
       "src/components/widget/widget-host-controls.test.ts",
       "src/components/widget/widget-launcher-appearance.test.ts",
+      "src/components/widget/guest-turn-order.integration.test.tsx",
       "src/components/widget/public-agent-chat-page.integration.test.tsx",
       "src/components/widget/public-agent-chat-page.test.tsx",
       "src/components/widget/public-agent-chat-page.voice.test.tsx",

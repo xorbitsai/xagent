@@ -155,6 +155,7 @@ class _MeteredModelConfig(ModelConfig):
 
 class EmbeddingModelConfig(_MeteredModelConfig):
     model_provider: str = "dashscope"  # openai, zhipu, dashscope, etc.
+    timeout: float = 30.0
     dimension: Optional[int] = None
     instruct: Optional[str] = None
 

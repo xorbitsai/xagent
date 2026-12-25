@@ -57,6 +57,10 @@ from ...core.agent.checkpoint import (
 )
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE, result_card_metadata
 from ...core.agent.trace import TraceEvent, TraceHandler
+from ...core.agent.visualization import (
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ...core.execution_scope import (
     ExecutionScope,
     resolve_execution_scope,
@@ -779,6 +783,8 @@ def _rewrite_links_in_payload(payload: Any, path_to_file_id: Dict[str, str]) -> 
     if isinstance(payload, list):
         return [_rewrite_links_in_payload(item, path_to_file_id) for item in payload]
     if isinstance(payload, dict):
+        if visualization_metadata(payload) is not None:
+            return payload
         return {
             key: _rewrite_links_in_payload(value, path_to_file_id)
             for key, value in payload.items()
@@ -3183,10 +3189,14 @@ def _build_event_historical_stream_snapshot(
                 task_user_id=int(task.user_id),
             )
             paths.update(mapping)
-        if event.get("event_type", event["type"]) in {
-            "agent_message",
-            "final_answer_end",
-        }:
+        if (
+            event.get("event_type", event["type"])
+            in {
+                "agent_message",
+                "final_answer_end",
+            }
+            and data.get("message_type") != VISUALIZATION_MESSAGE_TYPE
+        ):
             for field in ("message", "content"):
                 if isinstance(data.get(field), str):
                     data[field] = reconcile_assistant_file_references(
@@ -3413,6 +3423,7 @@ def _load_historical_stream_snapshot_sync(
             trace_message_keys: set[tuple[str, str, str]] = set()
             trace_user_turn_ids: set[str] = set()
             seen_trace_user_turn_ids: set[str] = set()
+            seen_visualization_ids: set[str] = set()
 
             for trace_event in trace_events:
                 normalized_event_data = trace_event.data
@@ -3458,6 +3469,8 @@ def _load_historical_stream_snapshot_sync(
                             )
                     elif (
                         trace_event.event_type in {"agent_message", "ai_message"}
+                        and normalized_event_data.get("message_type")
+                        != VISUALIZATION_MESSAGE_TYPE
                         and isinstance(content, str)
                         and content.strip()
                     ):
@@ -3492,8 +3505,10 @@ def _load_historical_stream_snapshot_sync(
                 trace_data = normalized_trace_data_by_event_id.get(
                     str(trace_event.event_id), trace_event.data
                 )
-                if not isinstance(trace_data, dict) or _is_audit_only_trace_data(
-                    trace_data
+                if (
+                    not isinstance(trace_data, dict)
+                    or _is_audit_only_trace_data(trace_data)
+                    or trace_data.get("message_type") == VISUALIZATION_MESSAGE_TYPE
                 ):
                     continue
                 raw_text = trace_data.get("message") or trace_data.get("content")
@@ -3559,6 +3574,13 @@ def _load_historical_stream_snapshot_sync(
                     for text_field in ("content", "message"):
                         if text_field in public_event_data:
                             public_event_data[text_field] = display_text
+                if (
+                    public_event_type == "agent_message"
+                    and isinstance(normalized_event_data, dict)
+                    and normalized_event_data.get("message_type")
+                    == VISUALIZATION_MESSAGE_TYPE
+                ):
+                    seen_visualization_ids.add(str(trace_event.event_id))
                 historical_events.append(
                     {
                         "type": "trace_event",
@@ -3578,19 +3600,25 @@ def _load_historical_stream_snapshot_sync(
             for chat_message in transcript.rows:
                 role = str(chat_message.role)
                 content = str(chat_message.content or "").strip()
+                is_visualization = (
+                    role == "assistant"
+                    and chat_message.message_type == VISUALIZATION_MESSAGE_TYPE
+                )
+                source_event_id = getattr(chat_message, "source_event_id", None)
                 if role == "assistant":
                     content = client_safe_assistant_history_content(
                         content=content,
                         message_type=str(chat_message.message_type),
                     )
                     unreconciled_content = content
-                    content = reconcile_assistant_file_references(
-                        db,
-                        task_id=int(task_id),
-                        user_id=int(task.user_id),
-                        content=content,
-                        records=transcript.file_reference_records,
-                    )
+                    if not is_visualization:
+                        content = reconcile_assistant_file_references(
+                            db,
+                            task_id=int(task_id),
+                            user_id=int(task.user_id),
+                            content=content,
+                            records=transcript.file_reference_records,
+                        )
                 # Read attachments off the row so file-only turns (empty
                 # content + non-empty attachments) survive replay and so the
                 # chip metadata reaches the synthesized user_message event.
@@ -3646,14 +3674,22 @@ def _load_historical_stream_snapshot_sync(
                         data["metadata"] = row_metadata
                 elif role == "assistant":
                     if not transcript.paired(chat_message.id) and (
-                        content
+                        not is_visualization
+                        and content
                         and (role, content, _attachment_fingerprint(row_attachments))
                         in trace_message_keys
                     ):
                         continue
+                    if (
+                        not transcript.paired(chat_message.id)
+                        and is_visualization
+                        and source_event_id
+                        and source_event_id in seen_visualization_ids
+                    ):
+                        continue
                     interactions = (
                         chat_message.interactions
-                        if assistant_ancillary_is_safe
+                        if assistant_ancillary_is_safe and not is_visualization
                         else None
                     )
                     if chat_message.message_type in QUESTION_MESSAGE_TYPES:
@@ -3700,6 +3736,22 @@ def _load_historical_stream_snapshot_sync(
                     ):
                         data["metadata"] = card_metadata
                         data["message_type"] = RESULT_CARD_MESSAGE_TYPE
+                    elif (
+                        is_visualization
+                        and assistant_ancillary_is_safe
+                        and (
+                            viz_metadata := visualization_metadata(
+                                {
+                                    "message": content,
+                                    "message_type": VISUALIZATION_MESSAGE_TYPE,
+                                    "metadata": chat_message.message_metadata,
+                                }
+                            )
+                        )
+                        is not None
+                    ):
+                        data["metadata"] = viz_metadata
+                        data["message_type"] = VISUALIZATION_MESSAGE_TYPE
                     # Failure and refusal provenance affect chat rendering.
                     # Historical questions must not re-arm the response UI.
                     if chat_message.message_type in {
@@ -3711,13 +3763,20 @@ def _load_historical_stream_snapshot_sync(
                 else:
                     continue
 
+                row_event_id = transcript.event_id_for(
+                    chat_message.id, f"chat_message_{chat_message.id}"
+                )
+                if (
+                    is_visualization
+                    and source_event_id
+                    and source_event_id not in seen_visualization_ids
+                ):
+                    row_event_id = source_event_id
                 historical_events.append(
                     {
                         "type": "trace_event",
                         "data": {
-                            "event_id": transcript.event_id_for(
-                                chat_message.id, f"chat_message_{chat_message.id}"
-                            ),
+                            "event_id": row_event_id,
                             "event_type": event_type,
                             "step_id": None,
                             "parent_event_id": None,

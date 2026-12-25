@@ -19,8 +19,12 @@ flag never changes observable results, only latency:
     * final_answer with an empty answer is rejected instead - the call gets a
       failure result, every sibling still queued is cancelled with a result of
       its own, and the next turn is forced back to final_answer;
-    * ask_user_question, and send_message with expect_response=True, suspend
-      for the user and discard the rest of the plan;
+    * ask_user_question with question text, and send_message with
+      expect_response=True, suspend for the user and discard the rest of the
+      plan;
+    * ask_user_question with no question text is refused instead - the call
+      gets a failure result, every sibling still queued is cancelled with a
+      result of its own, and the run continues without forcing final_answer;
     * send_message with expect_response=False returns "message_sent" and
       execution continues with the next segment.
   So every branch except the last ends the turn's tool execution. The reject,
@@ -94,6 +98,7 @@ from ....tools.adapters.vibe.interaction_types import (
     INTERACTION_TYPES,
     OPTIONS_REQUIRED_GUIDANCE,
     SUGGESTED_VALUE_GUIDANCE,
+    TYPES_REQUIRING_OPTIONS,
     degrade_options_less_pickers,
     is_live_widget,
     lacks_required_options,
@@ -120,7 +125,7 @@ from ....tools.user_interaction import (
 )
 from ....utils.timezones import weekday_name
 from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceError
-from ...clarification import draft_from_waiting_request
+from ...clarification import _marker_clean, draft_from_waiting_request
 from ...context import ExecutionContext
 from ...context.components import LoadedToolsComponent
 from ...context.enrichment import (
@@ -133,6 +138,7 @@ from ...context.enrichment import (
     settled_interaction_id,
 )
 from ...context.execution import (
+    CLOCK_TIMEZONE_METADATA_KEY,
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
@@ -530,22 +536,53 @@ _normalize_interaction_text = normalize_interaction_text
 
 
 def _is_non_blank_str(value: Any) -> bool:
-    """True when value is a string that stays non-empty after
-    _normalize_interaction_text -- the blankness judgment shared by option
-    label/value filtering and field-name fallback. Takes Any (not str) so
-    the isinstance check and the trim happen together, on the same value:
-    calling _normalize_interaction_text directly on a fresh dict.get(...)
-    expression defeats type-narrowing across the two calls.
+    """True when value is a string that stays non-empty after _marker_clean
+    removes its control characters and _normalize_interaction_text trims it
+    -- the blankness judgment shared by option label/value filtering, field
+    labels and the ask_user_question message. The structured interaction row
+    drops the same characters from the message
+    (``build_clarification_payload``) before it is checked for being blank.
+    The order matters: trimming first would leave behind a space that sat
+    between two control characters. Takes Any (not str) so the isinstance
+    check and the cleanup happen together, on the same value: cleaning a
+    fresh dict.get(...) expression directly defeats type-narrowing across the
+    two calls.
     """
-    return isinstance(value, str) and bool(_normalize_interaction_text(value))
+    return isinstance(value, str) and bool(
+        _normalize_interaction_text(_marker_clean(value))
+    )
+
+
+def _shows_question_text(interaction: dict[str, Any]) -> bool:
+    """Whether a normalized interaction shows the user what is being asked.
+
+    Takes an entry from ``_normalize_ask_user_interactions``, so only options
+    that will be published are left. A label counts, and so do the options of
+    a type that displays them; a placeholder or a field name does not. A type
+    outside ``INTERACTION_TYPES`` is not offered to the model, so its label does
+    not count as question text; the chat frontend also renders some cards of
+    its own, but those are not questions.
+    """
+    interaction_type = interaction.get("type")
+    if (
+        not isinstance(interaction_type, str)
+        or interaction_type not in INTERACTION_TYPES
+    ):
+        return False
+    if _is_non_blank_str(interaction.get("label")):
+        return True
+    return interaction_type in TYPES_REQUIRING_OPTIONS and not lacks_required_options(
+        interaction
+    )
 
 
 def _normalize_ask_user_interactions(interactions: Any) -> list[dict[str, Any]]:
     """Normalize common model variants into the frontend interaction contract.
 
-    A label or value that is blank after ``_normalize_interaction_text`` is
-    treated the same as missing: the option is dropped. A field name that is
-    blank after normalization falls back to ``response_{index}``; a
+    A label or value that is blank once control characters are removed and the
+    ends are trimmed (``_is_non_blank_str``) is treated the same as missing:
+    the option is dropped. A field name that is blank after
+    ``_normalize_interaction_text`` falls back to ``response_{index}``; a
     well-formed field name is normalized and written back so the frontend's
     own ``trim()`` is a no-op on it. A ``type`` listed in
     ``INTERACTION_TYPE_ALIASES`` is rewritten to the canonical name the
@@ -1516,7 +1553,7 @@ class ReActPattern(AgentPattern):
                         unavailable_tool_call and not settlement_fence
                     )
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=auto_load_allowed,
@@ -1528,6 +1565,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not restore_full_tool_set
                         ),
@@ -1555,8 +1593,16 @@ class ReActPattern(AgentPattern):
                 if answer_streamer is not None:
                     await answer_streamer.fail(str(exc))
                 raise
+            else:
+                truncated_tool_call = is_truncated_tool_call(response)
+                normalized = self._normalize_llm_response(response, tools=tools)
+                normalized["_truncated_tool_call"] = truncated_tool_call
+            if "_truncated_tool_call" not in normalized:
+                normalized["_truncated_tool_call"] = is_truncated_tool_call(
+                    normalized.get("raw")
+                )
+            response = normalized["raw"]
             self.last_response = response
-            normalized = self._normalize_llm_response(response)
             requires_protocol_retry = self._response_requires_tool_protocol_retry(
                 normalized,
                 force_final_answer=force_final_answer_now,
@@ -1602,7 +1648,7 @@ class ReActPattern(AgentPattern):
                         empty_final_answer=(
                             self._empty_final_answer_call(normalized) is not None
                         ),
-                        response=response,
+                        response=normalized,
                     )
                 if answer_streamer is not None:
                     await answer_streamer.fail(INVALID_TOOL_PROTOCOL_RETRYING_REASON)
@@ -1641,7 +1687,7 @@ class ReActPattern(AgentPattern):
                     # Handing this one the full tool set would run ordinary
                     # work there, so stop as the loop does at its bound.
                     break
-                truncated = is_truncated_tool_call(response)
+                truncated = bool(normalized.get("_truncated_tool_call"))
                 # A cut-off final_answer has its arguments dropped, so it looks
                 # empty; the truncation is the cause the retry has to address.
                 empty_final_answer = (
@@ -1656,6 +1702,17 @@ class ReActPattern(AgentPattern):
                         "response and retrying. iteration=%s arg_keys=%s",
                         iteration,
                         sorted(self._tool_call_args_dict(empty_final_answer), key=str),
+                    )
+                empty_question = (
+                    None if truncated else self._empty_question_call(normalized)
+                )
+                if empty_question is not None:
+                    logger.warning(
+                        "ReAct ask_user_question carried no question text; "
+                        "discarding the response and retrying. "
+                        "iteration=%s arg_keys=%s",
+                        iteration,
+                        sorted(self._tool_call_args_dict(empty_question), key=str),
                     )
                 protocol_error = get_tool_protocol_error(response)
                 if (
@@ -1687,6 +1744,8 @@ class ReActPattern(AgentPattern):
                         if protocol_error.get("code") == "malformed_tool_arguments"
                         else None
                     )
+                elif empty_question is not None:
+                    recovery_reason = "empty_question"
                 elif empty_plain_text:
                     recovery_reason = "empty_plain_text"
                 elif require_structured_final_answer and not normalized.get(
@@ -1697,7 +1756,7 @@ class ReActPattern(AgentPattern):
                     recovery_reason = None
                 try:
                     (
-                        response,
+                        normalized,
                         answer_streamer,
                     ) = await self._retry_auto_loading(
                         auto_load=recover_full_tool_set,
@@ -1709,6 +1768,7 @@ class ReActPattern(AgentPattern):
                         runtime=runtime,
                         iteration=iteration,
                         tool_schemas=normal_tool_schemas,
+                        executable_tools=tools,
                         force_final_answer=(
                             force_final_answer_now and not recover_full_tool_set
                         ),
@@ -1731,8 +1791,8 @@ class ReActPattern(AgentPattern):
                 if recover_full_tool_set:
                     self._release_forced_answer()
                     force_final_answer_now = False
+                response = normalized["raw"]
                 self.last_response = response
-                normalized = self._normalize_llm_response(response)
                 if self._response_requires_tool_protocol_retry(
                     normalized,
                     force_final_answer=force_final_answer_now,
@@ -1768,7 +1828,7 @@ class ReActPattern(AgentPattern):
                             empty_final_answer=(
                                 self._empty_final_answer_call(normalized) is not None
                             ),
-                            response=response,
+                            response=normalized,
                         )
             original_tool_calls = normalized.get("tool_calls") or []
             kept_tool_calls, stripped_final_answers = (
@@ -2038,11 +2098,24 @@ class ReActPattern(AgentPattern):
         produced an answer" - see ``agent_tool._classify_delegated_failure``.
         """
 
-        truncated = is_truncated_tool_call(response)
+        normalized_response = (
+            response
+            if isinstance(response, dict) and "_truncated_tool_call" in response
+            else None
+        )
+        raw_response = (
+            normalized_response.get("raw")
+            if normalized_response is not None
+            else response
+        )
+        if normalized_response is not None:
+            truncated = bool(normalized_response.get("_truncated_tool_call"))
+        else:
+            truncated = is_truncated_tool_call(raw_response)
         if truncated:
             # A cut-off final_answer only looks empty: its arguments were dropped.
             empty_final_answer = False
-        protocol_error = get_tool_protocol_error(response)
+        protocol_error = get_tool_protocol_error(raw_response)
         protocol_code: str | None
         if truncated:
             protocol_code = TRUNCATED_TOOL_ARGUMENTS
@@ -2050,7 +2123,7 @@ class ReActPattern(AgentPattern):
             protocol_code = protocol_error.get("code")
         else:
             protocol_code = None
-        finish_reason = response_finish_reason(response)
+        finish_reason = response_finish_reason(raw_response)
         logger.warning(
             "ReAct failing the run after an invalid tool protocol: %s "
             "(iteration=%s empty_final_answer=%s code=%s finish_reason=%s)",
@@ -2423,7 +2496,7 @@ class ReActPattern(AgentPattern):
         context: Any,
         tool_schemas: list[dict[str, Any]],
         **retry: Any,
-    ) -> tuple[Any, Any]:
+    ) -> tuple[dict[str, Any], Any]:
         """The protocol retry, repeated while the provider refuses deferred tools.
 
         A provider that checks calls against the schemas it sent reports one
@@ -2437,7 +2510,7 @@ class ReActPattern(AgentPattern):
         while True:
             refused: frozenset[str] | None = None
             try:
-                response, streamer = await self._retry_tool_protocol_response(
+                normalized, streamer = await self._retry_tool_protocol_response(
                     context=context, tool_schemas=tool_schemas, **retry
                 )
             except LLMToolProtocolError as exc:
@@ -2447,7 +2520,7 @@ class ReActPattern(AgentPattern):
                 error: LLMToolProtocolError | None = exc
             else:
                 error = None
-                protocol_error = get_tool_protocol_error(response)
+                protocol_error = get_tool_protocol_error(normalized["raw"])
                 if (
                     auto_load
                     and isinstance(protocol_error, dict)
@@ -2461,7 +2534,7 @@ class ReActPattern(AgentPattern):
             ):
                 if error is not None:
                     raise error
-                return response, streamer
+                return normalized, streamer
             attempts += 1
             tool_schemas = rebuild()
 
@@ -2473,11 +2546,12 @@ class ReActPattern(AgentPattern):
         runtime: PatternRuntime,
         iteration: int,
         tool_schemas: list[dict[str, Any]],
+        executable_tools: list[Any],
         force_final_answer: bool,
         recovery_reason: str | None = None,
         empty_final_answer: bool = False,
         require_structured_final_answer: bool = False,
-    ) -> tuple[Any, ReActFinalAnswerStreamer]:
+    ) -> tuple[dict[str, Any], ReActFinalAnswerStreamer]:
         # tool_schemas is the repaired turn's ordinary surface. Whether that
         # turn, if forced, offered reads was decided when it was built
         # (_forced_answer_read_open), so the retry sends exactly the tools the
@@ -2579,6 +2653,17 @@ class ReActPattern(AgentPattern):
                 "whitespace-only answer."
             )
             retry_phase = "empty_final_answer_recovery"
+        elif recovery_reason == "empty_question":
+            retry_instruction = (
+                "The previous response asked the user a question without any "
+                "question text, so the user would have seen an empty prompt. "
+                "Retry this turn: if you need input from the user, ask again "
+                "with the complete question in the message field; otherwise "
+                "call the appropriate available tool instead. Never ask the "
+                "user a question with an omitted, empty, or whitespace-only "
+                "message."
+            )
+            retry_phase = "empty_question_recovery"
         elif recovery_reason == "empty_plain_text":
             retry_instruction = (
                 "The previous response returned no answer text and made no tool "
@@ -2664,7 +2749,10 @@ class ReActPattern(AgentPattern):
                 metadata=metadata,
             )
             raise
-        normalized = self._normalize_llm_response(response)
+        truncated_tool_call = is_truncated_tool_call(response)
+        normalized = self._normalize_llm_response(response, tools=executable_tools)
+        normalized["_truncated_tool_call"] = truncated_tool_call
+        response = normalized["raw"]
         retry_is_invalid = self._response_requires_tool_protocol_retry(
             normalized,
             force_final_answer=force_final_answer,
@@ -2698,7 +2786,7 @@ class ReActPattern(AgentPattern):
             response=response,
             metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
-        return response, answer_streamer
+        return normalized, answer_streamer
 
     def _response_requires_tool_protocol_retry(
         self,
@@ -2717,7 +2805,10 @@ class ReActPattern(AgentPattern):
         """
         if get_tool_protocol_error(normalized.get("raw")) is not None:
             return True
-        if is_truncated_tool_call(normalized.get("raw")):
+        truncated_tool_call = normalized.get("_truncated_tool_call")
+        if truncated_tool_call is None:
+            truncated_tool_call = is_truncated_tool_call(normalized.get("raw"))
+        if truncated_tool_call:
             # Unvalidated providers pass cut-off arguments through; running
             # the call would hand the tool a fragment of what was asked.
             return True
@@ -2751,11 +2842,15 @@ class ReActPattern(AgentPattern):
             # be a reason to discard the whole response. Discarding here would
             # take the work calls with it - the exact behavior this guard is
             # not allowed to reintroduce. The empty-answer repair owns
-            # responses whose only calls are control tools.
+            # responses whose only calls are control tools. An empty question
+            # in such a batch is refused when it is reached
+            # (_reject_empty_question), after the work calls ahead of it ran.
             return False
-        return self._empty_final_answer_call(
-            normalized
-        ) is not None or self._empty_plain_text_response(normalized)
+        return (
+            self._empty_final_answer_call(normalized) is not None
+            or self._empty_question_call(normalized) is not None
+            or self._empty_plain_text_response(normalized)
+        )
 
     @staticmethod
     def _structured_final_answer_plain_text_fallback(
@@ -2822,6 +2917,49 @@ class ReActPattern(AgentPattern):
                 continue
             if not self._final_answer_text(tool_call.get("args")).strip():
                 return tool_call
+        return None
+
+    def _is_empty_question(self, tool_call: dict[str, Any]) -> bool:
+        """Whether a call would suspend the run on a question with no text.
+
+        Such a call publishes a bare input box, so the user is left waiting on
+        a question they cannot see. The text may be in ``message`` or in the
+        interactions. Only ``ask_user_question`` is judged: a blank
+        ``send_message`` with ``expect_response`` still suspends the run. With
+        user interaction disabled the call publishes nothing, and
+        ``_handle_control_tool`` owns the refusal.
+        """
+
+        if (
+            not self.user_interaction_enabled
+            or tool_call.get("name") != "ask_user_question"
+        ):
+            return False
+        args = self._tool_call_args_dict(tool_call)
+        message = args.get("message")
+        if message is not None and _is_non_blank_str(str(message)):
+            return False
+        return not any(
+            _shows_question_text(item)
+            for item in _normalize_ask_user_interactions(args.get("interactions"))
+        )
+
+    def _empty_question_call(self, normalized: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the response's first call if it is a question with no text.
+
+        Only the first call: discarding the response for a later one would
+        take a valid answer, question or message ahead of it along. Those run
+        first, and ``_reject_empty_question`` handles the empty question if
+        the run reaches it.
+        """
+
+        tool_calls = normalized.get("tool_calls") or []
+        if (
+            tool_calls
+            and isinstance(tool_calls[0], dict)
+            and self._is_empty_question(tool_calls[0])
+        ):
+            return tool_calls[0]
         return None
 
     def _batch_carries_work_tool(self, tool_calls: list[dict[str, Any]]) -> bool:
@@ -2895,8 +3033,10 @@ class ReActPattern(AgentPattern):
     def _control_call_waits_for_user(call: dict[str, Any]) -> bool:
         """Whether running this call pauses the run for the user.
 
-        Mirrors ``_handle_control_tool``: ``ask_user_question`` always waits,
-        and ``send_message`` waits when ``bool(expect_response)`` is true.
+        Mirrors ``_handle_control_tool``: ``ask_user_question`` waits unless it
+        is refused for having no question text. That refusal also cancels every
+        call behind it, so it counts as waiting here. ``send_message`` waits
+        when ``bool(expect_response)`` is true.
         """
         name = call.get("name")
         if name == "ask_user_question":
@@ -4340,7 +4480,9 @@ class ReActPattern(AgentPattern):
         messages.pop()
         messages[matching_indexes[0]] = replacement
 
-    def _normalize_llm_response(self, response: Any) -> dict[str, Any]:
+    def _normalize_llm_response(
+        self, response: Any, *, tools: list[Any] | None = None
+    ) -> dict[str, Any]:
         if isinstance(response, str):
             content = unwrap_final_answer_content(response)
             return {
@@ -4354,7 +4496,25 @@ class ReActPattern(AgentPattern):
             text = unwrap_final_answer_content(str(response))
             return {"content": text, "tool_calls": [], "done": True, "raw": response}
 
-        tool_calls = self._normalize_tool_calls(response.get("tool_calls", []))
+        raw_tool_calls = response.get("tool_calls", [])
+        replacements: dict[int, dict[str, Any]] = {}
+        tool_calls = self._normalize_tool_calls(
+            raw_tool_calls,
+            tools=tools,
+            replacements=replacements,
+        )
+        if replacements:
+            # A rejected call must not persist either the original or the
+            # NUL-stripped source in the provider-response snapshot that a
+            # checkpoint stores. The provider "raw" payload can duplicate the
+            # arguments, so omit it only for a rejected response. Keep every
+            # other call and all metadata untouched, and never mutate the
+            # upstream response.
+            raw_tool_calls = list(raw_tool_calls)
+            for index, replacement in replacements.items():
+                raw_tool_calls[index] = replacement
+            response = {**response, "tool_calls": raw_tool_calls}
+            response.pop("raw", None)
         content_value: Any = response.get("content")
         if content_value is None:
             content_value = (
@@ -4372,7 +4532,7 @@ class ReActPattern(AgentPattern):
         return {
             "content": content_value,
             "tool_calls": tool_calls,
-            "raw_tool_calls": response.get("tool_calls", []),
+            "raw_tool_calls": raw_tool_calls,
             "done": bool(done),
             "raw": response,
         }
@@ -4392,7 +4552,20 @@ class ReActPattern(AgentPattern):
             return {marker_key: normalized_response[marker_key]}
         return {}
 
-    def _normalize_tool_calls(self, tool_calls: list[Any]) -> list[dict[str, Any]]:
+    def _normalize_tool_calls(
+        self,
+        tool_calls: list[Any],
+        *,
+        tools: list[Any] | None = None,
+        replacements: dict[int, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        from ....tools.adapters.vibe.python_executor import (
+            RAW_PYTHON_CONTROLS_REJECTED_KEY,
+            has_rejected_python_source,
+            is_python_executor_tool,
+            should_reject_raw_python_controls,
+        )
+
         normalized: list[dict[str, Any]] = []
         issued_at = datetime.now(timezone.utc).timestamp()
         for index, tool_call in enumerate(tool_calls):
@@ -4400,19 +4573,45 @@ class ReActPattern(AgentPattern):
             if parts is None:
                 continue
             call_id, name, arguments = parts
-
-            normalized.append(
-                {
-                    "id": call_id or f"tool_call_{index}",
-                    "invocation_id": uuid.uuid4().hex,
-                    "issued_at": issued_at,
-                    "name": name,
-                    "args": strip_nul_from_tool_arguments(
-                        self._coerce_arguments(arguments, tool_name=name),
-                        tool_name=name,
-                    ),
-                }
-            )
+            coerced_args = self._coerce_arguments(arguments, tool_name=name)
+            # Decide before NUL stripping: stripping hides the evidence and
+            # could hand the executor a control-free rewrite of the source.
+            if not should_reject_raw_python_controls():
+                rejected = False
+            elif tools is not None and isinstance(name, str):
+                matched_tool = self._match_tool(name, tools)
+                rejected = (
+                    matched_tool is not None
+                    and is_python_executor_tool(matched_tool)
+                    and has_rejected_python_source(coerced_args)
+                )
+            else:
+                rejected = False
+            if rejected:
+                if replacements is not None:
+                    replacements[index] = {
+                        "id": call_id or f"tool_call_{index}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(
+                                {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
+                            ),
+                        },
+                    }
+                args: dict[str, Any] = {}
+            else:
+                args = strip_nul_from_tool_arguments(coerced_args, tool_name=name)
+            entry: dict[str, Any] = {
+                "id": call_id or f"tool_call_{index}",
+                "invocation_id": uuid.uuid4().hex,
+                "issued_at": issued_at,
+                "name": name,
+                "args": args,
+            }
+            if rejected:
+                entry[RAW_PYTHON_CONTROLS_REJECTED_KEY] = True
+            normalized.append(entry)
 
         return [call for call in normalized if call.get("name")]
 
@@ -4485,9 +4684,9 @@ class ReActPattern(AgentPattern):
         would silently strip ``answer`` and finalize the run with nothing to
         show; empty args instead let
         ``_response_requires_tool_protocol_retry`` reject the call and spend the
-        pattern's one repair retry on it. ``send_message`` and
-        ``ask_user_question`` have no such guard - they degrade to an empty
-        message either way, exactly as they did before this branch existed.
+        pattern's one repair retry on it. ``ask_user_question`` is guarded
+        the same way (``_is_empty_question``). ``send_message`` has no such
+        guard: it degrades to an empty message either way.
         """
 
         if tool_name in self._control_tool_names():
@@ -5355,6 +5554,10 @@ class ReActPattern(AgentPattern):
             self.force_final_answer_next = True
             return None
 
+        if self._is_empty_question(tool_call):
+            self._reject_empty_question(tool_call, context)
+            return None
+
         if name == "final_answer":
             answer = self._final_answer_text(args)
             if not answer.strip():
@@ -5735,6 +5938,60 @@ class ReActPattern(AgentPattern):
         )
         self.status = "thinking"
         self.force_final_answer_next = True
+
+    def _reject_empty_question(self, tool_call: dict[str, Any], context: Any) -> None:
+        """Refuse to suspend the run on a question that has no text.
+
+        ``_response_requires_tool_protocol_retry`` discards such a response
+        when the question comes first and its only calls are control tools.
+        This covers the calls it lets through: a question sharing its batch
+        with a work tool or queued behind another control call, and a
+        checkpoint resume that restores ``pending_tool_calls``.
+
+        Calls queued behind the question are cancelled: they were meant to run
+        after the user's reply, and there is no reply. Unlike
+        ``_reject_empty_final_answer`` this does not force the next turn to
+        answer, so the model can ask again or continue; if it returns only
+        another empty question, the protocol guard bounds it.
+        """
+
+        logger.warning(
+            "ReAct refusing to wait on ask_user_question with no question text. "
+            "tool_call_id=%s arg_keys=%s",
+            tool_call.get("id"),
+            sorted(self._tool_call_args_dict(tool_call), key=str),
+        )
+        error = (
+            "ask_user_question was called without any question text, so nothing "
+            "was sent to the user. If you still need input from the user, ask again with "
+            "the complete question in the message field; otherwise continue "
+            "the task."
+        )
+        failure = {"success": False, "status": "error", "error": error}
+        self._record_tool_call(tool_call, status="failed", result=failure, error=error)
+        context.add_tool_result(
+            tool_name="ask_user_question",
+            result=failure,
+            tool_call_id=tool_call.get("id"),
+            invocation_id=self._normalized_invocation_id(
+                tool_call.get("invocation_id")
+            ),
+        )
+        # Selected by identity, as in _reject_empty_final_answer.
+        remaining = [
+            pending for pending in self.pending_tool_calls if pending is not tool_call
+        ]
+        self.pending_tool_calls = [tool_call]
+        self._cancel_tool_calls(
+            remaining,
+            context,
+            reason=(
+                "Discarded because ask_user_question was called without any "
+                "question text before this call; call the tool again if it is "
+                "still needed."
+            ),
+        )
+        self.status = "thinking"
 
     def _tool_is_concurrency_safe(self, name: str, tools: list[Any]) -> bool:
         """Whether ``name`` may run concurrently with other safe tools.
@@ -6999,6 +7256,18 @@ class ReActPattern(AgentPattern):
         dag_step_id = metadata.get("dag_step_id")
         task_source = metadata.get("task_source")
         run_id = metadata.get("run_id")
+        raw_timezone = metadata.get(CLOCK_TIMEZONE_METADATA_KEY)
+        requester_timezone = (
+            raw_timezone.strip()
+            if isinstance(raw_timezone, str) and raw_timezone.strip()
+            else None
+        )
+        raw_invocation_id = tool_call.get("invocation_id")
+        invocation_id = (
+            raw_invocation_id.strip()
+            if isinstance(raw_invocation_id, str) and raw_invocation_id.strip()
+            else None
+        )
         return ToolCallExecutionContext(
             task_source=str(task_source) if task_source else None,
             task_id=str(
@@ -7015,6 +7284,8 @@ class ReActPattern(AgentPattern):
                 str(tool_call.get("step_id")) if tool_call.get("step_id") else None
             ),
             dag_step_id=str(dag_step_id) if dag_step_id else None,
+            invocation_id=invocation_id,
+            requester_timezone=requester_timezone,
         )
 
     def _tool_connector(
@@ -7413,6 +7684,13 @@ class ReActPattern(AgentPattern):
         context: Any,
         timing: _ToolTiming,
     ) -> Any:
+        from ....tools.adapters.vibe.python_executor import (
+            raise_if_python_tool_call_rejected,
+        )
+
+        # A call rejected before NUL stripping carries no usable source; fail
+        # it here, before matching or invoking any tool.
+        raise_if_python_tool_call_rejected(tool_call)
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
             raise ValueError(

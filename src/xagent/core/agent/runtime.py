@@ -101,8 +101,48 @@ from .turn_stop import (
     active_turn_stop_signal,
     stop_requested,
 )
+from .visualization import (
+    VISUALIZATION_DISPLAY,
+    VISUALIZATION_MESSAGE_TYPE,
+    VisualizationSpec,
+    VisualizationV1,
+    visualization_fallback,
+    visualization_metadata,
+)
 
 logger = logging.getLogger(__name__)
+
+_VISUALIZATION_SOURCE_KEYS = (
+    "tool_attempt_id",
+    "assistant_message_id",
+    "invocation_id",
+    "step_id",
+    "dag_step_id",
+    "turn_id",
+    "tool_call_id",
+    "tool_name",
+)
+
+
+def _visualization_identity(message_source: Mapping[str, Any]) -> tuple[str, str]:
+    for key in ("tool_attempt_id", "invocation_id"):
+        value = message_source.get(key)
+        if value and str(value).strip():
+            return key, str(value)
+    raise ValueError(
+        "A visualization message requires a tool attempt or invocation id."
+    )
+
+
+def _visualization_server_id(identity: tuple[str, str]) -> str:
+    return str(uuid5(NAMESPACE_URL, json.dumps(["tool-visualization", *identity])))
+
+
+def _visualization_event_id(identity: tuple[str, str]) -> str:
+    return str(
+        uuid5(NAMESPACE_URL, json.dumps(["tool-visualization-event", *identity]))
+    )
+
 
 # Keys already warned about running compaction without a usable context
 # window (see ``warn_once_per_model``). One line per model per process is
@@ -1106,8 +1146,9 @@ class PatternRuntime:
                 # ``usage_missing`` is stamped here, not inferred from an absent
                 # ``usage`` key downstream, because non-streaming envelopes
                 # never carry top-level usage and must not be counted as
-                # truncated streams. Every dict return is stamped; the
-                # bare-string return at the end cannot carry either key.
+                # truncated streams. Every dict return is stamped. Text cut
+                # off at the output limit is always returned as a dict; the
+                # bare-string return at the end is for other plain text.
                 if finish_reason:
                     response["finish_reason"] = finish_reason
                 if not usage_payload:
@@ -1162,7 +1203,7 @@ class PatternRuntime:
                 if provider_payload:
                     response.update(provider_payload)
                 return stamp_stream_markers(response)
-            if provider_payload:
+            if provider_payload or finish_reason in {"length", "max_tokens"}:
                 return stamp_stream_markers({"content": content, **provider_payload})
             return content
 
@@ -1748,6 +1789,78 @@ class PatternRuntime:
             if outbound_metadata.get("display") == RESULT_CARD_DISPLAY:
                 outbound_metadata.pop("display")
             outbound_metadata.pop("result_card", None)
+        # Visualization payloads are server-attributed, like cards. Ordinary
+        # messages may not claim the type or metadata reserved for them.
+        if outbound_metadata.get("display") == VISUALIZATION_DISPLAY:
+            outbound_metadata.pop("display")
+        outbound_metadata.pop("visualization", None)
+        if message_type == VISUALIZATION_MESSAGE_TYPE:
+            message_type = "info"
+        return await self._send_outbound_message(
+            message=message,
+            message_type=message_type,
+            expect_response=expect_response,
+            visible=visible,
+            outbound_metadata=outbound_metadata,
+        )
+
+    async def send_visualization(
+        self,
+        spec: VisualizationSpec,
+        *,
+        message_source: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Emit a server-attributed visualization message for a tool attempt.
+
+        Each tool attempt or legacy invocation identifies one visualization.
+        Reuse the same spec on retries and combine multiple views in that spec.
+        """
+
+        identity = _visualization_identity(message_source)
+        validated = (
+            spec
+            if isinstance(spec, VisualizationSpec)
+            else VisualizationSpec.model_validate(spec)
+        )
+        visualization = VisualizationV1(
+            id=_visualization_server_id(identity),
+            version=1,
+            **validated.model_dump(include={"title", "columns", "rows", "views"}),
+        )
+        fallback = visualization_fallback(visualization)
+        source = {
+            key: message_source[key]
+            for key in _VISUALIZATION_SOURCE_KEYS
+            if key in message_source and message_source[key] is not None
+        }
+        metadata = {
+            **source,
+            "display": VISUALIZATION_DISPLAY,
+            "visualization": visualization.model_dump(mode="json"),
+        }
+        payload = await self._send_outbound_message(
+            message=fallback,
+            message_type=VISUALIZATION_MESSAGE_TYPE,
+            expect_response=False,
+            visible=True,
+            outbound_metadata=metadata,
+            event_id=_visualization_event_id(identity),
+        )
+        payload["shown"] = (
+            self.delivers_messages and visualization_metadata(payload) is not None
+        )
+        return payload
+
+    async def _send_outbound_message(
+        self,
+        *,
+        message: str,
+        message_type: str,
+        expect_response: bool,
+        visible: bool,
+        outbound_metadata: dict[str, Any],
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
         if self.output_guardrail is not None and (visible or expect_response):
             # Check structured metadata as well as the display text. A
             # provider rewrite cannot safely preserve interaction identity.
@@ -1787,6 +1900,7 @@ class PatternRuntime:
                 )
                 outbound_metadata = {}
                 message_type = "info"
+                event_id = None
         step_id = (
             outbound_metadata.get("step_id")
             or outbound_metadata.get("dag_step_id")
@@ -1806,7 +1920,9 @@ class PatternRuntime:
         }
         sources = outbound_metadata.get("tool_calls") or [outbound_metadata]
         attempts = [source.get("tool_attempt_id") for source in sources]
-        if all(attempts):
+        if event_id is not None:
+            payload["event_id"] = event_id
+        elif all(attempts):
             # One direct message per control attempt; aggregated questions are
             # a distinct effect of an ordered set of tool attempts. Neither
             # current run/step nor message text defines occurrence identity.
@@ -1826,10 +1942,12 @@ class PatternRuntime:
             committed = self.outbound_message_handler(payload)
             if inspect.isawaitable(committed):
                 committed = await committed
-            if all(attempts) and isinstance(committed, dict):
+            if (event_id is not None or all(attempts)) and isinstance(committed, dict):
                 # A replay returns the original committed message, including
                 # its source attribution, for waiting-state reconstruction.
                 payload.update(committed)
+                if event_id is not None:
+                    payload["event_id"] = event_id
         elif expect_response or message_type == "question":
             # A dropped question parks the run waiting for a reply that can
             # never arrive, so this is worth a warning.

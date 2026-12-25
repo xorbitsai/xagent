@@ -824,6 +824,60 @@ describe("session widget voice call and history", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "widgetSession.history.menuLabel" }))
   }
 
+  it.each([
+    ["list", true], ["detail", true], ["detail", false], ["opt-out", false],
+  ] as const)("returns from the history %s on a host mic click (voice %s)", async (where, enabled) => {
+    const voiceParam = where !== "opt-out"
+    renderPage({ capabilities: { ...historyCapabilities, voice: enabled }, voiceParam })
+    openHistory()
+    if (where === "detail") fireEvent.click(screen.getByText("list-open"))
+    fireEvent(window, new MessageEvent("message", {
+      source: window.parent, data: { xagent: true, v: 1, type: voiceParam ? "widget_voice_start" : "widget_show_chat" },
+    }))
+    expect(screen.queryByTestId(/history-/)).toBeNull()
+    await waitFor(() => expect(socketInstances).toHaveLength(enabled ? 1 : 0))
+  })
+
+  it("returns an opted-out embed to chat while the socket reconnects", () => {
+    renderPage({ capabilities: historyCapabilities, voiceParam: false })
+    openHistory()
+    app.isConnected = false
+    rerender()
+    expect(screen.getByTestId("history-list")).toBeInTheDocument()
+    fireEvent(window, new MessageEvent("message", {
+      source: window.parent, data: { xagent: true, v: 1, type: "widget_show_chat" },
+    }))
+    expect(screen.queryByTestId("history-list")).toBeNull()
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])("withdraws host readiness during reconnect (voice %s)", enabled => {
+    renderPage({ capabilities: { voice: enabled } })
+    const readiness = (type: string) => ({ xagent: true, v: 1, type })
+    expect(window.parent.postMessage).toHaveBeenCalledWith(readiness("widget_voice_ready"), "*")
+    app.isConnected = false
+    rerender()
+    expect(window.parent.postMessage).toHaveBeenCalledWith(readiness("widget_voice_not_ready"), "*")
+  })
+
+  it("returns to chat without starting or queuing a call when a turn is running", () => {
+    app.state.taskId = 71
+    app.state.currentTask = { id: "71", status: "running" }
+    renderPage({ capabilities: historyCapabilities })
+    openHistory()
+    expect(screen.getByTestId("history-list")).toBeInTheDocument()
+    // Restoring the chat needs no asynchronous microphone visibility check.
+    vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} })
+    fireEvent(window, new MessageEvent("message", {
+      source: window.parent, data: { xagent: true, v: 1, type: "widget_voice_start" },
+    }))
+    expect(screen.queryByTestId("history-list")).toBeNull()
+    app.state.currentTask = { id: "71", status: "completed" }
+    rerender()
+    expect(screen.getByTestId("call")).toHaveTextContent("none")
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled()
+  })
+
   it("hangs up and stops the microphone when the history list opens", async () => {
     await callOnPanel()
     openHistory()

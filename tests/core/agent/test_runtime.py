@@ -3447,6 +3447,29 @@ async def test_on_pattern_error_marks_the_pattern_error_as_reported() -> None:
     assert runtime.pattern_error_reported is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens", "stop"])
+async def test_text_cut_at_the_output_limit_keeps_its_finish_reason(
+    finish_reason: str,
+) -> None:
+    class TextLLM:
+        async def stream_chat(self, **_: Any) -> Any:
+            yield StreamChunk(
+                type=ChunkType.TOKEN, delta="half an", finish_reason=finish_reason
+            )
+
+    result = await PatternRuntime().run_streaming_llm_call(TextLLM(), messages=[])
+
+    if finish_reason == "stop":
+        assert result == "half an"
+    else:
+        assert result == {
+            "content": "half an",
+            "finish_reason": finish_reason,
+            "usage_missing": True,
+        }
+
+
 class StreamingNoPayloadThenChatLLM:
     """A stream that ends with nothing usable (only an END chunk, as an
     aborted or cap-cut reasoning-only stream does) and a non-streaming

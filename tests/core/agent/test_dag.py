@@ -69,6 +69,9 @@ def _all_text(messages: list[dict[str, Any]]) -> str:
 
 
 DAG_COMPLETION_TOOL_NAME = "assess_dag_completion"
+# Fake siblings wait forever. Events and cancellation assertions check their
+# ordering, so this only needs to catch a deadlock on a busy worker.
+SIBLING_CANCELLATION_TIMEOUT = 10
 
 
 def test_failed_step_evidence_keeps_pre_identity_provider_overwrite_semantics() -> None:
@@ -3832,7 +3835,7 @@ async def test_dag_pattern_concurrent_failure_clears_cancelled_sibling() -> None
             llm=llm,
             runtime=runtime,
         ),
-        timeout=1,
+        timeout=SIBLING_CANCELLATION_TIMEOUT,
     )
 
     assert result["success"] is False
@@ -4386,7 +4389,7 @@ async def run_single_waiting_with_cancelled_sibling_dag() -> tuple[
             llm=llm,
             runtime=PatternRuntime(tracer=tracer, execution_id="dag-single-waiting"),
         ),
-        timeout=1,
+        timeout=SIBLING_CANCELLATION_TIMEOUT,
     )
     return pattern, result, tracer, llm
 

@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.web.services.interaction_rollout_policy_shared import (
+    legacy_rollout_policy as legacy_rollout_policy,
+)
 from xagent.web.models.database import (
     Base,
     get_db,

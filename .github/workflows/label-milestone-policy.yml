@@ -3,16 +3,103 @@ name: Label and milestone policy
 on:
   issues:
     types: [opened, edited, reopened, closed]
-  pull_request_target: # base-branch context only; this workflow never checks out PR code
-    types: [opened, edited, reopened, closed]
   milestone:
     types: [closed]
+  workflow_run:
+    workflows: [PR label notification]
+    types: [completed]
 
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   policy:
+    if: github.event_name != 'workflow_run'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     uses: xorbitsai/.github/.github/workflows/label-milestone-policy.yml@main
+
+  resolve:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.repository == 'xorbitsai/xagent' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pr-label-notification.yml' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.lookup.outputs.number }}
+    steps:
+      - id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
+              event = json.load(stream)
+          run = event["workflow_run"]
+          base = event["repository"]
+          source = run.get("head_repository")
+          branch = run.get("head_branch")
+          display_title = run.get("display_title", "PR unknown")
+          hint = (re.fullmatch(r"PR ([1-9][0-9]*|unknown)", display_title)
+                  if isinstance(display_title, str) else None)
+          if (not hint or not source or not branch or not run.get("head_sha")
+                  or run["repository"]["id"] != base["id"]):
+              print("::notice::Missing source or invalid PR notification, skipping")
+              raise SystemExit(0)
+
+          # Fork runs can have an empty pull_requests array. Include closed PRs
+          # and check every page before accepting a unique source and commit.
+          pages = json.loads(subprocess.check_output([
+              "gh", "api", "--method", "GET", "--paginate", "--slurp",
+              f"repos/{base['full_name']}/pulls",
+              "-f", "state=all", "-f", "per_page=100",
+              "-f", f"head={source['full_name'].split('/', 1)[0]}:{branch}",
+          ]))
+          matches = [
+              pr["number"] for page in pages for pr in page
+              if pr["base"]["repo"]["id"] == base["id"]
+              and (pr["head"]["repo"] or {}).get("id") == source["id"]
+              and pr["head"]["ref"] == branch
+              and pr["head"]["sha"] == run["head_sha"]
+          ]
+          # Merged/fork event payloads can lack a number. Never use a
+          # title alone to select among PRs with identical heads. Ignore
+          # pull_requests associations (null/stale) and skip cross-base ambiguity.
+          if (len(matches) != 1 or hint[1] not in ("unknown", str(matches[0]))):
+              print("::notice::Stale or ambiguous PR notification, skipping")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"number={int(matches[0])}", file=output)
+
+  apply:
+    needs: resolve
+    if: needs.resolve.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    concurrency:
+      group: label-policy-${{ github.repository }}-item-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    steps:
+      # The reusable workflow expects an issue/PR event. Use its trusted
+      # script's single-item CLI instead, with the same default policy.
+      - name: Fetch policy script
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/xorbitsai/.github/a870a70ef7401fb45bfad7fb27abcaf24859bdef/scripts/label_milestone_policy.py \
+            -o policy.py
+      - name: Apply policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.resolve.outputs.number }}
+        run: python3 policy.py --numbers "$NUMBER"

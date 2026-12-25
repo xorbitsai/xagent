@@ -2471,3 +2471,155 @@ async def test_another_actors_gmail_accounts_are_not_launched(
     assert [
         account["id"] for account in json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"])
     ] == ["ca_mine"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing_tools", [None, ["outlook_get_message", "outlook_send_message"]]
+)
+async def test_scoped_personal_outlook_filters_discovery_and_checks_live_grant(
+    db_session,
+    monkeypatch,
+    existing_tools,
+):
+    from xagent.core.tools.adapters.vibe.connector_runtime import (
+        mcp_adapter_connection_fingerprint,
+    )
+    from xagent.web.connector_scope_policy import resolve
+
+    db, user = db_session.db, db_session.user
+    app = get_builtin_public_mcp_app("outlook")
+    db.add(PublicMCPApp(**app))
+    server = MCPServer(
+        name="Outlook",
+        description="Outlook",
+        managed="external",
+        transport="oauth",
+        auth={"app_id": "outlook", "provider": "microsoft"},
+    )
+    db.add(server)
+    db.flush()
+    db.add(
+        UserMCPServer(
+            user_id=user.id, mcpserver_id=server.id, is_active=True, is_owner=False
+        )
+    )
+    choice = {
+        "policy_version": "outlook.v1",
+        "choices": {
+            "mail_read": True,
+            "mail_send": False,
+            "calendar": "none",
+            "contacts_read": False,
+        },
+    }
+    row = UserOAuth(
+        user_id=user.id,
+        provider="outlook",
+        oauth_provider="microsoft",
+        scope_decision=resolve("outlook", "microsoft", choice).snapshot(),
+        resource_owner_key=OWNER_A,
+        scope="User.Read Mail.Read",
+        access_token="actor-token",
+        provider_user_id="fixture",
+    )
+    db.add(row)
+    db.commit()
+    loader = _config(db_session, policy=_policy())
+    if existing_tools is not None:
+        # Builtin servers forbid owner overrides. Supply the narrower
+        # catalog allowlist at the boundary where both policies meet.
+        monkeypatch.setattr(
+            loader,
+            "_catalog_read_only_tools",
+            lambda *args: {"read_only_tools": existing_tools},
+        )
+    config = await loader.load_mcp_server_config(server.id)
+    # The approval gate must still recognize the app when access is narrowed.
+    assert mcp_adapter_connection_fingerprint(config["config"]) == "builtin:outlook"
+    assert config["config"]["read_only_tools"] == (
+        ["outlook_get_message"]
+        if existing_tools
+        else [
+            "outlook_get_message",
+            "outlook_get_profile",
+            "outlook_list_messages",
+        ]
+    )
+    guard = config["config"]["_personal_scope_guard"]
+    assert guard("outlook_get_message")
+    assert not guard("outlook_send_message")
+    from contextlib import asynccontextmanager
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, Tool
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter
+    from xagent.web.api import auth
+    from xagent.web.models.oauth_provider import OAuthProvider
+
+    with db_session.session_factory() as sibling:
+        credential = sibling.get(UserOAuth, row.id)
+        credential.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        credential.refresh_token = "fixture"
+        sibling.add(
+            OAuthProvider(
+                provider_name="microsoft",
+                name="Microsoft",
+                client_id="fixture",
+                client_secret="fixture",
+                auth_url="https://provider.test/authorize",
+                token_url="https://provider.test/token",
+                redirect_uri="https://provider.test/redirect",
+            )
+        )
+        sibling.flush()
+        monkeypatch.setattr(
+            auth, "_resolve_oauth_client_per_field", lambda *_: ("id", "fixture")
+        )
+        response = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "access_token": "rotated",
+                "scope": "User.Read Mail.Read",
+                "expires_in": 3600,
+            },
+        )
+        monkeypatch.setattr(
+            web_tools_config,
+            "send_oauth_refresh_request",
+            AsyncMock(return_value=response),
+        )
+        assert await web_tools_config.refresh_oauth_token_if_needed(
+            sibling, credential, "microsoft"
+        )
+        sibling.commit()
+    assert guard("outlook_get_message")
+    assert not guard("outlook_send_message")
+    observed = []
+
+    @asynccontextmanager
+    async def session(connection):
+        observed.append(connection["env"]["AUTH_TOKEN"])
+        yield SimpleNamespace(
+            initialize=AsyncMock(),
+            call_tool=AsyncMock(return_value=CallToolResult(content=[])),
+        )
+
+    monkeypatch.setattr(mcp_adapter, "create_session", session)
+    tool = mcp_adapter.MCPToolAdapter(
+        Tool(
+            name="outlook_get_message", inputSchema={"type": "object", "properties": {}}
+        ),
+        config["config"],
+    )
+    await tool.run_json_async({})
+    await tool._execute_named_mcp_call(config["config"], "outlook_get_message", {}, {})
+    assert observed == ["rotated", "rotated"]
+    assert config["config"]["env"]["AUTH_TOKEN"] == "actor-token"
+    with db_session.session_factory() as sibling:
+        credential = sibling.get(UserOAuth, row.id)
+        credential.access_token = ""
+        sibling.commit()
+    assert not guard("outlook_get_message")

@@ -1,0 +1,16 @@
+name: PR label notification
+# A lookup hint only. The default-branch workflow verifies it against GitHub.
+run-name: PR ${{ github.event.number || github.event.pull_request.number || 'unknown' }}
+
+on:
+  pull_request:
+    # Best effort: merge conflicts or skip CI directives suppress notifications.
+    types: [opened, edited, reopened, synchronize, closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Request label and milestone reconciliation"

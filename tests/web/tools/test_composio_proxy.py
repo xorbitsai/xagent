@@ -1127,7 +1127,9 @@ def test_a_body_of_distinct_lengths_echoed_from_its_tail_is_bounded(proxy):
 
 
 @pytest.mark.parametrize("line_count", [100, 200, 400, 800, 1000, 1600])
-def test_a_body_of_long_lines_with_distinct_lengths_is_bounded(proxy, line_count):
+def test_a_body_of_long_lines_with_distinct_lengths_is_bounded(
+    proxy, monkeypatch, line_count
+):
     """The same shape with lines just over the kept text (1000..2599
     characters, 0.14..3.8 MB of raw) and one distinct length per line, so
     every match costs the full scan window rather than its own length. The
@@ -1143,7 +1145,7 @@ def test_a_body_of_long_lines_with_distinct_lengths_is_bounded(proxy, line_count
         400, {"error": {"message": "invalid body " + "\r\n".join(lines[:100])}}
     )
 
-    started = time.monotonic()
+    box = _captured_index(monkeypatch)
     with pytest.raises(composio_proxy.ComposioProxyError) as raised:
         composio_proxy.proxy_request(
             "POST",
@@ -1151,13 +1153,16 @@ def test_a_body_of_long_lines_with_distinct_lengths_is_bounded(proxy, line_count
             allowed_hosts=GMAIL_HOSTS,
             body={"raw": raw},
         )
-    elapsed = time.monotonic() - started
 
     text = str(raised.value)
     assert not [line for line in lines[:100] if line in text]
-    assert elapsed < 1.0, (
-        "a long match must not turn distinct lengths into unbounded work"
-    )
+    # At 100 the entire body matches in one region. Every partial echo
+    # must stop on the first comparison that exceeds the work allowance.
+    left = box["index"].work.left
+    if line_count == 100:
+        assert 0 <= left < composio_proxy._MAX_REDACTION_WORK
+    else:
+        assert -len(lines[-1]) <= left < 0
 
 
 def test_a_pass_that_runs_out_of_its_work_hides_the_rest(proxy, monkeypatch):
@@ -1315,7 +1320,7 @@ def test_a_hand_written_body_of_long_lines_echoed_with_lf_is_bounded(proxy, line
     assert elapsed < 1.0, "distinct long lengths must not multiply the work"
 
 
-def test_a_long_run_echoed_over_long_lines_stays_bounded(proxy):
+def test_a_long_run_echoed_over_long_lines_stays_bounded(proxy, monkeypatch):
     """The same hand-written body at 600 lines, a 5,000-character ``To`` value
     and an echo that is one 4 MB run of ``A``. The run keeps growing the
     region over the ``To`` match while every line length shares the opening,
@@ -1333,7 +1338,7 @@ def test_a_long_run_echoed_over_long_lines_stays_bounded(proxy):
         400, {"error": {"message": "invalid body " + "A" * 4_000_000}}
     )
 
-    started = time.monotonic()
+    box = _captured_index(monkeypatch)
     with pytest.raises(composio_proxy.ComposioProxyError) as raised:
         composio_proxy.proxy_request(
             "POST",
@@ -1341,12 +1346,13 @@ def test_a_long_run_echoed_over_long_lines_stays_bounded(proxy):
             allowed_hosts=GMAIL_HOSTS,
             body={"raw": raw},
         )
-    elapsed = time.monotonic() - started
 
     text = str(raised.value)
     assert "A" * 100 not in text
     assert not [line for line in lines if line in text]
-    assert elapsed < 1.0, "a growing run must not multiply the work"
+    # Count work even when the runner is descheduled mid-scan. Only one
+    # comparison can overshoot the allowance before the rest is hidden.
+    assert -len(lines[-1]) <= box["index"].work.left < 0
 
 
 # A decoded body of the shortest lines the pass still treats as content (8

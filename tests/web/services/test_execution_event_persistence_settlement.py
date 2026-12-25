@@ -12,6 +12,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from tests.core.agent.test_react import FakeLLM, FakeTool
+from tests.web.services.interaction_rollout_policy_shared import (
+    legacy_rollout_policy as legacy_rollout_policy,
+)
 from tests.web.services.test_execution_event_recovery import tracer_for
 from tests.web.services.test_task_execution_event_writer import (
     canonical as canonical_fixture,

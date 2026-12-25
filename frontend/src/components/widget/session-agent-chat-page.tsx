@@ -42,6 +42,7 @@ import {
   type WidgetSessionAgent,
   type WidgetSessionStatus,
 } from "./use-widget-session"
+import { useVoiceTextFallback } from "./use-host-voice-call"
 import { useHistoryContinue, type HistoryContinueRequest } from "./use-history-continue"
 import { useSessionOpenMessage } from "./use-session-open-message"
 import { WidgetHistoryList } from "./widget-history-list"
@@ -546,6 +547,10 @@ function SessionConversationContent({
     }
   }, [voiceOffered, readCurrentToken, replaceRefused, uploads, onSessionExpired])
 
+  const hostVoiceReady = status === "active" && isConnected && sessionConversationAttachment !== "pending"
+  const showChat = useCallback(() => setView({ kind: "chat" }), [])
+  useVoiceTextFallback(hostVoiceReady && !voiceTransport, showChat)
+
   // A call opened by the visitor's click. Without a transport no call is
   // offered, and an open call is dropped so a later offer never starts one
   // without a click. History hides the chat and the call bar with it, so
@@ -560,8 +565,9 @@ function SessionConversationContent({
   voiceOpenRef.current = voiceOpen
   const openVoiceCall = useCallback(() => {
     if (!voiceOpenRef.current) voiceCallRef.current = { replaced: new Map() }
+    showChat()
     setVoiceOpen(true)
-  }, [])
+  }, [showChat])
   // What holds a typed send on the start page: a reply or a send under way, a
   // reset, a typed message's files still uploading, or a message handed over
   // from history. Spoken words wait for the same, whichever view the call was
@@ -608,6 +614,8 @@ function SessionConversationContent({
           disabled={voiceDisabled}
           onSend={sendSpoken}
           onInterrupt={interruptSpoken}
+          hostStart={hostVoiceReady ? openVoiceCall : undefined}
+          onHostBusy={showChat}
           open={voiceOpen}
           onOpenChange={setVoiceOpen}
         />

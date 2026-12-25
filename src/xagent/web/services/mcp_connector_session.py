@@ -326,6 +326,7 @@ async def list_actor_stdio_connector_tools(
         server_config,
         user_id=user_id,
         server_name=app_id,
+        catalog_app_ids=dict(resolution.catalog_ids),
         name_prefix=name_prefix,
         refuse_sandboxed=refuse_sandboxed,
         result=result,
@@ -423,6 +424,7 @@ async def _start_and_list(
     name_prefix: str,
     refuse_sandboxed: bool,
     result: Callable[..., ConnectorToolsResult],
+    catalog_app_ids: dict[str, str] | None = None,
 ) -> ConnectorToolsResult:
     """Start one built task config and list its tools, as a task would."""
     from ...core.tools.adapters.vibe import mcp_adapter
@@ -445,6 +447,8 @@ async def _start_and_list(
     try:
         async with _task_sandbox(connection, user_id) as sandbox:
             load_kwargs: dict[str, Any] = {}
+            if catalog_app_ids:
+                load_kwargs["catalog_app_ids"] = catalog_app_ids
             if sandbox is not None:
                 load_kwargs["sandbox"] = sandbox
             # Typed like ToolFactory's own connection map (factory.py).

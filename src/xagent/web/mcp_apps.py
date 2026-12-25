@@ -20,6 +20,7 @@ from ..config import (
     get_hubspot_mcp_client_secret,
 )
 from .builtin_mcp_registry import (
+    QUICKBOOKS_DESCRIPTION,
     _persisted_builtin_provenance_matches,
     get_builtin_execution_fields_and_optional_scopes,
 )
@@ -377,6 +378,7 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
         from .composio_auth import composio_app
 
         visible = visible and composio_app("google", "gmail") is not None
+    description = app.description
     # QuickBooks connects through Composio only: where its Composio settings
     # are not configured a connect is refused, so the tile stays hidden. Those
     # settings are what roll it out to a deployment.
@@ -384,11 +386,23 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
         from .composio_apps import COMPOSIO_APPS, composio_config_present
 
         visible = visible and composio_config_present(COMPOSIO_APPS["quickbooks"])
+        # Refresh only the original built-in descriptions at display time. Preserve
+        # operator edits and leave the stored definition unchanged.
+        if is_builtin_definition and description in (
+            "Connect to QuickBooks Online to query customers, vendors, invoices, "
+            "bills, payments and other records, run reports such as profit and "
+            "loss, balance sheet and aged receivables, and create, update, void, "
+            "delete or email records with confirmation.",
+            "Connect to QuickBooks Online to view company details, query customers, "
+            "invoices and bills, and run reports such as a balance sheet or profit and loss. "
+            "New connections are read-only.",
+        ):
+            description = QUICKBOOKS_DESCRIPTION
 
     app_dict: Dict[str, Any] = {
         "id": app.app_id,
         "name": execution_fields["name"],
-        "description": app.description,
+        "description": description,
         "icon": app.icon,
         "transport": transport,
         "provider": execution_fields["provider_name"],
@@ -1175,6 +1189,89 @@ def get_app_for_mcp_server(db: Session, server: Any) -> Dict[str, Any] | None:
     # decline to name an app -- rather than acting on a coin flip. Only the
     # stamp settles it, which is what the branch above is for.
     return _get_app_for_server_name(db, name)
+
+
+_BUILTIN_OAUTH_EXECUTION_KEYS = ("command", "args", "env_mapping", "static_env")
+# Explicit allowlist of builtin OAuth apps whose runtime routes to a single fixed
+# provider API host without runtime site/tenant lookup (excludes per-instance/realm/
+# region apps, multi-host instagram, and dynamic site/tenant connectors jira/xero).
+_FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS = frozenset(
+    {
+        "employment-hero",
+        "excel",
+        "facebook",
+        "github",
+        "gmail",
+        "google-ads",
+        "google-analytics",
+        "google-calendar",
+        "google-docs",
+        "google-drive",
+        "google-search-console",
+        "google-sheets",
+        "google-slides",
+        "intercom",
+        "linear",
+        "linkedin",
+        "meta-ads",
+        "onedrive",
+        "outlook",
+        "planner",
+        "powerpoint",
+        "sharepoint",
+        "slack",
+        "teams",
+        "whatsapp",
+        "word",
+        "zoom",
+    }
+)
+
+
+def canonical_fixed_endpoint_builtin_oauth_app_id(
+    server: Any,
+    app_info: Mapping[str, Any] | None,
+) -> str | None:
+    """Return ``app_id`` when ``server`` launches a canonical fixed-endpoint builtin OAuth app.
+
+    Only explicitly allowlisted builtin OAuth catalog apps whose launch config
+    matches the canonical builtin execution fields and carries the verified
+    persisted builtin provenance from the catalog lookup qualify. Callers only
+    stamp native direct-token launches (Composio-backed launches withhold the
+    fingerprint). Internally managed Docker rows, custom catalog apps,
+    non-allowlisted apps, and unprovenanced rows return ``None``.
+    """
+    if str(getattr(server, "transport", "") or "").lower() != "oauth":
+        return None
+    if getattr(server, "managed", None) != "external":
+        return None
+    if not isinstance(app_info, Mapping):
+        return None
+    app_id = app_info.get("id")
+    if not isinstance(app_id, str) or app_id not in _FIXED_ROUTE_BUILTIN_OAUTH_APP_IDS:
+        return None
+    execution_fields, _ = get_builtin_execution_fields_and_optional_scopes(app_id)
+    if execution_fields is None:
+        return None
+    if str(execution_fields.get("transport") or "").lower() != "oauth":
+        return None
+    canonical_launch = execution_fields.get("launch_config")
+    if not isinstance(canonical_launch, Mapping) or not canonical_launch:
+        return None
+    env_mapping = canonical_launch.get("env_mapping")
+    if not isinstance(env_mapping, Mapping) or any(
+        value != "access_token" for value in env_mapping.values()
+    ):
+        return None
+    app_launch = app_info.get("launch_config")
+    if not isinstance(app_launch, Mapping):
+        return None
+    for key in _BUILTIN_OAUTH_EXECUTION_KEYS:
+        if app_launch.get(key) != canonical_launch.get(key):
+            return None
+    if not _persisted_builtin_provenance_matches(app_id, app_launch):
+        return None
+    return app_id
 
 
 def classify_actor_remote_oauth_server(

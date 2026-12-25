@@ -3,6 +3,9 @@
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from tests.web.services.interaction_rollout_policy_shared import (
+    legacy_rollout_policy as legacy_rollout_policy,
+)
 from tests.web.services.task_database_shared import engine as engine_fixture
 from tests.web.services.task_database_shared import task_id as task_id_fixture
 from xagent.web.models.chat_message import TaskChatMessage

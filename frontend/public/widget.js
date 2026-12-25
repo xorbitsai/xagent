@@ -1083,6 +1083,8 @@
     window.removeEventListener('resize', onWindowResize);
     window.removeEventListener('blur', onWindowBlur);
     window.removeEventListener('message', onChromeMessage);
+    window.removeEventListener('pagehide', cancelVoiceStart);
+    document.removeEventListener('visibilitychange', cancelVoiceStart);
     document.removeEventListener('pointermove', onPointerMove);
     document.removeEventListener('pointerup', endDrag);
     document.removeEventListener('pointercancel', cancelDrag);
@@ -1292,7 +1294,19 @@
   // so a reloaded iframe's next request gets the pending message again); the
   // per-instance id counter; and this instance's entry in the shared target
   // list, set once it registers.
-  var OPEN_OPTION_KEYS = ['message', 'expanded', 'continueConversation'];
+  var OPEN_OPTION_KEYS = ['message', 'expanded', 'continueConversation', 'startVoice'];
+  // A mic click is good for one visible open, including the first lazy load.
+  // Never queue it with text or replay it on another ready notification.
+  var voiceReady = false;
+  var voiceUntil = 0;
+  function deliverVoiceStart() {
+    if (!voiceReady || !voiceUntil || !iframe.contentWindow) return;
+    var fresh = Date.now() < voiceUntil;
+    voiceUntil = 0;
+    if (fresh && isOpen && !document.hidden) {
+      iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_voice_start' }, host);
+    }
+  }
   var openMessages = [];
   var openMessageRequested = false;
   var openMessageSeq = 0;
@@ -1430,6 +1444,10 @@
   function closePanel() {
     var wasOpen = isOpen;
     isOpen = false;
+    voiceUntil = 0;
+    if (iframe.contentWindow) {
+      iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_voice_stop' }, host);
+    }
     panel.classList.remove('open');
     showClosedIcon();
     fab.setAttribute('aria-label', 'Open chat');
@@ -1664,6 +1682,12 @@
     var value = readOpenMessage(options);
     var expandedOption = readOpenBoolean(options, 'expanded', W_BAD_EXPANDED);
     var continueOption = readOpenBoolean(options, 'continueConversation', W_BAD_CONTINUE);
+    var voice = readOpenBoolean(options, 'startVoice', 'Xagent Widget: XagentWidget.open() startVoice must be true or false; ignoring it.');
+    // Older Safari and Firefox expose the current click but no UserActivation.
+    var activated = navigator.userActivation ? navigator.userActivation.isActive
+      : window.event && window.event.type === 'click' && window.event.isTrusted;
+    voiceUntil = voice && embedVoice && value === null && !document.hidden && activated ? Date.now() + 10000 : 0;
+    if (voice) initialMessageDelivered = true;
     if (value !== null) {
       initialMessageDelivered = true;
       openMessageSeq += 1;
@@ -1683,6 +1707,10 @@
     var opened = openPanel();
     if (expandedOption !== null) postExpandState();
     if (value !== null) deliverOpenMessage();
+    if (voice && !embedVoice && value === null && panel.classList.contains('xagent-widget-chrome-ready') && iframe.contentWindow) {
+      iframe.contentWindow.postMessage({ xagent: true, v: 1, type: 'widget_show_chat' }, host);
+    }
+    deliverVoiceStart();
     // Last, so a listener that calls open() itself delivers its message after
     // this one's, as two sequential calls would.
     if (opened) announceOpenChange();
@@ -1707,6 +1735,11 @@
     if (!data || data.xagent !== true || data.v !== 1) return;
     if (data.type === 'widget_close') {
       closePanel();
+    } else if (data.type === 'widget_voice_ready') {
+      voiceReady = true;
+      deliverVoiceStart();
+    } else if (data.type === 'widget_voice_not_ready') {
+      voiceReady = false;
     } else if (data.type === 'widget_chrome_ready') {
       // The child's own close control only exists once its "active" header
       // has actually mounted -- loading/error/expired states render none.
@@ -1759,6 +1792,9 @@
       }
     }
   }
+  function cancelVoiceStart() { voiceUntil = 0; }
+  window.addEventListener('pagehide', cancelVoiceStart);
+  document.addEventListener('visibilitychange', cancelVoiceStart);
   window.addEventListener('message', onChromeMessage);
 
   mode.attach(iframe);

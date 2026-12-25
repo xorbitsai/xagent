@@ -354,7 +354,7 @@ def test_legacy_summary_covers_transcript_only_and_historical_cutoff(canonical):
     assert len([m for m in after.messages if m["role"] == "tool"]) == 1
 
 
-def test_window_keeps_entire_boundary_batch(canonical):
+def test_replay_keeps_all_uncompacted_tool_batches(canonical):
     factory, task_id = canonical
     with factory() as db:
         for index in range(12):
@@ -370,9 +370,10 @@ def test_window_keeps_entire_boundary_batch(canonical):
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == [
-        str(i) for i in range(3, 12)
+        str(i) for i in range(12)
     ]
     assert [len(m["tool_calls"]) for m in messages if m["role"] == "assistant"] == [
+        3,
         3,
         3,
         3,
@@ -551,7 +552,7 @@ async def test_native_compaction_roundtrip_without_projection(canonical):
     )
 
 
-def test_attachment_budget_prefers_recent_images_over_summary(canonical):
+def test_replay_preserves_summary_and_all_later_image_references(canonical):
     from xagent.core.agent.attachments import build_image_context_references
     from xagent.core.context_ref import CONTEXT_REFS_KEY
 
@@ -587,14 +588,12 @@ def test_attachment_budget_prefers_recent_images_over_summary(canonical):
             apply(db, task_id, str(i))
         purge_legacy(db, task_id)
         after = load_task_event_context(db, task_id)
-    assert CONTEXT_REFS_KEY not in after.messages[0]
-    references = [
-        ref for msg in after.messages for ref in msg.get(CONTEXT_REFS_KEY, [])
-    ]
-    assert len(references) == 16
-    assert [ref["file_ref"]["file_id"] for ref in references] == [
-        f"image-{i}" for i in range(1, 17)
-    ]
+    assert after.messages[0][CONTEXT_REFS_KEY] == summary_refs
+    assert [
+        ref["file_ref"]["file_id"]
+        for msg in after.messages[1:]
+        for ref in msg.get(CONTEXT_REFS_KEY, [])
+    ] == [f"image-{i}" for i in range(17)]
 
 
 @pytest.mark.asyncio

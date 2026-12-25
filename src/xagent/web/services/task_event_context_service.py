@@ -34,7 +34,6 @@ from .assistant_history_safety import (
     assistant_history_has_safe_ancillary_payload,
     client_safe_assistant_history_content,
 )
-from .chat_history_service import _MAX_HISTORICAL_IMAGE_CONTEXT_REFS
 from .execution_event_signals import (
     ExecutionEventReadMeasurement,
     measure_execution_event_read,
@@ -710,19 +709,15 @@ def _project(
 
     # Tool batches are rendered as one declaration followed by contiguous
     # observations. No turn-text equality or provider call-id heuristic.
-    retained_batches = []
-    retained_calls = 0
-    for batch in reversed(list(batches.values())):
-        latest = max(
-            int(outcomes.get(str(start.tool_attempt_id), start).sequence)
+    # Compaction is the history boundary. Keep a whole batch if even one
+    # outcome arrived after the summary, including resumed settlements.
+    for batch in batches.values():
+        if all(
+            outcomes.get(str(start.tool_attempt_id), start).sequence <= model_floor
             for start in batch
-        )
-        if latest > model_floor and retained_calls < 8:
-            retained_batches.append(batch)
-            retained_calls += len(batch)
-    for batch in reversed(retained_batches):
+        ):
+            continue
         calls, results, prose = [], [], []
-        last_position = max(int(event.sequence) for event in batch)
         for start in batch:
             data = _data(start)
             end = outcomes.get(str(start.tool_attempt_id))
@@ -738,7 +733,6 @@ def _project(
                     raise ValueError(
                         f"Tool outcome does not match its start (task_id={task_id}, event_id={end.event_id}, start_event_id={start.event_id})"
                     )
-                last_position = max(last_position, int(end.sequence))
                 result = _resolve_tool_result(str(end.kind), _data(end))
             else:
                 result = {
@@ -784,20 +778,19 @@ def _project(
             )
             if data.get("assistant_content"):
                 prose.append(data["assistant_content"])
-        if last_position > model_floor:
-            entries.append(
-                (
-                    int(batch[0].sequence),
-                    [
-                        {
-                            "role": "assistant",
-                            "content": "\n".join(prose),
-                            "tool_calls": calls,
-                        },
-                        *results,
-                    ],
-                )
+        entries.append(
+            (
+                int(batch[0].sequence),
+                [
+                    {
+                        "role": "assistant",
+                        "content": "\n".join(prose),
+                        "tool_calls": calls,
+                    },
+                    *results,
+                ],
             )
+        )
     for attempt_id, end in outcomes.items():
         if attempt_id not in starts:
             raise ValueError(
@@ -809,13 +802,12 @@ def _project(
         for _, group in sorted(entries, key=lambda entry: entry[0])
         for message in group
     ]
-    remaining = _MAX_HISTORICAL_IMAGE_CONTEXT_REFS
-    for message in reversed(messages):
+    # Preserve references on the summary and its entire live suffix.
+    # The materializer decides which images can be sent to the model.
+    for message in messages:
         refs = normalize_context_references(message.pop(CONTEXT_REFS_KEY, ()))
-        retained = refs[:remaining]
-        remaining -= len(retained)
-        if retained:
-            message[CONTEXT_REFS_KEY] = [ref.durable_dict() for ref in retained]
+        if refs:
+            message[CONTEXT_REFS_KEY] = [ref.durable_dict() for ref in refs]
     messages = [
         message
         for message in messages

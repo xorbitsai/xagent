@@ -217,7 +217,11 @@ def normalize_public_trace_event(
         if data.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
             source = data
             hidden = source.get("visible", True) is not True
-            metadata = {} if hidden else (visualization_metadata(source) or {})
+            metadata = None if hidden else visualization_metadata(source)
+            message = source.get("message")
+            keep_message = (
+                not hidden and isinstance(message, str) and bool(message.strip())
+            )
             data = {
                 key: source[key]
                 for key in (
@@ -225,16 +229,17 @@ def normalize_public_trace_event(
                     "step_id",
                     "execution_id",
                     "message_id",
-                    "message_type",
-                    "message",
                     "display",
                 )
                 if isinstance(source.get(key), str)
-                and not (hidden and key == "message")
             }
+            if keep_message:
+                data["message"] = message
+            if metadata is not None:
+                data["message_type"] = VISUALIZATION_MESSAGE_TYPE
+                data["metadata"] = metadata
             data["visible"] = not hidden
             data["expect_response"] = False
-            data["metadata"] = metadata
         else:
             ordinary_metadata = data.get("metadata")
             if isinstance(ordinary_metadata, dict) and (

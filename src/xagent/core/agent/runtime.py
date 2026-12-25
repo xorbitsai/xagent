@@ -1810,16 +1810,20 @@ class PatternRuntime:
         *,
         message_source: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Emit a server-attributed visualization message for a tool attempt."""
+        """Emit a server-attributed visualization message for a tool attempt.
+
+        Each tool attempt or legacy invocation identifies one visualization.
+        Reuse the same spec on retries and combine multiple views in that spec.
+        """
 
         identity = _visualization_identity(message_source)
         validated = VisualizationSpec.model_validate(spec)
         visualization = VisualizationV1(
             id=_visualization_server_id(identity),
             version=1,
-            **validated.model_dump(),
+            **validated.model_dump(include={"title", "columns", "rows", "views"}),
         )
-        fallback = visualization_fallback(validated)
+        fallback = visualization_fallback(visualization)
         source = {
             key: message_source[key]
             for key in _VISUALIZATION_SOURCE_KEYS
@@ -1892,6 +1896,7 @@ class PatternRuntime:
                 )
                 outbound_metadata = {}
                 message_type = "info"
+                event_id = None
         step_id = (
             outbound_metadata.get("step_id")
             or outbound_metadata.get("dag_step_id")

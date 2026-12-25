@@ -38,15 +38,12 @@ ColumnType = Literal["string", "integer", "number", "date"]
 def _validate_safe_text(
     value: str,
     *,
-    max_length: int | None = None,
     require_nonblank: bool = False,
 ) -> None:
     if "\x00" in value:
         raise ValueError("text must not contain NUL characters")
     if any(ord(char) < 0x20 and char not in "\t\n\r" for char in value):
         raise ValueError("text must not contain control characters")
-    if max_length is not None and len(value) > max_length:
-        raise ValueError(f"text must be at most {max_length} characters")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -56,7 +53,7 @@ def _validate_safe_text(
 
 
 def _validate_date_string(value: str) -> None:
-    _validate_safe_text(value, max_length=MAX_STRING_LENGTH)
+    _validate_safe_text(value)
     if _ISO_DATE_PATTERN.fullmatch(value) is None:
         raise ValueError("date values must use YYYY-MM-DD format")
     try:
@@ -69,7 +66,7 @@ def _validate_cell(column_type: ColumnType, value: Any) -> None:
     if column_type == "string":
         if type(value) is not str:
             raise ValueError("string columns require string values")
-        _validate_safe_text(value, max_length=MAX_STRING_LENGTH)
+        _validate_safe_text(value)
         return
 
     if column_type == "date":
@@ -122,7 +119,7 @@ class VisualizationColumn(BaseModel):
     @field_validator("key", "label")
     @classmethod
     def _validate_text_fields(cls, value: str) -> str:
-        _validate_safe_text(value, max_length=64, require_nonblank=True)
+        _validate_safe_text(value, require_nonblank=True)
         return value
 
 
@@ -142,7 +139,7 @@ class BarView(BaseModel):
     @field_validator("x", "y")
     @classmethod
     def _validate_axis_fields(cls, value: str) -> str:
-        _validate_safe_text(value, max_length=64)
+        _validate_safe_text(value)
         return value
 
 
@@ -170,7 +167,7 @@ class VisualizationSpec(BaseModel):
     @field_validator("title")
     @classmethod
     def _validate_title(cls, value: str) -> str:
-        _validate_safe_text(value, max_length=120, require_nonblank=True)
+        _validate_safe_text(value, require_nonblank=True)
         return value
 
     @model_validator(mode="after")
@@ -274,26 +271,20 @@ def visualization_metadata(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
 
-    message_type = data.get("message_type")
-    if type(message_type) is not str or message_type != VISUALIZATION_MESSAGE_TYPE:
+    if data.get("message_type") != VISUALIZATION_MESSAGE_TYPE:
         return None
 
-    if "expect_response" in data:
-        expect_response = data["expect_response"]
-        if type(expect_response) is not bool or expect_response is not False:
-            return None
+    if data.get("expect_response", False) is not False:
+        return None
 
-    if "visible" in data:
-        visible = data["visible"]
-        if type(visible) is not bool or visible is not True:
-            return None
+    if data.get("visible", True) is not True:
+        return None
 
     metadata = data.get("metadata")
     if not isinstance(metadata, dict):
         return None
 
-    display = metadata.get("display")
-    if type(display) is not str or display != VISUALIZATION_DISPLAY:
+    if metadata.get("display") != VISUALIZATION_DISPLAY:
         return None
 
     raw_visualization = metadata.get("visualization")

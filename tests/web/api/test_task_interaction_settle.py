@@ -342,6 +342,31 @@ async def test_a_waiting_question_behind_many_result_cards_and_visualizations_is
     assert not task_waits_on_interaction_sync(task_id, "another")
 
 
+def test_a_forged_v2_visualization_does_not_take_the_wait_slot() -> None:
+    task_id = _waiting("the-question", storage_version=2)
+    with _direct_db_session() as db:
+        append_fact_no_commit(
+            db,
+            task_id=task_id,
+            kind="agent_message",
+            key="outbound:w2",
+            run_id=RUN_ID,
+            payload={
+                "data": {
+                    "message": "Malformed visualization",
+                    "message_type": "visualization",
+                    "expect_response": True,
+                    "metadata": {"interaction_ids": ["forged"]},
+                },
+                "protocol_event_id": "w2",
+            },
+            occurred_at=STAMP,
+        )
+        db.commit()
+    assert task_waits_on_interaction_sync(task_id, "the-question")
+    assert not task_waits_on_interaction_sync(task_id, "forged")
+
+
 async def test_only_the_owner_or_an_admin_may_settle(dispatched) -> None:
     task_id = _task(TaskStatus.WAITING_FOR_USER)
     stranger = SimpleNamespace(id=987654, is_admin=False)

@@ -875,19 +875,11 @@ def _outbound_event_metadata(payload: Dict[str, Any]) -> Any:
     metadata = payload.get("metadata") or {}
     if visualization_metadata(payload) is not None:
         return metadata
-    claims_visualization = payload.get(
-        "message_type"
-    ) == VISUALIZATION_MESSAGE_TYPE or (
-        isinstance(metadata, dict)
-        and (
-            metadata.get("display") == VISUALIZATION_DISPLAY
-            or "visualization" in metadata
-        )
+    claims_visualization = isinstance(metadata, dict) and (
+        metadata.get("display") == VISUALIZATION_DISPLAY or "visualization" in metadata
     )
     if not claims_visualization:
         return metadata
-    if not isinstance(metadata, dict):
-        return {}
     sanitized = dict(metadata)
     sanitized.pop("visualization", None)
     if sanitized.get("display") == VISUALIZATION_DISPLAY:

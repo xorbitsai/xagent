@@ -783,7 +783,7 @@ def _rewrite_links_in_payload(payload: Any, path_to_file_id: Dict[str, str]) -> 
     if isinstance(payload, list):
         return [_rewrite_links_in_payload(item, path_to_file_id) for item in payload]
     if isinstance(payload, dict):
-        if payload.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
+        if visualization_metadata(payload) is not None:
             return payload
         return {
             key: _rewrite_links_in_payload(value, path_to_file_id)
@@ -3576,8 +3576,8 @@ def _load_historical_stream_snapshot_sync(
                             public_event_data[text_field] = display_text
                 if (
                     public_event_type == "agent_message"
-                    and isinstance(public_event_data, dict)
-                    and public_event_data.get("message_type")
+                    and isinstance(normalized_event_data, dict)
+                    and normalized_event_data.get("message_type")
                     == VISUALIZATION_MESSAGE_TYPE
                 ):
                     seen_visualization_ids.add(str(trace_event.event_id))

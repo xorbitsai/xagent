@@ -7,11 +7,14 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from xagent.core.agent.pattern.auto.auto import AutoPattern, _AutoChildRuntime
+from xagent.core.agent.pattern.dag.dag import DAGPattern, _DAGStepRuntime
 from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.agent.visualization import (
     VISUALIZATION_DISPLAY,
     VISUALIZATION_MESSAGE_TYPE,
     VisualizationSpec,
+    VisualizationV1,
     visualization_fallback,
     visualization_metadata,
 )
@@ -64,6 +67,80 @@ def _source(**overrides: Any) -> dict[str, Any]:
     }
     source.update(overrides)
     return source
+
+
+@pytest.mark.asyncio
+async def test_send_visualization_ignores_client_visualization_v1_identity() -> None:
+    runtime = PatternRuntime(execution_id="task-1")
+    spec = _spec()
+    source = _source(tool_attempt_id="attempt-v1")
+    client_visualization = VisualizationV1(id="client", version=1, **spec.model_dump())
+
+    canonical = await runtime.send_visualization(spec, message_source=source)
+    client_payload = await runtime.send_visualization(
+        client_visualization, message_source=source
+    )
+
+    assert client_payload["event_id"] == canonical["event_id"]
+    assert (
+        client_payload["message"]
+        == canonical["message"]
+        == visualization_fallback(spec)
+    )
+    assert (
+        client_payload["metadata"]["visualization"]
+        == canonical["metadata"]["visualization"]
+    )
+    assert client_payload["metadata"]["visualization"]["id"] != "client"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "expected_step_id", "expected_dag_step_id"),
+    [
+        (
+            {"tool_attempt_id": "attempt-default-step-ids"},
+            "step",
+            "step",
+        ),
+        (
+            {
+                "tool_attempt_id": "attempt-explicit-step-ids",
+                "step_id": "explicit-step",
+                "dag_step_id": "explicit-dag-step",
+            },
+            "explicit-step",
+            "explicit-dag-step",
+        ),
+    ],
+)
+async def test_nested_dag_step_runtime_visualization_forwards_and_sets_step_ids(
+    source: dict[str, Any],
+    expected_step_id: str,
+    expected_dag_step_id: str,
+) -> None:
+    collector = _Collector()
+    runtime = PatternRuntime(
+        execution_id="task-nested", outbound_message_handler=collector
+    )
+    nested_runtime = _DAGStepRuntime(
+        parent=_AutoChildRuntime(
+            parent=runtime,
+            auto_pattern=AutoPattern(),
+            root_context=None,
+        ),
+        dag_pattern=DAGPattern(lambda **_: None),
+        root_context=None,
+        step_id="step",
+    )
+    original_source = dict(source)
+
+    payload = await nested_runtime.send_visualization(_spec(), message_source=source)
+
+    assert payload == runtime.outbound_messages[0] == collector.events[0]
+    assert payload["metadata"]["step_id"] == expected_step_id
+    assert payload["metadata"]["dag_step_id"] == expected_dag_step_id
+    assert source == original_source
 
 
 @pytest.mark.asyncio
@@ -184,6 +261,7 @@ async def test_guardrail_rejection_removes_the_visualization_payload(
     assert payload["metadata"] == {}
     assert payload["message"] == expected_message
     assert payload["shown"] is False
+    assert "event_id" not in payload
     assert visualization_metadata(payload) is None
     assert collector.events[0]["metadata"] == {}
 

@@ -219,6 +219,7 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
     if is_audit_only_trace_data(data) or is_agent_checkpoint_data(data):
         return None
     card_metadata: dict[str, Any] | None = None
+    inherit_message_metadata = True
     if event.kind in {"input_accepted", "assistant_message"}:
         role = "user" if event.kind == "input_accepted" else "assistant"
         content = data.get("content")
@@ -243,18 +244,23 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
         and data.get("message_type") == VISUALIZATION_MESSAGE_TYPE
     ):
         message = data.get("message")
-        if (
-            data.get("visible") is False
-            or data.get("expect_response")
-            or not isinstance(message, str)
-            or not message
-        ):
+        if data.get("visible", True) is not True:
             return None
-        role, message_type = "assistant", VISUALIZATION_MESSAGE_TYPE
-        content = message
-        interactions = None
-        attachments = None
-        card_metadata = visualization_metadata(data) or {}
+        metadata = visualization_metadata(data)
+        if metadata is None:
+            if not isinstance(message, str) or not message.strip():
+                return None
+            role, message_type = "assistant", "assistant"
+            content = message
+            interactions = None
+            attachments = None
+            inherit_message_metadata = False
+        else:
+            role, message_type = "assistant", VISUALIZATION_MESSAGE_TYPE
+            content = message
+            interactions = None
+            attachments = None
+            card_metadata = metadata
     elif (
         event.kind == "agent_message"
         and data.get("expect_response")
@@ -294,7 +300,8 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
         if card_metadata is not None
         else (
             data.get("message_metadata")
-            if isinstance(data.get("message_metadata"), dict)
+            if inherit_message_metadata
+            and isinstance(data.get("message_metadata"), dict)
             else None
         ),
     }

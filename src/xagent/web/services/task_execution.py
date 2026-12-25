@@ -90,6 +90,11 @@ from ...core.agent.structured_output import (
     output_requirement_block,
 )
 from ...core.agent.turn_stop import TurnStopSignal
+from ...core.agent.visualization import (
+    VISUALIZATION_DISPLAY,
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ...core.execution_scope import (
     EXECUTION_SCOPE_NOT_PROVIDED,
     ExecutionScope,
@@ -866,6 +871,22 @@ def _outbound_message_business_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _outbound_event_metadata(payload: Dict[str, Any]) -> Any:
+    metadata = payload.get("metadata") or {}
+    if visualization_metadata(payload) is not None:
+        return metadata
+    claims_visualization = isinstance(metadata, dict) and (
+        metadata.get("display") == VISUALIZATION_DISPLAY or "visualization" in metadata
+    )
+    if not claims_visualization:
+        return metadata
+    sanitized = dict(metadata)
+    sanitized.pop("visualization", None)
+    if sanitized.get("display") == VISUALIZATION_DISPLAY:
+        sanitized.pop("display")
+    return sanitized
+
+
 def _persist_agent_outbound_event(
     task_id: int,
     event: Dict[str, Any],
@@ -884,6 +905,15 @@ def _persist_agent_outbound_event(
     from .chat_history_service import persist_assistant_message_no_commit
 
     execution_event_id: str | None = None
+    raw_event_data = event.get("data")
+    if authoritative and raw_event_data is None:
+        raw_event_data = dict(event)
+    public_visualization = (
+        visualization_metadata(raw_event_data)
+        if isinstance(raw_event_data, dict)
+        else None
+    )
+    is_visualization = public_visualization is not None
     db_gen = get_db()
     db = next(db_gen)
     try:
@@ -908,9 +938,7 @@ def _persist_agent_outbound_event(
             ):
                 raise TaskLeaseLostError("Outbound event producer lost its task lease")
             return
-        event_data = event.get("data")
-        if authoritative and event_data is None:
-            event_data = dict(event)
+        event_data = raw_event_data
         data: Dict[str, Any] = cast(
             Dict[str, Any], event_data if isinstance(event_data, dict) else {}
         )
@@ -919,12 +947,18 @@ def _persist_agent_outbound_event(
         # note), so it must sanitize for itself: PostgreSQL's jsonb rejects
         # NUL and unpaired-surrogate code points at INSERT (#1248).
         data = sanitize_json_payload(data)
+        public_data = data
+        if is_visualization and public_visualization is not None:
+            public_data = {**data, "metadata": public_visualization}
+        if not authoritative:
+            data = public_data
         timestamp = event.get("timestamp")
         if isinstance(timestamp, (int, float)):
             event_time = datetime.fromtimestamp(float(timestamp), timezone.utc)
         else:
             event_time = datetime.now(timezone.utc)
 
+        trace_data = public_data if is_visualization else data
         trace_event = DatabaseTraceEvent(
             task_id=task_id,
             event_id=str(data.get("event_id") or event.get("event_id") or uuid.uuid4()),
@@ -934,7 +968,7 @@ def _persist_agent_outbound_event(
             timestamp=event_time,
             step_id=str(data["step_id"]) if data.get("step_id") else None,
             parent_event_id=None,
-            data=data,
+            data=trace_data,
         )
         if lease is not None and (
             lease.task_id != task_id or not lock_task_lease_no_commit(db, lease)
@@ -953,7 +987,10 @@ def _persist_agent_outbound_event(
             assert task is not None
             metadata = data.get("metadata") or {}
             sources = metadata.get("tool_calls") or [metadata]
-            if all(source.get("tool_attempt_id") for source in sources):
+            if (
+                all(source.get("tool_attempt_id") for source in sources)
+                or is_visualization
+            ):
                 existing = (
                     db.query(TaskExecutionEvent)
                     .filter(
@@ -1003,7 +1040,13 @@ def _persist_agent_outbound_event(
                 payload={"data": data, "protocol_event_id": trace_event.event_id},
                 occurred_at=event_time,
             )
-            setattr(trace_event, "data", fact.payload["data"])
+            setattr(
+                trace_event,
+                "data",
+                trace_data
+                if is_visualization
+                else cast(Dict[str, Any], fact.payload)["data"],
+            )
             if trace_event.event_type.startswith("final_answer_"):
                 from .task_event_display import convert_display_event
 
@@ -1027,6 +1070,46 @@ def _persist_agent_outbound_event(
                     event_id=cast(Dict[str, Any], fact.payload)["protocol_event_id"],
                 )
             )
+        elif is_visualization:
+            from .task_execution_event_store import (
+                ExecutionEventConflict,
+                lock_task_execution_events_no_commit,
+            )
+
+            lock_task_execution_events_no_commit(db, task_id)
+            existing_trace = (
+                db.query(DatabaseTraceEvent)
+                .filter(
+                    DatabaseTraceEvent.task_id == task_id,
+                    DatabaseTraceEvent.event_id == trace_event.event_id,
+                )
+                .first()
+            )
+            if existing_trace is not None:
+                existing_data: Dict[str, Any] = (
+                    cast(Dict[str, Any], existing_trace.data)
+                    if isinstance(existing_trace.data, dict)
+                    else {}
+                )
+                if existing_trace.event_type != trace_event.event_type or json.dumps(
+                    _outbound_message_business_payload(existing_data), sort_keys=True
+                ) != json.dumps(
+                    _outbound_message_business_payload(data), sort_keys=True
+                ):
+                    raise ExecutionEventConflict(
+                        "Outbound event identity identifies a different message"
+                    )
+                replayed = create_stream_event(
+                    str(existing_trace.event_type),
+                    task_id,
+                    deepcopy(existing_data),
+                    timestamp=existing_trace.timestamp,
+                    event_id=str(existing_trace.event_id),
+                )
+                event.clear()
+                event.update(replayed)
+                db.commit()
+                return
         if not authoritative or not (
             db.query(DatabaseTraceEvent.id)
             .filter(
@@ -1077,6 +1160,30 @@ def _persist_agent_outbound_event(
                     turn_id=turn_id,
                 )
 
+        elif is_visualization and public_visualization is not None:
+            task = db.query(DatabaseTask).filter(DatabaseTask.id == task_id).first()
+            task_user_id = _task_user_id(task) if task else None
+            if task is None or task_user_id is None:
+                raise RuntimeError(
+                    f"Visualization message for task {task_id} has no owner"
+                )
+            staged = persist_assistant_message_no_commit(
+                db,
+                task_id=task_id,
+                user_id=task_user_id,
+                content=str(data.get("message") or ""),
+                message_type=VISUALIZATION_MESSAGE_TYPE,
+                message_metadata=public_visualization,
+                content_is_reconciled=True,
+                source_event_id=str(trace_event.event_id),
+                execution_event_id=execution_event_id,
+                turn_id=turn_id,
+            )
+            if staged is None:
+                raise RuntimeError(
+                    f"Visualization message for task {task_id} was not staged"
+                )
+
         if authoritative:
             from .task_event_display import convert_display_event
 
@@ -1084,6 +1191,17 @@ def _persist_agent_outbound_event(
             assert public_event is not None
             event.clear()
             event.update(public_event)
+        elif is_visualization and public_visualization is not None:
+            event.clear()
+            event.update(
+                create_stream_event(
+                    str(trace_event.event_type),
+                    task_id,
+                    deepcopy(data),
+                    timestamp=trace_event.timestamp,
+                    event_id=str(trace_event.event_id),
+                )
+            )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -1094,6 +1212,8 @@ def _persist_agent_outbound_event(
                 "Outbound event commit failed"
             ) from exc
         if isinstance(exc, TaskLeaseLostError):
+            raise
+        if is_visualization:
             raise
         logger.exception(
             "Failed to persist agent outbound message for task %s", task_id
@@ -1108,6 +1228,7 @@ def _agent_outbound_event_type(payload: Dict[str, Any]) -> str:
         bool(payload.get("expect_response"))
         or message_type == "question"
         or result_card_metadata(payload) is not None
+        or visualization_metadata(payload) is not None
     ):
         return "agent_message"
     return "agent_progress"
@@ -1221,6 +1342,12 @@ def make_agent_outbound_handler(
         if payload.get("visible") is False:
             return None
 
+        if (
+            payload.get("message_type") == VISUALIZATION_MESSAGE_TYPE
+            and visualization_metadata(payload) is None
+        ):
+            raise ValueError("Malformed visualization message")
+
         event_type = _agent_outbound_event_type(payload)
         event = create_stream_event(
             event_type,
@@ -1234,7 +1361,7 @@ def make_agent_outbound_handler(
                 "expect_response": bool(payload.get("expect_response", False)),
                 "display": "chat" if event_type == "agent_message" else "timeline",
                 "visible": bool(payload.get("visible", True)),
-                "metadata": payload.get("metadata") or {},
+                "metadata": _outbound_event_metadata(payload),
             },
             event_id=payload.get("event_id"),
         )

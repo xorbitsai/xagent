@@ -18,6 +18,7 @@ from ...core.agent.checkpoint import (
     checkpoint_execution_id,
 )
 from ...core.agent.result import CONTROL_TOOL_NAMES
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ..models.task import Task, TaskStatus
 from ..models.task_execution_event import TaskExecutionEvent
 from .execution_event_signals import (
@@ -457,6 +458,9 @@ def read_event_waiting_data(db: Session, task_id: int) -> dict[str, Any] | None:
             TaskExecutionEvent.payload["data"]["expect_response"]
             .as_boolean()
             .is_(True),
+            TaskExecutionEvent.payload["data"]["message_type"]
+            .as_string()
+            .is_distinct_from(VISUALIZATION_MESSAGE_TYPE),
         )
         .order_by(TaskExecutionEvent.sequence.desc())
         .limit(1)

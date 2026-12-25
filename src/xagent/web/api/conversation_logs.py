@@ -35,6 +35,10 @@ from starlette.background import BackgroundTask
 
 from ...core.agent.result_card import RESULT_CARD_DISPLAY, RESULT_CARD_MESSAGE_TYPE
 from ...core.agent.transcript import build_assistant_transcript_content
+from ...core.agent.visualization import (
+    VISUALIZATION_DISPLAY,
+    VISUALIZATION_MESSAGE_TYPE,
+)
 from ..auth_dependencies import get_current_user
 from ..models.agent import Agent
 from ..models.chat_message import TaskChatMessage
@@ -1011,6 +1015,11 @@ def _event_log_message_predicate(db: Session) -> Any:
                     and_(
                         data["message_type"].as_string() == RESULT_CARD_MESSAGE_TYPE,
                         data["metadata"]["display"].as_string() == RESULT_CARD_DISPLAY,
+                    ),
+                    and_(
+                        data["message_type"].as_string() == VISUALIZATION_MESSAGE_TYPE,
+                        data["metadata"]["display"].as_string()
+                        == VISUALIZATION_DISPLAY,
                     ),
                 ),
             ),

@@ -389,10 +389,24 @@ def test_question_and_unknown_tool_outcome(canonical):
             "question",
             {"data": {"message": "Which file?", "expect_response": True}},
         )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "malformed-visualization",
+            {
+                "data": {
+                    "message": "Malformed visualization",
+                    "message_type": "visualization",
+                    "expect_response": True,
+                }
+            },
+        )
         tool(db, task_id, "batch", "unknown")
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert messages[0]["content"] == "Which file?"
+    assert "Malformed visualization" not in [m.get("content") for m in messages]
     assert messages[-1]["raw_result"]["status"] == "unknown"
 
 

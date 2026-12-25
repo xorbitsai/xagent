@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 from ...core.agent.transcript import build_assistant_transcript_content
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ..models.chat_message import TaskChatMessage
 from ..models.uploaded_file import UploadedFile
 from .chat_history_service import QUESTION_MESSAGE_TYPE, SUPERSEDED_MESSAGE_TYPE
@@ -270,6 +271,8 @@ def plan_snapshot_question_replay(
         # Audit-only payloads never reach the client, so letting one claim a
         # row would strand that row's real twin.
         if not isinstance(data, dict) or is_audit_only_trace_data(data):
+            continue
+        if data.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
             continue
         metadata = data.get("metadata")
         interactions = (

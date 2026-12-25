@@ -20,6 +20,7 @@ from ...core.agent.context.execution import (
 )
 from ...core.agent.result import CONTROL_TOOL_NAMES
 from ...core.agent.transcript import build_assistant_transcript_content
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ...core.context_ref import (
     CONTEXT_REFS_KEY,
     normalize_context_references,
@@ -653,6 +654,8 @@ def _project(
             )
         elif event.kind == "agent_message" and event.sequence > transcript_floor:
             data = _data(event)
+            if data.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
+                continue
             if data.get("expect_response"):
                 metadata = data.get("metadata")
                 if metadata is not None and not isinstance(metadata, dict):

@@ -170,7 +170,10 @@ async def test_agent_service_auto_only_bedrock_runs_tool_then_text_completion() 
 
 
 @pytest.mark.asyncio
-async def test_react_uses_resolved_router_auto_only_capability(monkeypatch) -> None:
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_react_uses_resolved_router_auto_only_capability(
+    monkeypatch, duplex: bool
+) -> None:
     client = _ScriptedBedrockClient([_text_events("Resolved naturally.")])
     downstream = BedrockLLM(
         "anthropic.claude-opus-5-5-v1:0",
@@ -191,7 +194,7 @@ async def test_react_uses_resolved_router_auto_only_capability(monkeypatch) -> N
     context = ExecutionContext(execution_id="resolved-router-auto-only")
     context.add_user_message("Reply naturally.")
 
-    result = await ReActPattern(max_iterations=1).run(
+    result = await ReActPattern(max_iterations=1, use_duplex_loop=duplex).run(
         context=context, tools=[], llm=router
     )
 
@@ -221,9 +224,10 @@ def _tool_call(name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_auto_only_react_retry_and_forced_finalization_stay_in_auto_mode() -> (
-    None
-):
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_auto_only_react_retry_and_forced_finalization_stay_in_auto_mode(
+    duplex: bool,
+) -> None:
     llm = _ScriptedLLM(
         [
             _tool_call("calculator", {"expression": "2+2"}, "work"),
@@ -243,9 +247,9 @@ async def test_auto_only_react_retry_and_forced_finalization_stay_in_auto_mode()
     context = ExecutionContext(execution_id="auto-only-retry")
     context.add_user_message("Calculate 2+2.")
 
-    result = await ReActPattern(max_iterations=3, finalize_after_tool_result=True).run(
-        context=context, tools=[_Calculator()], llm=llm
-    )
+    result = await ReActPattern(
+        max_iterations=3, finalize_after_tool_result=True, use_duplex_loop=duplex
+    ).run(context=context, tools=[_Calculator()], llm=llm)
 
     assert result["success"] is True
     assert result["output"] == "Recovered through the control tool."

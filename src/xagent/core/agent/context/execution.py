@@ -1111,6 +1111,12 @@ class ExecutionContext:
                 formatted = visible
         else:
             formatted = result
+        # Event storage canonicalizes JSON keys. Render the same observation
+        # regardless of whether it just arrived or was loaded from a V2 event.
+        if isinstance(formatted, (dict, list)):
+            formatted = json.dumps(
+                formatted, ensure_ascii=False, sort_keys=True, default=str
+            )
         parts = [f"Tool {tool_name} returned: {formatted}"]
         notice = render_spill_notice(spill_records, style="observation")
         if notice:
@@ -1284,7 +1290,15 @@ class ExecutionContext:
             if message is turn_anchor:
                 turn_context_index = len(messages)
             message_dict = message.to_dict()
+            # History is model-only. Never change the original request used by
+            # the UI, language detection, or the active turn's clock.
+            previous = message.metadata.get("replay_turn_context")
+            if message.role == "user" and message is not turn_anchor and previous:
+                message_dict["content"] = f"{message.content.rstrip()}\n\n{previous}"
             if message.tool_calls:
+                # A blank assistant preamble is absent from replayed calls.
+                if message.role == "assistant" and not message.content.strip():
+                    message_dict["content"] = ""
                 message_dict["tool_calls"] = self._tool_calls_for_provider(
                     message.tool_calls
                 )
@@ -1784,11 +1798,17 @@ class ExecutionContext:
             # Per-call facts of the pattern (the tool names and connector
             # inventory), which vary by sender and must not enter the system.
             turn_parts.append(extra_turn_text)
-        turn_parts.append(self._current_time_context())
         static_text = "\n\n".join(part for part in parts if part.strip())
-        turn_text = "\n\n".join(part.strip() for part in turn_parts if part.strip())
-        turn_text = f"{TURN_CONTEXT_HEADER}\n\n{turn_text}\n\n{TURN_CONTEXT_END}"
-        return static_text, turn_text
+        return static_text, self.render_turn_context(*turn_parts)
+
+    def render_turn_context(self, *facts: str) -> str:
+        """Frame explicit turn facts with the clock captured at turn start."""
+        text = "\n\n".join(
+            part.strip()
+            for part in (*facts, self._current_time_context())
+            if part.strip()
+        )
+        return f"{TURN_CONTEXT_HEADER}\n\n{text}\n\n{TURN_CONTEXT_END}"
 
     def get_recent_messages(self, n: int = 10) -> list[Message]:
         if n <= 0:

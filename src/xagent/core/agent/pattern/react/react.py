@@ -1478,11 +1478,14 @@ class ReActPattern(AgentPattern):
             supports_forced_tool_choice = getattr(
                 call_llm, "supports_forced_tool_choice", True
             )
+            tool_names = self._schema_tool_names(tool_schemas)
+            turn_text, replay_text = self._tool_turn_facts(context, tool_names)
             messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
                 force_final_answer=force_final_answer_now,
-                tool_names=self._schema_tool_names(tool_schemas),
+                tool_names=tool_names,
+                turn_text=turn_text,
                 form_answer_continuation=form_answer_decision.applied,
                 allow_plain_text_final_answer=(
                     (
@@ -1947,6 +1950,12 @@ class ReActPattern(AgentPattern):
                 for tool_call in tool_calls:
                     tool_call["assistant_message_id"] = batch_id
                     tool_call["tool_attempt_id"] = str(uuid4())
+                    # A desktop turn may also use web or other tools. Its
+                    # public facts must not depend on the first tool chosen.
+                    if "computer" in tool_names:
+                        tool_call["replay_turn_context"] = context.render_turn_context(
+                            replay_text
+                        )
             if assistant_content is not None or normalized.get("tool_calls"):
                 # A tool-protocol error response never carries tool_calls (see
                 # tool_protocol_error_response), so this guard never mistakes
@@ -2341,6 +2350,7 @@ class ReActPattern(AgentPattern):
         has_tools: bool,
         force_final_answer: bool = False,
         tool_names: list[str] | None = None,
+        turn_text: str | None = None,
         form_answer_continuation: bool = False,
         allow_plain_text_final_answer: bool = False,
     ) -> list[dict[str, Any]]:
@@ -2348,7 +2358,11 @@ class ReActPattern(AgentPattern):
             context.get_messages_for_llm(
                 form_answer_continuation=form_answer_continuation,
                 extra_turn_text=(
-                    self._tool_turn_facts(context, tool_names or [])
+                    (
+                        turn_text
+                        if turn_text is not None
+                        else self._tool_turn_facts(context, tool_names or [])[0]
+                    )
                     if has_tools and not force_final_answer
                     else ""
                 ),
@@ -5089,8 +5103,8 @@ class ReActPattern(AgentPattern):
             ]
         return schemas
 
-    def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> str:
-        """This call's date, tool names and connector inventory, for the turn
+    def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> tuple[str, str]:
+        """Return live and replay-safe facts for the same turn
         context.
 
         They vary by sender and with what is loaded, and the system message
@@ -5135,7 +5149,13 @@ class ReActPattern(AgentPattern):
         )
         if access_fact:
             parts.append(access_fact)
-        return "\n".join(parts)
+        live = "\n".join(parts)
+        # An empty inventory is public. For real connectors both names and
+        # account identities may be sender-specific, including deferred tools.
+        private = any(
+            name in self._connector_tool_sources for name in inventory_tool_names
+        )
+        return live, parts[0] if private else live
 
     def _tool_schemas_with_builtin_controls(
         self,
@@ -7457,6 +7477,7 @@ class ReActPattern(AgentPattern):
                 "arguments": json.dumps(
                     tool_call.get("args", {}),
                     ensure_ascii=False,
+                    sort_keys=True,
                     default=str,
                 ),
             },

@@ -588,6 +588,7 @@ def _project(
     entries: list[tuple[int, list[dict[str, Any]]]] = []
     if summary is not None:
         entries.append((0, [summary]))
+    user_messages: dict[str, dict[str, Any]] = {}
     for turn_id, position in applied.items():
         event = accepted[turn_id]
         covered = (
@@ -598,23 +599,15 @@ def _project(
         if covered:
             continue
         data = _data(event)
-        entries.append(
-            (
-                position,
-                [
-                    {
-                        "role": "user",
-                        "content": data["content"],
-                        CONTEXT_REFS_KEY: [
-                            ref.durable_dict()
-                            for ref in build_image_context_references(
-                                data.get("attachments")
-                            )
-                        ],
-                    }
-                ],
-            )
-        )
+        user_messages[turn_id] = {
+            "role": "user",
+            "content": data["content"],
+            CONTEXT_REFS_KEY: [
+                ref.durable_dict()
+                for ref in build_image_context_references(data.get("attachments"))
+            ],
+        }
+        entries.append((position, [user_messages[turn_id]]))
 
     starts: dict[str, TaskExecutionEvent] = {}
     outcomes: dict[str, TaskExecutionEvent] = {}
@@ -681,6 +674,12 @@ def _project(
             if event.kind == "tool_execution_start":
                 if data.get("settlement_delivery") is True:
                     continue
+                suffix = data.get("replay_turn_context")
+                # Match by turn identity, never by user text. A compacted
+                # request may be absent even if its tool settled later.
+                user = user_messages.get(str(event.turn_id))
+                if user is not None and isinstance(suffix, str):
+                    user.setdefault("replay_turn_context", suffix)
                 starts[str(event.tool_attempt_id)] = event
                 batches.setdefault(str(event.assistant_message_id), []).append(event)
             else:
@@ -767,7 +766,9 @@ def _project(
                     "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": json.dumps(params, ensure_ascii=False),
+                        "arguments": json.dumps(
+                            params, ensure_ascii=False, sort_keys=True
+                        ),
                     },
                 }
             )

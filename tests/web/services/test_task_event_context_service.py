@@ -1,5 +1,6 @@
 """Model setup consumes facts even after compatibility content is removed."""
 
+import json
 import re
 from unittest.mock import patch
 
@@ -1025,3 +1026,93 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
         assert load_task_event_context(db, task_id).messages == [
             {"role": "assistant", "content": "Which city?"}
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["computer"],
+        ["computer", "api_call"],
+        ["fetch_web_content", "computer", "api_call"],
+    ],
+)
+async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, names):
+    from tests.core.agent.test_execution_adapter import FakeLLM, FakeTool
+    from xagent.core.agent.context.execution import ExecutionContext
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.core.agent.service import AgentService
+
+    context = ExecutionContext()
+    context.add_user_message("inspect")
+    pattern = ReActPattern()
+    name = names[0]
+    params = (
+        {"url": "https://example.org", "max_chars": 100}
+        if name == "fetch_web_content"
+        else {"target": {"y": 5, "x": 4}, "action": "click"}
+    )
+    result = {"success": True, "assets": [{"width": 40, "height": 30}]}
+    call = pattern._tool_call_for_context({"id": "a", "name": name, "args": params})
+    context.add_assistant_message("\n\n", tool_calls=[call])
+    context.add_tool_result(name, result, "a")
+    facts, replay = pattern._tool_turn_facts(context, names)
+    live = context.get_messages_for_llm(extra_turn_text=facts)[1:]
+    context.metadata["turn_context"] = "private host note"
+    suffix = context.render_turn_context(replay)
+    assert "private host note" not in suffix
+    assert ", ".join(names) in suffix
+    if "api_call" in names:
+        assert "inventory" in suffix
+
+    pattern._connector_tool_sources = {"mailbox": "private-provider"}
+    pattern._connector_tool_identities = {"private-provider": "private-account"}
+    private, safe = pattern._tool_turn_facts(context, [*names, "mailbox"])
+    assert "private-account" in private
+    assert "mailbox" not in safe and "private" not in safe
+
+    factory, task_id = canonical
+    with factory() as db:
+        accept(db, task_id, "old", "inspect")
+        apply(db, task_id, "old")
+        for kind, extra in (
+            (
+                "tool_execution_start",
+                {"tool_params": params, "replay_turn_context": suffix},
+            ),
+            ("tool_execution_end", {"result": result}),
+        ):
+            fact(
+                db,
+                task_id,
+                kind,
+                kind,
+                # Event storage may reorder nested object keys.
+                {
+                    "data": {
+                        "tool_name": name,
+                        "tool_call_id": "a",
+                        **json.loads(json.dumps(extra, sort_keys=True)),
+                    }
+                },
+                turn_id="old",
+                assistant_message_id="batch",
+                tool_attempt_id="a",
+            )
+        loaded = load_task_event_context(db, task_id)
+    assert loaded.messages[0]["content"] == "inspect"
+    llm = FakeLLM(["done"])
+    service = AgentService(
+        name="context",
+        id="context",
+        pattern="react",
+        llm=llm,
+        tools=[FakeTool()],
+        tool_config=None,
+    )
+    service.allowed_skills = []
+    service.set_conversation_history(loaded.messages, event_watermark=loaded.watermark)
+    await service.execute_task("inspect", task_id="computer-replay")
+    messages = llm.calls[0]["messages"]
+    assert messages[1:4] == live
+    assert suffix not in messages[4]["content"]

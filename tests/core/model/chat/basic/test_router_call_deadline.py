@@ -1,8 +1,9 @@
-"""Tests for the wall-clock deadline on a configured Auto call (#4246).
+"""Tests for the wall-clock deadline on every configured Auto call (#4246).
 
-A call that can still move to a fallback gives its model
-``XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS`` and then moves; the whole call,
-failover included, ends by ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``.
+``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` covers retries and failovers up to the
+first stream chunk or the complete non-streaming response. Only models with
+an eligible fallback get the shorter ``XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS``
+limit.
 
 Timings are real but the margins are wide: a model that would hold the call
 sleeps for seconds, and each test only checks that the call did not wait for
@@ -378,18 +379,20 @@ async def test_a_failure_that_does_not_move_keeps_its_own_context(
 
 
 @pytest.mark.asyncio
-async def test_a_call_with_no_fallback_keeps_running(monkeypatch):
+async def test_a_call_with_no_fallback_still_has_a_total_deadline(monkeypatch):
     monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.05")
     primary = _SlowLLM("primary", delay=0.3)
     router = _router(monkeypatch, {PRIMARY: primary}, fallback=None)
 
-    assert await router.chat(MESSAGES) == "primary"
+    with pytest.raises(AutoCallDeadlineExceeded):
+        await router.chat(MESSAGES)
+    assert primary.cancelled
 
 
 @pytest.mark.asyncio
 async def test_a_call_keeps_running_when_its_fallback_window_is_smaller(monkeypatch):
-    # The fallback never takes a call sized for a larger window, so cutting
-    # the model would only fail the call.
+    # The fallback's window is too small, so only the total call deadline
+    # applies to the primary.
     primary = _SlowLLM("primary", delay=0.3, context_window=200_000)
     fallback = _SlowLLM("fallback", context_window=100_000)
     router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
@@ -477,8 +480,8 @@ async def test_a_sequential_call_moves_past_a_small_candidate_to_one_that_fits(
 async def test_a_moved_sequential_call_keeps_running_when_the_rest_are_smaller(
     monkeypatch,
 ):
-    # After the first move the call is sized for the second model's window;
-    # the third cannot take it, so the second is not cut.
+    # The third model's window is smaller than the second's, so the second
+    # gets all the time left before the total call deadline.
     first = _SlowLLM("first", delay=HANG, context_window=100_000)
     second = _SlowLLM("second", delay=0.3, context_window=200_000)
     third = _SlowLLM("third", context_window=100_000)
@@ -496,9 +499,8 @@ async def test_a_moved_sequential_call_keeps_running_when_the_rest_are_smaller(
 async def test_a_prepared_model_left_with_nowhere_to_move_keeps_running(
     monkeypatch,
 ):
-    # A caller may reuse one prepared model for several calls. Once a call has
-    # used up its fallbacks, the next one has nowhere to move, so its model is
-    # not cut.
+    # The first call exhausts the prepared model's fallbacks. When the next
+    # call reuses that model, only its total call deadline applies.
     class _FailsFirst(_SlowLLM):
         async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
             if self.calls == 0:

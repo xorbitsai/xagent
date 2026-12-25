@@ -423,3 +423,19 @@ describe("voice call lifecycle", () => {
     expect(screen.queryByRole("button", { name: "voiceConversation.retry" })).not.toBeInTheDocument()
   })
 })
+
+it("uses the native voice socket without submitting transcripts or synthesizing replies twice", async () => {
+  vi.stubEnv("NEXT_PUBLIC_XAGENT_DUPLEX_VOICE", "1")
+  try {
+    const { rerender } = render(<Call {...idle} />)
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].options).toHaveProperty("duplex")
+    expect(apiRequest).not.toHaveBeenCalled()
+    act(() => { calls[0].options.transcript("final", "Already handled", 1) })
+    rerender(<Call {...idle} messages={[{ id: "a", role: "assistant", content: "Hello", isResult: true, status: "completed" }]} />)
+    expect(idle.onSend).not.toHaveBeenCalled()
+    expect(calls[0].speak).not.toHaveBeenCalled()
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})

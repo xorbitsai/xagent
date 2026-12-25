@@ -424,3 +424,40 @@ describe("injected speech transport", () => {
     expect(typeof missing).toBe("function")
   })
 })
+
+describe("duplex microphone and playback", () => {
+  it("streams PCM, interrupts queued audio, discards late frames and drains before closing", async () => {
+    const duplex = { speaking: vi.fn(), finished: vi.fn() }
+    const call = new VoiceAudio({ ...options(), duplex })
+    const opening = call.start()
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(1))
+    const socket = Socket.instances[0]
+    expect(socket.url).toBe("wss://example.com/api/models/speech/duplex/stream")
+    const receive = (event: object) => socket.onmessage!({ data: JSON.stringify(event) })
+    receive({ type: "session_started" })
+    await opening
+    captures[0].port.onmessage!({ data: new Float32Array([1, 1, 1]) })
+    expect(socket.send.mock.calls[0][0]).toBeInstanceOf(ArrayBuffer)
+    const delta = { type: "audio_delta", response_id: "a", sample_rate: 24000, format: "pcm", data: "AAAAAA==" }
+    receive(delta)
+    receive(delta)
+    expect(playback).toHaveLength(2)
+    expect(playback[1].start.mock.calls[0][0]).toBeGreaterThan(playback[0].start.mock.calls[0][0])
+    detectors[0].options.speech(true)
+    expect(socket.send).toHaveBeenLastCalledWith("interrupt")
+    expect(playback[0].stop).toHaveBeenCalledOnce()
+    expect(playback[1].stop).toHaveBeenCalledOnce()
+    receive(delta)
+    expect(playback).toHaveLength(2)
+    receive({ ...delta, response_id: "b", format: "pcm_f32le" })
+    receive({ ...delta, response_id: "c" })
+    receive({ type: "interrupted", response_id: "b" })
+    expect(playback[2].stop).toHaveBeenCalledOnce()
+    expect(playback[3].stop).not.toHaveBeenCalled()
+    receive({ type: "session_finished" })
+    expect(duplex.finished).not.toHaveBeenCalled()
+    playback[3].onended!()
+    expect(duplex.finished).toHaveBeenCalledOnce()
+    call.close()
+  })
+})

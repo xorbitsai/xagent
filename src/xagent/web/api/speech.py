@@ -21,6 +21,7 @@ from ..models.database import get_db, get_session_local, release_db_connection_i
 from ..models.user import User
 from ..schemas.speech import ASRStreamStart, TTSStreamRequest
 from ..services.db_runtime import run_db_io_cancellation_safe
+from ..services.duplex_voice import run_duplex_voice
 from ..services.model_service import _passes_model_visibility_hook
 from ..services.speech_streams import (
     SpeechStreamPlan,
@@ -70,6 +71,27 @@ def _load_speech_config(
                 )
             }
         )
+
+
+@speech_router.websocket("/duplex/stream")
+@revalidate_websocket_session
+async def stream_duplex(
+    websocket: WebSocket,
+    token: str | None = Query(None, description="Internal header credential carrier"),
+) -> None:
+    try:
+        user = await get_authenticated_user(websocket, token)
+    except _WebSocketAuthenticationTerminated:
+        return
+    if user is None:
+        await _close_asr_socket(websocket, 4001, "Authentication required")
+        return
+    handler = getattr(websocket.app.state, "duplex_voice", None)
+    if handler is None:
+        await _close_asr_socket(websocket, 4004, "Duplex voice unavailable")
+        return
+    await accept_authenticated_websocket(websocket)
+    await run_duplex_voice(websocket, user.id, handler)
 
 
 @speech_router.websocket("/asr/stream")

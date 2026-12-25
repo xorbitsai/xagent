@@ -856,6 +856,12 @@ def test_auth_consumer_topology_is_closed_across_source_tree() -> None:
         ),
         (
             "web/api/speech.py",
+            "stream_duplex",
+            "get_authenticated_user",
+            terminated,
+        ),
+        (
+            "web/api/speech.py",
             "stream_asr",
             "get_authenticated_user",
             terminated,

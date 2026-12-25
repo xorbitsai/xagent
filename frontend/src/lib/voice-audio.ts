@@ -67,7 +67,10 @@ export class VoiceAudio {
   private levelSamples: Float32Array<ArrayBuffer> | null = null
   private sink: GainNode | null = null
   private socket: WebSocket | null = null
-  private playback = new Set<AudioBufferSourceNode>()
+  private playback = new Map<AudioBufferSourceNode, string | undefined>()
+  private nextAudio = 0
+  private interrupted = new Set<string>()
+  private finished = false
   private synthesis: AbortController | null = null
   private vad: VoiceVad | null = null
   private serverSpeaking = false
@@ -90,6 +93,8 @@ export class VoiceAudio {
      * it from then on and closes it.
      */
     context?: AudioContext
+    /** Native speech owns both halves of the socket. Never submit a text turn or request TTS. */
+    duplex?: { speaking: (active: boolean) => void; finished: () => void }
     asr: string
     tts: string
     voice?: string
@@ -114,8 +119,9 @@ export class VoiceAudio {
 
   private accountTransport(): VoiceAudioTransport {
     const options = this.options
+    const endpoint = options.duplex ? "duplex" : "asr"
     return {
-      openAsrSocket: () => new WebSocket(`${getWsUrl().replace(/\/$/, "")}/api/models/speech/asr/stream`, websocketAuthProtocols(options.token)),
+      openAsrSocket: () => new WebSocket(`${getWsUrl().replace(/\/$/, "")}/api/models/speech/${endpoint}/stream`, websocketAuthProtocols(options.token)),
       startFrame: {
         type: "start", model_id: options.asr, format: "pcm", sample_rate: 16000,
         vad: true, vad_silence_threshold_secs: options.vadSilenceThreshold,
@@ -162,7 +168,14 @@ export class VoiceAudio {
     // boundaries and must not block a call or SDK parity.
     void createVoiceVad({
       signal: this.vadLoading.signal,
-      speech: speaking => { if (!this.closed && !this.muted) this.options.activity(speaking) },
+      speech: speaking => {
+        if (this.closed || this.muted) return
+        if (speaking && this.options.duplex && this.playback.size && this.socket?.readyState === WebSocket.OPEN) {
+          this.socket.send("interrupt")
+          this.interruptAudio()
+        }
+        this.options.activity(speaking)
+      },
       error: () => this.useServerVad(),
     }).then(async vad => {
       if (this.closed) { await vad.destroy(); return }
@@ -174,7 +187,7 @@ export class VoiceAudio {
     await new Promise<void>((resolve, reject) => {
       this.rejectReady = reject
       this.readyTimeout = setTimeout(() => this.fail("connection_failed"), 30000)
-      socket.onopen = () => socket.send(JSON.stringify(this.transport.startFrame))
+      if (!this.options.duplex) socket.onopen = () => socket.send(JSON.stringify(this.transport.startFrame))
       socket.onmessage = ({ data }) => {
         if (this.closed) return
         try {
@@ -183,7 +196,14 @@ export class VoiceAudio {
             clearTimeout(this.readyTimeout)
             this.rejectReady = null
             resolve()
-          } else if ((event.type === "partial" || event.type === "final") && typeof event.text === "string") {
+          } else if (this.options.duplex && event.type === "audio_delta") {
+            this.playDelta(event)
+          } else if (this.options.duplex && event.type === "interrupted") {
+            this.interruptAudio(event.response_id)
+          } else if (this.options.duplex && event.type === "session_finished") {
+            this.finished = true
+            if (!this.playback.size) this.options.duplex.finished()
+          } else if (!this.options.duplex && (event.type === "partial" || event.type === "final") && typeof event.text === "string") {
             if (!this.muted) {
               if (!this.vad && event.text.trim() && !this.serverSpeaking) {
                 this.serverSpeaking = true
@@ -201,8 +221,8 @@ export class VoiceAudio {
           }
         } catch { this.fail("connection_failed") }
       }
-      socket.onerror = () => this.fail("connection_failed")
-      socket.onclose = event => this.fail(this.transport.classify({ kind: "asr_close", code: event.code, reason: event.reason })
+      socket.onerror = () => { if (!this.finished) this.fail("connection_failed") }
+      socket.onclose = event => !this.finished && this.fail(this.transport.classify({ kind: "asr_close", code: event.code, reason: event.reason })
         ?? (event.reason === "Speech session timed out" ? "session_timeout" : "connection_failed"))
     })
     if (this.closed) return
@@ -215,7 +235,7 @@ export class VoiceAudio {
     this.sink = context.createGain()
     this.sink.gain.value = 0
     this.capture.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
-      if (this.closed || socket.readyState !== WebSocket.OPEN) return
+      if (this.closed || this.finished || socket.readyState !== WebSocket.OPEN) return
       if (socket.bufferedAmount > 256 * 1024) { this.fail("connection_failed"); return }
       const samples = this.muted ? new Float32Array(data.length) : data
       const frame = resampler.process(samples)
@@ -260,16 +280,71 @@ export class VoiceAudio {
     return Math.min(1, Math.sqrt(sum / samples.length) * 5)
   }
 
+  private enqueue(context: AudioContext, view: DataView, offset: number, length: number, rate: number, width: 2 | 4, next: number, responseId?: string) {
+    const buffer = context.createBuffer(1, length, rate)
+    const samples = buffer.getChannelData(0)
+    for (let i = 0; i < length; i++) {
+      const value = width === 2 ? view.getInt16(offset + i * 2, true) / 32768 : view.getFloat32(offset + i * 4, true)
+      samples[i] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0
+    }
+    const source = context.createBufferSource()
+    source.buffer = buffer
+    source.connect(this.outputTap ?? context.destination)
+    source.onended = () => {
+      source.disconnect()
+      if (!this.playback.delete(source) || this.playback.size || this.closed) return
+      this.options.duplex?.speaking(false)
+      if (this.finished) this.options.duplex?.finished()
+    }
+    this.playback.set(source, responseId)
+    const start = Math.max(next, context.currentTime + 0.01)
+    source.start(start)
+    return start + length / rate
+  }
+
+  private playDelta(event: { response_id: string; data: string; format: string; sample_rate: number }) {
+    const context = this.context
+    if (!context || this.finished || this.interrupted.has(event.response_id)) return
+    const rate = event.sample_rate
+    const width = event.format === "pcm_f32le" ? 4 : ["pcm", "pcm_s16le"].includes(event.format) ? 2 : 0
+    if (!width || !Number.isInteger(rate) || rate < 8000 || rate > 48000 || event.data.length > 87384) throw new Error("Invalid audio delta")
+    const bytes = Uint8Array.from(atob(event.data), c => c.charCodeAt(0))
+    if (!bytes.length || bytes.length % width || this.nextAudio - context.currentTime > 15) throw new Error("Invalid playback queue")
+    if (!this.playback.size) this.options.duplex?.speaking(true)
+    this.nextAudio = this.enqueue(context, new DataView(bytes.buffer), 0, bytes.length / width, rate, width, this.nextAudio, event.response_id)
+  }
+
+  private interruptAudio(id?: string) {
+    if (id) this.interrupted.add(id)
+    // A late interrupt for A must not stop an already queued reply B.
+    for (const [source, owner] of this.playback) {
+      if (id && id !== owner) continue
+      if (owner) this.interrupted.add(owner)
+      this.stopSource(source)
+    }
+    if (!this.playback.size) {
+      this.nextAudio = 0
+      this.options.duplex?.speaking(false)
+      if (this.finished) this.options.duplex?.finished()
+    }
+  }
+
+  private stopSource(source: AudioBufferSourceNode) {
+    this.playback.delete(source)
+    try { source.stop() } catch { /* ended */ }
+    source.disconnect()
+  }
+
   stopAudio() {
+    this.nextAudio = 0
     this.synthesis?.abort()
     this.synthesis = null
-    for (const source of this.playback) { try { source.stop() } catch { /* ended */ } source.disconnect() }
-    this.playback.clear()
+    for (const source of this.playback.keys()) this.stopSource(source)
   }
 
   async speak(text: string): Promise<void> {
     const context = this.context
-    if (!context || this.closed) return
+    if (!context || this.closed || this.options.duplex) return
     const controller = new AbortController()
     this.synthesis = controller
     const signal = controller.signal
@@ -313,17 +388,7 @@ export class VoiceAudio {
           while (next - context.currentTime > 1) await wait()
           if (signal.aborted || this.closed) return
           const length = Math.min(24000, aligned - offset) / 2
-          const buffer = context.createBuffer(1, length, rate)
-          const samples = buffer.getChannelData(0)
-          for (let index = 0; index < length; index++) samples[index] = view.getInt16(offset + index * 2, true) / 32768
-          const source = context.createBufferSource()
-          source.buffer = buffer
-          source.connect(this.outputTap ?? context.destination)
-          source.onended = () => { source.disconnect(); this.playback.delete(source) }
-          this.playback.add(source)
-          next = Math.max(next, context.currentTime + 0.01)
-          source.start(next)
-          next += length / rate
+          next = this.enqueue(context, view, offset, length, rate, 2, next)
         }
         pending = bytes.slice(aligned)
       }

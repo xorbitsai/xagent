@@ -32,6 +32,9 @@ class DuplexSession:
         self._decisions: asyncio.Queue[Decision] = asyncio.Queue(16)
         self._ready = asyncio.Event()
         self._emit = emit
+        self.on_interrupt: Callable[[ResponseInterrupted], Awaitable[None]] | None = (
+            None
+        )
         self._reader: asyncio.Task[None] | None = None
 
     async def _receive(self) -> AsyncIterator[InputEvent]:
@@ -46,6 +49,9 @@ class DuplexSession:
                 # flight. Fence them before either output path can see them.
                 if isinstance(event, ResponseInterrupted):
                     interrupted.add(event.response_id)
+                    # Stop queued playback even while ReAct is awaiting a tool.
+                    if self.on_interrupt:
+                        await self.on_interrupt(event)
                 elif getattr(event, "response_id", None) in interrupted:
                     continue
                 if isinstance(

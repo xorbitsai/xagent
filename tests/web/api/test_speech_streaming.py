@@ -1295,3 +1295,134 @@ def test_the_gate_is_told_which_speech_model_each_request_calls(api):
         (1, "speech_synthesize", ("voice",)),
         (1, "speech_transcribe", ("live",)),
     ]
+
+
+DUPLEX_PATH = "/api/models/speech/duplex/stream"
+
+
+def test_duplex_requires_server_registration(api):
+    with pytest.raises(WebSocketDisconnect):
+        with api.client.websocket_connect(DUPLEX_PATH, subprotocols=api.protocols):
+            pass
+
+
+def test_duplex_web_react_interrupt_and_audio(api):
+    from tests.core.agent.test_react_tool_choice_capability import _ScriptedLLM
+    from xagent.core.agent import ExecutionContext, ReActPattern
+    from xagent.core.agent.pattern.react.duplex import DuplexOptions
+    from xagent.core.model.duplex.events import (
+        AudioDelta,
+        AudioInput,
+        Generate,
+        Interrupt,
+        ResponseCompleted,
+        ResponseInterrupted,
+        TextDelta,
+    )
+
+    closed = threading.Event()
+
+    class Model:
+        async def stream(self, inputs, config):
+            try:
+                assert config.audio_output
+                assert isinstance(await anext(inputs), Generate)
+                assert await anext(inputs) == AudioInput("0", bytes(3200), 16000, 0)
+                yield TextDelta("one", "do not send raw model text")
+                yield AudioDelta("one", bytes(4), 24000)
+                assert isinstance(await anext(inputs), Interrupt)
+                yield ResponseInterrupted("one")
+                yield AudioDelta("one", bytes(4), 24000)
+                assert await anext(inputs) == AudioInput("1600", bytes(2), 16000, 100)
+                yield AudioDelta("two", bytes(4), 24000, "pcm_f32le")
+                yield ResponseCompleted("two", "Done.")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    async def run(user_id, voice):
+        assert user_id == 1
+        context = ExecutionContext(execution_id="browser")
+        context.add_user_message("Start a call")
+        result = await ReActPattern(
+            use_duplex_loop=True,
+            tool_choice="auto",
+            duplex_options=DuplexOptions(
+                model=Model(), on_open=voice.open, emit=voice.emit
+            ),
+        ).run(
+            context=context,
+            tools=[],
+            llm=_ScriptedLLM([], supports_forced_tool_choice=False),
+        )
+        assert result["success"] and result["output"] == "Done."
+
+    api.client.app.state.duplex_voice = run
+    with api.client.websocket_connect(DUPLEX_PATH, subprotocols=api.protocols) as ws:
+        assert ws.receive_json()["type"] == "session_started"
+        ws.send_bytes(bytes(3200))
+        assert ws.receive_json() == {
+            "type": "audio_delta",
+            "response_id": "one",
+            "sample_rate": 24000,
+            "format": "pcm",
+            "data": "AAAAAA==",
+        }
+        ws.send_text("interrupt")
+        assert ws.receive_json() == {"type": "interrupted", "response_id": "one"}
+        ws.send_bytes(bytes(2))
+        assert ws.receive_json()["response_id"] == "two"
+        assert ws.receive_json() == {"type": "session_finished"}
+    assert closed.wait(2)
+    api.asr_factory.assert_not_called()
+    api.tts_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [b"x", bytes(65538), '{"type":"tool_call"}'])
+def test_duplex_rejects_invalid_input_and_drains_handler(api, bad):
+    from xagent.core.model.duplex.session import DuplexSession
+
+    closed = threading.Event()
+
+    async def run(user_id, voice):
+        try:
+            await voice.open(DuplexSession(voice.emit))
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    api.client.app.state.duplex_voice = run
+    with api.client.websocket_connect(DUPLEX_PATH, subprotocols=api.protocols) as ws:
+        assert ws.receive_json()["type"] == "session_started"
+        if isinstance(bad, bytes):
+            ws.send_bytes(bad)
+        else:
+            ws.send_text(bad)
+        assert ws.receive_json()["type"] == "error"
+    assert closed.wait(2)
+
+
+def test_duplex_simulator_keeps_asr_live_during_playback(api):
+    from scripts.dev_duplex_voice import simulate
+
+    llm = SimpleNamespace(chat=AsyncMock(return_value={"content": "A short answer."}))
+
+    async def run(user_id, voice):
+        api.tts.gate = asyncio.Event()
+        await simulate(voice, api.asr, llm, api.tts)
+
+    api.client.app.state.duplex_voice = run
+    with api.client.websocket_connect(DUPLEX_PATH, subprotocols=api.protocols) as ws:
+        assert ws.receive_json()["type"] == "session_started"
+        ws.send_bytes(bytes(1600))
+        first = ws.receive_json()
+        assert first["type"] == "audio_delta"
+        ws.send_bytes(bytes(1600))
+        assert ws.receive_json() == {
+            "type": "interrupted",
+            "response_id": first["response_id"],
+        }
+        assert ws.receive_json()["response_id"] != first["response_id"]
+    assert llm.chat.await_count == 2
+    assert api.asr.sessions[0].closed
+    assert api.tts.stream_closed

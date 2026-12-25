@@ -32,6 +32,7 @@ def _scope(headers):
         "/ws/build/preview",
         "/ws/progress/1",
         "/api/models/speech/asr/stream",
+        "/api/models/speech/duplex/stream",
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])

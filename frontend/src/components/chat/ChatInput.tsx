@@ -235,7 +235,8 @@ export function ChatInput({
   const { openFilePreview } = useApp();
   const voiceInput = useVoiceInputControls({ enabled: voiceInputEnabled });
   const voiceProvided = voiceConversationSource === "provided";
-  const voiceModels = useVoiceModels(Boolean(!voiceProvided && voiceInputEnabled && onVoiceConversation));
+  const duplexVoice = process.env.NEXT_PUBLIC_XAGENT_DUPLEX_VOICE === "1";
+  const voiceModels = useVoiceModels(Boolean(!voiceProvided && !duplexVoice && voiceInputEnabled && onVoiceConversation));
   const voiceCall = useVoiceCallView();
 
   useEffect(() => {
@@ -1092,7 +1093,7 @@ export function ChatInput({
     || ["running", "pending", "pause_requested", "resume_requested"].includes(String(normalizedTaskStatus));
   const voiceConversationButton = voiceOffered && onVoiceConversation ? (
     <VoiceModeButton iconOnly
-      reason={voiceProvided ? undefined : voiceModelReason(voiceModels, Boolean(selectedAgents.length || displayModel))}
+      reason={voiceProvided || duplexVoice ? undefined : voiceModelReason(voiceModels, Boolean(selectedAgents.length || displayModel))}
       disabled={voiceConversationDisabled || isInputBusy || voiceRunInProgress || voiceInput.status !== "idle"}
       disabledHint={voiceRunInProgress ? t("voiceConversation.busy") : undefined}
       onClick={() => {

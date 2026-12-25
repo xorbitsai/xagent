@@ -71,10 +71,11 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
   const [refresh, setRefresh] = useState(false)
   // Both are looked up each time a call is opened, so settings changed since
   // the last call (including the fix for a failed one) are always picked up.
-  const models = useVoiceModels(open, refresh)
-  const saved = useVoicePreferences(open, refresh)
+  const duplex = process.env.NEXT_PUBLIC_XAGENT_DUPLEX_VOICE === "1"
+  const models = useVoiceModels(open && !duplex, refresh)
+  const saved = useVoicePreferences(open && !duplex, refresh)
   const { asr: liveAsr, tts: liveTts, loading } = models
-  const modelReason = voiceModelReason(models)
+  const modelReason = duplex ? undefined : voiceModelReason(models)
   const [phase, setPhase] = useState<VoicePhase>("idle")
   const [caption, setCaption] = useState("")
   const [sendFailure, setSendFailure] = useState("")
@@ -147,12 +148,12 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
 
   const asrId = saved.preferences.asr_model_id || liveAsr[0]?.model_id || ""
   const ttsId = saved.preferences.tts_model_id || liveTts[0]?.model_id || ""
-  const selectionUnavailable = !liveAsr.some(model => model.model_id === asrId) || !liveTts.some(model => model.model_id === ttsId)
+  const selectionUnavailable = !duplex && (!liveAsr.some(model => model.model_id === asrId) || !liveTts.some(model => model.model_id === ttsId))
   const canStart = !modelReason && !loading && !saved.loading && !saved.error && !selectionUnavailable && !busy && !disabled
   const active = phase !== "idle" && phase !== "error"
 
   useEffect(() => {
-    if (disabled && turns.current) { release(); setPhase("error") }
+    if (disabled && audio.current) { release(); setPhase("error") }
     turns.current?.updateBusy(busy)
     // Recheck every render: delivery can become a running task without changing
     // the aggregate busy flag. A pending barge-in must reach that new run too.
@@ -178,6 +179,10 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
     setPhase("connecting")
     const call = new VoiceAudio({
       context,
+      duplex: duplex ? {
+        speaking: value => { if (current()) setPhase(value ? "speaking" : audio.current?.muted ? "muted" : "listening") },
+        finished: () => { if (current()) { end(); onOpenChange(false) } },
+      } : undefined,
       asr: asrId, tts: ttsId, voice: saved.preferences.voice || undefined, token: auth.token, sessionId: auth.session?.sessionId ?? null,
       vadSilenceThreshold: liveAsr.find(model => model.model_id === asrId)?.model_provider?.trim().toLowerCase() === "elevenlabs" ? 0.5 : undefined,
       activity: speaking => { if (current()) turns.current?.activity(speaking) },
@@ -186,7 +191,7 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
       vadFallback: () => { if (current()) setServerVadOnly(true) },
     })
     audio.current = call
-    turns.current = new VoiceTurns({
+    if (!duplex) turns.current = new VoiceTurns({
       send: async (text) => {
         baseline.current = new Set(live.current.messages.map(message => message.id))
         if (current()) setPlaybackFailed(false)
@@ -216,7 +221,7 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
         else setPlaybackFailed(true)
       },
     })
-    turns.current.updateBusy(live.current.busy)
+    turns.current?.updateBusy(live.current.busy)
     void (async () => {
       try {
         await call.start()
@@ -258,6 +263,7 @@ export function useVoiceCall({ taskId, messages, busy, waiting, disabled, onSend
     setMuted(next)
     if (audio.current) audio.current.muted = next
     turns.current?.mute(next)
+    if (duplex) setPhase(next ? "muted" : "listening")
   }
   const close = () => { end(); onOpenChange(false) }
   // The controls close over this render's state; hand out stable wrappers so

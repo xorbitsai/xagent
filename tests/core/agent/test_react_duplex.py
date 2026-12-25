@@ -48,11 +48,16 @@ def test_checkpoint_pins_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_adapter_matches_chat_execution() -> None:
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_adapter_matches_chat_execution(parallel: bool) -> None:
     async def run(enabled: bool) -> Any:
+        work = _tool_call("calculator", {"expression": "2+2"}, "work")
+        work["tool_calls"].extend(
+            _tool_call("calculator", {"expression": "1+3"}, "second")["tool_calls"]
+        )
         llm = _ScriptedLLM(
             [
-                _tool_call("calculator", {"expression": "2+2"}, "work"),
+                work,
                 {
                     "content": "The answer is 4.",
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5},
@@ -64,10 +69,11 @@ async def test_adapter_matches_chat_execution() -> None:
         ctx = ExecutionContext(execution_id="compare")
         ctx.add_user_message("Calculate 2+2.")
         runtime = PatternRuntime(execution_id="compare")
-        result = await ReActPattern(use_duplex_loop=enabled, tool_choice="auto").run(
-            context=ctx, tools=[tool], llm=llm, runtime=runtime
-        )
-        assert result["success"] and len(tool.calls) == 1
+        result = await ReActPattern(
+            use_duplex_loop=enabled, tool_choice="auto", tool_parallel_enabled=parallel
+        ).run(context=ctx, tools=[tool], llm=llm, runtime=runtime)
+        assert result["success"] and len(tool.calls) == 2
+        assert [c["label"] for c in runtime.checkpoints].count("before_tool") == 2
         return (
             result["output"],
             tool.calls,
@@ -268,11 +274,9 @@ async def test_live_tool_completion_frees_slot_before_first_tool_finishes() -> N
                         yield ResponseCompleted("answer", "Done.")
 
     tool = Calculator()
-    setattr(tool.metadata, "concurrency_safe", True)
     pattern = ReActPattern(
         use_duplex_loop=True,
         tool_choice="auto",
-        tool_parallel_enabled=True,
         tool_max_concurrency=2,
         duplex_options=DuplexOptions(model=Model()),
     )
@@ -305,6 +309,7 @@ async def test_live_tool_completion_frees_slot_before_first_tool_finishes() -> N
     resumed = ReActPattern(duplex_options=DuplexOptions(model=Resume()))
     resumed.load_state(snapshot["pattern_state"])
     retry = _Calculator()
+    setattr(retry.metadata, "concurrency_safe", True)
     result = await resumed.run(
         context=restored,
         tools=[retry],
@@ -347,11 +352,9 @@ async def test_live_tools_drain_before_final_or_cancel_on_stop(stop: bool) -> No
                 assert isinstance(event, ToolResult)
 
     tool = SlowTool()
-    setattr(tool.metadata, "concurrency_safe", True)
     pattern = ReActPattern(
         use_duplex_loop=True,
         tool_choice="auto",
-        tool_parallel_enabled=True,
         duplex_options=DuplexOptions(model=Model()),
     )
     async with asyncio.timeout(5):
@@ -379,4 +382,64 @@ async def test_live_tools_drain_before_final_or_cancel_on_stop(stop: bool) -> No
             "assistant",
             "tool",
             "assistant",
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["planned", "unknown", "committed", "terminal"])
+async def test_native_resume_does_not_repeat_uncertain_effects(phase: str) -> None:
+    """An unflagged invocation can run once. Only confirmed outcomes can replay."""
+    ctx = ExecutionContext(execution_id="effect")
+    ctx.add_user_message("Calculate.")
+    runtime = PatternRuntime(execution_id="effect")
+
+    class Model:
+        async def stream(
+            self, inputs: AsyncIterator[InputEvent], config: SessionConfig
+        ) -> AsyncGenerator[OutputEvent, None]:
+            assert isinstance(await anext(inputs), Generate)
+            if not any(m["role"] == "tool" for m in config.history):
+                yield ToolCall("one", "calculator", {"expression": "2+2"})
+                assert isinstance(await anext(inputs), ToolResult)
+            yield ResponseCompleted("answer", "Four.")
+            await asyncio.Event().wait()
+
+    options = DuplexOptions(model=Model())
+    pattern = ReActPattern(
+        use_duplex_loop=True, tool_choice="auto", duplex_options=options
+    )
+    llm = _ScriptedLLM([], supports_forced_tool_choice=False)
+    first = _Calculator()
+    async with asyncio.timeout(5):
+        await pattern.run(context=ctx, tools=[first], runtime=runtime, llm=llm)
+    assert len(first.calls) == 1
+    label = "after_llm" if phase == "planned" else "before_tool_batch"
+    snapshot = json.loads(
+        json.dumps(next(c for c in runtime.checkpoints if c["label"] == label))
+    )
+    state = snapshot["pattern_state"]
+    if phase == "terminal":
+        state["tool_ledger"] = pattern.get_state()["tool_ledger"]
+    restored = ExecutionContext.from_dict(snapshot["context"])
+    resumed = ReActPattern(duplex_options=options)
+    resumed.load_state(state)
+    retry = _Calculator()
+    replay = PatternRuntime(execution_id="effect")
+    if phase == "committed":
+        replay.load_committed_tool_outcome = AsyncMock(
+            return_value={"result": {"result": 4}, "error": None}
+        )
+    async with asyncio.timeout(5):
+        result = await resumed.run(
+            context=restored, tools=[retry], runtime=replay, llm=llm
+        )
+    assert len(retry.calls) == int(phase == "planned")
+    if phase == "unknown":
+        assert result["status"] == "interrupted"
+        assert "calculator (one)" in result["interrupt_reason"]
+        assert resumed.pending_tool_calls == state["pending_tool_calls"]
+    else:
+        assert result["output"] == "Four."
+        assert [m.tool_call_id for m in restored.messages if m.role == "tool"] == [
+            "one"
         ]

@@ -13,7 +13,6 @@ from xagent.core.agent.pattern.react.duplex import DuplexOptions
 
 pattern = ReActPattern(
     use_duplex_loop=True,
-    tool_parallel_enabled=True,
     tool_max_concurrency=3,
     duplex_options=DuplexOptions(
         model=duplex_model,
@@ -60,9 +59,12 @@ new input during execution, and the result on a single model stream.
 
 ## Live tool scheduling
 
-With parallel execution enabled, each standalone `ToolCall` for an advertised
-tool marked `concurrency_safe` can start while earlier safe calls are running.
-A free slot can be reused immediately up to `tool_max_concurrency`. Each
+A native model can dispatch standalone `ToolCall` events for advertised work
+tools while other calls run. This path ignores the chat batch switch
+`tool_parallel_enabled` and requires no `concurrency_safe` declaration.
+Tools sharing a resource must coordinate access themselves. Set
+`tool_max_concurrency=1` to serialize calls. Otherwise, a free slot can be
+reused immediately up to the configured limit. Each
 additional action consumes one iteration. An adapter needing a result before
 its next action must wait for the corresponding `ToolResult.call_id`.
 
@@ -71,10 +73,17 @@ each result in completion order before forwarding it. If B finishes before A,
 the model can use B to issue C while A runs. A checkpoint taken after B only
 has A pending. The model receives no extra `Generate` between these actions.
 
-Control calls, unsafe tools and final responses wait for outstanding work.
-Forced answer turns and complete chat envelopes use the existing scheduler.
-Disabling tool parallelism or setting the concurrency limit to one preserves
-serial execution. Interrupting a run cancels its active tools and reader.
+Control calls and final responses wait for outstanding work. Forced answer
+turns and complete chat envelopes use the existing scheduler. Interrupting a
+run cancels its active tools and reader.
+
+Before dispatch, ReAct checkpoints the invocation in the existing tool ledger.
+A planned call with no dispatch record can run on resume. A confirmed result is
+reused. If an invocation may have started and its outcome is unknown, only a
+tool declared `concurrency_safe` can be retried automatically. Otherwise the
+run returns `interrupted` with the tool name and call ID. The host must verify
+the effect before retrying. Resuming the same unresolved checkpoint alone
+does not authorize a retry.
 
 ## Ordinary chat and recovery
 

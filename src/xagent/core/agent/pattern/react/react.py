@@ -56,8 +56,9 @@ flag never changes observable results, only latency:
   ``tool_call_id`` rather than tool name, so concurrent same-name calls do not
   cross-attribute (see ``tracing/langfuse/handler.py``).
 
-When ``tool_parallel_enabled`` is False every segment is a single serial call,
-making the loop byte-for-byte equivalent to the pre-concurrency behavior.
+With ``tool_parallel_enabled`` off, chat segments stay serial. Native
+standalone actions instead use the live scheduler, bounded by
+``tool_max_concurrency`` and checkpointed in completion order.
 """
 
 from __future__ import annotations
@@ -2008,13 +2009,10 @@ class ReActPattern(AgentPattern):
                 if (
                     duplex
                     and duplex.standalone
-                    and self.tool_parallel_enabled
-                    and self.tool_max_concurrency > 1
                     and not force_final_answer_now
                     and not protocol_retry_performed
                     and len(tool_calls) == 1
                     and tool_calls[0]["name"] not in self._control_tool_names()
-                    and self._tool_is_concurrency_safe(tool_calls[0]["name"], tools)
                 ):
                     pending_result = await self._run_live_tools(
                         duplex, tools, self._schema_tool_names(tool_schemas), counter
@@ -6217,8 +6215,8 @@ class ReActPattern(AgentPattern):
 
         The metadata flag is also the tool author's idempotency declaration:
         an interrupted call can be retried on resume when cancellation races
-        with an external side effect. Unknown tools and tools without the flag
-        are conservatively kept serial.
+        with an external side effect. Chat batches keep unmarked tools serial.
+        Standalone native actions consult this flag only for recovery.
         """
         try:
             tool = self._find_tool(name, tools)
@@ -6493,6 +6491,27 @@ class ReActPattern(AgentPattern):
         )
         return waiting_result
 
+    def _mark_native_dispatch(
+        self, call: dict[str, Any], tools: list[Any]
+    ) -> ToolCallRecord | None:
+        """Persist the dispatch boundary in the existing per-invocation ledger.
+
+        A pending plan alone does not mean a tool ran. Before scheduling, mark
+        its exact invocation so a crash cannot turn an unknown external effect
+        into a fresh call. Leave the provider-id index to the normal executor
+        so duplicate-write detection still sees the previous invocation.
+        """
+        previous = self._find_tool_record(
+            tool_call_id=call["id"], invocation_id=call.get("invocation_id")
+        )
+        if previous is None:
+            self._record_tool_call(
+                self._with_trace_safe_tool_args(call, tools),
+                status="running",
+                index_tool_call_id=False,
+            )
+        return previous
+
     async def _run_live_tools(
         self,
         duplex: DuplexRun,
@@ -6504,17 +6523,13 @@ class ReActPattern(AgentPattern):
 
         The assistant envelope grows in issue order. Each completion is durable
         before the model sees it, even when an older sibling is still running.
-        Only safe calls can join, so interrupted work remains replayable.
+        A standalone action is independently scheduled. The chat batch policy
+        does not apply, but the retry policy still protects uncertain effects.
         """
         session = duplex.session
         assert session is not None
         runtime, context = duplex.runtime, duplex.context
-        allowed = {
-            name
-            for name in names
-            if name not in self._control_tool_names()
-            and self._tool_is_concurrency_safe(name, tools)
-        }
+        allowed = set(names) - self._control_tool_names()
         envelope = len(context.messages) - 1
         batch = list(self.pending_tool_calls)
         running: dict[asyncio.Task[Any], dict[str, Any]] = {}
@@ -6532,6 +6547,7 @@ class ReActPattern(AgentPattern):
             )
 
         async def launch(call: dict[str, Any]) -> None:
+            self._mark_native_dispatch(call, tools)
             await checkpoint()
             task = asyncio.create_task(
                 self._execute_tool_safely(call, tools, runtime, context=context)
@@ -6673,8 +6689,16 @@ class ReActPattern(AgentPattern):
 
         async def _guarded(tool_call: dict[str, Any]) -> Any:
             async with semaphore:
+                # Native recovery may group several retryable siblings. A
+                # terminal row still wins over re-execution in that case.
+                prior = None
+                if self.use_duplex_loop and self.duplex_options.model is not None:
+                    prior = self._find_tool_record(
+                        tool_call_id=tool_call["id"],
+                        invocation_id=tool_call.get("invocation_id"),
+                    )
                 return await self._execute_tool_safely(
-                    tool_call, tools, runtime, context=context
+                    tool_call, tools, runtime, context=context, prior=prior
                 )
 
         raw_results = await asyncio.gather(
@@ -6938,6 +6962,9 @@ class ReActPattern(AgentPattern):
 
             if kind == "serial":
                 tool_call = segment[0]
+                prior = None
+                if self.use_duplex_loop and self.duplex_options.model is not None:
+                    prior = self._mark_native_dispatch(tool_call, tools)
                 await runtime.checkpoint(
                     "before_tool",
                     context=context,
@@ -6945,7 +6972,7 @@ class ReActPattern(AgentPattern):
                     metadata={"tool_call": tool_call},
                 )
                 result = await self._execute_tool_safely(
-                    tool_call, tools, runtime, context=context
+                    tool_call, tools, runtime, context=context, prior=prior
                 )
                 self._backfill_result(tool_call, result, context)
                 self.pending_tool_calls = self.pending_tool_calls[1:]
@@ -7915,6 +7942,7 @@ class ReActPattern(AgentPattern):
         *,
         context: Any = None,
         llm: Any = None,
+        prior: ToolCallRecord | None = None,
     ) -> Any:
         """Share invocation preparation and lifecycle cleanup across tool kinds.
 
@@ -7931,6 +7959,20 @@ class ReActPattern(AgentPattern):
         if not is_control:
             tool_call = self._with_trace_safe_tool_args(tool_call, tools)
             committed = await runtime.load_committed_tool_outcome(tool_call)
+            if committed is None and prior is not None:
+                # A sibling's checkpoint can capture a terminal ledger row
+                # before the ReAct writer has appended its tool message.
+                if prior.status in {"completed", "waiting_for_user"} or (
+                    prior.status == "failed" and prior.result is not None
+                ):
+                    committed = {"result": prior.result, "error": prior.error}
+                elif not self._tool_is_concurrency_safe(tool_call["name"], tools):
+                    reason = (
+                        f"Unknown outcome for {prior.tool_name} ({prior.tool_call_id}). "
+                        "Verify the external effect before retrying."
+                    )
+                    runtime.request_interrupt(reason)
+                    raise ToolCallInterrupted(reason)
             if committed is not None:
                 self._reapply_committed_load(tool_call, committed["result"], context)
                 result = committed["result"]

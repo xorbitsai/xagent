@@ -12,6 +12,7 @@ from ...public_http import is_model_network_policy_error
 from ...public_xinference import (
     PublicAsyncXinferenceClient,
     XinferenceAPIError,
+    native_provider_key,
     stream_event_error,
 )
 from ..cache_lifecycle import agent_cache_session
@@ -265,6 +266,9 @@ class XinferenceLLM(BaseLLM):
         self._model_uid = model_uid or model_name
         self.base_url = (base_url or "http://localhost:9997").rstrip("/")
         self.api_key = api_key
+        self._cache_provider = native_provider_key(
+            self.base_url, self._model_uid, api_key
+        )
         self.default_temperature = default_temperature
         self.default_max_tokens = default_max_tokens
         self.timeout = timeout
@@ -418,10 +422,16 @@ class XinferenceLLM(BaseLLM):
         session = agent_cache_session.get()
         if self._supports_cache_lifecycle and session is not None:
             metadata = session.register(
-                (self.base_url, self._model_uid), self._update_cache_session
+                self._cache_provider, self._update_cache_session
             )
             if metadata is not None:
                 config["cache_session"] = metadata
+
+    def _chat_returned(self, config: dict[str, Any]) -> None:
+        session = agent_cache_session.get()
+        tag = config.get("cache_session")
+        if self._supports_cache_lifecycle and session is not None and tag is not None:
+            session.chat_returned(self._cache_provider, tag)
 
     async def _update_cache_session(self, session: dict[str, Any]) -> bool:
         if self._client is not None:
@@ -510,7 +520,9 @@ class XinferenceLLM(BaseLLM):
                 timeout_message=f"Xinference chat timeout: exceeded {self.timeout}s",
             )
 
-            return self._process_chat_response(response)
+            result = self._process_chat_response(response)
+            self._chat_returned(generate_config)
+            return result
 
         except LLMTimeoutError:
             raise
@@ -797,6 +809,8 @@ class XinferenceLLM(BaseLLM):
                         ChunkType.TOOL_CALL,
                         ChunkType.END,
                     }:
+                        if not first_payload_seen:
+                            self._chat_returned(generate_config)
                         first_payload_seen = True
                         next_payload_deadline = (
                             loop.time() + self.timeout_config.token_interval_timeout

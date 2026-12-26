@@ -142,3 +142,90 @@ async def test_only_operator_approved_native_clients_receive_aggregates(monkeypa
     finished = dict([await asyncio.wait_for(deliveries.get(), 2) for _ in range(2)])
     assert finished[managed]["revision"] == 6
     assert finished[private]["revision"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_native_chat_replaces_only_its_own_active_post(monkeypatch, stream):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_ACTIVE_GRACE", 0.05)
+    session = AgentCacheSession()
+    updates = asyncio.Queue()
+    llms = []
+    fail_stream = False
+
+    async def chunks():
+        if fail_stream:
+            raise RuntimeError("502")
+        yield {"choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}]}
+
+    async def invoke(llm):
+        messages = [{"role": "user", "content": "hi"}]
+        if stream:
+            async for _ in llm.stream_chat(messages):
+                pass
+        else:
+            await llm.chat(messages)
+
+    def provider(secret):
+        llm = XinferenceLLM("model", base_url="https://native.example", api_key=secret)
+        llm._supports_cache_lifecycle = True
+        llm._model_handle = SimpleNamespace(
+            chat=AsyncMock(
+                side_effect=lambda **kw: chunks() if stream else {"content": "OK"}
+            ),
+            close=AsyncMock(),
+        )
+
+        async def notify(model, update):
+            updates.put_nowait((secret, update["phase"], update["revision"]))
+
+        llm._client = SimpleNamespace(update_cache_session=notify, close=AsyncMock())
+        llms.append(llm)
+        return llm
+
+    a, b = provider("a"), provider("b")
+
+    async def both(phase, revision):
+        assert {await asyncio.wait_for(updates.get(), 1) for _ in range(2)} == {
+            (key, phase, revision) for key in ("a", "b")
+        }
+
+    try:
+        for model in (a, b):
+            await session.create_task(invoke(model))
+        await session.transition("waiting")
+        await both("waiting", 1)
+        await session.transition("active")
+        await session.create_task(invoke(a))
+        tag = a._model_handle.chat.call_args.kwargs["generate_config"]["cache_session"]
+        assert tag == {"id": session.id, "revision": 2}
+        if session._publisher:
+            await asyncio.wait_for(session._publisher, 1)
+        assert updates.get_nowait() == ("b", "active", 2)
+        assert updates.empty()
+
+        await session.transition("waiting")
+        await both("waiting", 3)
+        await session.transition("active")
+        if stream:
+            fail_stream = True
+        else:
+            a._model_handle.chat.side_effect = RuntimeError("502")
+        with pytest.raises(RuntimeError, match="502"):
+            await session.create_task(invoke(a))
+        session.chat_returned(b._cache_provider, tag)  # late response from revision 2
+        await both("active", 4)
+        await session.transition("waiting")
+        await both("waiting", 5)
+        monkeypatch.setattr(hints, "_ACTIVE_GRACE", 30)
+        await session.transition("active")
+        await asyncio.sleep(0)
+        await session.transition("finished")
+        await both("finished", 7)
+    finally:
+        await session.transition("finished")
+        if session._publisher:
+            await asyncio.wait_for(session._publisher, 1)
+        await asyncio.gather(*(model.close() for model in llms))

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, cast
@@ -47,6 +47,7 @@ from xagent.web.services.client_error_messages import (
     CONNECTOR_RUNTIME_CLIENT_ERROR_CODES,
     ClientErrorCode,
 )
+from xagent.web.services.mcp_runtime import MCPActorAuthorizationPolicy
 from xagent.web.services.task_execution_context_service import (
     TaskExecutionRecoverySnapshot,
 )
@@ -1174,6 +1175,7 @@ async def _drive_resume(
     during_resume: Callable[[], None] | None = None,
     lease: TaskLease | None = None,
     task_owner_user_id: int = 1,
+    actor_scope: Any = None,
 ) -> type[BaseException] | None:
     from xagent.web.services.task_execution import execute_resume_background
 
@@ -1276,6 +1278,12 @@ async def _drive_resume(
                 preacquired_heartbeat_task=heartbeat_task,
                 trusted_task_source=trusted_task_source,
                 preacquired_prior_status=preacquired_prior_status,
+                actor_resume_attempt_scope=actor_scope,
+                actor_resume_policy=MCPActorAuthorizationPolicy(
+                    resource_owner_key="test"
+                )
+                if actor_scope is not None
+                else None,
             )
         except BaseException as error:  # noqa: BLE001 -- the outcome is the datum
             raised = type(error)
@@ -2393,6 +2401,7 @@ async def _drive_resume_on_db(
     *,
     final_status: TaskStatus = TaskStatus.COMPLETED,
     trusted_task_source: str | None = "sdk",
+    actor_scope: Any = None,
 ) -> None:
     """A resumed run whose finalizer and cleanup settlement are the real ones."""
     from xagent.web.services import task_execution
@@ -2411,6 +2420,7 @@ async def _drive_resume_on_db(
         trusted_task_source=trusted_task_source,
         lease=lease,
         task_owner_user_id=owner,
+        actor_scope=actor_scope,
         extra_patches=(
             patch("xagent.web.tracking.task_tracker.TaskTracker", new=_SinkTracker),
             patch(
@@ -2423,6 +2433,41 @@ async def _drive_resume_on_db(
             ),
         ),
     )
+
+
+@pytest.mark.usefixtures("_clear_bg_manager")
+@pytest.mark.parametrize("stop", [True, False])
+async def test_external_resume_cancel_sets_failure(monkeypatch, canonical, stop):
+    from xagent.web.services.external_task_cancel import (
+        EXTERNAL_CANCEL_ERROR_MESSAGE,
+        EXTERNAL_TURN_INTERRUPTED_MESSAGE,
+    )
+
+    @asynccontextmanager
+    async def scope(*args: Any):
+        yield lambda: stop
+
+    received = _capture()
+    await _drive_resume_on_db(
+        monkeypatch,
+        canonical,
+        asyncio.CancelledError(),
+        trusted_task_source="external",
+        actor_scope=scope,
+    )
+    factory, tid = canonical
+    with factory() as db:
+        task = db.get(Task, tid)
+        assert task.status == TaskStatus.FAILED
+        assert task.error_message == (
+            EXTERNAL_CANCEL_ERROR_MESSAGE if stop else EXTERNAL_TURN_INTERRUPTED_MESSAGE
+        )
+    rows = _answer_rows(canonical)
+    assert len(rows) == 1
+    assert rows[0].content == EXTERNAL_TURN_INTERRUPTED_MESSAGE
+    assert [(s.status, s.error_code) for s in received] == [
+        ("failed", "external_turn_interrupted")
+    ]
 
 
 RUN_USAGE_PATHS = {

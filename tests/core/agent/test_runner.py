@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,13 @@ from xagent.core.agent.language import (
     reset_output_language_to_request_context,
 )
 from xagent.core.agent.pattern.dag import dag as dag_module
-from xagent.core.agent.runner import AgentRunner, UserMessageInjectionOutcome
+from xagent.core.agent.runner import (
+    AgentRunner,
+    RestoredPromptTransformError,
+    UserMessageInjectionOutcome,
+    apply_restored_prompt_transform,
+    restored_prompt_transform,
+)
 from xagent.core.agent.runtime import LLMCallInterrupted
 from xagent.core.execution_scope import ExecutionScope, ExecutionScopeContext
 from xagent.core.guardrails import input as input_review
@@ -2175,6 +2182,171 @@ async def test_runner_inject_user_message_updates_live_context_and_requests_inte
         message["role"] == "user" and message["content"] == "Use metric units."
         for message in checkpoint_messages
     )
+
+
+def test_nested_prompt_transform() -> None:
+    with restored_prompt_transform(lambda text: "outer"):
+        copied = copy_context()
+        with pytest.raises(ValueError):
+            with restored_prompt_transform(lambda text: "inner"):
+                assert apply_restored_prompt_transform("base") == "inner"
+                raise ValueError("inner")
+        assert apply_restored_prompt_transform("base") == "outer"
+    assert apply_restored_prompt_transform("base") == "base"
+    assert copied.run(apply_restored_prompt_transform, "base") == "base"
+
+
+class RecordingLLM:
+    def __init__(self) -> None:
+        self.chats: list[dict[str, Any]] = []
+
+    async def chat(self, **kwargs: Any) -> dict[str, Any]:
+        self.chats.append(kwargs)
+        return {"success": True, "response": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["new-host", ""])
+async def test_resume_restored_prompt_transform(
+    tmp_path: Path, replacement: str
+) -> None:
+    execution_id = "exec-1"
+    context = ExecutionContext(
+        execution_id=execution_id,
+        system_prompt="keep old-host tail",
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    llm = RecordingLLM()
+
+    class ModelPattern(FakePattern):
+        async def run(self, **kwargs: Any) -> dict[str, Any]:
+            await kwargs["llm"].chat(messages=kwargs["context"].get_messages_for_llm())
+            return await super().run(**kwargs)
+
+    pattern = ModelPattern({"success": True, "response": "ok"})
+    agent = Agent(name="a", patterns=[pattern], llm=llm)
+    runner = AgentRunner(
+        agent=agent, tracer=tracer, workspace_manager=FakeWorkspaceManager(tmp_path)
+    )
+    expected = f"keep {replacement} tail"
+
+    with restored_prompt_transform(
+        lambda prompt: (prompt or "").replace("old-host", replacement)
+    ):
+        await runner.resume(execution_id, task="continue")
+
+    first_content = llm.chats[0]["messages"][0]["content"]
+    assert expected in first_content
+    assert "old-host" not in first_content
+
+    tracer.by_execution_id["exec-2"] = {"context": context.to_dict()}
+    await runner.resume("exec-2", task="continue")
+    second_content = llm.chats[1]["messages"][0]["content"]
+    assert "keep old-host tail" in second_content
+    assert "old-host" in second_content and "new-host" not in second_content
+
+
+@pytest.mark.asyncio
+async def test_resume_restored_prompt_transform_sanitizes_host_error(
+    tmp_path: Path,
+) -> None:
+    execution_id = "exec-transform-error"
+    context = ExecutionContext(
+        execution_id=execution_id,
+        system_prompt="keep old-host tail",
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    runner = AgentRunner(
+        agent=Agent(name="a", patterns=[], llm=RecordingLLM()),
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    with restored_prompt_transform(
+        lambda _prompt: (_ for _ in ()).throw(RuntimeError("host-only detail"))
+    ):
+        with pytest.raises(
+            RestoredPromptTransformError, match="restored prompt transform failed"
+        ) as exc:
+            await runner.resume(execution_id, task="continue")
+
+    assert "host-only detail" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("system_prompt", "expected_after_transform", "expected_after_remove"),
+    [
+        (
+            "prefix[host:old]suffix",
+            "prefix[host:new]suffix",
+            "prefixsuffix",
+        ),
+        ("[host:old]", "[host:new]", None),
+        (None, None, None),
+    ],
+)
+async def test_restored_prompt_transform_round_trips_actual_checkpoint(
+    tmp_path: Path,
+    system_prompt: str | None,
+    expected_after_transform: str | None,
+    expected_after_remove: str | None,
+) -> None:
+    execution_id = "exec-1"
+    context = ExecutionContext(
+        execution_id=execution_id,
+        system_prompt=system_prompt,
+    )
+    context.add_user_message("continue")
+    tracer = TracerCheckpointStore()
+    tracer.by_execution_id[execution_id] = {"context": context.to_dict()}
+    llm = RecordingLLM()
+    agent = Agent(
+        name="a",
+        patterns=[CheckpointingPattern({"success": True, "response": "ok"})],
+        llm=llm,
+    )
+    runner = AgentRunner(
+        agent=agent,
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    transform_inputs: list[str | None] = []
+
+    def replace_host(value: str | None) -> str | None:
+        transform_inputs.append(value)
+        if value is None:
+            return None
+        return value.replace("[host:old]", "[host:new]")
+
+    def remove_host(value: str | None) -> str | None:
+        transform_inputs.append(value)
+        if value is None:
+            return None
+        replaced = value.replace("[host:new]", "")
+        return replaced or None
+
+    steps = [
+        (replace_host, expected_after_transform),
+        (replace_host, expected_after_transform),
+        (remove_host, expected_after_remove),
+    ]
+    for transform, expected in steps:
+        with restored_prompt_transform(transform):
+            await runner.resume(execution_id, task="continue")
+        assert (
+            tracer.by_execution_id[execution_id]["context"]["system_prompt"] == expected
+        )
+    assert transform_inputs == [
+        system_prompt,
+        expected_after_transform,
+        expected_after_transform,
+    ]
 
 
 @pytest.mark.asyncio

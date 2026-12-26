@@ -2636,3 +2636,56 @@ async def test_action_policy_failure_never_dispatches(registrations: list[Any]) 
         result = await tool.run_json_async({})
         assert result["status"] == "denied" and "private" not in result["error"]
     assert not target.calls
+
+
+@pytest.mark.asyncio
+async def test_member_revocation_during_gate_blocks_direct_dispatch(registrations):
+    permitted = True
+
+    def policy(*_):
+        return None if permitted else "Disabled during approval"
+
+    async def gate(call):
+        nonlocal permitted
+        permitted = False
+        return GateDecision.allow()
+
+    _register(registrations, gate, _unused_resume, action_policy=policy)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({})
+    assert result["error"] == "Disabled during approval"
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hint,app,enabled,allowed",
+    [
+        ("read_only", "posthog", True, True),
+        ("read_only", None, True, False),
+        ("read_only", "posthog", False, False),
+        ("undeclared", "posthog", True, False),
+        ("destructive", "posthog", True, False),
+    ],
+)
+async def test_only_explicit_catalog_reads_can_dispatch_without_a_ref(
+    registrations, hint, app, enabled, allowed
+):
+    class Target(_Target):
+        adapter_operation_id = "report"
+
+    target = Target()
+    target._metadata = ToolMetadata(name="report", mcp_write_hint=hint)
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        action_policy=lambda *_: None,
+        allow_catalog_reads=enabled,
+    )
+    (tool,) = gate_mcp_tools([target], catalog_app_id=app)
+    with bind_tool_call_execution_context(_context()):
+        await tool.run_json_async({})
+    assert bool(target.calls) is allowed

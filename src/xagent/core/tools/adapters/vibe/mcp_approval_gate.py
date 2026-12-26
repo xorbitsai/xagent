@@ -676,6 +676,7 @@ class _RegisteredHooks:
     resolve_replay_policy: ReplayPolicyResolver | None = None
     is_active: ActiveHook | None = None
     action_policy: ActionPolicy | None = None
+    allow_catalog_reads: bool = False
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -700,6 +701,7 @@ def register_mcp_approval_gate(
     resolve_replay_policy: ReplayPolicyResolver | None = None,
     is_active: ActiveHook | None = None,
     action_policy: ActionPolicy | None = None,
+    allow_catalog_reads: bool = False,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
 
@@ -707,7 +709,10 @@ def register_mcp_approval_gate(
     may restrict first dispatch even for calls outside ``applies_to`` (including
     actor stdio without a persisted server). Return None to continue or a denial
     message. The synchronous check runs off-loop on async calls. The host must
-    recheck frozen operations in its resume hook before dispatch.
+    recheck frozen operations in its resume hook before dispatch. The policy
+    runs again after a gate returns allow. With ``allow_catalog_reads`` a
+    host-identified, read-only catalog operation without a durable connector
+    reference can dispatch after passing the policy. Writes still need a ref.
 
     ``is_active()`` is an optional zero-argument synchronous predicate
     reflecting stable ambient host scope (such as a process rollout flag or a
@@ -761,6 +766,14 @@ def register_mcp_approval_gate(
         or inspect.iscoroutinefunction(resolve_replay_policy)
     ):
         raise TypeError("resolve_replay_policy must be a synchronous callable")
+    if action_policy is not None and (
+        not callable(action_policy) or inspect.iscoroutinefunction(action_policy)
+    ):
+        raise TypeError("action_policy must be a synchronous callable")
+    if not isinstance(allow_catalog_reads, bool) or (
+        allow_catalog_reads and action_policy is None
+    ):
+        raise TypeError("allow_catalog_reads requires an action policy")
     if applies_to is not None and (
         not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
     ):
@@ -797,6 +810,7 @@ def register_mcp_approval_gate(
             resolve_replay_policy=resolve_replay_policy,
             is_active=is_active,
             action_policy=action_policy,
+            allow_catalog_reads=allow_catalog_reads,
         )
     return handle
 
@@ -1547,13 +1561,27 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return await self._target.run_json_async(args)
         # From here the call's own source is registered, so every remaining
         # exit fails closed.
-        if context is None or not context.is_complete() or self._connector_ref is None:
+        if context is None or not context.is_complete():
             return dict(_GATE_FAILURE)
         if context.pattern != "react":
             # Checked BEFORE the hook: a decision issued for an unsupported
             # pattern would leave the host holding a persisted, clickable
             # approval prompt that nothing can ever resume.
             return dict(_UNSUPPORTED_PATTERN)
+
+        if self._connector_ref is None:
+            from .mcp_adapter import MCPWriteHint
+
+            if (
+                registration.allow_catalog_reads
+                and check is not None
+                and self._catalog_app_id
+                and self._catalog_app_id.strip()
+                and self.adapter_operation_id
+                and _target_write_hint(self._target) is MCPWriteHint.READ_ONLY
+            ):
+                return await self._target.run_json_async(args)
+            return dict(_GATE_FAILURE)
 
         try:
             call = GatedCall.from_arguments(
@@ -1595,6 +1623,16 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # snapshot time, before this branch is reached.
             # The host may have awaited approval while the rule changed.
             if (denial := await self._check_policy()) is not None:
+                return denial
+            if (
+                check is not None
+                and (
+                    denial := await _bounded_policy_check(
+                        check, _POLICY_TIMEOUT_SECONDS
+                    )
+                )
+                is not None
+            ):
                 return denial
             return await self._target.run_json_async(call.arguments)
         if decision.decision == "deny":

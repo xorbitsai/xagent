@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, List
 
+from ...duplex import DuplexModel
 from ..types import ChunkType, StreamChunk
 
 
@@ -37,6 +38,10 @@ class BaseLLM(ABC):
 
     Implementations must define the supported abilities and implement corresponding methods.
     """
+
+    # Optional native vision sidecar. Chat token streaming alone does not
+    # promise simultaneous desktop image input and live tool decisions.
+    desktop_duplex_model: DuplexModel | None = None
 
     # Total context window in tokens, set from model config by create_base_llm.
     # None means unknown; consumers fall back to their own default.

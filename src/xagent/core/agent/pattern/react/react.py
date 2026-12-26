@@ -1,6 +1,6 @@
 """ReAct execution pattern for the agent runtime.
 
-In-turn tool concurrency (off by default; gated by ``tool_parallel_enabled``)
+For chat envelopes, in-turn concurrency (gated by ``tool_parallel_enabled``)
 lets consecutive concurrency-safe tool calls in a single turn run as a bounded
 concurrent batch instead of strictly serially. The implementation preserves
 these invariants — referenced as I1–I6 in the code below — so that enabling the
@@ -56,8 +56,9 @@ flag never changes observable results, only latency:
   ``tool_call_id`` rather than tool name, so concurrent same-name calls do not
   cross-attribute (see ``tracing/langfuse/handler.py``).
 
-When ``tool_parallel_enabled`` is False every segment is a single serial call,
-making the loop byte-for-byte equivalent to the pre-concurrency behavior.
+With ``tool_parallel_enabled`` off, chat segments stay serial. Native
+standalone actions instead use the live scheduler, bounded by
+``tool_max_concurrency`` and checkpointed in completion order.
 """
 
 from __future__ import annotations
@@ -91,6 +92,7 @@ from ....model.chat.basic.reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 from ....model.chat.cache_lifecycle import tool_wait_hint
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
+from ....model.duplex.desktop import DuplexStartupError
 from ....tools.adapters.vibe.base import ToolCategory
 from ....tools.adapters.vibe.interaction_types import (
     CLARIFICATION_GUIDANCE,
@@ -220,6 +222,7 @@ from ..base import (
 )
 from ..final_answer_stream import ReActFinalAnswerStreamer
 from ..partial_delivery import request_partial_delivery
+from .duplex import DuplexOptions, DuplexRun
 from .duplicate_write_guard import (
     DUPLICATE_WRITE_SUPPRESSED_KEY,
     build_suppression_envelope,
@@ -961,6 +964,8 @@ class ReActPattern(AgentPattern):
         repeated_tool_decision_after_consecutive_work_tool_calls: int | None = (
             DEFAULT_REPEATED_TOOL_DECISION_CONSECUTIVE_WORK_TOOL_CALLS
         ),
+        use_duplex_loop: bool = False,
+        duplex_options: DuplexOptions | None = None,
         tool_parallel_enabled: bool = False,
         tool_max_concurrency: int = 3,
         user_interaction_enabled: bool = True,
@@ -1006,6 +1011,9 @@ class ReActPattern(AgentPattern):
         self.agent_reasoning_effort = agent_reasoning_effort
         self.reasoning_mode = ReActReasoningMode(reasoning_mode)
         self.finalize_after_tool_result = finalize_after_tool_result
+        self.use_duplex_loop = use_duplex_loop
+        self._restored_execution = False
+        self.duplex_options = duplex_options or DuplexOptions()
         # In-turn tool concurrency (default off). When enabled, consecutive
         # concurrency-safe tool calls in a single turn run as a concurrent
         # batch bounded by ``tool_max_concurrency``.
@@ -1157,13 +1165,24 @@ class ReActPattern(AgentPattern):
                 runtime=runtime,
             )
             await self._replay_unemitted_settlement_traces(runtime=runtime)
-            result = await self._run_tool_calling_loop(
-                context=context,
-                tools=context_tools,
-                llm=active_llm,
-                compact_llm=compact_llm,
-                runtime=runtime,
+            scope = (
+                DuplexRun(self.duplex_options, context, runtime)
+                if self.use_duplex_loop
+                else None
             )
+            async with scope if scope is not None else nullcontext():
+                if scope:
+                    await scope.start()
+                result = await self._run_tool_calling_loop(
+                    context=context,
+                    tools=context_tools,
+                    llm=active_llm,
+                    compact_llm=compact_llm,
+                    runtime=runtime,
+                    duplex=scope,
+                )
+                if scope:
+                    await scope.finish(result)
         except ExecutionInterrupted as exc:
             interrupted = await self._interrupt_if_requested(
                 runtime=runtime,
@@ -1243,6 +1262,7 @@ class ReActPattern(AgentPattern):
         llm: Any,
         compact_llm: Any | None,
         runtime: PatternRuntime,
+        duplex: DuplexRun | None = None,
     ) -> dict[str, Any]:
         self.status = "thinking"
         tools = self._tools_with_deferral(tools, context)
@@ -1373,6 +1393,7 @@ class ReActPattern(AgentPattern):
             if admit_live_input:
                 # Pending tool calls were executed at the top of this iteration,
                 # so the batch is settled here.
+                start_messages = len(context.messages) if duplex else 0
                 applied = await runtime.admit_live_user_messages(
                     context, tools_settled=not self.pending_tool_calls
                 )
@@ -1389,6 +1410,8 @@ class ReActPattern(AgentPattern):
                         "live_input_applied", context=context, pattern=self
                     )
 
+                if applied and duplex:
+                    await duplex.forward(start_messages)
             route_messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
@@ -1569,13 +1592,51 @@ class ReActPattern(AgentPattern):
                     llm_kwargs["preemptible"] = True
                 if tool_schemas:
                     answer_streamer = ReActFinalAnswerStreamer(runtime)
-                    response = await runtime.run_streaming_llm_call(
-                        call_llm,
-                        on_chunk=answer_streamer.handle_chunk,
-                        **llm_kwargs,
-                    )
+
+                async def invoke(
+                    request: dict[str, Any],
+                    model: Any = call_llm,
+                    streamer: ReActFinalAnswerStreamer | None = answer_streamer,
+                ) -> Any:
+                    if streamer is not None:
+                        return await runtime.run_streaming_llm_call(
+                            model, on_chunk=streamer.handle_chunk, **request
+                        )
+                    return await runtime.stream_final_answer(model, **request)
+
+                if (
+                    duplex
+                    and duplex.options.desktop_frames
+                    and duplex.session is None
+                    and "computer" not in self._schema_tool_names(tool_schemas or [])
+                ):
+                    # A filtered tool must not grant implicit screen access.
+                    if self._restored_execution:
+                        raise ValueError(
+                            "Desktop resume requires the original computer tool"
+                        )
+                    self.use_duplex_loop = False
+                    duplex = None
+                if duplex:
+                    try:
+                        response = await duplex.infer(llm_kwargs, invoke)
+                    except DuplexStartupError:
+                        if (
+                            self._restored_execution
+                            or not duplex.options.desktop_frames
+                        ):
+                            raise
+                        # No model input, output or tool dispatch has happened.
+                        # Pin subsequent calls and checkpoints to ordinary chat.
+                        logger.warning(
+                            "Desktop duplex unavailable at startup, using chat"
+                        )
+                        await duplex.aclose()
+                        self.use_duplex_loop = False
+                        duplex = None
+                        response = await invoke(llm_kwargs)
                 else:
-                    response = await runtime.stream_final_answer(call_llm, **llm_kwargs)
+                    response = await invoke(llm_kwargs)
                 # Read before anything else can call the model again.
                 main_call_forwarded = getattr(
                     call_llm, "reasoning_effort_forwarded", None
@@ -1975,15 +2036,30 @@ class ReActPattern(AgentPattern):
                 self.status = "acting"
                 self.pending_tool_calls = list(tool_calls)
                 await runtime.checkpoint("after_llm", context=context, pattern=self)
-                pending_result = await self._execute_pending_tool_calls(
-                    context=context,
-                    tools=tools,
-                    llm=llm,
-                    runtime=runtime,
-                )
+                if (
+                    duplex
+                    and duplex.standalone
+                    and not force_final_answer_now
+                    and not protocol_retry_performed
+                    and len(tool_calls) == 1
+                    and tool_calls[0]["name"] not in self._control_tool_names()
+                ):
+                    pending_result = await self._run_live_tools(
+                        duplex, tools, self._schema_tool_names(tool_schemas), counter
+                    )
+                else:
+                    first_result = len(context.messages) if duplex else 0
+                    pending_result = await self._execute_pending_tool_calls(
+                        context=context,
+                        tools=tools,
+                        llm=llm,
+                        runtime=runtime,
+                    )
+                    if pending_result is None and duplex:
+                        await duplex.forward(first_result)
                 if pending_result is not None:
                     return pending_result
-                self.current_iteration = iteration + 1
+                self.current_iteration += 1
                 self.status = "thinking"
                 continue
 
@@ -3512,6 +3588,14 @@ class ReActPattern(AgentPattern):
         twenty times per step -- see the per-entry notes below.
         """
         return {
+            **(
+                {
+                    "execution_mode": "duplex",
+                    "native_duplex": self.duplex_options.model is not None,
+                }
+                if self.use_duplex_loop
+                else {}
+            ),
             "reasoning_mode": self.reasoning_mode.value,
             "status": self.status,
             "current_iteration": self.current_iteration,
@@ -3590,6 +3674,13 @@ class ReActPattern(AgentPattern):
 
     def load_state(self, state: dict[str, Any]) -> None:
         """Restore ReAct state from a checkpoint payload."""
+        self._restored_execution = True
+        # Old checkpoints stay on the legacy path even after rollout.
+        self.use_duplex_loop = state.get("execution_mode") == "duplex"
+        if self.use_duplex_loop and bool(state.get("native_duplex")) != (
+            self.duplex_options.model is not None
+        ):
+            raise ValueError("Resume requires the original duplex model mode")
         self.reasoning_mode = ReActReasoningMode(
             state.get("reasoning_mode", ReActReasoningMode.TOOL_CALLING.value)
         )
@@ -6155,8 +6246,8 @@ class ReActPattern(AgentPattern):
 
         The metadata flag is also the tool author's idempotency declaration:
         an interrupted call can be retried on resume when cancellation races
-        with an external side effect. Unknown tools and tools without the flag
-        are conservatively kept serial.
+        with an external side effect. Chat batches keep unmarked tools serial.
+        Standalone native actions consult this flag only for recovery.
         """
         try:
             tool = self._find_tool(name, tools)
@@ -6431,6 +6522,170 @@ class ReActPattern(AgentPattern):
         )
         return waiting_result
 
+    def _mark_native_dispatch(
+        self, call: dict[str, Any], tools: list[Any]
+    ) -> ToolCallRecord | None:
+        """Persist the dispatch boundary in the existing per-invocation ledger.
+
+        A pending plan alone does not mean a tool ran. Before scheduling, mark
+        its exact invocation so a crash cannot turn an unknown external effect
+        into a fresh call. Leave the provider-id index to the normal executor
+        so duplicate-write detection still sees the previous invocation.
+        """
+        previous = self._find_tool_record(
+            tool_call_id=call["id"], invocation_id=call.get("invocation_id")
+        )
+        if previous is None:
+            self._record_tool_call(
+                self._with_trace_safe_tool_args(call, tools),
+                status="running",
+                index_tool_call_id=False,
+            )
+        return previous
+
+    async def _run_live_tools(
+        self,
+        duplex: DuplexRun,
+        tools: list[Any],
+        names: list[str],
+        counter: _IterationCounter,
+    ) -> dict[str, Any] | None:
+        """Multiplex standalone actions and completions on the ReAct writer.
+
+        The assistant envelope grows in issue order. Each completion is durable
+        before the model sees it, even when an older sibling is still running.
+        A standalone action is independently scheduled. The chat batch policy
+        does not apply, but the retry policy still protects uncertain effects.
+        """
+        session = duplex.session
+        assert session is not None
+        runtime, context = duplex.runtime, duplex.context
+        allowed = set(names) - self._control_tool_names()
+        envelope = len(context.messages) - 1
+        batch = list(self.pending_tool_calls)
+        running: dict[asyncio.Task[Any], dict[str, Any]] = {}
+        ready: asyncio.Task[None] | None = None
+        waiting: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        successful = False
+
+        async def checkpoint() -> None:
+            # Keep the in-flight marker until the last outstanding call settles.
+            await runtime.checkpoint(
+                "before_tool_batch" if self.pending_tool_calls else "after_tool_batch",
+                context=context,
+                pattern=self,
+                metadata={"tool_calls": list(self.pending_tool_calls or batch)},
+            )
+
+        async def launch(call: dict[str, Any]) -> None:
+            self._mark_native_dispatch(call, tools)
+            await checkpoint()
+            task = asyncio.create_task(
+                self._execute_tool_safely(call, tools, runtime, context=context)
+            )
+            running[task] = call
+
+        try:
+            await launch(batch[0])
+            while running:
+                if (
+                    ready is None
+                    and not waiting
+                    and duplex.deferred is None
+                    and len(running) < self.tool_max_concurrency
+                    and self.current_iteration + 1 < self._iteration_cap()
+                ):
+                    ready = asyncio.create_task(session.wait_readable())
+                tasks = [*running]
+                if ready is not None and not waiting:
+                    tasks.append(ready)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                # Reconcile completed siblings before surfacing an interruption.
+                # A resumed run must not replay their committed results.
+                failure: BaseException | None = None
+                for task in done:
+                    if task is ready:
+                        continue
+                    call = running.pop(task)
+                    try:
+                        result = task.result()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if failure is None or isinstance(failure, ToolCallInterrupted):
+                            failure = exc
+                        continue
+                    start = len(context.messages)
+                    self._backfill_result(call, result, context)
+                    self.pending_tool_calls = [
+                        c for c in self.pending_tool_calls if c is not call
+                    ]
+                    self._reorder_ledger_for_batch(batch)
+                    if tool_result_waits_for_user(result):
+                        waiting.append((call, result))
+                    successful |= self._tool_result_success(result)
+                    await checkpoint()
+                    if not waiting:
+                        await duplex.forward(start)
+                if failure is not None:
+                    raise failure
+                if ready is None or ready not in done or waiting or not running:
+                    continue
+                ready.result()
+                ready = None
+                event = await duplex.read_tool(allowed)
+                if event is None:
+                    continue
+                self.current_iteration = next(counter)
+                call = self._normalize_tool_calls(
+                    [
+                        {
+                            "id": event.call_id,
+                            "name": event.name,
+                            "args": event.arguments,
+                        }
+                    ],
+                    tools=tools,
+                )[0]
+                if "assistant_message_id" in batch[0]:
+                    call["assistant_message_id"] = batch[0]["assistant_message_id"]
+                    call["tool_attempt_id"] = str(uuid4())
+                self._remember_tool_call_content([call], event.text)
+                batch.append(call)
+                self.pending_tool_calls = [*self.pending_tool_calls, call]
+                message = context.messages[envelope]
+                context.messages[envelope] = replace(
+                    message,
+                    content=message.content + event.text,
+                    tool_calls=[
+                        *(message.tool_calls or []),
+                        *context._sanitize_tool_calls_for_context(
+                            [self._tool_call_for_context(call)]
+                        ),
+                    ],
+                )
+                await launch(call)
+        finally:
+            remaining = [*running]
+            if ready is not None:
+                remaining.append(ready)
+            for task in remaining:
+                task.cancel()
+            await asyncio.gather(*remaining, return_exceptions=True)
+
+        if waiting:
+            return await self._pause_for_tool_results(
+                waiting_pairs=waiting, context=context, runtime=runtime
+            )
+        await self._request_repeated_tool_decision_if_needed(
+            tool_call=batch[-1], context=context, runtime=runtime
+        )
+        if (
+            self.finalize_after_tool_result
+            and successful
+            and not self.repeated_tool_decision
+        ):
+            self.force_final_answer_next = True
+        return None
+
     async def _run_concurrent_batch(
         self,
         batch: list[dict[str, Any]],
@@ -6465,8 +6720,16 @@ class ReActPattern(AgentPattern):
 
         async def _guarded(tool_call: dict[str, Any]) -> Any:
             async with semaphore:
+                # Native recovery may group several retryable siblings. A
+                # terminal row still wins over re-execution in that case.
+                prior = None
+                if self.use_duplex_loop and self.duplex_options.model is not None:
+                    prior = self._find_tool_record(
+                        tool_call_id=tool_call["id"],
+                        invocation_id=tool_call.get("invocation_id"),
+                    )
                 return await self._execute_tool_safely(
-                    tool_call, tools, runtime, context=context
+                    tool_call, tools, runtime, context=context, prior=prior
                 )
 
         raw_results = await asyncio.gather(
@@ -6730,6 +6993,9 @@ class ReActPattern(AgentPattern):
 
             if kind == "serial":
                 tool_call = segment[0]
+                prior = None
+                if self.use_duplex_loop and self.duplex_options.model is not None:
+                    prior = self._mark_native_dispatch(tool_call, tools)
                 await runtime.checkpoint(
                     "before_tool",
                     context=context,
@@ -6737,7 +7003,7 @@ class ReActPattern(AgentPattern):
                     metadata={"tool_call": tool_call},
                 )
                 result = await self._execute_tool_safely(
-                    tool_call, tools, runtime, context=context
+                    tool_call, tools, runtime, context=context, prior=prior
                 )
                 self._backfill_result(tool_call, result, context)
                 self.pending_tool_calls = self.pending_tool_calls[1:]
@@ -7707,6 +7973,7 @@ class ReActPattern(AgentPattern):
         *,
         context: Any = None,
         llm: Any = None,
+        prior: ToolCallRecord | None = None,
     ) -> Any:
         """Share invocation preparation and lifecycle cleanup across tool kinds.
 
@@ -7723,6 +7990,20 @@ class ReActPattern(AgentPattern):
         if not is_control:
             tool_call = self._with_trace_safe_tool_args(tool_call, tools)
             committed = await runtime.load_committed_tool_outcome(tool_call)
+            if committed is None and prior is not None:
+                # A sibling's checkpoint can capture a terminal ledger row
+                # before the ReAct writer has appended its tool message.
+                if prior.status in {"completed", "waiting_for_user"} or (
+                    prior.status == "failed" and prior.result is not None
+                ):
+                    committed = {"result": prior.result, "error": prior.error}
+                elif not self._tool_is_concurrency_safe(tool_call["name"], tools):
+                    reason = (
+                        f"Unknown outcome for {prior.tool_name} ({prior.tool_call_id}). "
+                        "Verify the external effect before retrying."
+                    )
+                    runtime.request_interrupt(reason)
+                    raise ToolCallInterrupted(reason)
             if committed is not None:
                 self._reapply_committed_load(tool_call, committed["result"], context)
                 result = committed["result"]

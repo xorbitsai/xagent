@@ -66,7 +66,10 @@ async def test_serial_tool_is_in_flight_from_before_tool_until_after_tool() -> N
 
 
 @pytest.mark.asyncio
-async def test_concurrent_batch_is_in_flight_until_the_whole_segment_ends() -> None:
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_concurrent_batch_is_in_flight_until_the_whole_segment_ends(
+    duplex: bool,
+) -> None:
     gate = asyncio.Event()
     tools = [
         FakeTool("s1", read_only=True),

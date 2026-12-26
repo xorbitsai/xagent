@@ -2590,3 +2590,49 @@ async def test_unfinished_denial_only_reconciles_settlement(
             for record in caplog.records
         )
         assert "private host details" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_action_policy_runs_outside_approval_scope(
+    registrations: list[Any],
+) -> None:
+    class Target(_Target):
+        adapter_operation_id = "create_post"
+
+    target = Target()
+    (tool,) = gate_mcp_tools([target], catalog_app_id="linkedin")
+    seen = []
+
+    def policy(context, ref, app, operation, hint):
+        seen.append((context.task_id, ref, app, operation))
+        return "Action disabled"
+
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        applies_to=lambda *_: False,
+        action_policy=policy,
+    )
+    with bind_tool_call_execution_context(_context()):
+        assert (await tool.run_json_async({}))["error"] == "Action disabled"
+        assert tool.run_json_sync({})["error"] == "Action disabled"
+    assert seen == [("248032", None, "linkedin", "create_post")] * 2
+    assert not target.calls
+    with bind_tool_call_execution_context(_context(task_source="other")):
+        assert (await tool.run_json_async({}))["success"]
+
+
+@pytest.mark.asyncio
+async def test_action_policy_failure_never_dispatches(registrations: list[Any]) -> None:
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    def broken(*args):
+        raise RuntimeError("private")
+
+    _register(registrations, _unused_resume, _unused_resume, action_policy=broken)
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({})
+        assert result["status"] == "denied" and "private" not in result["error"]
+    assert not target.calls

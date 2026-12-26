@@ -489,6 +489,16 @@ class MCPApprovalReplayContext:
 # Host policy is independent of interactive approval. Read at dispatch, never
 # at tool creation: cached adapters may serve different requesters.
 DispatchPolicy = Callable[[ConnectorRef | None, str | None, "MCPWriteHint"], str | None]
+ActionPolicy = Callable[
+    [
+        ToolCallExecutionContext,
+        ConnectorRef | None,
+        str | None,
+        str | None,
+        "MCPWriteHint",
+    ],
+    str | None,
+]
 ReplayPolicyResolver = Callable[[str, ToolCallExecutionContext], DispatchPolicy | None]
 mcp_dispatch_policy: ContextVar[DispatchPolicy | None] = ContextVar(
     "mcp_dispatch_policy", default=None
@@ -665,6 +675,7 @@ class _RegisteredHooks:
     reconcile_denial: DenialReconciliationHook | None = None
     resolve_replay_policy: ReplayPolicyResolver | None = None
     is_active: ActiveHook | None = None
+    action_policy: ActionPolicy | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -688,8 +699,15 @@ def register_mcp_approval_gate(
     reconcile_denial: DenialReconciliationHook | None = None,
     resolve_replay_policy: ReplayPolicyResolver | None = None,
     is_active: ActiveHook | None = None,
+    action_policy: ActionPolicy | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
+
+    ``action_policy(context, connector_ref, catalog_app_id, operation_id, hint)``
+    may restrict first dispatch even for calls outside ``applies_to`` (including
+    actor stdio without a persisted server). Return None to continue or a denial
+    message. The synchronous check runs off-loop on async calls. The host must
+    recheck frozen operations in its resume hook before dispatch.
 
     ``is_active()`` is an optional zero-argument synchronous predicate
     reflecting stable ambient host scope (such as a process rollout flag or a
@@ -778,6 +796,7 @@ def register_mcp_approval_gate(
             reconcile_denial=reconcile_denial,
             resolve_replay_policy=resolve_replay_policy,
             is_active=is_active,
+            action_policy=action_policy,
         )
     return handle
 
@@ -1428,6 +1447,41 @@ class MCPApprovalGateTool(AbstractBaseTool):
             else _policy_failure()
         )
 
+    def _action_check(
+        self, context: ToolCallExecutionContext | None
+    ) -> Callable[[], dict[str, Any] | None] | None:
+        if context is None:
+            return None
+        registration = _registration_for(context.task_source)
+        if (
+            registration is None
+            or registration.action_policy is None
+            or not _registration_is_active(registration)
+        ):
+            return None
+        policy = registration.action_policy
+
+        def check() -> dict[str, Any] | None:
+            try:
+                reason = policy(
+                    context,
+                    self._connector_ref,
+                    self._catalog_app_id,
+                    self.adapter_operation_id,
+                    _target_write_hint(self._target),
+                )
+            except Exception:
+                return _policy_failure()
+            if reason is None:
+                return None
+            return (
+                _policy_failure(reason)
+                if isinstance(reason, str) and reason
+                else _policy_failure()
+            )
+
+        return check
+
     async def _check_policy(self) -> dict[str, Any] | None:
         policy = mcp_dispatch_policy.get()
         return (
@@ -1443,6 +1497,9 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if policy is not None and (denial := self._policy_denial(policy)) is not None:
             return denial
         context = current_tool_call_execution_context()
+        check = self._action_check(context)
+        if check is not None and (denial := check()) is not None:
+            return denial
         registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: not this gate's business. Dispatch
@@ -1477,6 +1534,13 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if (denial := await self._check_policy()) is not None:
             return denial
         context = current_tool_call_execution_context()
+        check = self._action_check(context)
+        if (
+            check is not None
+            and (denial := await _bounded_policy_check(check, _POLICY_TIMEOUT_SECONDS))
+            is not None
+        ):
+            return denial
         registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: transparent pass-through.

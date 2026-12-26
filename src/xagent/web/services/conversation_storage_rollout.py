@@ -5,7 +5,7 @@
 *new* task gets.
 
 Operating rules
-    * Default off: with no configuration every new task is V1.
+    * Default off unless a registered web chat extension opts in.
     * The version is decided once, at INSERT, by the creation site calling
       ``new_task_conversation_storage_version``. Every later read or write
       (follow-ups, resume, recovery, auto-resume) uses the version stored on
@@ -21,7 +21,7 @@ Operating rules
 Configuration (read from the environment on every call; there is no frozen
 singleton, so tests and creation sites need no initialization)
     ``XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES``: comma-separated entry names
-    from ``STORAGE_ENTRIES``. Empty means all V1.
+    from ``STORAGE_ENTRIES``. Empty disables entry-wide rollout.
     ``XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS``: optional comma-separated
     positive owner user ids. Empty means no per-user restriction.
 
@@ -124,7 +124,11 @@ def validate_conversation_storage_rollout_at_startup() -> ConversationStoragePol
 
 
 def new_task_conversation_storage_version(
-    *, entry: str, owner_user_id: int, via: str | None = None
+    *,
+    entry: str,
+    owner_user_id: int,
+    via: str | None = None,
+    prefer_execution_events: bool = False,
 ) -> int:
     """Return the storage version (1 or 2) for a task about to be inserted.
 
@@ -138,7 +142,10 @@ def new_task_conversation_storage_version(
         raise ValueError(f"Unknown execution event storage entry: {via!r}")
 
     policy = load_conversation_storage_policy()
-    if entry not in policy.entries:
+    # Extension preferences never widen previews or bypass the owner allowlist.
+    if entry not in policy.entries and not (
+        entry == "web_chat" and prefer_execution_events
+    ):
         return 1
     if via is not None and via not in policy.entries:
         return 1
@@ -155,7 +162,14 @@ def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
     """
     if telemetry_started:
         return
+    from .task_runtime import registered_task_extensions, task_extension_defaults
+
     entries = sorted(load_conversation_storage_policy().entries)
+    if (
+        "web_chat" not in entries
+        and task_extension_defaults(registered_task_extensions()).execution_events
+    ):
+        entries.append("web_chat (extension only)")
     if not entries:
         return
     logger.warning(

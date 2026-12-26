@@ -78,6 +78,7 @@ _PUBLIC_METADATA_STATUS_RESERVE_BYTES = 2 * 1024
 # extension names one task actually bound to. Reusing the existing JSON column
 # keeps the per-task binding record migration-free.
 TASK_RUNTIME_BINDINGS_AGENT_CONFIG_KEY = "runtime_extension_bindings"
+EXTENSION_AUTO_TOOL_CHOICE_KEY = "runtime_extension_auto_tool_choice"
 # Reserved ``tasks.agent_config`` key holding the server-validated list of
 # uploaded file ids bound to one task. Two writers own the value they
 # substitute here -- ``chat.py``'s ``_build_task_agent_config`` and
@@ -233,6 +234,7 @@ def mcp_runtime_authorization_policy_required_clause() -> ColumnElement[bool]:
 CLIENT_RESERVED_AGENT_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         TASK_RUNTIME_BINDINGS_AGENT_CONFIG_KEY,
+        EXTENSION_AUTO_TOOL_CHOICE_KEY,
         EXECUTION_SCOPE_AGENT_CONFIG_KEY,
         MCP_RUNTIME_AUTHORIZATION_POLICY_REQUIRED_KEY,
         MCP_RUNTIME_AUTHORIZATION_POLICY_IDENTITY_KEY,
@@ -447,6 +449,43 @@ def registered_task_extensions() -> tuple[str, ...]:
     """Return registered names in deterministic dispatch order."""
 
     return tuple(name for name, _provider in _registered_extension_items())
+
+
+@dataclass(frozen=True)
+class TaskExtensionDefaults:
+    """Optional web chat defaults, combined only from requested providers."""
+
+    execution_events: bool = False
+    auto_tool_choice: bool = False
+
+
+def task_extension_defaults(names: Iterable[str]) -> TaskExtensionDefaults:
+    """Only registered server providers can opt in, never client payloads."""
+    requested = set(names)
+    providers = [p for name, p in _registered_extension_items() if name in requested]
+    return TaskExtensionDefaults(
+        execution_events=any(
+            getattr(p, "prefer_execution_events", False) is True for p in providers
+        ),
+        auto_tool_choice=any(
+            getattr(p, "prefer_auto_tool_choice", False) is True for p in providers
+        ),
+    )
+
+
+def resolve_task_tool_choice(
+    agent_config: Mapping[str, Any] | None, task_config: Mapping[str, Any] | None
+) -> str | None:
+    """Keep explicit Agent settings ahead of defaults captured at task creation."""
+    choice = (agent_config or {}).get("tool_choice")
+    if (
+        choice is not None
+        or not task_config
+        or task_config.get(EXTENSION_AUTO_TOOL_CHOICE_KEY) is not True
+    ):
+        return choice
+    # Plain chat has no inline Agent config, even when a choice was supplied.
+    return "required" if task_config.get("tool_choice") == "required" else "auto"
 
 
 def validate_task_extension_requests(value: Any) -> dict[str, dict[str, Any]]:

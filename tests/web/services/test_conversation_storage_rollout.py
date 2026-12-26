@@ -156,3 +156,18 @@ def test_unobserved_silent_when_no_entries(caplog):
         csr.report_unobserved_execution_events(telemetry_started=False)
     assert caplog.text == ""
     assert EXECUTION_EVENTS_UNOBSERVED not in ops_signals.active_degradations()
+
+
+def test_unobserved_warns_for_extension_only_rollout(monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    from xagent.web.services import task_runtime
+
+    provider = SimpleNamespace(prefer_execution_events=True)
+    monkeypatch.setattr(
+        task_runtime, "_registered_extension_items", lambda: (("test", provider),)
+    )
+    with caplog.at_level(logging.WARNING, logger=csr.logger.name):
+        csr.report_unobserved_execution_events(telemetry_started=False)
+    assert "web_chat (extension only)" in caplog.text
+    assert EXECUTION_EVENTS_UNOBSERVED in ops_signals.active_degradations()

@@ -141,14 +141,24 @@ def _visible_mcp_listing(
     own = (
         db.query(MCPServer, UserMCPServer)
         .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(UserMCPServer.user_id == user_id)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            MCPServer.pending_connect_until.is_(None),
+        )
         .all()
     )
     own_ids = {int(server.id) for server, _link in own}
     team_shared = visible_team_connector_ids(db, user_id)
     team_ids = team_shared["mcp"] - own_ids
     team = (
-        db.query(MCPServer).filter(MCPServer.id.in_(team_ids)).all() if team_ids else []
+        db.query(MCPServer)
+        .filter(
+            MCPServer.id.in_(team_ids),
+            MCPServer.pending_connect_until.is_(None),
+        )
+        .all()
+        if team_ids
+        else []
     )
     rows = [(server, link) for server, link in own] + [
         (server, None) for server in team
@@ -241,13 +251,19 @@ def resolve_holder_connector(
     row = (
         db.query(MCPServer, UserMCPServer)
         .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(UserMCPServer.user_id == user_id, MCPServer.id == server_id)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            MCPServer.id == server_id,
+            MCPServer.pending_connect_until.is_(None),
+        )
         .one_or_none()
     )
     if row is not None:
         return row[0], row[1]
     server = db.get(MCPServer, server_id)
-    if server is None:
+    # A chat card's provisional server is nobody's connector yet, however a
+    # hook answers for its id.
+    if server is None or server.pending_connect_until is not None:
         return None
     if connector_access_hook_installed():
         try:

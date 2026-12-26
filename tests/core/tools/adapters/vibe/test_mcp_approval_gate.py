@@ -2592,6 +2592,23 @@ async def test_unfinished_denial_only_reconciles_settlement(
         assert "private host details" not in caplog.text
 
 
+def test_allowing_action_policy_still_requires_async_approval(registrations):
+    seen = []
+
+    def policy(context, *_):
+        seen.append(context.task_id)
+        return None
+
+    _register(registrations, _unused_resume, _unused_resume, action_policy=policy)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target])
+    with bind_tool_call_execution_context(_context()):
+        with pytest.raises(RuntimeError, match="requires async approval"):
+            tool.run_json_sync({})
+    assert seen == ["248032"]
+    assert target.calls == []
+
+
 @pytest.mark.asyncio
 async def test_action_policy_runs_outside_approval_scope(
     registrations: list[Any],
@@ -2847,7 +2864,7 @@ async def test_catalog_verification_rechecks_both_policies(registrations, revoke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", [1, "yes", False, None, RuntimeError("private")])
-async def test_catalog_verifier_requires_literal_true(registrations, answer):
+async def test_catalog_verifier_requires_literal_true(registrations, answer, caplog):
     def verify(*_):
         if isinstance(answer, Exception):
             raise answer
@@ -2871,6 +2888,11 @@ async def test_catalog_verifier_requires_literal_true(registrations, answer):
         if isinstance(answer, Exception)
         else "This connector action is not permitted.",
     }
+    if isinstance(answer, Exception):
+        assert "MCP catalog verifier unavailable: RuntimeError" in caplog.text
+        assert "private" not in caplog.text
+    else:
+        assert "MCP catalog verifier unavailable" not in caplog.text
     assert not target.calls
 
 

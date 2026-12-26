@@ -78,6 +78,9 @@ without a connector ref, trusted_catalog_read must independently verify the
 exact app and operation against host-owned definitions. Only an explicit True
 with a matching read hint and successful policy checks skips GatedCall and the
 approval hook, in both ReAct and DAG. No interaction is created.
+The verifier runs off-loop on a bounded worker with a 10-second deadline.
+Timeout, exceptions and non-True results deny dispatch. A timeout cannot stop
+a running worker, so the verifier must be fast, thread-safe and bound its I/O.
 
 The host owns the durable ledger and requester identity. In particular, a
 host that pauses governed calls must register ``resolve_replay_policy``.
@@ -732,8 +735,10 @@ def register_mcp_approval_gate(
     recheck frozen operations in its resume hook before dispatch. The policy
     runs again after a gate returns allow. The optional synchronous
     ``trusted_catalog_read(app_id, operation_id)`` must authorize the exact
-    pair from host-owned data independently of wire annotations. See Host
-    contract above for the no-ref async dispatch exception.
+    pair from host-owned data independently of wire annotations. It runs on a
+    bounded worker off-loop with a 10-second deadline. Keep it thread-safe
+    and fast, with its own I/O timeouts. Exceptions, timeout and any result
+    other than True deny dispatch. See the Host contract above.
 
     ``is_active()`` is an optional zero-argument synchronous predicate
     reflecting stable ambient host scope (such as a process rollout flag or a
@@ -1617,7 +1622,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
             ):
 
                 def verify_read() -> dict[str, Any] | None:
-                    if trusted(app, operation) is True:
+                    try:
+                        verified = trusted(app, operation)
+                    except Exception as exc:
+                        logger.warning(
+                            "MCP catalog verifier unavailable: %s", type(exc).__name__
+                        )
+                        return _policy_failure()
+                    if verified is True:
                         return None
                     return _policy_failure("This connector action is not permitted.")
 

@@ -3,8 +3,12 @@
 import ast
 import asyncio
 import json
-from typing import Any
+from collections import OrderedDict
+from hashlib import sha256
+from time import monotonic
+from typing import Any, NamedTuple
 from urllib.parse import quote
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import aiohttp
 from xinference_client import RESTfulClient
@@ -157,6 +161,33 @@ class PublicXinferenceClient(RESTfulClient):  # type: ignore[no-any-unimported] 
         return handle
 
 
+class _ChatCapabilities(NamedTuple):
+    affinity: bool
+    lifecycle: bool
+    priority: bool
+
+
+# Only validated flags can outlive the client. Never share a session, handle,
+# model description or raw credentials between agent runs.
+_DISCOVERY_TTL = 60.0
+_DISCOVERY_LIMIT = 512
+_DiscoveryKey = tuple[str, str, bytes]
+_Cache = OrderedDict[_DiscoveryKey, tuple[float, _ChatCapabilities]]
+_chat_caches: WeakKeyDictionary[asyncio.AbstractEventLoop, _Cache] = WeakKeyDictionary()
+# A contender holds the lock only while discovering. If the owner is cancelled
+# another client can retry with its own session and remaining deadline.
+_discoveries: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, _DiscoveryKey], asyncio.Lock
+] = WeakValueDictionary()
+
+
+def native_provider_key(
+    base_url: str, model_uid: str, api_key: str | None
+) -> _DiscoveryKey:
+    auth = f"Bearer {api_key}" if api_key is not None else ""
+    return base_url, model_uid, sha256(auth.encode()).digest()
+
+
 class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimported]  # SDK is untyped
     def __init__(self, base_url: str, api_key: str | None = None) -> None:
         self.session: Any = None
@@ -183,26 +214,41 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         handle = await super().get_model(model_uid)
         return await self._guard_model_handle(handle)
 
+    async def _chat_capabilities(self, model_uid: str) -> _ChatCapabilities:
+        loop = asyncio.get_running_loop()
+        key = native_provider_key(self.base_url, model_uid, self._api_key)
+        cache = _chat_caches.setdefault(loop, OrderedDict())
+        async with _discoveries.setdefault((loop, key), asyncio.Lock()):
+            cached = cache.get(key)
+            if cached is not None and cached[0] > monotonic():
+                cache.move_to_end(key)
+                return cached[1]
+
+            description = await self.describe_model(model_uid)
+            if description.get("model_type") != "LLM" or "chat" not in description.get(
+                "model_ability", []
+            ):
+                raise ValueError(f"Model {model_uid} does not support chat")
+            flags = _ChatCapabilities(
+                description.get("supports_chat_session_affinity") is True,
+                description.get("supports_agent_cache_lifecycle") is True,
+                description.get("supports_chat_priority") is True,
+            )
+            cache[key] = monotonic() + _DISCOVERY_TTL, flags
+            cache.move_to_end(key)
+            if len(cache) > _DISCOVERY_LIMIT:
+                cache.popitem(last=False)
+            return flags
+
     async def get_chat_model(self, model_uid: str) -> tuple[Any, bool]:
-        """Discover the chat handle and its capabilities in one request."""
-        description = await self.describe_model(model_uid)
-        self._cache_lifecycle_support[model_uid] = (
-            description.get("supports_agent_cache_lifecycle") is True
-        )
-        self._chat_priority_support[model_uid] = (
-            description.get("supports_chat_priority") is True
-        )
-        if description.get("model_type") != "LLM" or "chat" not in description.get(
-            "model_ability", []
-        ):
-            raise ValueError(f"Model {model_uid} does not support chat")
+        """Reuse recent capabilities but always build a client-owned handle."""
+        flags = await self._chat_capabilities(model_uid)
+        self._cache_lifecycle_support[model_uid] = flags.lifecycle
+        self._chat_priority_support[model_uid] = flags.priority
         handle = AsyncRESTfulChatModelHandle(
             model_uid, self.base_url, auth_headers=self._headers
         )
-        return (
-            await self._guard_model_handle(handle),
-            description.get("supports_chat_session_affinity") is True,
-        )
+        return await self._guard_model_handle(handle), flags.affinity
 
     def supports_agent_cache_lifecycle(self, model_uid: str) -> bool:
         return self._cache_lifecycle_support.get(model_uid, False)

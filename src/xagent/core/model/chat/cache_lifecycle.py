@@ -18,6 +18,7 @@ _HINT_TIMEOUT = 3.0
 _HINT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 60.0  # Refresh well before Xinference's 300-second expiry.
 _FINISH_RETRY_DELAY = 0.1
+_ACTIVE_GRACE = 0.1
 _ProviderKey = tuple[str, str] | tuple[str, str, bytes]
 # Providers that filter automatic windows return False when they omit one.
 _Notify = Callable[[dict[str, Any]], Awaitable[bool | None]]
@@ -101,6 +102,20 @@ class AgentCacheSession:
     _retry_after: dict[_ProviderKey, float] = field(
         default_factory=dict, init=False, repr=False
     )
+
+    _chat_revisions: dict[_ProviderKey, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def chat_returned(self, key: _ProviderKey, tag: dict[str, Any]) -> None:
+        """A successful native chat already carries an implicit active update."""
+        if (
+            self.phase == "active"
+            and key in self._providers
+            and tag["id"] == self.id
+            and tag["revision"] == self.revision + self._retractions.get(key, 0)
+        ):
+            self._chat_revisions[key] = tag["revision"]
 
     def register(self, key: _ProviderKey, notify: _Notify) -> dict[str, Any] | None:
         if self.phase == "finished":
@@ -189,6 +204,17 @@ class AgentCacheSession:
         update = dict(
             payload, revision=payload["revision"] + self._retractions.get(key, 0)
         )
+        if update["phase"] == "active" and key in self._chat_revisions:
+            # Give the next native chat a short head start on this background
+            # POST. Slow or failed chats still get a standalone update. Any
+            # new phase wakes the publisher immediately, including finished.
+            if self._chat_revisions[key] != update["revision"]:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), _ACTIVE_GRACE)
+                except asyncio.TimeoutError:
+                    pass
+            if self._wake.is_set() or self._chat_revisions[key] == update["revision"]:
+                return False
         try:
             delivered = await asyncio.wait_for(callback(update), _HINT_TIMEOUT)
             # Keep the original recipient across heartbeats after the window expires.
@@ -287,6 +313,7 @@ class AgentCacheSession:
                 self._retry_after.clear()
                 self._window_revisions.clear()
                 self._retractions.clear()
+                self._chat_revisions.clear()
 
 
 agent_cache_session: ContextVar[AgentCacheSession | None] = ContextVar(

@@ -15,6 +15,13 @@ the session metadata through the existing Xinference SDK. The runtime reports
 resumes. Parallel tools keep the waiting state until the last tool finishes.
 Pattern completion, errors, and runner cleanup report `finished`.
 
+Native Xinference clients on the same event loop reuse the model's cache
+lifecycle, session affinity and priority flags for 60 seconds. Concurrent
+lookups for the same endpoint, model and credential share a successful
+discovery. Each event loop keeps up to 512 entries and evicts the least
+recently used entry first. Clients keep their own HTTP sessions and model
+handles. Failed lookups are not cached.
+
 ### Automatic tool wait times
 
 Web and task worker processes check every five minutes for approved API
@@ -65,9 +72,9 @@ automatic estimate. OpenAI-compatible clients check the SDK destination against
 the same allowlist. A cold chat proceeds without hints while the client
 checks model support in the background. The probe times out after 2.5 seconds
 and does not follow redirects.
-The client caches the capability per endpoint, model and credential for five
-minutes and retries failed probes after one minute. Tool dispatch reads only
-process memory.
+The OpenAI-compatible client caches the capability per endpoint, model and
+credential for five minutes and retries failed probes after one minute.
+Tool dispatch reads only process memory.
 
 The OpenAI-compatible client sends cache lifecycle hints only. It does
 not add a session `routing_key`, so successive requests may reach different
@@ -109,11 +116,19 @@ Increasing revisions let Xinference ignore delayed updates. While tools wait,
 the sender refreshes `waiting` every 60 seconds using the same revision, before
 the server's 300-second expiry.
 
+After a tagged native chat has returned, the background sender gives the next
+chat up to 100 ms to cover an `active` update. It skips the separate POST if
+the chat returns a parsed reply or the first usable stream payload for the
+same endpoint, model, credential, session and revision. If the chat is slow,
+fails or never starts, the sender posts `active` while that revision is still
+current. A newer phase ends the wait immediately.
+
 A control POST must return a 2xx response. Redirects fail delivery without
 forwarding the update. A failed provider enters a 30-second cooldown.
-Failures produce one warning per provider/model, including the HTTP status
-when available, without logging URLs, credentials or request payloads.
-Warning deduplication keeps up to 256 providers.
+The process warns once per endpoint, model and credential digest. It remembers
+up to 256 such combinations, so a different credential or an evicted entry
+can trigger a new warning. Warnings include the HTTP status when available
+and omit URLs, credentials and request payloads.
 `finished` gets one additional background retry for transient failures, then
 releases the callbacks. Process shutdown or persistent failure can still lose a
 hint; the server's expiry provides cleanup in that case. Hints never retry model

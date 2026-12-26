@@ -2600,11 +2600,12 @@ async def test_action_policy_runs_outside_approval_scope(
         adapter_operation_id = "create_post"
 
     target = Target()
+    target._metadata = ToolMetadata(name="create_post", mcp_write_hint="destructive")
     (tool,) = gate_mcp_tools([target], catalog_app_id="linkedin")
     seen = []
 
     def policy(context, ref, app, operation, hint):
-        seen.append((context.task_id, ref, app, operation))
+        seen.append((context.task_id, ref, app, operation, hint))
         return "Action disabled"
 
     _register(
@@ -2617,14 +2618,19 @@ async def test_action_policy_runs_outside_approval_scope(
     with bind_tool_call_execution_context(_context()):
         assert (await tool.run_json_async({}))["error"] == "Action disabled"
         assert tool.run_json_sync({})["error"] == "Action disabled"
-    assert seen == [("248032", None, "linkedin", "create_post")] * 2
+    assert (
+        seen
+        == [("248032", None, "linkedin", "create_post", MCPWriteHint.DESTRUCTIVE)] * 2
+    )
     assert not target.calls
     with bind_tool_call_execution_context(_context(task_source="other")):
         assert (await tool.run_json_async({}))["success"]
 
 
 @pytest.mark.asyncio
-async def test_action_policy_failure_never_dispatches(registrations: list[Any]) -> None:
+async def test_action_policy_failure_never_dispatches(
+    registrations: list[Any], caplog
+) -> None:
     target = _Target()
     (tool,) = gate_mcp_tools([target], connection={"id": 41})
 
@@ -2635,6 +2641,8 @@ async def test_action_policy_failure_never_dispatches(registrations: list[Any]) 
     with bind_tool_call_execution_context(_context()):
         result = await tool.run_json_async({})
         assert result["status"] == "denied" and "private" not in result["error"]
+    assert "MCP action policy unavailable: RuntimeError" in caplog.text
+    assert "private" not in caplog.text
     assert not target.calls
 
 
@@ -2665,13 +2673,16 @@ async def test_member_revocation_during_gate_blocks_direct_dispatch(registration
     [
         ("read_only", "posthog", True, True),
         ("read_only", None, True, False),
+        ("read_only", "  ", True, False),
+        ("read_only", "other", True, False),
         ("read_only", "posthog", False, False),
         ("undeclared", "posthog", True, False),
         ("destructive", "posthog", True, False),
     ],
 )
+@pytest.mark.parametrize("pattern", ["react", "dag"])
 async def test_only_explicit_catalog_reads_can_dispatch_without_a_ref(
-    registrations, hint, app, enabled, allowed
+    registrations, hint, app, enabled, allowed, pattern
 ):
     class Target(_Target):
         adapter_operation_id = "report"
@@ -2683,9 +2694,71 @@ async def test_only_explicit_catalog_reads_can_dispatch_without_a_ref(
         _unused_resume,
         _unused_resume,
         action_policy=lambda *_: None,
-        allow_catalog_reads=enabled,
+        trusted_catalog_read=(lambda a, op: (a, op) == ("posthog", "report"))
+        if enabled
+        else None,
     )
     (tool,) = gate_mcp_tools([target], catalog_app_id=app)
-    with bind_tool_call_execution_context(_context()):
+    with bind_tool_call_execution_context(_context(pattern=pattern)):
         await tool.run_json_async({})
     assert bool(target.calls) is allowed
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"action_policy": 1}, "action_policy must"),
+        ({"action_policy": _unused_resume}, "action_policy must"),
+        ({"trusted_catalog_read": True}, "trusted_catalog_read must"),
+        ({"trusted_catalog_read": _unused_resume}, "trusted_catalog_read must"),
+        ({"trusted_catalog_read": lambda *_: True}, "requires an action policy"),
+    ],
+)
+def test_action_registration_validation(registrations, kwargs, match):
+    with pytest.raises(TypeError, match=match):
+        _register(registrations, _unused_resume, _unused_resume, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["deny", "exception", "timeout", "inactive"])
+async def test_catalog_action_policy_before_dispatch(registrations, monkeypatch, mode):
+    import time
+
+    class Target(_Target):
+        adapter_operation_id = "report"
+
+    target = Target()
+    target._metadata = ToolMetadata(name="report", mcp_write_hint="read_only")
+    seen = []
+
+    def policy(*_):
+        seen.append(True)
+        if mode == "exception":
+            raise RuntimeError("private")
+        if mode == "timeout":
+            time.sleep(0.1)
+            return None
+        return "Disabled"
+
+    if mode == "timeout":
+        monkeypatch.setattr(approval_gate_module, "_POLICY_TIMEOUT_SECONDS", 0.01)
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        is_active=lambda: mode != "inactive",
+        action_policy=policy,
+        trusted_catalog_read=lambda *_: True,
+    )
+    (tool,) = gate_mcp_tools([target], catalog_app_id="posthog")
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({})
+        if mode == "inactive":
+            assert result["success"] and not seen
+            return
+        if mode == "deny":
+            assert tool.run_json_sync({})["error"] == "Disabled"
+        if mode == "timeout":
+            assert "timed out" in result["error"]
+        assert result["status"] == "denied"
+        assert not target.calls

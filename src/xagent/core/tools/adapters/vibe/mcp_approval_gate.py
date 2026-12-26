@@ -8,7 +8,7 @@ Scoping contract
 ----------------
 Dispatch policy and interactive approval are independent. A host can set
 ``mcp_dispatch_policy`` for one request and reset its token in a finally block.
-With no binding, ordinary calls perform no extra permission check. A bound
+With no binding, the independent registered action policy still applies. A bound
 callback runs even if the task source has no approval registration or the
 approval predicate excludes this call. It receives the trusted connector
 reference, personal catalog app ID (either may be absent), and write hint.
@@ -23,7 +23,7 @@ the wait cannot stop a running worker.
 
 **An unregistered or absent task source skips interactive approval.**
 Registered calls in scope require a complete execution identity and connector
-ref. A paused call that required dispatch policy also requires a host resolver
+ref, except for explicitly trusted catalog reads described below. A paused call that required dispatch policy also requires a host resolver
 on replay, even on a new worker with no request-local binding.
 The wrapper reports the target's metadata except for concurrency safety,
 which is disabled process-wide while any registration is installed.
@@ -59,6 +59,16 @@ resubmit a write to drain the queue.
 
 Host contract
 -------------
+An active registration's action_policy runs even outside applies_to, inline
+for sync and on a bounded worker for async calls. It runs again after automatic
+allow. On replay the host resume hook owns revalidation. The host binds the
+catalog app ID. The adapter operation ID identifies a raw tool name and the
+server write hint is untrusted. Neither proves read safety. For async calls
+without a connector ref, trusted_catalog_read must independently verify the
+exact app and operation against host-owned definitions. Only an explicit True
+with a matching read hint and successful policy checks skips GatedCall and the
+approval hook, in both ReAct and DAG. No interaction is created.
+
 The host owns the durable ledger and requester identity. In particular, a
 host that pauses governed calls must register ``resolve_replay_policy``.
 It receives the host interaction ID and execution context on a worker thread.
@@ -676,7 +686,7 @@ class _RegisteredHooks:
     resolve_replay_policy: ReplayPolicyResolver | None = None
     is_active: ActiveHook | None = None
     action_policy: ActionPolicy | None = None
-    allow_catalog_reads: bool = False
+    trusted_catalog_read: Callable[[str, str], bool] | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -701,7 +711,7 @@ def register_mcp_approval_gate(
     resolve_replay_policy: ReplayPolicyResolver | None = None,
     is_active: ActiveHook | None = None,
     action_policy: ActionPolicy | None = None,
-    allow_catalog_reads: bool = False,
+    trusted_catalog_read: Callable[[str, str], bool] | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
 
@@ -710,9 +720,10 @@ def register_mcp_approval_gate(
     actor stdio without a persisted server). Return None to continue or a denial
     message. The synchronous check runs off-loop on async calls. The host must
     recheck frozen operations in its resume hook before dispatch. The policy
-    runs again after a gate returns allow. With ``allow_catalog_reads`` a
-    host-identified, read-only catalog operation without a durable connector
-    reference can dispatch after passing the policy. Writes still need a ref.
+    runs again after a gate returns allow. The optional synchronous
+    ``trusted_catalog_read(app_id, operation_id)`` must authorize the exact
+    pair from host-owned data independently of wire annotations. See Host
+    contract above for the no-ref async dispatch exception.
 
     ``is_active()`` is an optional zero-argument synchronous predicate
     reflecting stable ambient host scope (such as a process rollout flag or a
@@ -770,10 +781,13 @@ def register_mcp_approval_gate(
         not callable(action_policy) or inspect.iscoroutinefunction(action_policy)
     ):
         raise TypeError("action_policy must be a synchronous callable")
-    if not isinstance(allow_catalog_reads, bool) or (
-        allow_catalog_reads and action_policy is None
-    ):
-        raise TypeError("allow_catalog_reads requires an action policy")
+    if trusted_catalog_read is not None:
+        if not callable(trusted_catalog_read) or inspect.iscoroutinefunction(
+            trusted_catalog_read
+        ):
+            raise TypeError("trusted_catalog_read must be a synchronous callable")
+        if action_policy is None:
+            raise TypeError("trusted_catalog_read requires an action policy")
     if applies_to is not None and (
         not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
     ):
@@ -810,7 +824,7 @@ def register_mcp_approval_gate(
             resolve_replay_policy=resolve_replay_policy,
             is_active=is_active,
             action_policy=action_policy,
-            allow_catalog_reads=allow_catalog_reads,
+            trusted_catalog_read=trusted_catalog_read,
         )
     return handle
 
@@ -1484,7 +1498,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                     self.adapter_operation_id,
                     _target_write_hint(self._target),
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("MCP action policy unavailable: %s", type(exc).__name__)
                 return _policy_failure()
             if reason is None:
                 return None
@@ -1563,6 +1578,30 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # exit fails closed.
         if context is None or not context.is_complete():
             return dict(_GATE_FAILURE)
+        trusted = registration.trusted_catalog_read
+        app, operation = self._catalog_app_id, self.adapter_operation_id
+        if self._connector_ref is None and trusted is not None and check is not None:
+            from .mcp_adapter import MCPWriteHint
+
+            if (
+                app
+                and app.strip()
+                and operation
+                and _target_write_hint(self._target) is MCPWriteHint.READ_ONLY
+            ):
+
+                def verify_read() -> dict[str, Any] | None:
+                    return (
+                        None if trusted(app, operation) is True else dict(_GATE_FAILURE)
+                    )
+
+                refusal = await _bounded_policy_check(
+                    verify_read, _POLICY_TIMEOUT_SECONDS
+                )
+                if refusal is not None:
+                    return refusal
+                return await self._target.run_json_async(args)
+
         if context.pattern != "react":
             # Checked BEFORE the hook: a decision issued for an unsupported
             # pattern would leave the host holding a persisted, clickable
@@ -1570,17 +1609,6 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return dict(_UNSUPPORTED_PATTERN)
 
         if self._connector_ref is None:
-            from .mcp_adapter import MCPWriteHint
-
-            if (
-                registration.allow_catalog_reads
-                and check is not None
-                and self._catalog_app_id
-                and self._catalog_app_id.strip()
-                and self.adapter_operation_id
-                and _target_write_hint(self._target) is MCPWriteHint.READ_ONLY
-            ):
-                return await self._target.run_json_async(args)
             return dict(_GATE_FAILURE)
 
         try:

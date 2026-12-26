@@ -148,7 +148,14 @@ async def test_only_operator_approved_native_clients_receive_aggregates(monkeypa
 @pytest.mark.parametrize("stream", [False, True])
 async def test_native_chat_replaces_only_its_own_active_post(monkeypatch, stream):
     from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.core.model.chat.basic import xinference as native_xinference
 
+    # Keep the mocked reply in the same task. On Python 3.11 wait_for would
+    # schedule it separately and race the publisher's grace timer.
+    async def direct(awaitable, **_):
+        return await awaitable
+
+    monkeypatch.setattr(native_xinference, "_await_with_timeout", direct)
     monkeypatch.setattr(hints, "_ACTIVE_GRACE", 0.05)
     session = AgentCacheSession()
     updates = asyncio.Queue()

@@ -22,9 +22,11 @@ in its tracking scopes. The callback must bound its own I/O because cancelling
 the wait cannot stop a running worker.
 
 **An unregistered or absent task source skips interactive approval.**
-Registered calls in scope require a complete execution identity and connector
-ref, except for explicitly trusted catalog reads described below. A paused call that required dispatch policy also requires a host resolver
-on replay, even on a new worker with no request-local binding.
+In-scope sync calls raise RuntimeError after any policy denials. In-scope
+async calls require a complete execution identity and a connector ref, except
+for explicitly trusted catalog reads described below. A paused call that
+required dispatch policy also requires a host resolver on replay, even on
+a new worker with no request-local binding.
 The wrapper reports the target's metadata except for concurrency safety,
 which is disabled process-wide while any registration is installed.
 
@@ -52,6 +54,12 @@ settlement hooks. Only then bind ``mcp_dispatch_policy`` on new calls: older
 readers can consume a marked response without settling it. Unmarked approvals
 retain their original behavior, regardless of the approver's permissions.
 
+An action policy alone leaves interaction IDs unmarked. Before enabling
+it on any caller, deploy resume hooks that revalidate the frozen requester
+and operation on every worker, including for outstanding unmarked approvals.
+Keep those hooks in place through rollback until affected approvals settle.
+Legacy resume workers cannot detect this requirement from the ID.
+
 Before rollback, stop issuing marked approvals. Keep capable readers and the
 resolver installed until all outstanding marked calls have settled, or route
 those responses exclusively to capable workers. Never strip a marker or
@@ -61,9 +69,11 @@ Host contract
 -------------
 An active registration's action_policy runs even outside applies_to, inline
 for sync and on a bounded worker for async calls. It runs again after automatic
-allow. On replay the host resume hook owns revalidation. The host binds the
+allow and after successful trusted-read verification. Calls excluded by
+applies_to pass through after policy checks without consulting the verifier.
+On replay the host resume hook owns revalidation. The host binds the
 catalog app ID. The adapter operation ID identifies a raw tool name and the
-server write hint is untrusted. Neither proves read safety. For async calls
+server write hint is untrusted. Neither proves read safety. For in-scope async calls
 without a connector ref, trusted_catalog_read must independently verify the
 exact app and operation against host-owned definitions. Only an explicit True
 with a matching read hint and successful policy checks skips GatedCall and the
@@ -1521,6 +1531,15 @@ class MCPApprovalGateTool(AbstractBaseTool):
             )
         )
 
+    async def _recheck_before_dispatch(
+        self, check: Callable[[], dict[str, Any] | None] | None
+    ) -> dict[str, Any] | None:
+        """A host decision or verifier may have awaited a permission change."""
+        denial = await self._check_policy()
+        if denial is not None or check is None:
+            return denial
+        return await _bounded_policy_check(check, _POLICY_TIMEOUT_SECONDS)
+
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         policy = mcp_dispatch_policy.get()
         if policy is not None and (denial := self._policy_denial(policy)) is not None:
@@ -1579,9 +1598,16 @@ class MCPApprovalGateTool(AbstractBaseTool):
         if context is None or not context.is_complete():
             return dict(_GATE_FAILURE)
         trusted = registration.trusted_catalog_read
-        app, operation = self._catalog_app_id, self.adapter_operation_id
         if self._connector_ref is None and trusted is not None and check is not None:
             from .mcp_adapter import MCPWriteHint
+
+            try:
+                app, operation = self._catalog_app_id, self.adapter_operation_id
+            except Exception as exc:
+                logger.warning(
+                    "MCP catalog identity unavailable: %s", type(exc).__name__
+                )
+                return dict(_GATE_FAILURE)
 
             if (
                 app
@@ -1591,15 +1617,17 @@ class MCPApprovalGateTool(AbstractBaseTool):
             ):
 
                 def verify_read() -> dict[str, Any] | None:
-                    return (
-                        None if trusted(app, operation) is True else dict(_GATE_FAILURE)
-                    )
+                    if trusted(app, operation) is True:
+                        return None
+                    return _policy_failure("This connector action is not permitted.")
 
                 refusal = await _bounded_policy_check(
                     verify_read, _POLICY_TIMEOUT_SECONDS
                 )
                 if refusal is not None:
                     return refusal
+                if (denial := await self._recheck_before_dispatch(check)) is not None:
+                    return denial
                 return await self._target.run_json_async(args)
 
         if context.pattern != "react":
@@ -1649,18 +1677,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # the MCP path (arguments reach it as parsed JSON), and would not
             # help with NaN/Infinity: ``from_arguments`` rejects those at
             # snapshot time, before this branch is reached.
-            # The host may have awaited approval while the rule changed.
-            if (denial := await self._check_policy()) is not None:
-                return denial
-            if (
-                check is not None
-                and (
-                    denial := await _bounded_policy_check(
-                        check, _POLICY_TIMEOUT_SECONDS
-                    )
-                )
-                is not None
-            ):
+            if (denial := await self._recheck_before_dispatch(check)) is not None:
                 return denial
             return await self._target.run_json_async(call.arguments)
         if decision.decision == "deny":

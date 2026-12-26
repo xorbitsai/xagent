@@ -2700,8 +2700,22 @@ async def test_only_explicit_catalog_reads_can_dispatch_without_a_ref(
     )
     (tool,) = gate_mcp_tools([target], catalog_app_id=app)
     with bind_tool_call_execution_context(_context(pattern=pattern)):
-        await tool.run_json_async({})
+        result = await tool.run_json_async({})
     assert bool(target.calls) is allowed
+    if allowed:
+        assert result == {"success": True, "arguments": {}}
+    elif app == "other":
+        assert result == {
+            "success": False,
+            "status": "denied",
+            "error": "This connector action is not permitted.",
+        }
+    else:
+        assert result == (
+            approval_gate_module._UNSUPPORTED_PATTERN
+            if pattern == "dag"
+            else approval_gate_module._GATE_FAILURE
+        )
 
 
 @pytest.mark.parametrize(
@@ -2762,3 +2776,171 @@ async def test_catalog_action_policy_before_dispatch(registrations, monkeypatch,
             assert "timed out" in result["error"]
         assert result["status"] == "denied"
         assert not target.calls
+
+
+class _CatalogTarget(_Target):
+    adapter_operation_id = "report"
+
+    def __init__(self):
+        super().__init__()
+        self._metadata = ToolMetadata(name="report", mcp_write_hint="read_only")
+
+
+@pytest.mark.asyncio
+async def test_catalog_identity_failure_after_initial_action_check(registrations):
+    class Broken(_CatalogTarget):
+        reads = 0
+
+        @property
+        def adapter_operation_id(self):
+            self.reads += 1
+            if self.reads > 1:
+                raise AttributeError("private")
+            return "report"
+
+    target = Broken()
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        action_policy=lambda *_: None,
+        trusted_catalog_read=lambda *_: True,
+    )
+    (tool,) = gate_mcp_tools([target], catalog_app_id="posthog")
+    with bind_tool_call_execution_context(_context()):
+        assert await tool.run_json_async({}) == approval_gate_module._GATE_FAILURE
+    assert not target.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", ["action", "dispatch"])
+async def test_catalog_verification_rechecks_both_policies(registrations, revoked):
+    verified = False
+
+    def verify(*_):
+        nonlocal verified
+        verified = True
+        return True
+
+    def policy(name):
+        return lambda *_: "Revoked" if verified and revoked == name else None
+
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        action_policy=policy("action"),
+        trusted_catalog_read=verify,
+    )
+    target = _CatalogTarget()
+    (tool,) = gate_mcp_tools([target], catalog_app_id="posthog")
+    binding = approval_gate_module.mcp_dispatch_policy
+    token = binding.set(policy("dispatch"))
+    try:
+        with bind_tool_call_execution_context(_context()):
+            result = await tool.run_json_async({})
+    finally:
+        binding.reset(token)
+    assert result == {"success": False, "status": "denied", "error": "Revoked"}
+    assert verified and not target.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [1, "yes", False, None, RuntimeError("private")])
+async def test_catalog_verifier_requires_literal_true(registrations, answer):
+    def verify(*_):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    _register(
+        registrations,
+        _unused_resume,
+        _unused_resume,
+        action_policy=lambda *_: None,
+        trusted_catalog_read=verify,
+    )
+    target = _CatalogTarget()
+    (tool,) = gate_mcp_tools([target], catalog_app_id="posthog")
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({})
+    assert result == {
+        "success": False,
+        "status": "denied",
+        "error": "Unable to verify connector permissions. The call was not sent."
+        if isinstance(answer, Exception)
+        else "This connector action is not permitted.",
+    }
+    assert not target.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["excluded", "persisted", "dag"])
+async def test_catalog_verifier_scope(registrations, scope):
+    seen = []
+
+    async def gate(call):
+        seen.append("gate")
+        return GateDecision.deny(message="Ask first")
+
+    _register(
+        registrations,
+        gate,
+        _unused_resume,
+        applies_to=lambda *_: scope != "excluded",
+        action_policy=lambda *_: seen.append("policy"),
+        trusted_catalog_read=lambda *_: seen.append("verify") or True,
+    )
+    target = _CatalogTarget()
+    (tool,) = gate_mcp_tools(
+        [target],
+        connection=None if scope == "excluded" else {"id": 41},
+        catalog_app_id="posthog",
+    )
+    with bind_tool_call_execution_context(
+        _context(pattern="dag" if scope == "dag" else "react")
+    ):
+        result = await tool.run_json_async({})
+    if scope == "excluded":
+        assert result == {"success": True, "arguments": {}}
+        assert target.calls == [{}]
+    elif scope == "dag":
+        assert result == approval_gate_module._UNSUPPORTED_PATTERN
+    else:
+        assert result == {"success": False, "status": "denied", "error": "Ask first"}
+    assert seen == (["policy", "gate"] if scope == "persisted" else ["policy"])
+    assert bool(target.calls) == (scope == "excluded")
+
+
+@pytest.mark.asyncio
+async def test_unmarked_action_policy_pause_revalidated_by_host(registrations):
+    checks = []
+    frozen = {}
+    allowed = {"report"}
+
+    async def gate(call):
+        frozen["pending"] = call.adapter_operation_id
+        return GateDecision.require_approval("pending")
+
+    async def resume(*, interaction_id, **_):
+        checks.append(("resume", interaction_id))
+        if frozen[interaction_id] not in allowed:
+            return ToolInteractionSettlement.rejected(error="Access revoked")
+        raise AssertionError("revoked operation reached dispatch")
+
+    _register(
+        registrations, gate, resume, action_policy=lambda *_: checks.append("policy")
+    )
+    target = _CatalogTarget()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+    with bind_tool_call_execution_context(_context()):
+        paused = await tool.run_json_async({})
+        assert paused["interaction_id"] == _gated_interaction_id("slack", "pending")
+        assert frozen == {"pending": "report"}
+        allowed.clear()
+        result = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+    assert checks == ["policy", ("resume", "pending")]
+    assert result.status == "rejected" and result.error == "Access revoked"
+    assert not target.calls

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from os.path import commonprefix
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +28,11 @@ from tests.core.agent.test_react_deferred_builtin_schemas import (
 from tests.core.agent.test_react_deferred_connector_schemas import ConnectorTool
 from xagent.core.agent.context.execution import (
     CLOCK_TIMEZONE_METADATA_KEY,
+    TOOL_EVIDENCE_REMOVED_METADATA_KEY,
     ExecutionContext,
 )
 from xagent.core.agent.deferred_tools import LOAD_TOOLS_NAME
+from xagent.core.agent.grounding import evidence_facts, grounding_rule
 from xagent.core.agent.pattern.react import ReActPattern
 from xagent.core.tools.adapters.vibe.base import ToolCategory
 from xagent.core.tools.tool_result_spill import (
@@ -90,6 +93,50 @@ def _spill_call() -> dict[str, Any]:
 
 def _final() -> dict[str, Any]:
     return _tool_call_response("f", "final_answer", '{"answer": "done"}')
+
+
+@pytest.mark.asyncio
+async def test_flash_shares_grounding_before_tool_permissions_diverge() -> None:
+    context = ExecutionContext(system_prompt="You are helpful.")
+    context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] = False
+    context.add_user_message("Calculate 1+1")
+    tool = FakeTool()
+    llm = FakeLLM(responses=[_spill_call(), _final()])
+    await ReActPattern(max_iterations=2, finalize_after_tool_result=True).run(
+        context=context, tools=[tool], llm=llm
+    )
+
+    work, answer = llm.calls
+    shared = commonprefix([_system(work), _system(answer)])
+    assert "reported under the wrong entity" in shared
+    assert "A citation or search snippet" in shared
+    assert "report the gap instead." in shared
+    for call, can_work in ((work, True), (answer, False)):
+        rule = grounding_rule(can_call_tools=can_work, common_first=True)
+        assert _system(call).count(rule) == 1
+        assert ("use an appropriate tool to verify" in _system(call)) == can_work
+        assert ("tool-call arguments that assert facts" in _system(call)) == can_work
+    assert tool.calls == [{"expression": "1+1"}]
+    assert _names(answer) == ["final_answer"]
+    assert answer["tool_choice"] == "required"
+    assert (
+        "Available tool names for this LLM call" not in answer["messages"][1]["content"]
+    )
+
+
+@pytest.mark.parametrize("state", ["unknown", "removed"])
+def test_flash_keeps_evidence_warning_before_grounding(state: str) -> None:
+    context = ExecutionContext()
+    if state == "removed":
+        context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] = True
+    context.add_user_message("What did the tool return?")
+    messages = ReActPattern(finalize_after_tool_result=True)._messages_for_llm(
+        context, has_tools=True, force_final_answer=True, tool_names=["final_answer"]
+    )
+    prompt = messages[0]["content"]
+    assert prompt.index(evidence_facts(state)) < prompt.index(
+        grounding_rule(can_call_tools=False)
+    )
 
 
 @pytest.mark.asyncio

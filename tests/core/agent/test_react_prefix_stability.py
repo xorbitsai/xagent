@@ -110,18 +110,38 @@ async def test_flash_shares_grounding_before_tool_permissions_diverge() -> None:
     shared = commonprefix([_system(work), _system(answer)])
     assert "reported under the wrong entity" in shared
     assert "A citation or search snippet" in shared
-    assert "report the gap instead." in shared
+    assert "An observed mismatch, age, correlation" in shared
+    assert shared.endswith("report the gap instead. ")
     for call, can_work in ((work, True), (answer, False)):
-        rule = grounding_rule(can_call_tools=can_work, common_first=True)
-        assert _system(call).count(rule) == 1
-        assert ("use an appropriate tool to verify" in _system(call)) == can_work
-        assert ("tool-call arguments that assert facts" in _system(call)) == can_work
+        prompt = _system(call)
+        assert prompt.count("Do not introduce specific entities") == 1
+        assert ("use an appropriate tool to verify" in prompt) == can_work
+        assert ("tool-call arguments that assert facts" in prompt) == can_work
+        assert ("If requested source content was not inspected" in prompt) != can_work
     assert tool.calls == [{"expression": "1+1"}]
     assert _names(answer) == ["final_answer"]
     assert answer["tool_choice"] == "required"
     assert (
         "Available tool names for this LLM call" not in answer["messages"][1]["content"]
     )
+
+
+@pytest.mark.parametrize(
+    ("flash", "state"), [(False, "intact"), (True, "unknown"), (True, "removed")]
+)
+def test_work_prompt_keeps_default_grounding_outside_intact_flash(
+    flash: bool, state: str
+) -> None:
+    context = ExecutionContext()
+    if state != "unknown":
+        context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] = state == "removed"
+    context.add_user_message("Calculate 1+1")
+    messages = ReActPattern(finalize_after_tool_result=flash)._messages_for_llm(
+        context, has_tools=True, tool_names=["calculator"]
+    )
+    prompt = messages[0]["content"]
+    assert grounding_rule() in prompt
+    assert grounding_rule(common_first=True) not in prompt
 
 
 @pytest.mark.parametrize("state", ["unknown", "removed"])

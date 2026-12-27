@@ -406,6 +406,57 @@ async def test_native_discovery_shares_only_flags_and_bounds_reuse(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_refresh_wait_timeout_and_cancellation_do_not_poison_discovery(
+    monkeypatch,
+):
+    from xagent.core.model import public_xinference as native
+
+    now = 0.0
+    monkeypatch.setattr(native, "monotonic", lambda: now)
+    entered = asyncio.Event()
+    model = dict(model_type="LLM", model_ability=["chat"], supports_chat_priority=True)
+
+    async def block(uid):
+        entered.set()
+        await asyncio.Event().wait()
+
+    first = PublicAsyncXinferenceClient("https://native.example")
+    second = PublicAsyncXinferenceClient("https://native.example")
+    try:
+        describe = AsyncMock(return_value=model)
+        for client in (first, second):
+            monkeypatch.setattr(client, "describe_model", describe)
+            handle, _ = await client.get_chat_model("chat")
+            await handle.close()
+        now += native._DISCOVERY_TTL
+        monkeypatch.setattr(first, "describe_model", block)
+        owner = asyncio.create_task(
+            first.get_chat_capabilities("chat", refresh_timeout=10)
+        )
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not (
+            await second.get_chat_capabilities("chat", refresh_timeout=0)
+        ).priority
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert (await second.get_chat_capabilities("chat", refresh_timeout=1)).priority
+        assert describe.await_count == 2
+
+        now += native._DISCOVERY_TTL
+        describe.side_effect = RuntimeError("unavailable")
+        assert not (
+            await second.get_chat_capabilities("chat", refresh_timeout=1)
+        ).priority
+        # A refresh cooldown cannot authorize a new handle without validation.
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await second.get_chat_model("chat")
+    finally:
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_discovery_releases_waiter_and_failures_are_not_cached(
     monkeypatch,
 ):

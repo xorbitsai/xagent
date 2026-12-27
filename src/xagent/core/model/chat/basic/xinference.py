@@ -322,6 +322,16 @@ class XinferenceLLM(BaseLLM):
                     callable(supports_priority)
                     and supports_priority(self._model_uid) is True
                 )
+            elif isinstance(client, PublicAsyncXinferenceClient):
+                # Leave most of a short chat or first-token deadline for generation.
+                budget = min(self.timeout, self.timeout_config.first_token_timeout)
+                (
+                    self._supports_session_affinity,
+                    self._supports_cache_lifecycle,
+                    self._supports_chat_priority,
+                ) = await client.get_chat_capabilities(
+                    self._model_uid, refresh_timeout=min(2.5, budget / 10)
+                )
 
             return self._model_handle
 
@@ -434,7 +444,7 @@ class XinferenceLLM(BaseLLM):
             session.chat_returned(self._cache_provider, tag)
 
     async def _update_cache_session(self, session: dict[str, Any]) -> bool:
-        if self._client is not None:
+        if self._client is not None and self._supports_cache_lifecycle:
             # Native endpoints may be registered by a user. Only an approved
             # API root may receive deployment-wide timings. Explicit per-run
             # overrides carry an estimate alone and remain available.

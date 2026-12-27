@@ -11,6 +11,7 @@ from xinference_client.client.restful.async_restful_client import (
 )
 
 from xagent.core.agent.runtime import PatternRuntime
+from xagent.core.model import public_xinference as native
 from xagent.core.model.chat.basic.xinference import XinferenceLLM, _create_async_client
 from xagent.core.model.chat.error import retry_on
 from xagent.core.model.chat.exceptions import LLMTimeoutError
@@ -23,6 +24,125 @@ from xagent.core.model.chat.types import ChunkType
 
 
 class TestXinferenceLLM:
+    @pytest.mark.asyncio
+    async def test_reused_handles_recover_and_drop_native_hints(self, monkeypatch):
+        from xagent.core.model.chat.cache_lifecycle import AgentCacheSession
+
+        now = 100.0
+        monkeypatch.setattr(native, "monotonic", lambda: now)
+        plain = {"model_type": "LLM", "model_ability": ["chat"]}
+        enabled = dict(
+            plain,
+            supports_chat_session_affinity=True,
+            supports_agent_cache_lifecycle=True,
+            supports_chat_priority=True,
+        )
+        describe = AsyncMock(side_effect=[plain, enabled, plain])
+        monkeypatch.setattr(
+            native.PublicAsyncXinferenceClient, "describe_model", describe
+        )
+        requests = []
+
+        async def chunks():
+            yield {"choices": [{"delta": {"content": "OK"}}]}
+
+        async def chat(handle, *, generate_config, **kwargs):
+            requests.append(generate_config)
+            return chunks() if generate_config.get("stream") else {"content": "OK"}
+
+        monkeypatch.setattr(AsyncRESTfulChatModelHandle, "chat", chat)
+        first, second = [
+            XinferenceLLM("model", base_url="https://xinference.example")
+            for _ in range(2)
+        ]
+        session = AgentCacheSession()
+        messages = [{"role": "user", "content": "Reply OK"}]
+        hints = {"routing_key", "cache_session", "priority_hint"}
+        token = xinference_routing_key.set("task-key")
+        try:
+            with xinference_interactive_requests(True):
+                await session.create_task(first.chat(messages))
+                now += native._DISCOVERY_TTL - 1
+                await session.create_task(second.chat(messages))
+                assert all(hints.isdisjoint(req) for req in requests)
+                assert describe.await_count == 1
+                handles = first._model_handle, second._model_handle
+
+                # Both clients should honor the original expiry, even the late joiner.
+                now += 1
+
+                async def stream():
+                    return [c.delta async for c in second.stream_chat(messages)]
+
+                _, deltas = await asyncio.gather(
+                    session.create_task(first.chat(messages)),
+                    session.create_task(stream()),
+                )
+                assert deltas == ["OK"]
+                assert describe.await_count == 2
+                for req in requests[-2:]:
+                    assert req["routing_key"] == "task-key"
+                    assert req["priority_hint"] == -1
+                    assert req["cache_session"]["id"] == session.id
+
+                now += native._DISCOVERY_TTL
+                await session.create_task(second.chat(messages))
+                await session.create_task(first.chat(messages))
+                assert describe.await_count == 3
+                assert all(hints.isdisjoint(req) for req in requests[-2:])
+                assert (first._model_handle, second._model_handle) == handles
+                # A running session can still hold the earlier notification callback.
+                notify = AsyncMock()
+                monkeypatch.setattr(first._client, "update_cache_session", notify)
+                await first._update_cache_session({"phase": "waiting"})
+                notify.assert_not_awaited()
+        finally:
+            xinference_routing_key.reset(token)
+            await first.close()
+            await second.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["502", "timeout"])
+    async def test_refresh_failure_keeps_chat_usable_and_retries(
+        self, monkeypatch, failure
+    ):
+        now = 0.0
+        monkeypatch.setattr(native, "monotonic", lambda: now)
+        description = dict(
+            model_type="LLM", model_ability=["chat"], supports_chat_priority=True
+        )
+
+        async def describe(uid):
+            if now == native._DISCOVERY_TTL:
+                if failure == "502":
+                    raise native.XinferenceAPIError("gateway", status_code=502)
+                await asyncio.Event().wait()
+            return description
+
+        discover = AsyncMock(side_effect=describe)
+        monkeypatch.setattr(
+            native.PublicAsyncXinferenceClient, "describe_model", discover
+        )
+        chat = AsyncMock(return_value={"content": "OK"})
+        monkeypatch.setattr(AsyncRESTfulChatModelHandle, "chat", chat)
+        messages = [{"role": "user", "content": "Reply OK"}]
+        async with XinferenceLLM(
+            "model", base_url="https://xinference.example", timeout=1
+        ) as llm:
+            with xinference_interactive_requests(True):
+                await llm.chat(messages)
+                now += native._DISCOVERY_TTL
+                await asyncio.gather(*(llm.chat(messages) for _ in range(8)))
+                assert discover.await_count == 2
+                now += native._REFRESH_RETRY_DELAY
+                await llm.chat(messages)
+                assert discover.await_count == 3
+        priorities = [
+            call.kwargs["generate_config"].get("priority_hint")
+            for call in chat.await_args_list
+        ]
+        assert priorities == [-1] + [None] * 8 + [-1]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("supports_priority", [False, True])

@@ -44,6 +44,40 @@ def test_grounding_rule_covers_quantitative_data() -> None:
 
 
 @pytest.mark.parametrize("can_call_tools", [True, False])
+def test_common_first_only_reorders_grounding_sentences(can_call_tools: bool) -> None:
+    default = grounding_rule(can_call_tools=can_call_tools)
+    shared = grounding_rule(can_call_tools=can_call_tools, common_first=True)
+
+    # The default rule ends in a separator. Compare complete sentences, including
+    # duplicates, without normalizing any whitespace inside either rule.
+    assert default.endswith(". ")
+    assert shared.endswith(".")
+    assert sorted(shared[:-1].split(". ")) == sorted(default[:-2].split(". "))
+
+    markers = [
+        "Do not introduce specific entities",
+        "reported under the wrong entity",
+        "A citation or search snippet",
+        "An observed mismatch, age, correlation",
+        "Never fill a gap with an invented value",
+        "subject to the sourcing rule above",
+        "report the gap instead.",
+    ]
+    if can_call_tools:
+        markers.append("The same standard applies to tool-call arguments")
+    markers.extend(
+        [
+            "If available context is insufficient",
+            "When the user asks you to read or inspect a source"
+            if can_call_tools
+            else "If requested source content was not inspected",
+        ]
+    )
+    positions = [shared.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize("can_call_tools", [True, False])
 def test_grounding_rule_does_not_turn_an_observation_into_a_diagnosis(
     can_call_tools: bool,
 ) -> None:

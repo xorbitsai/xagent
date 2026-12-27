@@ -406,6 +406,19 @@ async def test_native_discovery_shares_only_flags_and_bounds_reuse(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_refresh_timeout_does_not_hide_initial_discovery_errors(monkeypatch):
+    client = PublicAsyncXinferenceClient("https://native.example")
+    describe = AsyncMock(side_effect=RuntimeError("unavailable"))
+    monkeypatch.setattr(client, "describe_model", describe)
+    try:
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await client.get_chat_capabilities("chat", refresh_timeout=1)
+        describe.assert_awaited_once_with("chat")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_refresh_wait_timeout_and_cancellation_do_not_poison_discovery(
     monkeypatch,
 ):

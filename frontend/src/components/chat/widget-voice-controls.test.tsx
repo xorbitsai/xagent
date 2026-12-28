@@ -43,13 +43,28 @@ describe("widget voice controls", () => {
     expect(getComputedStyle(button()).backgroundColor).not.toContain("--widget-voice-accent")
   })
 
+  it.each([
+    '[data-voice-action="start"]:enabled',
+    '[data-voice-controls] button[aria-pressed="false"]',
+  ])("keeps a contrasting hover cue on %s with a custom accent", (control) => {
+    const css = parse(styles.textContent!)
+    const selector = `[data-widget-voice] ${control}:hover:not(:focus-visible)`
+    const rule = css.nodes.find(node => node.type === "rule" && node.selectors.includes(selector))
+    assert(rule?.type === "rule")
+    expect(rule.nodes).toContainEqual(expect.objectContaining({
+      prop: "outline", value: "2px solid var(--widget-voice-on-accent, transparent)",
+    }))
+  })
+
   it("keeps the white agent foreground as the fallback under a widget override", () => {
     render(
       <div data-agent-accent="">
         <form data-widget-voice=""><VoiceModeButton iconOnly onClick={vi.fn()} /></form>
       </div>,
     )
-    expect(getComputedStyle(screen.getByRole("button")).color).toBe("var(--widget-voice-on-accent, #fff)")
+    const style = getComputedStyle(screen.getByRole("button"))
+    expect(style.backgroundColor).toContain("var(--widget-voice-accent, var(--agent-accent,")
+    expect(style.color).toBe("var(--widget-voice-on-accent, #fff)")
   })
 
   it.each([true, false])("allows controls to wrap and keeps actions usable (compact=%s)", (compact) => {
@@ -88,6 +103,14 @@ describe("widget voice controls", () => {
 
     const compact = '[data-widget-voice] [data-voice-controls="compact"]'
     expect(declarations(css, compact).container).toBe("voice-bar / inline-size")
+    const fallback = css.nodes.find((node) =>
+      node.type === "atrule" && node.name === "supports" && node.params === "not (container-type: inline-size)",
+    )
+    assert(fallback?.type === "atrule", "Missing fallback for older WebViews")
+    expect(declarations(fallback, `${compact} [data-voice-copy] p`)).toMatchObject({
+      "white-space": "normal", "overflow-wrap": "anywhere",
+    })
+
     const narrow = css.nodes.find((node) =>
       node.type === "atrule" && node.name === "container" && node.params === "voice-bar (max-width: 32rem)",
     )

@@ -127,9 +127,15 @@ async def test_default_sends_every_builtin_schema() -> None:
 @pytest.mark.asyncio
 async def test_deferred_categories_leave_the_schemas_but_stay_in_the_catalog() -> None:
     llm = ScriptedLLM([{"content": "hi"}])
-    await _pattern().run(context=_ctx(), tools=_tools(), llm=llm)
+    pattern = _pattern()
+    context = _ctx()
+    await pattern.run(context=context, tools=_tools(), llm=llm)
 
     names = _names(llm.calls[0])
+    assert not pattern._connector_tool_sources
+    live, replay = pattern._tool_turn_facts(context, names)
+    assert live == replay
+    assert "browser_navigate" in replay
     assert not DEFERRED & set(names)
     assert {"read_file", "web_search", LOAD_TOOLS_NAME} <= set(names)
     system = _prompt(llm.calls[0])

@@ -261,7 +261,7 @@ class BrowserComputerEnvironment(ComputerEnvironment):
             "supported_actions": [action.value for action in ComputerActionType],
         }
         try:
-            elements, truncated = await self._read_interactive_elements(page)
+            elements, truncated = await self._read_interactive_elements(page, frame_id)
         except Exception:  # noqa: BLE001 - screenshots remain useful without DOM hints.
             logger.warning(
                 "Failed to collect interactive browser elements for %s",
@@ -319,6 +319,7 @@ class BrowserComputerEnvironment(ComputerEnvironment):
     async def _read_interactive_elements(
         self,
         page: Any,
+        frame_id: str,
     ) -> tuple[list[ComputerElement], bool]:
         payload = await page.evaluate(
             _INTERACTIVE_ELEMENTS_SCRIPT,
@@ -339,7 +340,9 @@ class BrowserComputerEnvironment(ComputerEnvironment):
             try:
                 elements.append(
                     ComputerElement(
-                        element_id=f"dom-{index}",
+                        # DOM order can change between screenshots. Keep a copied
+                        # historical target out of the current frame's ID set.
+                        element_id=f"dom-{frame_id}-{index}",
                         source=ComputerElementSource.DOM,
                         bounds=raw_element["bounds"],
                         surface=ComputerElementSurface.DOCUMENT,

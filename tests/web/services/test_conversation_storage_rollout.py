@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
+from xagent.web.models.system_setting import SystemSetting
 from xagent.web.services import conversation_storage_rollout as csr
 from xagent.web.services import ops_signals
 from xagent.web.services.ops_signals import EXECUTION_EVENTS_UNOBSERVED
@@ -21,13 +25,23 @@ def _clean(monkeypatch):
     ops_signals.clear_degradation(EXECUTION_EVENTS_UNOBSERVED)
 
 
-def test_empty_config_is_all_v1(monkeypatch):
+@pytest.fixture
+def db():
+    engine = sa.create_engine("sqlite://")
+    SystemSetting.__table__.create(engine)
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+def test_empty_config_is_all_v1(db):
     policy = csr.load_conversation_storage_policy()
     assert policy.entries == frozenset()
     assert policy.owner_user_ids is None
     for entry in csr.STORAGE_ENTRIES:
         assert (
-            csr.new_task_conversation_storage_version(entry=entry, owner_user_id=1) == 1
+            csr.new_task_conversation_storage_version(db, entry=entry, owner_user_id=1)
+            == 1
         )
 
 
@@ -65,8 +79,8 @@ def test_config_error_is_value_error():
     assert issubclass(csr.ConversationStorageConfigError, ValueError)
 
 
-def test_selection_matrix(monkeypatch):
-    select = csr.new_task_conversation_storage_version
+def test_selection_matrix(monkeypatch, db):
+    select = partial(csr.new_task_conversation_storage_version, db)
     monkeypatch.setenv(ENTRIES, "sdk,workforce")
     assert select(entry="sdk", owner_user_id=1) == 2
     assert select(entry="a2a", owner_user_id=1) == 1
@@ -85,20 +99,20 @@ def test_selection_matrix(monkeypatch):
     assert select(entry="workforce", owner_user_id=1, via="sdk") == 1
 
 
-def test_selection_reads_env_every_call(monkeypatch):
-    select = csr.new_task_conversation_storage_version
+def test_selection_reads_env_every_call(monkeypatch, db):
+    select = partial(csr.new_task_conversation_storage_version, db)
     assert select(entry="sdk", owner_user_id=1) == 1
     monkeypatch.setenv(ENTRIES, "sdk")
     assert select(entry="sdk", owner_user_id=1) == 2
 
 
-def test_unknown_entry_or_via_is_value_error(monkeypatch):
+def test_unknown_entry_or_via_is_value_error(monkeypatch, db):
     monkeypatch.setenv(ENTRIES, "sdk")
     with pytest.raises(ValueError):
-        csr.new_task_conversation_storage_version(entry="nope", owner_user_id=1)
+        csr.new_task_conversation_storage_version(db, entry="nope", owner_user_id=1)
     with pytest.raises(ValueError):
         csr.new_task_conversation_storage_version(
-            entry="sdk", owner_user_id=1, via="nope"
+            db, entry="sdk", owner_user_id=1, via="nope"
         )
 
 
@@ -181,3 +195,56 @@ def test_extension_rollout_telemetry(monkeypatch, caplog, entries, started):
         assert ops_signals.active_degradations()[EXECUTION_EVENTS_UNOBSERVED] == (
             f"entries={[entry]}"
         )
+
+
+@pytest.mark.parametrize("percentage", [0, 1, 10, 50, 100])
+def test_one_draw_per_new_task(db, monkeypatch, percentage):
+    policy = csr.StorageRollout(enabled=True, percentages={"sdk": percentage})
+    db.add(SystemSetting(key=csr.ROLLOUT_KEY, value=policy.model_dump_json()))
+    db.commit()
+    draws = iter(range(100))
+    monkeypatch.setattr(csr, "randrange", lambda stop: next(draws))
+    versions = [
+        csr.new_task_conversation_storage_version(db, entry="sdk", owner_user_id=1)
+        for _ in range(100)
+    ]
+    assert versions == [2] * percentage + [1] * (100 - percentage)
+
+
+def test_database_policy_caps_composite_entries_and_enforces_owners(db, monkeypatch):
+    monkeypatch.setenv(USER_IDS, "7")
+    policy = csr.StorageRollout(enabled=True, percentages={"workforce": 50, "sdk": 10})
+    db.add(SystemSetting(key=csr.ROLLOUT_KEY, value=policy.model_dump_json()))
+    db.commit()
+    select = partial(csr.new_task_conversation_storage_version, db, entry="workforce")
+    draws = iter([9, 10])
+    monkeypatch.setattr(csr, "randrange", lambda stop: next(draws))
+    assert select(owner_user_id=8, via="sdk") == 1
+    assert select(owner_user_id=7, via="widget") == 1
+    assert select(owner_user_id=7, via="sdk") == 2
+    assert select(owner_user_id=7, via="sdk") == 1
+
+
+def test_live_activation_reports_decisions_and_missing_telemetry(db, monkeypatch):
+    decisions = []
+    monkeypatch.setattr(csr, "_warn_on_v2_use", False)
+    monkeypatch.setattr(
+        csr,
+        "increment_counter",
+        lambda name, *, attributes: decisions.append(attributes),
+    )
+    csr.report_unobserved_execution_events(telemetry_started=False)
+    select = partial(
+        csr.new_task_conversation_storage_version, db, entry="sdk", owner_user_id=1
+    )
+    assert select() == 1
+    assert EXECUTION_EVENTS_UNOBSERVED not in ops_signals.active_degradations()
+    policy = csr.StorageRollout(enabled=True, percentages={"sdk": 100})
+    db.add(SystemSetting(key=csr.ROLLOUT_KEY, value=policy.model_dump_json()))
+    db.commit()
+    assert select() == 2
+    assert EXECUTION_EVENTS_UNOBSERVED in ops_signals.active_degradations()
+    assert decisions == [
+        {"site": "sdk", "storage": "v1"},
+        {"site": "sdk", "storage": "v2"},
+    ]

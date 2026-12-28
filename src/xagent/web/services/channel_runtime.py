@@ -950,7 +950,7 @@ def prepare_channel_task_no_commit(
                 else None
             ),
             conversation_storage_version=new_task_conversation_storage_version(
-                entry="channel", owner_user_id=owner_id
+                db, entry="channel", owner_user_id=owner_id
             ),
         )
         selected_refs = prepare_connector_runtime_selection_snapshot(

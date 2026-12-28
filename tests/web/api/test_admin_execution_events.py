@@ -559,3 +559,86 @@ def test_event_sections_read_a_snapshot_at_the_task_horizon(engine, task_id):
     assert [i["tool_attempt_id"] for i in result["open_tool_attempts"]["items"]] == [
         "A"
     ]
+
+
+ROLLOUT = "/api/admin/execution-events/rollout"
+
+
+def test_rollout_requires_admin_for_read_and_write(engine, task_id):
+    client = build_client(engine, is_admin=False)
+    assert client.get(ROLLOUT).status_code == 403
+    assert client.put(ROLLOUT, json={"enabled": False}).status_code == 403
+
+
+def test_rollout_replacement_across_sessions(engine, task_id, monkeypatch, caplog):
+    from xagent.web.services import task_runtime
+    from xagent.web.services.conversation_storage_rollout import (
+        new_task_conversation_storage_version,
+    )
+
+    monkeypatch.setenv("XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES", "trigger")
+    monkeypatch.setenv("XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS", "1")
+    provider = SimpleNamespace(prefer_execution_events=True)
+    monkeypatch.setattr(
+        task_runtime, "_registered_extension_items", lambda: (("test", provider),)
+    )
+    client = build_client(engine, is_admin=True)
+    assert client.get(ROLLOUT).json() == {
+        "source": "environment",
+        "enabled": True,
+        "percentages": {"trigger": 100},
+        "owner_allowlist_active": True,
+        "extension_opt_in": True,
+    }
+
+    def version(entry, user=1):
+        with Session(engine) as db:
+            return new_task_conversation_storage_version(
+                db, entry=entry, owner_user_id=user, prefer_execution_events=True
+            )
+
+    assert version("web_chat") == 2
+    assert version("sdk") == 1
+    with caplog.at_level(logging.INFO, logger=api_module.logger.name):
+        response = client.put(
+            ROLLOUT, json={"enabled": True, "percentages": {"sdk": 100}}
+        )
+    assert response.status_code == 200
+    assert (
+        response.json()
+        == client.get(ROLLOUT).json()
+        == {
+            "source": "database",
+            "enabled": True,
+            "percentages": {"sdk": 100},
+            "owner_allowlist_active": True,
+            "extension_opt_in": False,
+        }
+    )
+    assert "execution_event_rollout_updated actor_id=1" in caplog.text
+    assert 'before={"source":"environment"' in caplog.text
+    assert 'after={"source":"database"' in caplog.text
+    assert version("sdk") == 2
+    assert version("sdk", 2) == 1
+    assert version("trigger") == version("web_chat") == 1
+    assert client.put(ROLLOUT, json={"enabled": False}).status_code == 200
+    assert version("sdk") == version("web_chat") == version("trigger") == 1
+    with Session(engine) as db:
+        assert db.get(Task, task_id).conversation_storage_version == 1
+
+
+def test_invalid_rollout_cannot_change_the_saved_policy(engine, task_id):
+    client = build_client(engine, is_admin=True)
+    original = client.put(ROLLOUT, json={"enabled": False}).json()
+    for payload in [
+        {"enabled": True},
+        {"enabled": "false"},
+        {"enabled": False, "percentage": 5},
+        {"enabled": True, "percentages": {"unknown": 1}},
+        *[
+            {"enabled": True, "percentages": {"sdk": value}}
+            for value in (-1, 101, 1.5, True, "1")
+        ],
+    ]:
+        assert client.put(ROLLOUT, json=payload).status_code == 422
+    assert client.get(ROLLOUT).json() == original

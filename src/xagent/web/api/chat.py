@@ -565,6 +565,7 @@ async def create_task(
             agent_id=request.agent_id,  # Set agent_id if provided
             is_visible=False if request.is_preview else request.is_visible,
             conversation_storage_version=new_task_conversation_storage_version(
+                db,
                 # The Builder preview (REST and WebSocket) shares this site
                 # with web chat; ``is_preview`` must be exactly True.
                 entry=(

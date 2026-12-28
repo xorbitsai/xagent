@@ -6,8 +6,46 @@ This runbook is for on-call staff running tasks on the V2 execution-event log
 today, which problem class each one covers, and how to triage a single task
 with the admin diagnostic endpoint.
 
-Read-budget signals do not exist yet. Further signals will be added; this
-document lists only what the code emits now.
+## Changing rollout without restarting hosts
+
+After **all task creators** in a region run this version, use an administrator
+token with `GET /api/admin/execution-events/rollout` on that region's API.
+Check the response before and after every change. Each database has its own
+policy. A successful write takes effect on subsequent policy reads, including
+those on other hosts. A task that already made its selection may still commit
+under the previous policy.
+
+- `source: environment` means no override exists. Each configured entry is
+  eligible at 100%. `extension_opt_in` indicates that a registered provider
+  can opt in web chat requests that explicitly select it.
+- `source: database` means the full administrator policy replaces **both**
+  defaults across restarts. Omitted entries receive 0%. The environment
+  owner allowlist still applies when `owner_allowlist_active` is true.
+- Each eligible new task is sampled once. For workforce, the smaller of its
+  own and the initiating entry's percentages applies. Follow-ups, idempotent
+  replays of accepted requests and recovery keep the stored version.
+
+Use `PUT /api/admin/execution-events/rollout` with the complete desired policy.
+For example, send this body for 1% SDK traffic and all chat and preview tasks:
+
+```json
+{"enabled": true, "percentages": {"sdk": 1, "web_chat": 100, "agent_preview": 100}}
+```
+
+To stop new V2 tasks, send `{"enabled": false}` to the same endpoint in
+each affected region. Keep V2-capable readers and workers running. To resume,
+send the full enabled policy again. A disabled override persists even when
+the environment changes. There is no implicit reset to extension defaults.
+
+Only the two input fields above are writable. Percentages are integers from
+0 to 100. Invalid input returns 422. On a 409 concurrent write, read the
+current policy and reconcile before retrying. Successful writes log
+`execution_event_rollout_updated` with actor ID, UTC time and both policies.
+
+Check `xagent.execution_event.rollout.decisions` by `site` and `storage`
+(`v1` or `v2`). These are pre-insert selections, including any rolled-back
+attempts. Use persisted task versions for committed counts. Verify telemetry
+on every host before the first live change.
 
 ## 1. Turning signals on
 
@@ -66,8 +104,9 @@ extension sets `prefer_execution_events=True`. The owner allowlist does not
 suppress this warning. The log names each enabled entry once and marks
 `web_chat (extension only)` when only an extension enables it.
 
-To clear the signal, enable telemetry export or disable both rollout sources,
-then restart the process. Existing V2 tasks may still resume after rollout is
+A process that started without either default or telemetry also flags its
+first V2 selection or V2 context setup after a live rollout. The signal is
+sticky. To clear it, enable telemetry export and restart the process. Existing V2 tasks may still resume after rollout is
 disabled, so keep telemetry enabled while those tasks can be resumed.
 
 ## 2. Existing signals by problem class

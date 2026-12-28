@@ -5,6 +5,7 @@ import contextvars
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -165,6 +166,9 @@ class _DAGStepRuntime:
         self, tool_call: dict[str, Any]
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
+
+    def tool_cache_batch(self) -> AbstractAsyncContextManager[None]:
+        return self.parent.tool_cache_batch()
 
     async def run_tool_call(
         self,

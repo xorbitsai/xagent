@@ -5,8 +5,8 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Coroutine, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, cast
@@ -552,6 +552,7 @@ class PatternRuntime:
         default_factory=AgentCacheSession, init=False, repr=False
     )
     _cache_pattern_count: int = field(default=0, init=False, repr=False)
+    _cache_tool_batches: int = field(default=0, init=False, repr=False)
     # Messages offered while the execution runs wait here for a safe point.
     # None means this execution does not take live input.
     live_input: LiveInputMailbox | None = None
@@ -560,11 +561,27 @@ class PatternRuntime:
         Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
     ) = field(default=None, init=False, repr=False)
 
+    @asynccontextmanager
+    async def tool_cache_batch(self) -> AsyncIterator[None]:
+        """Keep a tool wait across gaps between segments of one ReAct turn."""
+        self._cache_tool_batches += 1
+        try:
+            yield
+        finally:
+            self._cache_tool_batches -= 1
+            if not self._cache_tool_batches and not self._active_tool_tasks:
+                await self._sync_cache_phase()
+
     async def _sync_cache_phase(
         self,
         expected_wait_ms: int | None = None,
         wait_window_ms: tuple[int, int] | None = None,
     ) -> None:
+        # Only a real tool starts a wait. A model call always takes precedence.
+        if self._cache_tool_batches and not (
+            self._active_tool_tasks or self._active_llm_tasks
+        ):
+            return
         phase = (
             "waiting"
             if self._active_tool_tasks and not self._active_llm_tasks

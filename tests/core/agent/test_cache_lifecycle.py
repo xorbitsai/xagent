@@ -78,6 +78,120 @@ async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
     await asyncio.gather(run(10_000), run(20_000), run(None))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("timed", [False, True])
+async def test_react_keeps_one_wait_across_tool_segments(parallel, timed, monkeypatch):
+    from tests.core.agent.concurrency_harness import (
+        FakeTool,
+        make_react,
+        make_tool_call,
+    )
+    from xagent.core.agent import ExecutionContext
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    if timed:
+        hints.install_tool_waits({hints.tool_key("c"): (100, 250, 400)}, 60)
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+    first, last = asyncio.Event(), asyncio.Event()
+    waits = []
+
+    async def notify(update):
+        if update["phase"] == "waiting":
+            waits.append(update)
+            first.set()
+            if "wait_window_ms" in update:
+                last.set()
+
+    session.register(("server", "model"), notify)
+    pattern = make_react(parallel=parallel, max_concurrency=2)
+    tools = [
+        FakeTool("a", concurrency_safe=True, gate=first),
+        FakeTool("b", concurrency_safe=True),
+        FakeTool("c", concurrency_safe=True, gate=last if timed else None),
+    ]
+    pattern.pending_tool_calls = [make_tool_call(tool.name) for tool in tools]
+    checkpoints = []
+
+    async def checkpoint(status, **kwargs):
+        if status in ("after_tool", "after_tool_batch") and pattern.pending_tool_calls:
+            checkpoints.append((session.phase, session.revision))
+
+    runtime.checkpoint = checkpoint
+    context = ExecutionContext()
+    try:
+        async with asyncio.timeout(3):
+            await pattern._execute_pending_tool_calls(
+                context=context, tools=tools, llm=None, runtime=runtime
+            )
+        assert all(tool.calls == [{}] for tool in tools)
+        assert len(context.get_messages_by_role("tool")) == 3
+        assert checkpoints == [("waiting", 1)] * (1 if parallel else 2)
+        assert (session.phase, session.revision) == ("active", 3 if timed else 2)
+        assert [w["revision"] for w in waits] == ([1, 2] if timed else [1])
+        assert "expected_wait_ms" not in waits[0]
+        if timed:
+            assert waits[-1]["wait_window_ms"] == [100, 400]
+            assert waits[-1]["expected_wait_ms"] == 250
+    finally:
+        await runtime.finish_cache_session()
+        if session._publisher:
+            await session._publisher
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_react_tools_restores_cache_phase():
+    from tests.core.agent.concurrency_harness import (
+        FakeTool,
+        make_react,
+        make_tool_call,
+    )
+    from xagent.core.agent import ExecutionContext
+
+    runtime = PatternRuntime()
+    pattern = make_react()
+    tools = [FakeTool("a"), FakeTool("b")]
+    pattern.pending_tool_calls = [make_tool_call(tool.name) for tool in tools]
+
+    async def checkpoint(status, **kwargs):
+        if status == "after_tool":
+            assert runtime._cache_session.phase == "waiting"
+            raise asyncio.CancelledError
+
+    runtime.checkpoint = checkpoint
+    with pytest.raises(asyncio.CancelledError):
+        await pattern._execute_pending_tool_calls(
+            context=ExecutionContext(), tools=tools, llm=None, runtime=runtime
+        )
+    assert tools[0].calls == [{}] and not tools[1].calls
+    assert runtime._cache_session.phase == "active"
+    await runtime.run_tool_call(lambda: asyncio.sleep(0))
+    assert runtime._cache_session.phase == "active"
+
+
+@pytest.mark.asyncio
+async def test_model_call_inside_tool_batch_resumes_cache_immediately():
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+
+    async def chat(**kwargs):
+        assert session.phase == "active"
+        return "ok"
+
+    async with runtime.tool_cache_batch():
+        assert session.phase == "active"
+        await runtime.run_tool_call(lambda: asyncio.sleep(0))
+        assert session.phase == "waiting"
+        assert await runtime.run_llm_call(SimpleNamespace(chat=chat)) == "ok"
+        assert session.phase == "active"
+        await runtime.run_tool_call(lambda: asyncio.sleep(0))
+        assert session.phase == "waiting"
+    assert session.phase == "active"
+
+
 def test_only_trusted_tool_waits_are_used():
     from xagent.core.model.chat.cache_lifecycle import (
         tool_wait_hint,

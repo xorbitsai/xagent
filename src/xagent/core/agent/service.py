@@ -1163,6 +1163,7 @@ class AgentService:
             parent_tracer_identity,
             agent_call_stack_items,
             mcp_failure_policy_value,
+            _get_conf("get_disabled_builtin_mcp_operations", frozenset()),
         )
 
     def _execution_type(self) -> str:

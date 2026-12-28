@@ -69,6 +69,31 @@ def get_user_tool_allowlist(db: Session, user: Any) -> list[str] | None:
     return None
 
 
+# Hook signature: () -> frozenset[tuple[str, str]]
+# Returns the (builtin app id, raw operation name) pairs the current context
+# must not call. Values are a per-context snapshot, so the hook takes no
+# arguments. Application layers inject it via
+# set_disabled_builtin_mcp_operations_hook(); with none registered nothing is
+# blocked. Exceptions propagate on purpose: a failed read must never be taken
+# as "nothing blocked".
+_get_disabled_builtin_mcp_operations_hook: (
+    Callable[[], frozenset[tuple[str, str]]] | None
+) = None
+
+
+def set_disabled_builtin_mcp_operations_hook(
+    hook: Callable[[], frozenset[tuple[str, str]]] | None,
+) -> None:
+    global _get_disabled_builtin_mcp_operations_hook
+    _get_disabled_builtin_mcp_operations_hook = hook
+
+
+def get_disabled_builtin_mcp_operations() -> frozenset[tuple[str, str]]:
+    if _get_disabled_builtin_mcp_operations_hook is None:
+        return frozenset()
+    return _get_disabled_builtin_mcp_operations_hook()
+
+
 # ``set_connector_resolver_hook`` (re-exported above) registers the host's
 # connector resolver for ``find_app_connection``; the hook itself lives in core so
 # the tool has no web dependency. With none registered the tool is not offered.

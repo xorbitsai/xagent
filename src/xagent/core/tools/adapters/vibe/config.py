@@ -190,7 +190,12 @@ class MCPUnavailableSummary:
 
 @dataclass(frozen=True)
 class MCPToolLoadSummary:
-    """Immutable, public-safe outcome of one selected MCP setup attempt."""
+    """Immutable, public-safe outcome of one selected MCP setup attempt.
+
+    The counts describe the loader result before the host filters operations.
+    A cache hit replays the same summary even if the task's policy changed.
+    Counting hidden tools as load failures could trip the strict failure policy.
+    """
 
     requested_servers: tuple[str, ...] = ()
     loaded_servers: tuple[str, ...] = ()

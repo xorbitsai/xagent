@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import shlex
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping, cast
 
@@ -429,7 +429,10 @@ async def _start_and_list(
     """Start one built task config and list its tools, as a task would."""
     from ...core.tools.adapters.vibe import mcp_adapter
     from ...core.tools.adapters.vibe.factory import ToolFactory
-    from ...core.tools.adapters.vibe.mcp_tools import _apply_stdio_output_limit_env
+    from ...core.tools.adapters.vibe.mcp_tools import (
+        _apply_disabled_builtin_mcp_operations,
+        _apply_stdio_output_limit_env,
+    )
     from ...core.tools.adapters.vibe.sandboxed_tool.sandboxed_mcp_tool_helper import (
         should_sandbox_mcp_connection,
     )
@@ -466,6 +469,11 @@ async def _start_and_list(
             ConnectorToolsOutcome.FAILED_TO_START, reason="sandbox_unavailable"
         )
 
+    visible_tools = _apply_disabled_builtin_mcp_operations(
+        tool_config, [server_config], list(load_result.tools)
+    )
+    if len(visible_tools) != len(load_result.tools):
+        load_result = replace(load_result, tools=tuple(visible_tools))
     outcome, reason = _classify_load(load_result)
     return result(outcome, reason=reason, load_result=load_result)
 

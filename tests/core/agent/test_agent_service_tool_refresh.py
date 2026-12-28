@@ -841,3 +841,55 @@ async def test_tools_invalidated_in_every_build_stay_marked_for_a_rebuild(
 
     await service._ensure_tools_initialized()
     assert len(builds) == 6
+
+
+class ToggleDisabledBuiltinMCPConfig(AllowedToolsConfig):
+    disabled: frozenset[tuple[str, str]] = frozenset()
+
+    def get_disabled_builtin_mcp_operations(self) -> frozenset[tuple[str, str]]:
+        return self.disabled
+
+
+@pytest.mark.asyncio
+async def test_agent_service_refreshes_when_disabled_builtin_mcp_operations_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool_config = ToggleDisabledBuiltinMCPConfig()
+    builds: list[frozenset[tuple[str, str]]] = []
+
+    async def create_all_tools(config: Any) -> list[Any]:
+        assert config is tool_config
+        builds.append(tool_config.disabled)
+        return [NamedTool("disabled" if tool_config.disabled else "allowed")]
+
+    monkeypatch.setattr(
+        "xagent.core.tools.adapters.vibe.factory.ToolFactory.create_all_tools",
+        create_all_tools,
+    )
+    service = AgentService(
+        name="builtin-mcp-refresh-test",
+        id="builtin-mcp-refresh-test",
+        tool_config=tool_config,
+        enable_workspace=False,
+    )
+
+    await service._ensure_tools_initialized()
+    initial_signature = service._current_tool_policy_signature()
+    assert builds == [frozenset()]
+
+    disabled = frozenset({("notion", "search")})
+    tool_config.disabled = disabled
+    assert service._current_tool_policy_signature() != initial_signature
+
+    await service._ensure_tools_initialized()
+    assert builds == [frozenset(), disabled]
+    assert service.agent.tools == service.tools and service.tools[0].name == "disabled"
+
+    await service._ensure_tools_initialized()
+    assert len(builds) == 2
+
+    tool_config.disabled = frozenset()
+    assert service._current_tool_policy_signature() == initial_signature
+    await service._ensure_tools_initialized()
+    assert builds == [frozenset(), disabled, frozenset()]
+    assert service.agent.tools == service.tools and service.tools[0].name == "allowed"

@@ -226,6 +226,8 @@ def test_synthetic_config_uses_exact_lifecycle_fenced_adapter_inputs(
         **_credentials(),
         "XAGENT_MCP_CALLER_ID": str(USER_ID),
     }
+    assert config["builtin_app_id"] == APP_ID
+    assert "catalog_app_id" not in config
     assert "id" not in config
 
 
@@ -381,6 +383,9 @@ def test_production_adapter_resolves_credentials_from_storage_service(
     )
 
     assert len(result.configs) == 1
+    assert result.configs[0]["builtin_app_id"] == APP_ID
+    assert "catalog_app_id" not in result.configs[0]
+    assert "id" not in result.configs[0]
     assert result.configs[0]["config"]["env"] == {
         **_credentials(),
         "XAGENT_MCP_CALLER_ID": str(USER_ID),
@@ -1196,7 +1201,9 @@ async def test_web_loader_appends_synthetic_config_without_env_source_queries(
     assert [item["name"] for item in result] == [APP_ID]
     assert config.get_actor_mcp_stdio_catalog_ids() == {"posthog": APP_ID}
     assert not config.get_actor_mcp_stdio_session_identities()
+    assert result[0]["builtin_app_id"] == APP_ID
     assert "catalog_app_id" not in result[0]
+    assert "id" not in result[0]
     monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "false")
     await config._load_mcp_server_configs()
     assert config.get_actor_mcp_stdio_catalog_ids() == {}
@@ -1290,6 +1297,9 @@ def test_execution_scoped_chrome_requires_complete_execution_identity(
 
     assert missing.configs == ()
     assert len(present.configs) == 1
+    assert present.configs[0]["builtin_app_id"] == "chrome-devtools"
+    assert "catalog_app_id" not in present.configs[0]
+    assert "id" not in present.configs[0]
     assert "actor_stdio_session_identity" not in present.configs[0]
     assert json.loads(json.dumps(present.configs[0])) == present.configs[0]
     session_identity = dict(present.session_identities)["chrome-devtools"]
@@ -1331,6 +1341,9 @@ async def test_web_loader_keeps_chrome_identity_in_host_only_side_channel(
     result = await config._load_mcp_server_configs()
 
     assert len(result) == 1
+    assert result[0]["builtin_app_id"] == "chrome-devtools"
+    assert "catalog_app_id" not in result[0]
+    assert "id" not in result[0]
     assert "actor_stdio_session_identity" not in result[0]
     identities = config.get_actor_mcp_stdio_session_identities()
     assert identities["chrome-devtools"].connection.app_id == "chrome-devtools"

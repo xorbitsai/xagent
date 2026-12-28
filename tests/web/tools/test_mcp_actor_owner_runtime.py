@@ -187,6 +187,22 @@ def _add_remote_grant(
     owner: str,
     token: str,
 ) -> MCPOAuthGrant:
+    auth = getattr(server, "auth", None)
+    auth_config = dict(auth) if isinstance(auth, dict) else {}
+    issuer = str(auth_config.get("issuer") or "https://auth.example.com")
+    resource = str(
+        auth_config.get("resource")
+        or getattr(server, "url", None)
+        or "https://mcp.example.com/mcp"
+    )
+    scope = str(auth_config.get("scope") or "records.read")
+    client_id = str(auth_config.get("client_id") or "actor-client")
+    authorization_endpoint = str(
+        auth_config.get("authorization_endpoint") or f"{issuer.rstrip('/')}/authorize"
+    )
+    token_endpoint = str(
+        auth_config.get("token_endpoint") or f"{issuer.rstrip('/')}/token"
+    )
     client = (
         db.query(MCPOAuthClient)
         .filter(MCPOAuthClient.mcp_server_id == int(server.id))
@@ -195,10 +211,10 @@ def _add_remote_grant(
     if client is None:
         client = MCPOAuthClient(
             mcp_server_id=int(server.id),
-            issuer="https://auth.example.com",
-            authorization_endpoint="https://auth.example.com/authorize",
-            token_endpoint="https://auth.example.com/token",
-            client_id="actor-client",
+            issuer=issuer,
+            authorization_endpoint=authorization_endpoint,
+            token_endpoint=token_endpoint,
+            client_id=client_id,
             token_endpoint_auth_method="none",
             redirect_uri="https://xagent.example.com/api/mcp/oauth/callback",
         )
@@ -209,9 +225,9 @@ def _add_remote_grant(
         user_id=int(user.id),
         mcp_oauth_client_id=int(client.id),
         resource_owner_key=owner,
-        issuer="https://auth.example.com",
-        resource="https://mcp.example.com/mcp",
-        scope="records.read",
+        issuer=issuer,
+        resource=resource,
+        scope=scope,
         access_token=encrypt_value(token),
         status="active",
     )
@@ -402,6 +418,95 @@ def test_actor_remote_hubspot_row_created_by_catalog_connect_is_canonical(
     resolved = mcp_apps.classify_actor_remote_oauth_server(db_session.db, server)
 
     assert resolved is not None and resolved["id"] == "hubspot"
+
+
+@pytest.mark.asyncio
+async def test_actor_remote_hubspot_row_builds_builtin_config_without_inner_tag(
+    db_session, monkeypatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        "xagent.web.services.connector_identity.ensure_connector_identity",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setenv("XAGENT_HUBSPOT_MCP_CLIENT_ID", "hubspot-client")
+    monkeypatch.setenv("XAGENT_HUBSPOT_MCP_CLIENT_SECRET", "hubspot-secret")
+    app = get_builtin_public_mcp_app("hubspot")
+    assert app is not None
+    db_session.db.add(
+        PublicMCPApp(
+            app_id="hubspot",
+            name=app["name"],
+            description=app["description"],
+            transport=app["transport"],
+            provider_name=app["provider_name"],
+            category=app["category"],
+            oauth_scopes=app["oauth_scopes"],
+            launch_config=app["launch_config"],
+            is_visible_in_connector=True,
+        )
+    )
+    db_session.db.commit()
+    server, _ = mcp_api._ensure_catalog_mcp_oauth_server(db_session.db, "hubspot")
+    resolved = mcp_apps.classify_actor_remote_oauth_server(db_session.db, server)
+    assert resolved is not None and resolved["id"] == "hubspot"
+    db_session.db.add(
+        UserMCPServer(
+            user_id=db_session.user.id,
+            mcpserver_id=server.id,
+            is_owner=False,
+            is_active=True,
+        )
+    )
+    db_session.db.commit()
+    _add_remote_grant(
+        db_session.db,
+        db_session.user,
+        server,
+        owner=OWNER_A,
+        token="hubspot-actor-token",
+    )
+    _add_remote_grant(
+        db_session.db,
+        db_session.user,
+        server,
+        owner=f"xagent:user:{db_session.user.id}",
+        token="hubspot-workspace-token",
+    )
+
+    actor_config = await _config(db_session, policy=_policy())._build_mcp_server_config(
+        server=server,
+        user_env_by_id={},
+        shared_env_by_id={},
+        env_source_by_id={},
+        actor_catalog_app_info=resolved,
+        user_owned_remote=False,
+    )
+    ordinary_config = await _config(db_session, policy=None)._build_mcp_server_config(
+        server=server,
+        user_env_by_id={},
+        shared_env_by_id={},
+        env_source_by_id={},
+        user_owned_remote=False,
+    )
+    for config in (actor_config, ordinary_config):
+        assert config["transport"] != "unavailable"
+        assert config["builtin_app_id"] == "hubspot"
+        assert "builtin_app_id" not in config["config"]
+
+    custom_config = await _config(
+        db_session, policy=_policy()
+    )._build_mcp_server_config(
+        server=server,
+        user_env_by_id={},
+        shared_env_by_id={},
+        env_source_by_id={},
+        user_owned_remote=True,
+    )
+    assert custom_config["transport"] != "unavailable"
+    assert "builtin_app_id" not in custom_config
+    assert "builtin_app_id" not in custom_config["config"]
 
 
 def test_actor_remote_legacy_non_remote_unpersisted_row_remains_native(
@@ -2070,6 +2175,67 @@ async def test_actor_remote_oauth_row_storing_signed_uploads_is_unavailable(
     assert "actor-token" not in str(configs)
 
 
+@pytest.mark.asyncio
+async def test_disabled_gmail_operation_uses_the_loaded_connector(
+    db_session, monkeypatch
+) -> None:
+    """A disabled builtin operation follows the Gmail connector the runtime
+    actually loads: a connector added or renamed after the policy snapshot is
+    still filtered, and clearing the policy runs both operations."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter, mcp_tools
+    from xagent.web.services import tool_credentials
+
+    monkeypatch.setenv("XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED", "true")
+    monkeypatch.setenv("XAGENT_GMAIL_AUTH_BACKEND", "composio")
+    cfg = _config(db_session, policy=_policy())
+    monkeypatch.setattr(
+        tool_credentials,
+        "_get_disabled_builtin_mcp_operations_hook",
+        lambda: frozenset({("gmail", "gmail_send_messages")}),
+    )
+    assert cfg.get_disabled_builtin_mcp_operations()
+
+    _add_gmail_server_and_native_grant(db_session.db, db_session.user)
+
+    @asynccontextmanager
+    async def fake_session(connection):
+        yield SimpleNamespace(initialize=AsyncMock())
+
+    monkeypatch.setattr(mcp_adapter, "create_session", fake_session)
+    monkeypatch.setattr(
+        mcp_adapter,
+        "load_mcp_tools",
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    name=operation,
+                    description=operation,
+                    inputSchema={"type": "object", "properties": {}},
+                )
+                for operation in ("gmail_list_messages", "gmail_send_messages")
+            ]
+        ),
+    )
+
+    tools = await mcp_tools.create_mcp_tools(cfg)
+
+    assert [tool.adapter_operation_id for tool in tools] == ["gmail_list_messages"]
+
+    monkeypatch.setattr(
+        tool_credentials, "_get_disabled_builtin_mcp_operations_hook", None
+    )
+    tools = await mcp_tools.create_mcp_tools(cfg)
+
+    assert sorted(tool.adapter_operation_id for tool in tools) == [
+        "gmail_list_messages",
+        "gmail_send_messages",
+    ]
+
+
 def _add_gmail_server_and_native_grant(db: Session, user: User) -> None:
     """Toby's Gmail connector with a native (non-Composio) actor grant, the
     catalog row seeded as the current environment seeds it."""
@@ -2134,6 +2300,8 @@ async def test_a_native_actor_gmail_grant_runs_while_the_gate_is_open(
 
     assert len(configs) == 1
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "native-gmail-token"
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio
@@ -2166,6 +2334,8 @@ async def test_a_composio_actor_gmail_grant_is_not_held_back_by_the_gate(
     env = configs[0]["config"]["env"]
     assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_gmail"
     assert "GOOGLE_ACCESS_TOKEN" not in env
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio
@@ -2220,6 +2390,8 @@ async def test_a_web_gmail_grant_is_left_as_on_main(db_session, monkeypatch, swi
 
     assert len(configs) == 1
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "native-gmail-token"
+    assert configs[0]["builtin_app_id"] == "gmail"
+    assert "builtin_app_id" not in configs[0]["config"]
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,7 @@ from xagent.core.tools.adapters.vibe.mcp_adapter import (
     MCPLoadResult,
     MCPServerLoadFailure,
 )
+from xagent.core.tools.adapters.vibe.mcp_approval_gate import gate_mcp_tools
 from xagent.core.tools.adapters.vibe.mcp_tools import create_mcp_tools
 from xagent.core.tools.adapters.vibe.signed_upload import signed_upload_settings_error
 from xagent.core.utils.encryption import encrypt_env_dict, encrypt_value
@@ -548,6 +549,92 @@ async def test_a_supplied_config_skips_visibility_and_load(db_users, monkeypatch
     assert connections[server.name]["command"] == "python"
     assert connections[server.name]["args"] == ["-m", "custom_server", "--flag"]
     assert connections[server.name]["env"]["CUSTOM_SETTING"] == "on"
+
+
+def _gated_gmail_tools(server: MCPServer) -> tuple[Any, ...]:
+    def target(name: str, operation: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name,
+            source_server=server.name,
+            adapter_operation_id=operation,
+        )
+
+    return (
+        *gate_mcp_tools(
+            [target("read_messages", "gmail_read_messages")],
+            connection={"id": server.id},
+        ),
+        *gate_mcp_tools(
+            [target("send_message", "gmail_send_messages")],
+            connection={"id": server.id},
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_disabled_builtin_operations_filter_the_listed_tools(
+    db_users, monkeypatch
+):
+    db, user, _ = db_users
+    server = _connect_plain_stdio(db, user)
+    load_result = MCPLoadResult(
+        tools=_gated_gmail_tools(server),
+        loaded_servers=(server.name,),
+        failures=(),
+    )
+    loader = _Loader(load_result)
+    monkeypatch.setattr(LOADER, loader)
+    server_config = {
+        "id": server.id,
+        "name": server.name,
+        "builtin_app_id": "gmail",
+        "transport": "stdio",
+        "config": {
+            "command": "python",
+            "args": ["-m", "custom_server", "--flag"],
+            "env": {"CUSTOM_SETTING": "on"},
+        },
+    }
+    disabled: dict[str, frozenset[tuple[str, str]]] = {
+        "operations": frozenset(),
+    }
+    monkeypatch.setattr(
+        WebToolConfig,
+        "get_disabled_builtin_mcp_operations",
+        lambda _self: disabled["operations"],
+        raising=False,
+    )
+
+    unchanged = await list_connector_tools(
+        db,
+        user=user,
+        server_id=server.id,
+        name_prefix="mcp_",
+        server_config=server_config,
+    )
+
+    assert unchanged.outcome is ConnectorToolsOutcome.OK
+    assert unchanged.load_result is load_result
+    assert [tool.name for tool in unchanged.load_result.tools] == [
+        "read_messages",
+        "send_message",
+    ]
+
+    disabled["operations"] = frozenset({("gmail", "gmail_send_messages")})
+    filtered = await list_connector_tools(
+        db,
+        user=user,
+        server_id=server.id,
+        name_prefix="mcp_",
+        server_config=server_config,
+    )
+
+    assert filtered.outcome is ConnectorToolsOutcome.OK
+    assert filtered.load_result is not None
+    assert filtered.load_result is not load_result
+    assert [tool.name for tool in filtered.load_result.tools] == ["read_messages"]
+    assert filtered.load_result.loaded_servers == load_result.loaded_servers
+    assert filtered.load_result.failures == load_result.failures
 
 
 @pytest.mark.asyncio

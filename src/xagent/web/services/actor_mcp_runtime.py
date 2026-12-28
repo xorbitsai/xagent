@@ -506,6 +506,7 @@ def resolve_actor_mcp_stdio_configs(
         trusted_env = {**env, **fixed_runtime_env}
         config: dict[str, Any] = {
             "name": identity.app_id,
+            "builtin_app_id": identity.app_id,
             "transport": "stdio",
             "description": execution.get("name"),
             "config": {

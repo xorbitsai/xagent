@@ -6654,6 +6654,20 @@ class ReActPattern(AgentPattern):
                         f"control tool '{disabled_name}'."
                     ),
                 )
+        # Keep control tools (which can pause for input) outside grouped waits.
+        controls = self._control_tool_names()
+        group = len(self.pending_tool_calls) > 1 and all(
+            call.get("name") not in controls for call in self.pending_tool_calls
+        )
+        batch = getattr(runtime, "tool_cache_batch", nullcontext)
+        async with batch() if group else nullcontext():
+            return await self._run_tool_segments(
+                context=context, tools=tools, llm=llm, runtime=runtime
+            )
+
+    async def _run_tool_segments(
+        self, *, context: Any, tools: list[Any], llm: Any, runtime: PatternRuntime
+    ) -> dict[str, Any] | None:
         successful_tool_result = False
         while self.pending_tool_calls:
             interrupted = await self._interrupt_if_requested(

@@ -144,7 +144,15 @@ class AgentCacheSession:
         # A second tool makes a previously published single-tool wait unreliable.
         # Retract it with a new revision, even though the phase stays waiting.
         retract_wait = self._wait_deadline_ms is not None and expected_wait_ms is None
-        if self.phase == "finished" or (self.phase == phase and not retract_wait):
+        # The last serial tool can supply a duration for an untimed batch wait.
+        add_wait = (
+            phase == "waiting"
+            and self._wait_deadline_ms is None
+            and expected_wait_ms is not None
+        )
+        if self.phase == "finished" or (
+            self.phase == phase and not (retract_wait or add_wait)
+        ):
             return
         # Phase changes and manual overrides are shared. Only the recipients
         # of an automatic window advance their revision on its retraction.

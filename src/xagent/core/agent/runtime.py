@@ -5,8 +5,9 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Coroutine, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, cast
@@ -111,6 +112,10 @@ from .visualization import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Parallel tool tasks inherit their ReAct turn's scope. Sibling DAG steps
+# share a runtime and cache session, but must not inherit each other's waits.
+_tool_cache_batch: ContextVar[str | None] = ContextVar("tool_cache_batch", default=None)
 
 _VISUALIZATION_SOURCE_KEYS = (
     "tool_attempt_id",
@@ -560,6 +565,18 @@ class PatternRuntime:
         Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
     ) = field(default=None, init=False, repr=False)
 
+    @asynccontextmanager
+    async def tool_cache_batch(self) -> AsyncIterator[None]:
+        """Keep a tool wait across gaps between segments of one ReAct turn."""
+        session_id = self._cache_session.id
+        token = _tool_cache_batch.set(session_id)
+        try:
+            yield
+        finally:
+            _tool_cache_batch.reset(token)
+            if _tool_cache_batch.get() != session_id and not self._active_tool_tasks:
+                await self._sync_cache_phase()
+
     async def _sync_cache_phase(
         self,
         expected_wait_ms: int | None = None,
@@ -971,7 +988,16 @@ class PatternRuntime:
                 if sample and not sample.done:
                     sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_tool_tasks.discard(task)
-                await self._sync_cache_phase()
+                # Only bridge untimed gaps in this turn. A duration belongs to
+                # the tool that just finished, even while its batch is open.
+                keep_wait = (
+                    _tool_cache_batch.get() == self._cache_session.id
+                    and expected_wait_ms is None
+                    and not self._active_tool_tasks
+                    and not self._active_llm_tasks
+                )
+                if not keep_wait:
+                    await self._sync_cache_phase()
                 if wait_cancelled:
                     if stamp_tool_call is not None and tool_call is not None:
                         tool_call = stamp_tool_call(tool_call)

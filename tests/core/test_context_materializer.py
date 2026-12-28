@@ -1098,3 +1098,55 @@ async def test_chat_rejection_without_reducible_payload_is_not_retried(status, c
     with pytest.raises(Rejection):
         await runtime.run_llm_call(Model(), messages=computer_history()[:count])
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_rejected_reduced_request_is_not_retried_again(streaming):
+    class TooLarge(Exception):
+        status_code = 413
+
+    attempts = []
+
+    class Model(VisionLLM):
+        async def chat(self, **kwargs):
+            attempts.append(json.dumps(kwargs["messages"]).count("data:image/"))
+            raise TooLarge()
+
+        async def stream_chat(self, **kwargs):
+            yield StreamChunk(type=ChunkType.TOKEN, delta=await self.chat(**kwargs))
+
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
+    with pytest.raises(TooLarge):
+        await call(Model(), messages=computer_history())
+    assert attempts == [3, 1]
+
+
+@pytest.mark.asyncio
+async def test_new_input_preempts_frame_reduction_retry():
+    from unittest.mock import Mock
+
+    from xagent.core.agent.runtime import LLMCallPreempted
+
+    mailbox = Mock()
+    mailbox.pending.return_value = False
+    calls = []
+
+    class TooLarge(Exception):
+        status_code = 413
+
+    class Model(VisionLLM):
+        async def stream_chat(self, **kwargs):
+            calls.append(1)
+            mailbox.pending.return_value = True
+            yield StreamChunk(type=ChunkType.ERROR, content="rejected", raw=TooLarge())
+
+    runtime = PatternRuntime(
+        context_ref_resolver=RecordingResolver(), live_input=mailbox
+    )
+    with pytest.raises(LLMCallPreempted):
+        await runtime.run_streaming_llm_call(
+            Model(), messages=computer_history(), preemptible=True
+        )
+    assert calls == [1]

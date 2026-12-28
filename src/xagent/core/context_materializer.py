@@ -332,7 +332,11 @@ async def materialize_messages(
     resolver: ContextReferenceResolver | None,
     frame_parts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Materialize durable context refs without mutating persisted messages."""
+    """Materialize durable context refs without mutating persisted messages.
+
+    An optional frame_parts list collects the request's mutable image parts
+    in chronological order. A 413 retry can replace those parts in place.
+    """
 
     supports_vision = llm_supports_vision(llm)
     references_by_message = [
@@ -523,10 +527,15 @@ async def materialize_messages(
 
 
 def _is_computer_frame(reference: ContextReference) -> bool:
+    from .computer.schema import (
+        COMPUTER_FRAME_ID_METADATA_KEY,
+        COMPUTER_SESSION_ID_METADATA_KEY,
+    )
+
     return (
         reference.file_ref.get("internal") is True
-        and "computer_frame_id" in reference.metadata
-        and "computer_session_id" in reference.metadata
+        and COMPUTER_FRAME_ID_METADATA_KEY in reference.metadata
+        and COMPUTER_SESSION_ID_METADATA_KEY in reference.metadata
     )
 
 
@@ -556,6 +565,7 @@ async def materialize_llm_kwargs(
     resolver: ContextReferenceResolver | None,
     frame_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Collect request-local frame parts as described by materialize_messages."""
     messages = kwargs.get("messages")
     if not isinstance(messages, list):
         return kwargs

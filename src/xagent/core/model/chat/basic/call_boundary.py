@@ -198,6 +198,9 @@ class ProviderCallError(RuntimeError):
     budget (for example OpenRouter's 402 "fewer max_tokens"), so the same
     request with a smaller budget may succeed. See :func:`names_output_budget`.
 
+    ``payload_too_large`` preserves an explicit HTTP 413, including Xinference
+    rejection frames, without retaining the provider body.
+
     ``retry_vetoed`` is a text-free flag: the provider answered with
     ``x-should-retry: false`` and the retry predicate does not accept the
     failure, so ``code`` alone does not make it one to resume from later.
@@ -459,7 +462,10 @@ def is_payload_too_large(exc: BaseException) -> bool:
     """Preserve only an explicit HTTP 413 across the provider privacy boundary."""
     if isinstance(exc, (ProviderCallError, ProviderContextLengthError)):
         return exc.payload_too_large
-    return any(_http_status(cause) == 413 for cause in _chain(exc))
+    return any(
+        (_http_status(cause) or _xinference_stream_frame_status(cause)) == 413
+        for cause in _chain(exc)
+    )
 
 
 class _Failure(NamedTuple):

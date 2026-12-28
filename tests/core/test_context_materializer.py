@@ -983,6 +983,7 @@ async def test_only_explicit_payload_rejection_reduces_frames_for_one_call(
     assert await call(model, messages=messages) == "ok"
     assert [data.count("data:image/") for data in attempts] == [3, 1, 3]
     assert urls["frame-2"] in attempts[1]
+    assert attempts[1].count("[Earlier screenshot omitted after HTTP 413.]") == 2
     assert all(f"page {i}" in attempts[1] for i in range(3))
     assert attempts[0] == attempts[2]
 
@@ -1009,13 +1010,27 @@ async def test_no_stream_replay_after_first_chunk() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guarded", [True, False])
 @pytest.mark.parametrize("status", [413, 400])
-async def test_reject_first_chunk_only_retries_explicit_413(guarded, status):
+@pytest.mark.parametrize("source", ["botocore", "xinference", "chained_response"])
+async def test_reject_first_chunk_only_retries_explicit_413(guarded, status, source):
     from contextlib import nullcontext
+    from types import SimpleNamespace
 
     from xagent.core.model.chat.basic.call_boundary import guard_llm_calls
 
     class Rejection(Exception):
-        response = {"ResponseMetadata": {"HTTPStatusCode": status}}
+        pass
+
+    rejection = Rejection()
+    if source == "xinference":
+        rejection.type = "upstream_error"
+        rejection.code = "upstream_rejected"
+        rejection.body = {"status": status}
+    elif source == "chained_response":
+        cause = Rejection()
+        cause.response = SimpleNamespace(status_code=status)
+        rejection.__cause__ = cause
+    else:
+        rejection.response = {"ResponseMetadata": {"HTTPStatusCode": status}}
 
     attempts = []
 
@@ -1027,7 +1042,7 @@ async def test_reject_first_chunk_only_retries_explicit_413(guarded, status):
             attempts.append(json.dumps(kwargs["messages"]).count("data:image/"))
             if len(attempts) == 1:
                 yield StreamChunk(
-                    type=ChunkType.ERROR, content="rejected", raw=Rejection()
+                    type=ChunkType.ERROR, content="rejected", raw=rejection
                 )
             else:
                 yield StreamChunk(type=ChunkType.TOKEN, delta="ok")
@@ -1064,3 +1079,22 @@ async def test_stream_retry_requires_fresh_budget_admission(monkeypatch):
     )
     with pytest.raises(LLMCallInterrupted):
         await runtime.run_streaming_llm_call(Model(), messages=computer_history())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "count"), [(413, 1), (400, 3)])
+async def test_chat_rejection_without_reducible_payload_is_not_retried(status, count):
+    class Rejection(Exception):
+        status_code = status
+
+    calls = []
+
+    class Model(VisionLLM):
+        async def chat(self, **kwargs):
+            calls.append(kwargs)
+            raise Rejection()
+
+    runtime = PatternRuntime(context_ref_resolver=RecordingResolver())
+    with pytest.raises(Rejection):
+        await runtime.run_llm_call(Model(), messages=computer_history()[:count])
+    assert len(calls) == 1

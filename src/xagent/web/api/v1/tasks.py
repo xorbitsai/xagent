@@ -894,7 +894,7 @@ def _load_task_steps_version_snapshot(
                 task_id=int(task.id),
                 agent_id=int(task.agent_id),
                 max_event_id=display_horizon(db, task_id),
-                traces_expired_at=None,
+                traces_expired_at=_read_traces_expired_at(task_id, db),
                 storage_version=2,
             )
         max_event_id = (
@@ -925,13 +925,15 @@ def _load_task_steps_snapshot(
         task = _resolve_task_or_404(task_id, principal, db)
         if task.conversation_storage_version == 2:
             from ...services.task_event_display import load_event_display_snapshot
+            from ...services.task_execution_event_store import expired_trace_sequence
 
             view = load_event_display_snapshot(db, task_id)
+            floor = expired_trace_sequence(db, task_id)
             return _TaskStepsSnapshot(
                 task_id=int(task.id),
                 agent_id=int(task.agent_id),
                 max_event_id=view.horizon,
-                traces_expired_at=None,
+                traces_expired_at=_read_traces_expired_at(task_id, db),
                 storage_version=2,
                 events=tuple(
                     _TraceEventSnapshot(
@@ -946,6 +948,7 @@ def _load_task_steps_snapshot(
                     )
                     for event in view.events
                     if event["type"] == "trace_event"
+                    and event["execution_sequence"] > floor
                 ),
             )
         rows = (

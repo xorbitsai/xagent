@@ -7,8 +7,9 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Select
 
 from ..models.task import Task
 from ..models.task_execution_event import TaskExecutionEvent
@@ -122,6 +123,7 @@ def _append_task_execution_event_no_commit(
     if existing is not None:
         if (
             existing.kind == "recovery_state"
+            and "original_hash" in existing.payload
             and existing.payload.get("checkpoint_pruned") is True
         ):
             # A late commit retry must not resurrect a retired snapshot.
@@ -188,3 +190,19 @@ def load_task_execution_events(
     if through_sequence is not None:
         query = query.where(TaskExecutionEvent.sequence <= through_sequence)
     return list(db.scalars(query.order_by(TaskExecutionEvent.sequence).limit(limit)))
+
+
+def trace_expiry_query(task_id: int) -> Select[tuple[int]]:
+    """Read the task-wide boundary in the same statement as each display page."""
+    return (
+        select(func.coalesce(func.max(TaskExecutionEvent.sequence), 0))
+        .where(
+            TaskExecutionEvent.task_id == task_id,
+            TaskExecutionEvent.kind == "trace_expired",
+        )
+        .correlate(None)
+    )
+
+
+def expired_trace_sequence(db: Session, task_id: int) -> int:
+    return db.execute(trace_expiry_query(task_id)).scalar_one()

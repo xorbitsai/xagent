@@ -635,3 +635,16 @@ bound total payload loading. Before broad activation, stage 3.4 must set and
 validate explicit setup-memory/latency budgets or require the bounded-loading
 follow-up. This step does not activate V2, migrate old tasks, remove compatibility
 writes, or claim bounded history memory.
+
+### V2 trace retention
+
+Under the terminal task lock, trace expiry retires diagnostic payloads,
+checkpoint bodies and LLM archives. It preserves event identities, conversation
+messages, tool arguments and observations, summaries and business facts.
+Conversation expiry removes the remaining task history.
+
+The internal `trace_expired` event advances the cache horizon. Its sequence is
+an exclusive lower bound for subsequent step queries across all scopes, even
+when a new event has an older producer timestamp. Root transcript replay can
+still read earlier messages. Deploy readers that honor this boundary, including
+the SaaS admin trace reader, before enabling the V2 purge writer.

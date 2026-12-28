@@ -35,6 +35,7 @@ from xagent.web.services.task_execution_controller import (
     TaskControlState,
     apply_task_control_transition,
 )
+from xagent.web.services.task_execution_event_recovery import event_checkpoint_data
 from xagent.web.services.task_lease_service import acquire_task_lease
 from xagent.web.tracing import ExecutionEventTraceAdapter, create_task_tracer
 
@@ -119,7 +120,7 @@ async def test_factory_commits_recoverable_state_before_observers(canonical):
     with factory() as db:
         rows = facts(db, task_id)
         assert [e.kind for e in rows] == ["recovery_state", "input_applied"]
-        assert rows[0].payload["data"]["snapshot"] == payload
+        assert event_checkpoint_data(db, rows[0])["snapshot"] == payload
         assert rows[1].payload["recovery_event_id"] == rows[0].event_id
         assert db.query(TraceEvent).count() == 1
     observer.handle_event.assert_awaited_once()
@@ -292,7 +293,7 @@ async def test_real_react_loop_records_batch_before_tool_and_retains_identity(
             if row.kind == "recovery_state"
             and row.payload["data"]["snapshot"]["label"] == "after_llm"
         )
-        snapshot = state.payload["data"]["snapshot"]
+        snapshot = event_checkpoint_data(db, state)["snapshot"]
         saved_call = snapshot["pattern_state"]["pending_tool_calls"][0]
         assert state.sequence < tools[0].sequence < tools[1].sequence
         assert {row.tool_attempt_id for row in tools} == {saved_call["tool_attempt_id"]}
@@ -548,7 +549,7 @@ async def test_fact_and_checkpoint_projection_use_current_trace_database_runtime
             event = next(e for e in facts(db, task_id) if e.kind == "recovery_state")
             assert row.event_id == event.payload["protocol_event_id"]
             assert event.run_id == lease.run_id
-            assert event.payload["data"]["snapshot"] == payload
+            assert event_checkpoint_data(db, event)["snapshot"] == payload
     finally:
         await database_runtime.close()
         if source is not engine:
@@ -1048,7 +1049,10 @@ async def test_llm_projection_is_capped_while_fact_stays_complete(
     with factory() as db:
         fact = facts(db, task_id)[0]
         projection = db.query(TraceEvent).filter_by(task_id=task_id).one()
-        assert fact.payload["data"][field] == value
+        from xagent.web.services.execution_event_blob_storage import load_llm_data
+
+        assert load_llm_data(db, task_id, fact.payload)[field] == value
+        assert len(json.dumps(fact.payload["data"]).encode()) <= 50000
         assert len(json.dumps(projection.data).encode()) <= 50000
         assert projection.data["model"] == "test-model"
 

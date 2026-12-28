@@ -28,6 +28,7 @@ from xagent.web.models.task import Task
 from xagent.web.models.task import TraceEvent as StoredTraceEvent
 from xagent.web.models.task_execution_event import TaskExecutionEvent
 from xagent.web.services.chat_history_service import persist_user_message_no_commit
+from xagent.web.services.task_execution_event_recovery import event_checkpoint_data
 from xagent.web.services.task_execution_event_writer import append_fact_no_commit
 from xagent.web.tracing import ExecutionEventTraceAdapter, task_database_handler
 
@@ -253,12 +254,12 @@ async def test_applied_turns_survive_compaction_without_legacy_content(canonical
             assert accepting_state.sequence < application.sequence
             assert turn in {
                 message["metadata"]["turn_id"]
-                for message in accepting_state.payload["data"]["snapshot"]["context"][
-                    "messages"
-                ]
+                for message in event_checkpoint_data(db, accepting_state)["snapshot"][
+                    "context"
+                ]["messages"]
                 if message["role"] == "user"
             }
-        compacted = rows[-1].payload["data"]["snapshot"]["context"]
+        compacted = event_checkpoint_data(db, rows[-1])["snapshot"]["context"]
         restored = ExecutionContext.from_dict(compacted)
         assert [
             m.metadata.get("turn_id") for m in restored.messages if m.role == "user"
@@ -352,7 +353,7 @@ async def test_dag_facts_retain_adopted_plan_child_state_and_tool_result(
             and row.payload["data"]["snapshot"]["pattern_state"]["active_step_id"]
             == "calc"
         )
-        snapshot = state.payload["data"]["snapshot"]
+        snapshot = event_checkpoint_data(db, state)["snapshot"]
         restored = DAGPattern(lambda **_: pytest.fail("Must reuse adopted plan"))
         restored.load_state(snapshot["pattern_state"])
         assert [step.id for step in restored.plan.steps] == ["prepare", "calc"]

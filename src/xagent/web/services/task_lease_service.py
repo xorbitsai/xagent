@@ -372,8 +372,8 @@ class CheckpointRecoveryResolution:
     verdict ``RECOVERABLE`` -- its ``snapshot`` carries the context and
     pattern state -- and ``None`` for every other verdict. ``encoded`` marks
     a legacy ``trace_events`` payload, whose snapshot may still hold storage
-    refs (``decode_trace_event_data`` resolves them); a version-two
-    ``recovery_state`` payload is always inline. ``tool_attempt_id`` names
+    refs (``decode_trace_event_data`` resolves them); version-two recovery resolves its
+    own blobs before returning this verdict. ``tool_attempt_id`` names
     the attempt an ``UNKNOWN_TOOL_EFFECT`` verdict was reached on, when the
     read knew it (the first one found; an identifier only).
     """

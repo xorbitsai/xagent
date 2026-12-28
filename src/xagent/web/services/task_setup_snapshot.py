@@ -425,7 +425,7 @@ def load_task_reconstruction_snapshot_sync(
         )
         if event is None:
             return TaskReconstructionSnapshot()
-        data = event_checkpoint_data(event)
+        data = event_checkpoint_data(session, event)
         protocol_event_id = event.payload.get("protocol_event_id")
         if not isinstance(protocol_event_id, str) or not protocol_event_id:
             raise CheckpointCorruptError(

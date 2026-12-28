@@ -2450,3 +2450,25 @@ def test_checkpoint_read_for_missing_task_row_is_unavailable_not_refused(
     finally:
         clear_degradation(CHECKPOINT_LOAD_UNAVAILABLE)
         db.close()
+
+
+def test_prepared_checkpoint_preserves_trace_encoding_for_shared_writer():
+    from xagent.web.services.trace_message_storage import prepare_checkpoint_data
+
+    data = _checkpoint_data_with_large_fields(
+        "root", [{"role": "user", "content": "original"}]
+    )
+    data["snapshot"]["context"]["system_prompt"] = "s" * 1000
+    expected = copy.deepcopy(data)
+    with _session_factory()() as db:
+        task = _create_task(db)
+        prepared = prepare_checkpoint_data(task.id, data, use_v2=True, canonical=False)
+        encoded = encode_checkpoint_data_for_storage(
+            db, task_id=task.id, data=data, use_v2=True
+        )
+        assert data == expected
+        assert encoded == prepared.data
+        assert (
+            decode_trace_event_data(db, task_id=task.id, data=encoded, strict=True)
+            == expected
+        )

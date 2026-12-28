@@ -548,7 +548,7 @@ mixed-version aggregate tests also check that V2 compatibility rows are excluded
 | --- | --- | --- |
 | `task_chat_messages.id`, `task_id`, `user_id`, `role`, `turn_id`, `execution_event_id`, `delivery_status` and existing identity/timestamp metadata | Delivery inspection/transition in `chat_history_service`; START/command commit reconciliation; legacy integer watermark joins in event context/writer | 3.5-A replaces V2 delivery and identity joins before 3.5-B stops these projection writes. Content always comes from the event. |
 | `trace_events.id`, `event_id`, `task_id`, `build_id`, `event_type`, timestamps; `data.turn_id` identity and checkpoint-kind/execution/run JSON predicates | `trace_handlers` projection deduplication/pruning and task/interaction legacy anchor retention | 3.5-A removes the remaining compatibility-row anchor dependency; 3.5-B can then stop legacy Trace writes/pruning for V2. No selected `data` payload is allowed. |
-| `trace_message_blobs.message_hash/message_bytes`; `trace_checkpoint_blobs.blob_hash/blob_kind/blob_bytes` and task IDs | Existing checkpoint codec deduplicates compatibility writes | Keep while compatibility projections are written; stop with 3.5-B. Recovery does not fetch blob bodies in the current inline event format. |
+| `trace_message_blobs.message_hash/message_bytes`; `trace_checkpoint_blobs.blob_hash/blob_kind/blob_bytes` and task IDs | Existing checkpoint codec deduplicates compatibility writes | Keep while compatibility projections are written; stop with 3.5-B. V2 recovery reads only task-local execution blobs or historical inline snapshots. |
 | `tasks` owner, storage version, status/control/state version, run/runner/acquisition/lease fields, checkpoint pointers | Authorization, snapshot setup, scheduler/settlement and recovery fences | Business ownership remains authoritative; migrate only compatibility checkpoint pointers in 3.5-A. |
 | `task_execution_commands` status, target run, command identity/payload and attempt/claim fields | Durable input dispatch and START/reply retry | Preserve command ownership and CAS; do not replace them with historical event state. |
 | `task_interaction_requests` status/active slot, run, request/response payloads, responder/expiry and resume identity fields | Human-response validation, CAS and exact resume targeting | Request/response and CAS remain business state; remove the legacy `resume_trace_event_id` dependency before stopping compatibility writes. |
@@ -571,14 +571,24 @@ once and absent from prior model history.
 
 ### Retention and failure windows
 
-Current `recovery_state` events contain the inline snapshot, before the legacy
-checkpoint codec creates deduplicated blob references. The retention test writes
-three checkpoints with a one-row legacy limit, verifies all three recovery facts
-and compatibility blobs survive pruning, then removes the legacy checkpoints and
-blob caches and recovers the latest snapshot using only facts. This proves the
-current format; it does not establish garbage-collection rules for a future
-blob-referencing event format. Such a format must retain every referenced blob
-for at least the referencing event's lifetime before activation.
+New `recovery_state` facts use `checkpoint_encoding=refs-v1`. The shared
+checkpoint codec splits out messages, metadata, long system prompts and ledger
+records. References resolve only in `task_execution_blobs` for the same task.
+An absent encoding identifies an older inline event. Unknown formats and missing
+or mismatched content fail recovery. Never fall back to the compatibility tables.
+
+The task append lock covers blob lookup, insertion, the event, applied-input
+facts and the compatibility projection in one transaction. A deployment must
+install readers on all workers before writing this format. Keep V2 creation
+disabled until then. Existing V2 tasks still write events even when creation
+is disabled, so drain older workers before upgrading a fleet with V2 tasks.
+Once references exist, rolling back to an inline-only reader is unsafe.
+
+LLM events store the display projection under `data`. Fields changed by the
+Trace size limit are recoverable through `load_llm_data` using `llm_refs`.
+Lists are split per item. Unchanged fields remain inline. Task redaction and
+deletion remove the blobs along with the events. Never delete a blob while
+a retained fact references it.
 
 Existing recovery tests cover committed tool outcomes before checkpoint commit,
 unknown effects that must not execute again, stale leases, rejected restores,

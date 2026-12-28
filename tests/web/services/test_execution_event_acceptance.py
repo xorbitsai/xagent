@@ -812,3 +812,72 @@ def test_fixed_horizon_excludes_another_connection_commit_between_pages(
     assert appended
     with factory() as db:
         assert db.get(Task, tid).conversation_event_sequence == 106
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_blobs_shared_and_corruption_fails_closed(canonical):
+    from xagent.core.agent.checkpoint import (
+        CheckpointCorruptError,
+        TraceCheckpointStore,
+    )
+    from xagent.web.models.task_execution_event import (
+        TaskExecutionBlob,
+        TaskExecutionEvent,
+    )
+    from xagent.web.services.task_execution_event_recovery import event_checkpoint_data
+
+    factory, tid = canonical
+    store = TraceCheckpointStore(tracer_for(tid))
+    messages = []
+    for i in range(3):
+        messages.append({"role": "user", "content": f"{i}" + "x" * 4096})
+        await store.save(
+            {
+                "execution_id": str(tid),
+                "context": {"messages": list(messages)},
+                "pattern_state": {},
+                "label": str(i),
+            }
+        )
+    with factory() as db:
+        rows = (
+            db.query(TaskExecutionEvent)
+            .filter_by(kind="recovery_state")
+            .order_by(TaskExecutionEvent.sequence)
+            .all()
+        )
+        assert db.query(TaskExecutionBlob).filter_by(kind="message").count() == 3
+        assert len(rows) == 3
+        for n, event in enumerate(rows, 1):
+            assert "x" * 4096 not in str(event.payload)
+            assert (
+                event_checkpoint_data(db, event)["snapshot"]["context"]["messages"]
+                == messages[:n]
+            )
+        db.execute(sa.delete(TaskExecutionBlob))
+        with pytest.raises(CheckpointCorruptError):
+            event_checkpoint_data(db, rows[-1])
+
+
+def test_large_llm_prefix_shared_and_rollback(canonical):
+    from xagent.web.models.task_execution_event import TaskExecutionBlob
+    from xagent.web.services.execution_event_blob_storage import (
+        load_llm_data,
+        store_llm_fields,
+    )
+    from xagent.web.services.task_execution_event_store import (
+        lock_task_execution_events_no_commit,
+    )
+
+    factory, tid = canonical
+    with factory() as db:
+        lock_task_execution_events_no_commit(db, tid)
+        preview = {"messages": []}
+        prefix = {"role": "user", "content": "x" * 100000}
+        for text in ("one", "two"):
+            data = {"messages": [prefix, {"role": "assistant", "content": text}]}
+            refs = store_llm_fields(db, tid, data, preview)
+            assert load_llm_data(db, tid, {"data": preview, "llm_refs": refs}) == data
+        assert db.query(TaskExecutionBlob).count() == 3
+        db.rollback()
+        assert db.query(TaskExecutionBlob).count() == 0

@@ -125,6 +125,7 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # Appended for the same reason: given, a claim refused for a changed run
     # writes nothing and reports it, for the reply-resume caller.
     ("run_mismatch_out", None),
+    ("actor_resume_attempt_scope", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

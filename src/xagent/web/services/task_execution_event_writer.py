@@ -18,6 +18,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from ...core.agent.context.execution import (
     COMPACT_SUMMARY_METADATA_KEY,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     COMPACT_WATERMARK_METADATA_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
 )
@@ -25,6 +26,7 @@ from ..models.chat_message import TaskChatMessage
 from ..models.task import Task, TaskStatus
 from ..models.task_execution_event import TaskExecutionEvent
 from .task_execution_event_store import (
+    MAX_EXECUTION_EVENT_PAGE_SIZE,
     _append_task_execution_event_no_commit,
     append_task_execution_event_no_commit,
     lock_task_execution_events_no_commit,
@@ -386,8 +388,9 @@ def compact_transcript_event_watermark(
 ) -> dict[str, Any] | None:
     """Resolve a root summary's transcript boundary while its row still exists.
 
-    This positions only the transcript prefix, not all runtime/tool facts
-    before that sequence. Keep the legacy metadata unchanged for old readers.
+    Advance native coverage in the outgoing data to the last tool result
+    included in a successful summary. The return value positions only the
+    legacy transcript prefix.
 
     Every root V2 transcript row must reference its execution event. Bypassing
     the fact-backed writers breaks this invariant: an unresolved watermark
@@ -417,6 +420,40 @@ def compact_transcript_event_watermark(
         if anchor is None:
             raise ValueError("Native model context watermark has no root event")
     summary = data.get(COMPACT_SUMMARY_METADATA_KEY)
+    attempts = data.get(COMPACT_TOOL_ATTEMPTS_KEY)
+    if attempts and isinstance(summary, str) and summary.strip():
+        # The setup snapshot predates this turn and can be empty on turn one.
+        # A missing terminal fact cannot justify advancing its coverage.
+        outcome = None
+        for offset in range(0, len(attempts), MAX_EXECUTION_EVENT_PAGE_SIZE):
+            page = attempts[offset : offset + MAX_EXECUTION_EVENT_PAGE_SIZE]
+            candidate = db.execute(
+                select(TaskExecutionEvent.sequence, TaskExecutionEvent.event_id)
+                .where(
+                    TaskExecutionEvent.task_id == task_id,
+                    TaskExecutionEvent.scope_id == "root",
+                    TaskExecutionEvent.tool_attempt_id.in_(page),
+                    TaskExecutionEvent.kind.in_(
+                        ("tool_execution_end", "tool_execution_failed")
+                    ),
+                )
+                # Completion order can differ from backfill order. A resumed
+                # settlement also supersedes the initial waiting outcome.
+                .order_by(TaskExecutionEvent.sequence.desc())
+                .limit(1)
+            ).first()
+            if candidate is not None and (
+                outcome is None or candidate.sequence > outcome.sequence
+            ):
+                outcome = candidate
+        if outcome is not None and (
+            native is None or outcome.sequence > native["sequence"]
+        ):
+            data[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = {
+                "scope_id": "root",
+                "sequence": outcome.sequence,
+                "event_id": outcome.event_id,
+            }
     watermark = data.get(COMPACT_WATERMARK_METADATA_KEY)
     if (
         not isinstance(summary, str)

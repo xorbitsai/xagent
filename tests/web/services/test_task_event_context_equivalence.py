@@ -281,7 +281,7 @@ def test_tool_batches_across_the_summary_floor(canonical):
     assert tool_batches(result) == [["a", "b", "c"], ["s1"]]
 
 
-def test_tool_window_out_of_order_completion_and_more_than_nine_calls(canonical):
+def test_replay_keeps_all_batches_with_out_of_order_completions(canonical):
     factory, task_id = canonical
     with factory() as db:
         call(db, task_id, "first", "f1")
@@ -289,14 +289,23 @@ def test_tool_window_out_of_order_completion_and_more_than_nine_calls(canonical)
         summarize(db, task_id, "s", last_root(db, task_id))
         done(db, task_id, "first", "f2")
         done(db, task_id, "first", "f1")
+        # Sweep the shared semantics against the frozen reader before
+        # crossing its old count limit. Check the full projection beyond it.
+        db.commit()
+    sweep(factory, task_id)
+    with factory() as db:
         for batch in range(4):
             for index in range(3):
                 call(db, task_id, f"b{batch}", f"{batch}-{index}")
             for index in reversed(range(3)):
                 done(db, task_id, f"b{batch}", f"{batch}-{index}")
         db.commit()
-    result = messages(sweep(factory, task_id))
-    assert [len(batch) for batch in tool_batches(result)] == [3, 3, 3]
+    compare_live(factory, task_id)
+    with factory() as db:
+        result = task_event_context_service.load_task_event_context(
+            db, task_id
+        ).messages
+    assert [len(batch) for batch in tool_batches(result)] == [2, 3, 3, 3, 3]
 
 
 def test_multiple_summaries_pick_the_last_usable_coverage(canonical):
@@ -592,7 +601,7 @@ def test_control_tool_batch_across_the_floor(canonical):
 def sweep_live(factory, task_id):
     """``sweep`` against the full-history projection only.
 
-    The frozen oracle predates settlement facts that carry attempt identity.
+    The frozen oracle predates settlement identity and caps tool calls and images.
     """
     with factory() as db:
         top = db.get(Task, task_id).conversation_event_sequence
@@ -687,7 +696,7 @@ def test_message_cutoffs_match_turn_cutoffs(canonical):
         )
 
 
-def test_summary_refs_and_image_budget(canonical):
+def test_summary_refs_and_uncompacted_images_survive_replay(canonical):
     from xagent.core.agent.attachments import build_image_context_references
     from xagent.core.context_ref import CONTEXT_REFS_KEY
 
@@ -706,18 +715,19 @@ def test_summary_refs_and_image_budget(canonical):
         ]
         summarize(db, task_id, "s", last_root(db, task_id), summary_context_refs=refs)
         apply(db, task_id, "late")
-        for i in range(15):
+        for i in range(17):
             accept(db, task_id, str(i), "", attachments=[image(i)])
             apply(db, task_id, str(i))
         purge_legacy(db, task_id)
-    result = messages(sweep(factory, task_id))
+    result = messages(sweep_live(factory, task_id))
     references = [r for m in result for r in m.get(CONTEXT_REFS_KEY, [])]
-    # The late input applied after the floor and the 15 newer ones fill the
-    # budget; the summary's own references are the oldest and are dropped.
-    assert CONTEXT_REFS_KEY not in result[0]
+    # The summary replaces covered inputs, but the late input still applies.
+    assert result[0][CONTEXT_REFS_KEY] == refs
     assert [r["file_ref"]["file_id"] for r in references] == [
+        "image--1",
+        "image--2",
         "image--3",
-        *(f"image-{i}" for i in range(15)),
+        *(f"image-{i}" for i in range(17)),
     ]
 
 

@@ -1357,6 +1357,7 @@ export function ChatInput({
           />
         )}
         <form
+          data-widget-voice={voiceProvided ? "" : undefined}
           onSubmit={handleSubmit}
           className={cn(
             "relative flex flex-col overflow-hidden border-2 bg-card shadow-sm rounded-2xl",

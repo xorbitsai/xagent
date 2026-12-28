@@ -320,6 +320,7 @@ describe("ChatInput", () => {
     }
     const view = render(<Harness call={null} />)
     const button = screen.getByRole("button", { name: "voiceConversation.open" })
+    expect(button.closest("form")).toHaveAttribute("data-widget-voice")
     expect(button).toBeEnabled()
     fireEvent.click(button)
     expect(openVoice).toHaveBeenCalledOnce()

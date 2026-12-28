@@ -330,6 +330,7 @@ export default defineConfig({
       "src/components/settings/voice-settings.test.tsx",
       "src/components/settings/settings-dialog.test.tsx",
       "src/components/chat/voice-mode-button.test.tsx",
+      "src/components/chat/widget-voice-controls.test.tsx",
       "src/lib/voice-conversation.test.ts",
       "src/lib/voice-audio.test.ts",
       "src/lib/voice-vad.test.ts",

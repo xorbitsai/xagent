@@ -207,7 +207,7 @@ async def test_browser_observation_captures_screenshot_and_dom_elements(
         "height": 720,
         "device_pixel_ratio": 2.0,
     }
-    assert observation.elements[0].element_id == "dom-1"
+    assert observation.elements[0].element_id == f"dom-{observation.frame_id}-1"
     assert observation.elements[0].label == "Continue"
     assert observation.elements[0].surface is ComputerElementSurface.DOCUMENT
     assert store.calls[0]["image_bytes"] == b"browser-png"
@@ -227,6 +227,36 @@ def test_editable_check_descends_into_same_origin_frames() -> None:
 
 
 @pytest.mark.asyncio
+async def test_current_frame_rejects_target_copied_from_previous_frame(
+    browser_environment,
+) -> None:
+    environment, page, _store = browser_environment
+    first = await environment.observe()
+    old_target = first.elements[0].element_id
+    page.element_payload["elements"][0].update(label="Delete", text="Delete")
+    current = await environment.observe()
+
+    assert first.elements[0].label == "Continue"
+    assert current.elements[0].label == "Delete"
+    assert old_target != current.elements[0].element_id
+    with pytest.raises(ComputerTargetNotFoundError):
+        await environment.execute(
+            ComputerActionBatch(
+                session_id=environment.session_id,
+                expected_frame_id=current.frame_id,
+                actions=[
+                    ComputerAction(
+                        type=ComputerActionType.CLICK,
+                        target=ComputerTarget(element_id=old_target),
+                    )
+                ],
+            )
+        )
+    assert page.mouse.calls == []
+    assert environment.current_observation == current
+
+
+@pytest.mark.asyncio
 async def test_browser_actions_use_fresh_normalized_coordinates(
     browser_environment,
 ) -> None:
@@ -240,7 +270,7 @@ async def test_browser_actions_use_fresh_normalized_coordinates(
             actions=[
                 ComputerAction(
                     type=ComputerActionType.CLICK,
-                    target=ComputerTarget(element_id="dom-1"),
+                    target=ComputerTarget(element_id=first.elements[0].element_id),
                 )
             ],
         )

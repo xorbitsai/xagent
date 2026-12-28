@@ -31,16 +31,28 @@ export default function SayShapeRenderer({
     <div data-testid="sayshape-renderer" className="w-full min-w-0 max-w-full">
       <h2 className="mb-2 text-sm font-semibold text-foreground">{visualization.title}</h2>
       <div className="flex w-full min-w-0 flex-col gap-3">
-        {views.map((view, index) => (
-          <SayShape
-            key={`${view.type}-${index}`}
-            spec={view.spec}
-            data={view.data}
-            theme={sayShapeTheme}
-            options={SAYSHAPE_OPTIONS}
-            className="relative w-full min-w-0 overflow-hidden"
-          />
-        ))}
+        {views.map((view, index) => {
+          const key = `${view.type}-${index}`
+          const minWidth = view.type === "bar" ? view.minWidth : undefined
+          const chart = (
+            <SayShape
+              spec={view.spec}
+              data={view.data}
+              theme={sayShapeTheme}
+              options={SAYSHAPE_OPTIONS}
+              className="relative w-full min-w-0 overflow-hidden"
+              style={minWidth === undefined ? undefined : { minWidth }}
+            />
+          )
+          if (minWidth === undefined) {
+            return <React.Fragment key={key}>{chart}</React.Fragment>
+          }
+          return (
+            <div key={key} className="w-full min-w-0 max-w-full overflow-x-auto">
+              {chart}
+            </div>
+          )
+        })}
       </div>
     </div>
   )

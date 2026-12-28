@@ -319,6 +319,7 @@ export default defineConfig({
       "src/components/chat/ChatMessage.test.tsx",
       "src/components/chat/VisualizationBlock.test.tsx",
       "src/components/chat/SayShapeProvider.test.tsx",
+      "src/components/chat/SayShapeProvider.lazy.test.tsx",
       "src/components/chat/ChatStartScreen.test.tsx",
       "src/components/chat/TraceEventRenderer.test.tsx",
       "src/components/chat/trace-event-processing.test.ts",

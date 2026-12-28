@@ -9,23 +9,20 @@ type CapturedView = {
   spec: string
   data?: Readonly<Record<string, unknown>>
   theme?: unknown
+  style?: React.CSSProperties
 }
 
 const mock = vi.hoisted(() => ({
-  sdkLoaded: false,
   themeName: "dark",
   views: [] as CapturedView[],
 }))
 
-vi.mock("sayshape/react", () => {
-  mock.sdkLoaded = true
-  return {
-    SayShape: function SayShape(props: CapturedView) {
-      mock.views.push(props)
-      return null
-    },
-  }
-})
+vi.mock("sayshape/react", () => ({
+  SayShape: function SayShape(props: CapturedView) {
+    mock.views.push(props)
+    return null
+  },
+}))
 
 vi.mock("@/contexts/i18n-context", () => ({
   useI18n: () => ({
@@ -46,6 +43,26 @@ import { VisualizationBlock } from "./VisualizationBlock"
 const weekly = parseVisualization(weeklyFixture)
 if (!weekly) throw new Error("Invalid weekly fixture")
 
+const denseRows = Array.from({ length: 90 }, (_, index) => [
+  new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10),
+  (index % 9) + 1,
+])
+const denseNinety = parseVisualization({
+  id: "viz_dense_90",
+  version: 1,
+  title: "Ninety days",
+  columns: [
+    { key: "date", type: "date", label: "Date" },
+    { key: "filled", type: "integer", label: "Filled shifts" },
+  ],
+  rows: denseRows,
+  views: [
+    { type: "bar", x: "date", y: "filled" },
+    { type: "table" },
+  ],
+})
+if (!denseNinety) throw new Error("Invalid dense visualization")
+
 function blockTree(visualization: VisualizationV1) {
   return (
     <SayShapeProvider>
@@ -60,6 +77,12 @@ function chartView(): CapturedView {
   return view
 }
 
+function tableView(): CapturedView {
+  const view = mock.views.find((item) => item.spec.startsWith("table "))
+  if (!view) throw new Error("Table view was not rendered")
+  return view
+}
+
 describe("SayShapeProvider", () => {
   beforeEach(() => {
     mock.themeName = "dark"
@@ -71,18 +94,22 @@ describe("SayShapeProvider", () => {
     vi.restoreAllMocks()
   })
 
-  it("does not load the SDK until a visualization renders", () => {
-    render(<SayShapeProvider><span>shell</span></SayShapeProvider>)
-    expect(mock.sdkLoaded).toBe(false)
-  })
-
-  it("lazily renders weekly views across the 480px width breakpoint", async () => {
+  it("lazily renders weekly and dense views across width breakpoints", async () => {
     const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
     rect.mockReturnValue({ width: 375 } as DOMRect)
-    const { container } = render(blockTree(weekly))
+    const { container, rerender } = render(
+      <SayShapeProvider>
+        <span>shell</span>
+      </SayShapeProvider>,
+    )
+
+    expect(screen.getByText("shell")).toBeInTheDocument()
+    expect(screen.queryByTestId("sayshape-renderer")).toBeNull()
+    expect(mock.views).toHaveLength(0)
+
+    rerender(blockTree(weekly))
     expect(container.querySelector("[data-visualization-fallback]")).toBeInTheDocument()
     await screen.findByTestId("sayshape-renderer")
-    expect(mock.sdkLoaded).toBe(true)
     expect(mock.views).toHaveLength(2)
     expect(chartView().spec).toContain("kind=hbar")
     const rows = chartView().data?.rows as Array<{ c0: string; c1: number }>
@@ -100,6 +127,19 @@ describe("SayShapeProvider", () => {
     await screen.findByTestId("sayshape-renderer")
     expect(chartView().spec).toContain("kind=bar")
     expect(chartView().theme).toBe(lightTheme)
+
+    cleanup()
+    rect.mockReturnValue({ width: 320 } as DOMRect)
+    mock.themeName = "dark"
+    mock.views = []
+    const dense = render(blockTree(denseNinety))
+    await screen.findByTestId("sayshape-renderer")
+    expect(chartView().spec).toContain("kind=bar")
+    expect(chartView().style?.minWidth).toBe(504)
+    expect(tableView().style?.minWidth).toBeUndefined()
+    const scrollWrappers = dense.container.querySelectorAll(".overflow-x-auto")
+    expect(scrollWrappers).toHaveLength(1)
+    expect(scrollWrappers[0]).toHaveClass("w-full", "min-w-0", "max-w-full", "overflow-x-auto")
   })
 
   it("keeps the fallback for unsupported visualization versions", () => {

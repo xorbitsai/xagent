@@ -15,6 +15,7 @@ from tests.web.services.test_task_execution_event_writer import (
 )
 from xagent.core.agent.context import ExecutionContext
 from xagent.core.agent.context.execution import (
+    COMPACT_TOOL_ATTEMPTS_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
     TURN_CONTEXT_HEADER,
 )
@@ -1030,12 +1031,17 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
 @pytest.mark.parametrize("case", ["serial", "concurrent", "settled", "cancelled"])
 @pytest.mark.asyncio
 async def test_compact_covers_backfilled_result_but_not_later_work(
-    canonical, prior, case
+    canonical, prior, case, monkeypatch
 ):
     from tests.web.services.test_execution_event_read_contract import compact_event
     from xagent.core.agent.pattern.react.react import ReActPattern
     from xagent.web.tracing import ExecutionEventTraceAdapter
 
+    # Force the out-of-order siblings onto separate lookup pages.
+    monkeypatch.setattr(
+        "xagent.web.services.task_execution_event_writer.MAX_EXECUTION_EVENT_PAGE_SIZE",
+        1,
+    )
     factory, task_id = canonical
     context = ExecutionContext(execution_id="native")
     with factory() as db:
@@ -1076,6 +1082,9 @@ async def test_compact_covers_backfilled_result_but_not_later_work(
             pattern._backfill_result(sibling, "early", context)
         if case == "cancelled":
             pattern._cancel_tool_calls([sibling], context, reason="invalid question")
+        assert context.metadata[COMPACT_TOOL_ATTEMPTS_KEY] == (
+            ["a", "c"] if case == "concurrent" else ["a"]
+        )
         data = context.compact_with_llm_response({"content": "Finished a."}).metadata
         tool(db, task_id, "later", "b")
         tool(db, task_id, "later", "b", kind="tool_execution_end", result="new")

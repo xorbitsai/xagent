@@ -32,6 +32,7 @@ from xagent.core.agent.checkpoint import (
 from xagent.core.agent.context.execution import (
     COMPACT_THRESHOLD_SOURCE_CONTEXT_WINDOW,
     COMPACT_THRESHOLD_SOURCE_DEFAULT,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     TOOL_EVIDENCE_REMOVED_METADATA_KEY,
     TURN_CONTEXT_HEADER,
     context_checkpoint_gate,
@@ -3510,6 +3511,7 @@ def test_a_client_cannot_set_the_tool_evidence_marker(
     context = ContextManager().create_context(execution_id="exec-reserved-key")
     context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] = engine_value
     client_keys = {
+        COMPACT_TOOL_ATTEMPTS_KEY: ["forged"],
         TOOL_EVIDENCE_REMOVED_METADATA_KEY: client_value,
         "some_client_key": "kept",
     }
@@ -3521,6 +3523,7 @@ def test_a_client_cannot_set_the_tool_evidence_marker(
 
     runner._merge_context_metadata(context, metadata)
 
+    assert COMPACT_TOOL_ATTEMPTS_KEY not in context.metadata
     assert context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] is engine_value
     # Proves the merge actually ran; without it, the line above could pass
     # simply because nothing was merged at all.

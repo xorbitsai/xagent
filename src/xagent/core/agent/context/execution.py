@@ -2523,7 +2523,7 @@ class ExecutionContext:
             },
         )
         if attempts := self.metadata.get(COMPACT_TOOL_ATTEMPTS_KEY):
-            result.metadata[COMPACT_TOOL_ATTEMPTS_KEY] = list(attempts)
+            result.metadata[COMPACT_TOOL_ATTEMPTS_KEY] = list(dict.fromkeys(attempts))
         event_watermark = self.metadata.get(MODEL_CONTEXT_WATERMARK_METADATA_KEY)
         if event_watermark is not None:
             result.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = dict(

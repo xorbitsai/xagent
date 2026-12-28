@@ -79,6 +79,7 @@ from .context import ContextManager, ExecutionContext
 from .context.execution import (
     ACCEPTED_TURN_IDS_METADATA_KEY,
     COMPACT_THRESHOLD_SOURCE_DEFAULT,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
     TOOL_EVIDENCE_REMOVED_METADATA_KEY,
     context_checkpoint_gate,
@@ -167,6 +168,7 @@ _TRACED_TURN_IDS_METADATA_KEY = "_user_message_trace_turn_ids"
 # key reaches a context rebuilt from a checkpoint.
 RESERVED_ENGINE_METADATA_KEYS = frozenset(
     {
+        COMPACT_TOOL_ATTEMPTS_KEY,
         TOOL_EVIDENCE_REMOVED_METADATA_KEY,
         ACCEPTED_TURN_IDS_METADATA_KEY,
         _TRACED_TURN_IDS_METADATA_KEY,

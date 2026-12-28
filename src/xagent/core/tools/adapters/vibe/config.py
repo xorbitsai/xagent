@@ -571,6 +571,10 @@ class BaseToolConfig(ABC):
         """Whether explicit allowed agent IDs may cross the current user boundary."""
         return False
 
+    def get_visualization_enabled(self) -> bool:
+        """Whether the host opted this task into the visualization tool."""
+        return False
+
     def get_parent_task_id(self) -> Optional[str]:
         """Get parent task ID for delegated tool execution."""
         return None

@@ -9,6 +9,7 @@ from sqlalchemy import or_
 from ...core.agent.visualization import (
     VISUALIZATION_DISPLAY,
     VISUALIZATION_MESSAGE_TYPE,
+    VISUALIZATION_TOOL_NAME,
     visualization_metadata,
 )
 from ...core.tools.adapters.vibe.connector_runtime import (
@@ -128,6 +129,39 @@ PUBLIC_AUDIENCE_LLM_FIELDS = frozenset(
     }
 )
 
+VISUALIZATION_TOOL_INPUT_FIELDS = frozenset(
+    {
+        "args",
+        "tool_params",
+        "tool_args",
+        "arguments",
+        "assistant_content",
+    }
+)
+
+
+def _strip_visualization_tool_inputs(value: Any) -> Any:
+    if isinstance(value, dict):
+        if value.get("message_type") == VISUALIZATION_MESSAGE_TYPE:
+            return value
+        function = value.get("function")
+        function_name = function.get("name") if isinstance(function, dict) else None
+        is_visualization_tool = (
+            value.get("tool_name") == VISUALIZATION_TOOL_NAME
+            or value.get("name") == VISUALIZATION_TOOL_NAME
+            or function_name == VISUALIZATION_TOOL_NAME
+        )
+        return {
+            key: _strip_visualization_tool_inputs(item)
+            for key, item in value.items()
+            if not (is_visualization_tool and key in VISUALIZATION_TOOL_INPUT_FIELDS)
+        }
+    if isinstance(value, list):
+        return [_strip_visualization_tool_inputs(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_visualization_tool_inputs(item) for item in value)
+    return value
+
 
 def _is_llm_event_type(event_type: Any) -> bool:
     return isinstance(event_type, str) and (
@@ -154,7 +188,9 @@ def public_audience_frame(frame: Any) -> Any:
         return frame
     return {
         **frame,
-        "data": _public_audience_trace_data(frame.get("event_type"), frame.get("data")),
+        "data": _strip_visualization_tool_inputs(
+            _public_audience_trace_data(frame.get("event_type"), frame.get("data"))
+        ),
     }
 
 
@@ -295,6 +331,8 @@ def normalize_public_trace_event(
                     if key in result
                 }
             data = public_data
+
+    data = _strip_visualization_tool_inputs(data)
 
     if not is_public_workforce_delegation_summary(event_type, data):
         return event_type, data

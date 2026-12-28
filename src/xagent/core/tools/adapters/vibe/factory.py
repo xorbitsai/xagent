@@ -225,6 +225,7 @@ class ToolRegistry:
                 translate_json,
                 video_tool,
                 vision_tool,
+                visualization_tool,
                 workspace_file_tool,
             )
 

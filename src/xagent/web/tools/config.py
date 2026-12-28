@@ -2366,6 +2366,9 @@ class WebToolConfig(BaseToolConfig):
         # verdict for the task this config serves.
         mcp_team_member_grants_allowed: bool = False,
         allowed_model_ids: frozenset[str] | None = None,
+        # Trusted host opt-in, closed by default. Only an explicit ``True`` on
+        # a root task exposes ``show_visualization``.
+        visualization_enabled: bool = False,
     ):
         # Media model ids this task excludes; the getters drop them from the
         # kind's dict and re-pick an excluded default (see the filter helper).
@@ -2495,6 +2498,7 @@ class WebToolConfig(BaseToolConfig):
         self._enable_global_agent_tools = bool(enable_global_agent_tools)
         self._allow_cross_user_agent_ids = bool(allow_cross_user_agent_ids)
         self._parent_task_id = parent_task_id
+        self._visualization_enabled = visualization_enabled
         self._parent_tracer = parent_tracer
         self._agent_call_stack = list(agent_call_stack or [])
         # Already-resolved onboarding output-voice preference (see
@@ -3480,6 +3484,10 @@ class WebToolConfig(BaseToolConfig):
     def get_parent_task_id(self) -> Optional[str]:
         """Get parent task ID for delegated tool execution."""
         return self._parent_task_id
+
+    def get_visualization_enabled(self) -> bool:
+        """Whether this task exposes ``show_visualization``."""
+        return self._visualization_enabled is True and self._parent_task_id is None
 
     def get_parent_tracer(self) -> Optional[Any]:
         """Get parent tracer for delegated tool execution."""

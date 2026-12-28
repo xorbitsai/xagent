@@ -104,6 +104,7 @@ from .turn_stop import (
 from .visualization import (
     VISUALIZATION_DISPLAY,
     VISUALIZATION_MESSAGE_TYPE,
+    VISUALIZATION_TOOL_NAME,
     VisualizationSpec,
     VisualizationV1,
     visualization_fallback,
@@ -142,6 +143,10 @@ def _visualization_event_id(identity: tuple[str, str]) -> str:
     return str(
         uuid5(NAMESPACE_URL, json.dumps(["tool-visualization-event", *identity]))
     )
+
+
+def _is_visualization_tool_call(tool_call: Mapping[str, Any]) -> bool:
+    return tool_call.get("name") == VISUALIZATION_TOOL_NAME
 
 
 # Keys already warned about running compaction without a usable context
@@ -2127,9 +2132,10 @@ class PatternRuntime:
             add_tool_call_usage(1)
         except Exception:
             logger.debug("tool-call metering failed", exc_info=True)
+        is_visualization = _is_visualization_tool_call(tool_call)
         data = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
@@ -2139,9 +2145,10 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
-        assistant_content = tool_call.get("assistant_content")
-        if isinstance(assistant_content, str) and assistant_content.strip():
-            data["assistant_content"] = assistant_content.strip()
+        if not is_visualization:
+            assistant_content = tool_call.get("assistant_content")
+            if isinstance(assistant_content, str) and assistant_content.strip():
+                data["assistant_content"] = assistant_content.strip()
         turn_id = self._turn_id_from_payload(tool_call)
         if turn_id:
             data["turn_id"] = turn_id
@@ -2157,7 +2164,9 @@ class PatternRuntime:
         payload = {
             "name": f"tool.{tool_call['name']}",
             "execution_id": tool_call.get("id"),
-            "metadata": {"arguments": tool_call.get("args", {})},
+            "metadata": {
+                "arguments": {} if is_visualization else tool_call.get("args", {})
+            },
         }
         self.spans.append(payload)
         start_span = getattr(self.tracer, "start_span", None)
@@ -2166,10 +2175,11 @@ class PatternRuntime:
 
     async def on_tool_end(self, *, tool_call: dict[str, Any], result: Any) -> None:
         turn_id = self._turn_id_from_payload(tool_call)
+        is_visualization = _is_visualization_tool_call(tool_call)
         if tool_result_waits_for_user(result):
             data = {
                 "tool_name": tool_call.get("name"),
-                "tool_params": tool_call.get("args", {}),
+                "tool_params": {} if is_visualization else tool_call.get("args", {}),
                 "tool_call_id": tool_call.get("id"),
                 **{
                     key: tool_call[key]
@@ -2213,7 +2223,7 @@ class PatternRuntime:
 
         data = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
@@ -2314,9 +2324,10 @@ class PatternRuntime:
         """
 
         cancellation_reason = reason or "Tool execution interrupted"
+        is_visualization = _is_visualization_tool_call(tool_call)
         data: dict[str, Any] = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]

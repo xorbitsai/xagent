@@ -805,9 +805,10 @@ class _SpecByCategories(ToolSelectionSpec):
             # This runs ahead of any injection-only scoping too, so an
             # unconfigured workforce-manager spec also gets it. Most intrinsic
             # tools are read-only, but ``show_result_card`` writes a persisted
-            # assistant message; it still grants no new data access: a card is
-            # only accepted for a connector the run already called, so a spec
-            # that grants no connector tools can never produce one.
+            # assistant message and ``show_visualization`` is host-opted-in per
+            # task; neither grants new data access: a card is only accepted
+            # for a connector the run already called, so a spec that grants no
+            # connector tools can never produce one.
             if tool_name in INTRINSIC_TOOL_NAMES:
                 names.add(tool_name)
                 continue

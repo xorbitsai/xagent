@@ -212,12 +212,17 @@ from ...tool_access import (
     tool_access_fact,
 )
 from ...trace import TraceAction, TraceCategory, TraceEventType, TraceScope
+from ...visualization import (
+    VISUALIZATION_TOOL_NAME,
+    bind_visualization_context,
+)
 from ..base import (
     AgentPattern,
     PatternResult,
     append_user_message_preserving_turns,
     truncate_prompt_preview,
 )
+from ..delivery_tools import filter_tools_for_runtime
 from ..final_answer_stream import ReActFinalAnswerStreamer
 from ..partial_delivery import request_partial_delivery
 from .duplicate_write_guard import (
@@ -1080,6 +1085,7 @@ class ReActPattern(AgentPattern):
             )
         elif getattr(runtime, "execution_id", None) is None:
             setattr(runtime, "execution_id", getattr(context, "execution_id", None))
+        tools = filter_tools_for_runtime(tools, runtime)
 
         active_llm = llm or self.llm
         compact_llm = kwargs.get("compact_llm")
@@ -4758,7 +4764,22 @@ class ReActPattern(AgentPattern):
                     }
                 args: dict[str, Any] = {}
             else:
-                args = strip_nul_from_tool_arguments(coerced_args, tool_name=name)
+                cleaned_args = strip_nul_from_tool_arguments(
+                    coerced_args, tool_name=name
+                )
+                if name == VISUALIZATION_TOOL_NAME and cleaned_args is not coerced_args:
+                    if replacements is not None:
+                        replacements[index] = {
+                            "id": call_id or f"tool_call_{index}",
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": "{}",
+                            },
+                        }
+                    args = {}
+                else:
+                    args = cleaned_args
             entry: dict[str, Any] = {
                 "id": call_id or f"tool_call_{index}",
                 "invocation_id": uuid.uuid4().hex,
@@ -7793,6 +7814,7 @@ class ReActPattern(AgentPattern):
                         self._mcp_gate_execution_context(tool_call, context, runtime)
                     ),
                     self._bind_result_card_context(tool_call, tools, runtime),
+                    self._bind_visualization_context(tool_call, tools, runtime),
                     page_scope,
                 ):
                     # A single tool's duration cannot describe a whole batch.
@@ -8048,6 +8070,34 @@ class ReActPattern(AgentPattern):
                 issued_at=tool_call.get("issued_at"),
                 message_source=self._tool_message_source(tool_call),
             )
+        )
+
+    def _bind_visualization_context(
+        self, tool_call: dict[str, Any], tools: list[Any], runtime: PatternRuntime
+    ) -> AbstractContextManager[None]:
+        """Give a real ``show_visualization`` tool this runtime's delivery hook.
+
+        Bound separately from the result-card context: visualizations are not
+        scoped to invoked connectors, but they still require a runtime that
+        delivers messages and must only apply to the real tool instance.
+        """
+        if tool_call.get("name") != VISUALIZATION_TOOL_NAME:
+            return nullcontext()
+        if not getattr(runtime, "delivers_messages", False):
+            return nullcontext()
+        from ....tools.adapters.vibe.output_filter_wrapper import (
+            OutputFilteredToolWrapper,
+        )
+        from ....tools.adapters.vibe.visualization_tool import ShowVisualizationTool
+
+        tool = self._match_tool(str(tool_call["name"]), tools)
+        if isinstance(tool, OutputFilteredToolWrapper):
+            tool = tool._target
+        if not isinstance(tool, ShowVisualizationTool):
+            return nullcontext()
+        return bind_visualization_context(
+            send_visualization=runtime.send_visualization,
+            message_source=self._tool_message_source(tool_call),
         )
 
     def _with_runtime_turn_id(

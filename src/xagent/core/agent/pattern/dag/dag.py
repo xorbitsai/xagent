@@ -47,6 +47,7 @@ from ...runtime import (
 )
 from ...visualization import VisualizationSpec
 from ..base import AgentPattern, PatternResult, RequiredToolCallError
+from ..delivery_tools import filter_tools_for_runtime
 from ..final_answer_stream import FinalAnswerStreamSession, ToolCallStringFieldStreamer
 from ..partial_delivery import request_partial_delivery
 from ..react import ReActPattern, ReActReasoningMode
@@ -547,6 +548,7 @@ class DAGPattern(AgentPattern):
             runtime = PatternRuntime(
                 execution_id=getattr(context, "execution_id", None)
             )
+        tools = filter_tools_for_runtime(tools, runtime)
 
         if llm is None:
             self.status = "failed"

@@ -96,12 +96,14 @@ from ..services.task_deletion import purge_task_rows
 from ..services.task_event_display import project_event_message
 from ..services.task_interaction_read import get_pending_interaction_question
 from ..services.task_runtime import (
+    EXTENSION_AUTO_TOOL_CHOICE_KEY,
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
     TaskRuntimeExtensionError,
     agent_config_with_task_extension_bindings,
     create_task_extensions,
     get_task_runtime_public_metadata,
     sanitize_client_agent_config,
+    task_extension_defaults,
     validate_task_extension_requests,
 )
 from ..services.web_auto_resume_cancel import (
@@ -522,6 +524,16 @@ async def create_task(
             task_agent_config = task_agent_config or {}
             task_agent_config["is_preview"] = True
 
+        defaults = task_extension_defaults(runtime_extension_requests)
+        if (
+            defaults.auto_tool_choice
+            and (task_agent_config or {}).get("is_preview") is not True
+        ):
+            # Persist the preference once. A registry change must not alter
+            # existing tasks when a worker reconstructs their AgentService.
+            task_agent_config = task_agent_config or {}
+            task_agent_config[EXTENSION_AUTO_TOOL_CHOICE_KEY] = True
+
         task_execution_mode = request.execution_mode
         if not task_execution_mode:
             task_execution_mode = get_default_task_execution_mode(
@@ -561,6 +573,7 @@ async def create_task(
                     else "web_chat"
                 ),
                 owner_user_id=authenticated_user_id,
+                prefer_execution_events=defaults.execution_events,
             ),
         )
         selected_refs, connector_runtime_requirements = (

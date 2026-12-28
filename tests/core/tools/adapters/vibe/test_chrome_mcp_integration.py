@@ -241,8 +241,10 @@ async def test_chrome_runtime_bindings_reach_model_observation(monkeypatch):
     observation = ExecutionContext().add_tool_result(
         tool.name, result, tool_call_id="chrome-bound"
     )
-    assert "runtime_bound_arguments" in observation.content
-    assert "'pageId': 2" in observation.content
+    payload = json.loads(
+        observation.content.removeprefix(f"Tool {tool.name} returned: ")
+    )
+    assert payload["runtime_bound_arguments"] == {"pageId": 2}
 
 
 @pytest.mark.asyncio

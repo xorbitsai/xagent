@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import json
+import logging
 from collections import OrderedDict
 from hashlib import sha256
 from time import monotonic
@@ -23,6 +24,7 @@ from .network_policy import ModelNetworkPolicy
 from .public_http import create_public_model_aiohttp_session
 from .public_requests import Session
 
+logger = logging.getLogger(__name__)
 _ERROR_MESSAGE_LIMIT = 2000
 
 
@@ -171,8 +173,11 @@ class _ChatCapabilities(NamedTuple):
 # model description or raw credentials between agent runs.
 _DISCOVERY_TTL = 60.0
 _DISCOVERY_LIMIT = 512
+_REFRESH_RETRY_DELAY = 5.0
+_NO_HINTS = _ChatCapabilities(False, False, False)
 _DiscoveryKey = tuple[str, str, bytes]
-_Cache = OrderedDict[_DiscoveryKey, tuple[float, _ChatCapabilities]]
+# None marks a short refresh cooldown. Initial discovery always bypasses it.
+_Cache = OrderedDict[_DiscoveryKey, tuple[float, _ChatCapabilities | None]]
 _chat_caches: WeakKeyDictionary[asyncio.AbstractEventLoop, _Cache] = WeakKeyDictionary()
 # A contender holds the lock only while discovering. If the owner is cancelled
 # another client can retry with its own session and remaining deadline.
@@ -203,8 +208,7 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         self._cluster_authed = api_key is not None
         self._init_task = None
         self.timeout = aiohttp.ClientTimeout(total=1800)
-        self._cache_lifecycle_support: dict[str, bool] = {}
-        self._chat_priority_support: dict[str, bool] = {}
+        self._chat_support: dict[str, _ChatCapabilities] = {}
         self._session_loop = asyncio.get_running_loop()
         self.session = create_public_model_aiohttp_session(
             timeout=self.timeout, raise_for_status=_raise_for_api_error
@@ -214,47 +218,82 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
         handle = await super().get_model(model_uid)
         return await self._guard_model_handle(handle)
 
-    async def _chat_capabilities(self, model_uid: str) -> _ChatCapabilities:
+    async def _describe_chat_capabilities(self, model_uid: str) -> _ChatCapabilities:
+        description = await self.describe_model(model_uid)
+        if description.get("model_type") != "LLM" or "chat" not in description.get(
+            "model_ability", []
+        ):
+            raise ValueError(f"Model {model_uid} does not support chat")
+        return _ChatCapabilities(
+            description.get("supports_chat_session_affinity") is True,
+            description.get("supports_agent_cache_lifecycle") is True,
+            description.get("supports_chat_priority") is True,
+        )
+
+    async def _chat_capabilities(
+        self, model_uid: str, *, refresh_timeout: float | None = None
+    ) -> _ChatCapabilities:
         loop = asyncio.get_running_loop()
         key = native_provider_key(self.base_url, model_uid, self._api_key)
         cache = _chat_caches.setdefault(loop, OrderedDict())
-        async with _discoveries.setdefault((loop, key), asyncio.Lock()):
-            cached = cache.get(key)
-            if cached is not None and cached[0] > monotonic():
-                cache.move_to_end(key)
-                return cached[1]
+        lock = _discoveries.setdefault((loop, key), asyncio.Lock())
+        owns_lookup = False
+        try:
+            async with asyncio.timeout(refresh_timeout), lock:
+                cached = cache.get(key)
+                if cached is not None:
+                    expires, flags = cached
+                    if expires > monotonic() and (
+                        flags is not None or refresh_timeout is not None
+                    ):
+                        cache.move_to_end(key)
+                        return flags or _NO_HINTS
 
-            description = await self.describe_model(model_uid)
-            if description.get("model_type") != "LLM" or "chat" not in description.get(
-                "model_ability", []
-            ):
-                raise ValueError(f"Model {model_uid} does not support chat")
-            flags = _ChatCapabilities(
-                description.get("supports_chat_session_affinity") is True,
-                description.get("supports_agent_cache_lifecycle") is True,
-                description.get("supports_chat_priority") is True,
+                owns_lookup = True
+                flags = await self._describe_chat_capabilities(model_uid)
+                cache[key] = monotonic() + _DISCOVERY_TTL, flags
+        except Exception as exc:
+            if refresh_timeout is None:
+                raise
+            # Never let an optional refresh fail chat or overwrite a discovery
+            # still in progress when our lock wait timed out.
+            if not owns_lookup:
+                return _NO_HINTS
+            logger.debug(
+                "Xinference capability refresh failed (%s)", type(exc).__name__
             )
-            cache[key] = monotonic() + _DISCOVERY_TTL, flags
-            cache.move_to_end(key)
-            if len(cache) > _DISCOVERY_LIMIT:
-                cache.popitem(last=False)
-            return flags
+            cache[key] = monotonic() + _REFRESH_RETRY_DELAY, None
+            flags = _NO_HINTS
+        cache.move_to_end(key)
+        if len(cache) > _DISCOVERY_LIMIT:
+            cache.popitem(last=False)
+        return flags
+
+    async def get_chat_capabilities(
+        self, model_uid: str, *, refresh_timeout: float | None = None
+    ) -> _ChatCapabilities:
+        """Only an already validated handle can fall back to chat without hints."""
+        if model_uid not in self._chat_support:
+            refresh_timeout = None
+        flags = await self._chat_capabilities(
+            model_uid, refresh_timeout=refresh_timeout
+        )
+        self._chat_support[model_uid] = flags
+        return flags
 
     async def get_chat_model(self, model_uid: str) -> tuple[Any, bool]:
         """Reuse recent capabilities but always build a client-owned handle."""
-        flags = await self._chat_capabilities(model_uid)
-        self._cache_lifecycle_support[model_uid] = flags.lifecycle
-        self._chat_priority_support[model_uid] = flags.priority
+        flags = await self.get_chat_capabilities(model_uid)
         handle = AsyncRESTfulChatModelHandle(
             model_uid, self.base_url, auth_headers=self._headers
         )
         return await self._guard_model_handle(handle), flags.affinity
 
     def supports_agent_cache_lifecycle(self, model_uid: str) -> bool:
-        return self._cache_lifecycle_support.get(model_uid, False)
+        return self._chat_support.get(model_uid, _NO_HINTS).lifecycle
 
     def supports_chat_priority(self, model_uid: str) -> bool:
-        return self._chat_priority_support.get(model_uid, False)
+        return self._chat_support.get(model_uid, _NO_HINTS).priority
 
     async def update_cache_session(
         self, model_uid: str, session: dict[str, Any]

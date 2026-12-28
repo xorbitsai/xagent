@@ -20,7 +20,13 @@ lifecycle, session affinity and priority flags for 60 seconds. Concurrent
 lookups for the same endpoint, model and credential share a successful
 discovery. Each event loop keeps up to 512 entries and evicts the least
 recently used entry first. Clients keep their own HTTP sessions and model
-handles. Failed lookups are not cached.
+handles. After expiry, the next ordinary or streaming call checks all three
+flags again, even on a reused handle. Idle clients do no polling.
+
+Refreshes take at most 2.5 seconds or 10% of the shorter chat and first-token
+timeout, whichever is less. If discovery fails, existing handles continue
+without automatic hints and can retry after five seconds. New handles still
+require successful discovery and skip this cooldown.
 
 ### Automatic tool wait times
 

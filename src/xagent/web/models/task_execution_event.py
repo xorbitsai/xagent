@@ -44,7 +44,7 @@ class TaskExecutionEvent(Base):  # type: ignore
         ),
     )
 
-    id = Column(Integer, primary_key=True)
+    id = Column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True)
     event_id = Column(String(36), nullable=False)
     task_id = Column(
         Integer, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False
@@ -66,3 +66,17 @@ class TaskExecutionEvent(Base):  # type: ignore
     created_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class TaskExecutionBlob(Base):  # type: ignore
+    """Immutable content shared only within one task's execution history."""
+
+    __tablename__ = "task_execution_blobs"
+
+    task_id = Column(
+        Integer, ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind = Column(String(64), primary_key=True)
+    content_hash = Column(String(80), primary_key=True)
+    payload = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
+    payload_bytes = Column(BigInteger, nullable=False)

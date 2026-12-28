@@ -389,6 +389,7 @@ export default defineConfig({
       "src/lib/widget-session-history.test.ts",
       "src/lib/widget-session-upload.test.ts",
       "src/lib/widget-appearance.test.ts",
+      "src/lib/widget-voice-theme.test.tsx",
       "src/lib/client-errors.test.ts",
       "src/lib/send-failure-notice.test.ts",
     ],

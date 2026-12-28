@@ -347,13 +347,14 @@ export function VoiceOrb({ call, className }: { call: VoiceCall; className?: str
       style={{ ["--orb-spin" as string]: `${ORB_SPIN_SECONDS[call.phase] ?? 9}s` }}
     >
       {/* Halo */}
-      <div className="absolute -inset-[24%] rounded-full bg-[radial-gradient(circle,rgba(76,96,244,0.5)_36%,rgba(76,96,244,0)_72%)] blur-[14px]" />
+      <div className="absolute -inset-[24%] rounded-full blur-[14px]"
+        style={{ background: "radial-gradient(circle, var(--widget-voice-halo, rgba(76,96,244,0.5) 36%, rgba(76,96,244,0) 72%))" }} />
 
       {/* Ball: the shaded side, a little lighter where the light meets it */}
       <div
         className="absolute inset-0 overflow-hidden rounded-full"
         style={{
-          background: "radial-gradient(circle at 50% 50%, #5767e8 0%, #3f4dd6 58%, #2c37b7 100%)",
+          background: "radial-gradient(circle at 50% 50%, var(--widget-voice-ball, #5767e8 0%, #3f4dd6 58%, #2c37b7 100%))",
         }}
       >
         {/* Swings the lit disc round the ball. The disc is far larger than the
@@ -364,7 +365,7 @@ export function VoiceOrb({ call, className }: { call: VoiceCall; className?: str
               className="h-full w-full rounded-full"
               style={{
                 background:
-                  "radial-gradient(circle closest-side at 50% 50%, #ffffff 0%, #f6f7ff 62%, rgba(214,220,255,0.88) 76%, rgba(190,199,255,0.45) 89%, rgba(190,199,255,0) 100%)",
+                  "radial-gradient(circle closest-side at 50% 50%, var(--widget-voice-light, #ffffff 0%, #f6f7ff 62%, rgba(214,220,255,0.88) 76%, rgba(190,199,255,0.45) 89%, rgba(190,199,255,0) 100%))",
               }}
             />
           </div>

@@ -1,0 +1,101 @@
+/* Only provided calls use widget colours. Account calls share the same controls. */
+[data-widget-voice] [data-voice-action="start"]:enabled {
+  background-color: var(--widget-voice-accent, var(--agent-accent, hsl(var(--primary))));
+  color: var(--widget-voice-on-accent, hsl(var(--primary-foreground)));
+}
+
+/* Agent accents are darkened for white text by readableAccent. */
+[data-agent-accent] [data-widget-voice] [data-voice-action="start"]:enabled {
+  color: var(--widget-voice-on-accent, #fff);
+}
+
+[data-widget-voice] [data-voice-action="start"]:enabled:hover {
+  background-color: var(--widget-voice-accent, var(--agent-accent, hsl(var(--primary) / 0.9)));
+}
+
+[data-widget-voice] [data-voice-action="end"] {
+  background-color: var(--widget-voice-accent, hsl(var(--foreground)));
+  color: var(--widget-voice-on-accent, hsl(var(--background)));
+}
+
+/* The muted state retains its destructive styling. */
+[data-widget-voice] [data-voice-controls] button[aria-pressed="false"] {
+  background-color: var(--widget-voice-accent, hsl(var(--secondary)));
+  color: var(--widget-voice-on-accent, hsl(var(--muted-foreground)));
+}
+
+[data-widget-voice] [data-voice-controls] button[aria-pressed="false"]:hover {
+  color: var(--widget-voice-on-accent, hsl(var(--foreground)));
+}
+
+[data-widget-voice] [data-voice-action="retry"]:enabled {
+  border-color: var(--widget-voice-accent, hsl(var(--border)));
+}
+
+/* Wrap even without container query support. A narrow embed can sit on a
+   desktop viewport where the composer's sm: waveform width would still apply. */
+[data-widget-voice] [data-voice-controls] {
+  flex-wrap: wrap;
+}
+
+[data-widget-voice] [data-voice-controls] [role="status"] {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+[data-widget-voice] [data-voice-controls] [data-voice-action] {
+  height: auto;
+  min-height: 2.25rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+[data-widget-voice] [data-voice-copy] [role="alert"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Give captions a line of their own before they can collapse in older WebViews. */
+[data-widget-voice] [data-voice-controls="compact"] [data-voice-copy] {
+  flex-basis: 10rem;
+  max-height: 25vh;
+  max-height: 25dvh;
+  overflow-y: auto;
+}
+
+[data-widget-voice] [data-voice-controls="compact"] {
+  container: voice-bar / inline-size;
+}
+
+[data-widget-voice] [data-voice-controls] canvas {
+  min-width: 2rem;
+  max-width: 100%;
+}
+
+@container voice-bar (max-width: 32rem) {
+  [data-widget-voice] [data-voice-controls="compact"] [data-voice-copy] {
+    flex: 0 0 100%;
+  }
+
+  /* Touch users cannot hover to read a truncated caption or note. */
+  [data-voice-copy] p {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  [data-widget-voice] [data-voice-controls] button[data-voice-action],
+  [data-widget-voice] [data-voice-controls] button[aria-pressed] {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+
+  [data-voice-controls] [data-voice-action] {
+    padding-inline: 0.75rem;
+  }
+
+  [data-voice-controls] canvas {
+    flex: 1 1 2rem;
+    width: 0;
+  }
+}

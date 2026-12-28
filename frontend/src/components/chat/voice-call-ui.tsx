@@ -8,6 +8,7 @@ import { useI18n } from "@/contexts/i18n-context"
 import type { VoiceCall } from "@/hooks/use-voice-call"
 import type { VoicePhase } from "@/lib/voice-conversation"
 import { cn } from "@/lib/utils"
+import "./widget-voice-controls.css"
 
 /** "Talk" affordance: five bars of different heights, like a voice waveform. */
 export function VoiceWaveIcon({ className }: { className?: string }) {
@@ -184,7 +185,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
   }, [endCall])
 
   const text = shown || call.note || call.settingsLink ? (
-    <div className={cn("min-w-0 text-left text-[15px]", compact && "flex-1")}>
+    <div data-voice-copy="" className={cn("min-w-0 text-left text-[15px]", compact && "flex-1")}>
       {shown && (
         <p
           role={call.alert ? "alert" : undefined}
@@ -259,6 +260,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
       {failed && call.retryable && (
         <button
           type="button"
+          data-voice-action="retry"
           onClick={call.retry}
           disabled={call.retryDisabled}
           className="h-9 shrink-0 rounded-full border px-4 text-sm font-medium transition-colors hover:bg-secondary disabled:pointer-events-none disabled:opacity-50"
@@ -268,6 +270,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
       )}
       <button
         type="button"
+        data-voice-action="end"
         onClick={endCall}
         aria-label={t("voiceConversation.end")}
         className="h-9 shrink-0 rounded-full bg-foreground px-4 text-sm font-semibold text-background transition-opacity hover:opacity-85"
@@ -286,6 +289,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
         tabIndex={-1}
         className="flex min-h-[48px] w-full items-center gap-3 px-3 py-2 outline-none"
         data-voice-input="false"
+        data-voice-controls="compact"
         data-testid="voice-call-bar"
       >
         {text}
@@ -305,7 +309,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
       data-testid="voice-call-bar"
     >
       <div className="flex min-h-[64px] items-start px-4 pt-3.5">{text}</div>
-      <div className="flex items-center gap-3 px-3 pb-3">{controls}</div>
+      <div data-voice-controls="full" className="flex items-center gap-3 px-3 pb-3">{controls}</div>
     </div>
   )
 }

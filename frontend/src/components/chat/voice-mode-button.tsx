@@ -23,6 +23,7 @@ export function VoiceModeButton({ reason, disabled, disabledHint, iconOnly = fal
     <TooltipTrigger asChild>
       <span className="inline-flex" tabIndex={unavailable ? 0 : undefined} title={hint}>
         <Button type="button" variant={iconOnly ? "default" : "ghost"} size="sm" aria-label={t("voiceConversation.open")}
+          data-voice-action={iconOnly ? "start" : undefined}
           aria-describedby={described ? id : undefined} disabled={unavailable}
           // Icon-only is the composer's main action while nothing is typed: the
           // same size and shape as the send button it swaps with.

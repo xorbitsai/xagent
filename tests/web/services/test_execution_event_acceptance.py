@@ -501,6 +501,13 @@ async def test_checkpoint_pruning_preserves_event_recovery_and_blob_cache(
             .all()
         )
         assert len(events) == 3
+        from xagent.web.models.task_execution_event import TaskExecutionBlob
+
+        assert all(event.payload.get("checkpoint_pruned") for event in events[:-1])
+        assert db.query(TaskExecutionBlob).filter_by(kind="message").count() == 1
+        assert (
+            db.query(TaskExecutionBlob).filter_by(kind="context.metadata").count() == 1
+        )
         payloads = [event.payload for event in events]
         assert db.query(TraceMessageBlob).count() == 3
         assert db.query(TraceCheckpointBlob).count() > 0
@@ -881,3 +888,53 @@ def test_large_llm_prefix_shared_and_rollback(canonical):
         assert db.query(TaskExecutionBlob).count() == 3
         db.rollback()
         assert db.query(TaskExecutionBlob).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_pruned_checkpoint_retry_preserves_anchor_and_shared_blob(
+    canonical, monkeypatch
+):
+    from xagent.core.agent.checkpoint import TraceCheckpointStore
+    from xagent.web.models.task_execution_event import (
+        TaskExecutionBlob,
+        TaskExecutionEvent,
+    )
+    from xagent.web.services import trace_handlers
+    from xagent.web.services.task_execution_event_store import (
+        ExecutionEventConflict,
+        append_task_execution_event_no_commit,
+    )
+
+    factory, tid = canonical
+    monkeypatch.setattr(trace_handlers, "get_checkpoint_history_limit", lambda: 1)
+    store = TraceCheckpointStore(tracer_for(tid))
+    first = {"role": "user", "content": "shared", "metadata": {"turn_id": "turn-one"}}
+    await store.save({"execution_id": "a", "context": {"messages": [first]}})
+    with factory() as db:
+        original = db.query(TaskExecutionEvent).filter_by(kind="recovery_state").one()
+        saved = {
+            k: getattr(original, k)
+            for k in (
+                "scope_id",
+                "task_id",
+                "kind",
+                "payload",
+                "occurred_at",
+                "idempotency_key",
+                "turn_id",
+                "run_id",
+            )
+        }
+        first_id = original.event_id
+    await store.save({"execution_id": "b", "context": {"messages": [first]}})
+    await store.save({"execution_id": "a", "context": {"messages": []}})
+    with factory() as db:
+        replay = append_task_execution_event_no_commit(db, **saved)
+        assert replay.event_id == first_id
+        assert replay.payload["checkpoint_pruned"]
+        applied = db.query(TaskExecutionEvent).filter_by(kind="input_applied").one()
+        assert applied.payload["recovery_event_id"] == first_id
+        assert db.query(TaskExecutionBlob).count() == 1
+        with pytest.raises(ExecutionEventConflict):
+            append_task_execution_event_no_commit(db, **{**saved, "payload": {}})
+    assert (await store.load_latest_checkpoint("b"))["context"]["messages"] == [first]

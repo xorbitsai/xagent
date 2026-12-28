@@ -590,6 +590,13 @@ Lists are split per item. Unchanged fields remain inline. Task redaction and
 deletion remove the blobs along with the events. Never delete a blob while
 a retained fact references it.
 
+Checkpoint history maintenance runs after the writer commits. It retires
+reference bodies outside both the protected Trace window and the latest
+sequence window per scope, run and execution. Pruned events retain their
+identities and a digest for retry checks. Live references from any execution
+of the same task protect shared content. Historical inline snapshots are
+left untouched. Trace expiry by age is a separate policy.
+
 Existing recovery tests cover committed tool outcomes before checkpoint commit,
 unknown effects that must not execute again, stale leases, rejected restores,
 and independent child scopes. Acceptance tests add command/input transaction

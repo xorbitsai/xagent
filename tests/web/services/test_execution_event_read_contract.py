@@ -349,6 +349,7 @@ async def test_dag_facts_retain_adopted_plan_child_state_and_tool_result(
             row
             for row in rows
             if row.kind == "recovery_state"
+            and not row.payload.get("checkpoint_pruned")
             and row.payload["data"]["snapshot"]["label"] == "dag_after_llm"
             and row.payload["data"]["snapshot"]["pattern_state"]["active_step_id"]
             == "calc"

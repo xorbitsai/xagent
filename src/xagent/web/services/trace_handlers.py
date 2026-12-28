@@ -1261,7 +1261,6 @@ class DatabaseTraceHandler(BaseTraceHandler):
                         encoded = prepare_checkpoint_data(
                             self.task_id, data, use_v2=True, canonical=False
                         )
-                        store_checkpoint(db, self.task_id, encoded)
                         payload["data"] = encoded.data
                         payload["checkpoint_encoding"] = "refs-v1"
                     else:
@@ -1294,6 +1293,10 @@ class DatabaseTraceHandler(BaseTraceHandler):
                         stage_applied_inputs_no_commit,
                     )
 
+                    if fact.payload.get("checkpoint_pruned") is True:
+                        db.commit()
+                        return
+                    store_checkpoint(db, self.task_id, encoded)
                     stage_applied_inputs_no_commit(db, fact, snapshot=data["snapshot"])
                     # Reuse the exact same hashes for the independent compatibility
                     # rows. A fleet still writing the old Trace codec must retain it.
@@ -1623,6 +1626,10 @@ class DatabaseTraceHandler(BaseTraceHandler):
             ]
             if not stale_ids:
                 return
+            if self.authoritative:
+                from .execution_event_blob_storage import prune_checkpoint_bodies
+
+                prune_checkpoint_bodies(db, self.task_id, stale_ids, limit)
             # Chunk the IN clause: a backlog from previously-disabled pruning
             # can exceed SQLite's bind-parameter limit in one statement.
             for chunk in chunks(stale_ids, SQL_IN_CLAUSE_CHUNK_SIZE):

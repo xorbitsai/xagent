@@ -120,9 +120,22 @@ def _append_task_execution_event_no_commit(
         )
     ).first()
     if existing is not None:
-        if json.dumps(
-            existing.payload, sort_keys=True, allow_nan=False
-        ) != serialized_payload or any(
+        if (
+            existing.kind == "recovery_state"
+            and existing.payload.get("checkpoint_pruned") is True
+        ):
+            # A late commit retry must not resurrect a retired snapshot.
+            from .trace_message_storage import canonical_json_hash
+
+            same_payload = str(
+                existing.payload["original_hash"]
+            ) == canonical_json_hash(values["payload"])
+        else:
+            same_payload = (
+                json.dumps(existing.payload, sort_keys=True, allow_nan=False)
+                == serialized_payload
+            )
+        if not same_payload or any(
             getattr(existing, key) != value
             for key, value in values.items()
             if key != "payload"

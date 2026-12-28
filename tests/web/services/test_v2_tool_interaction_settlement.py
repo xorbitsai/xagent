@@ -334,7 +334,11 @@ async def test_settlement_commit_failure_stops_the_run_until_it_replays(
         rows = facts(db, task_id)
         assert _settlement_facts(rows) == []
         state = next(row for row in reversed(rows) if row.kind == "recovery_state")
-        pattern_state = state.payload["data"]["snapshot"]["pattern_state"]
+        from xagent.web.services.task_execution_event_recovery import (
+            event_checkpoint_data,
+        )
+
+        pattern_state = event_checkpoint_data(db, state)["snapshot"]["pattern_state"]
     # The delivery was checkpointed before its trace: nothing is left to
     # deliver, and the settled row still owes the trace.
     assert pattern_state["pending_tool_interaction_responses"] == []

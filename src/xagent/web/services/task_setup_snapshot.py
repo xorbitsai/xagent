@@ -419,6 +419,7 @@ def load_task_reconstruction_snapshot_sync(
                 TaskExecutionEvent.task_id == task_id,
                 TaskExecutionEvent.scope_id == "root",
                 TaskExecutionEvent.kind == "recovery_state",
+                TaskExecutionEvent.payload["checkpoint_pruned"].as_boolean().is_(None),
             )
             .order_by(TaskExecutionEvent.sequence.desc())
             .limit(1)

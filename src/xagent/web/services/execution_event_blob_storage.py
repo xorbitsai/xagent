@@ -78,9 +78,7 @@ def decode_checkpoint(
     db: Session, task_id: int, data: dict[str, Any]
 ) -> dict[str, Any]:
     """Always supply a lookup so the shared codec cannot fall back to Trace rows."""
-    messages, refs = _collect_trace_blob_refs(data)
-    refs.update(("message", digest) for digest in messages)
-    values = _load(db, task_id, refs)
+    values = _load(db, task_id, checkpoint_refs(data))
     lookup = TraceBlobLookup(
         {
             digest: value
@@ -151,3 +149,85 @@ def load_llm_data(db: Session, task_id: int, payload: dict[str, Any]) -> dict[st
             items.append(values[kind, digest])
         data[key] = items if kind == "llm.list" else items[0]
     return data
+
+
+def checkpoint_refs(data: dict[str, Any]) -> set[Ref]:
+    """References in a checkpoint never include the separate LLM archive."""
+    messages, refs = _collect_trace_blob_refs(data)
+    refs.update(("message", digest) for digest in messages)
+    return refs
+
+
+def prune_checkpoint_bodies(
+    db: Session, task_id: int, stale_trace_ids: list[int], limit: int
+) -> None:
+    """Retire only unprotected compatibility candidates also stale in event order.
+
+    Trace timestamps can disagree with append order. Rank by sequence per
+    scope/run/execution and preserve the newest window in *both* orders.
+    Keep event identities for input_applied and summary anchors. The caller
+    commits this maintenance transaction separately from the successful save.
+    """
+    from sqlalchemy import delete
+
+    from ...core.agent.checkpoint import checkpoint_execution_id
+    from ..models.task import TraceEvent
+    from ..models.task_execution_event import TaskExecutionEvent as Event
+    from .task_execution_event_store import lock_task_execution_events_no_commit
+
+    lock_task_execution_events_no_commit(db, task_id)
+    stale: set[str] = set()
+    for page in chunks(stale_trace_ids, 400):
+        stale.update(
+            db.scalars(
+                select(TraceEvent.event_id).where(
+                    TraceEvent.task_id == task_id, TraceEvent.id.in_(page)
+                )
+            )
+        )
+    # A blob may be shared with a different run or a delegated child. Walk
+    # reference manifests only, without loading the referenced messages.
+    live: set[Ref] = set()
+    retired: set[Ref] = set()
+    counts: dict[tuple[str, str | None, str], int] = {}
+    query = (
+        select(Event)
+        .where(
+            Event.task_id == task_id,
+            Event.kind == "recovery_state",
+            Event.payload["checkpoint_encoding"].as_string().is_not(None),
+        )
+        .order_by(Event.sequence.desc())
+        .execution_options(yield_per=100)
+    )
+    for event in db.scalars(query):
+        envelope = cast(dict[str, Any], event.payload)
+        if envelope["checkpoint_encoding"] != "refs-v1":
+            # Another writer owns this format. Do not guess its live set.
+            raise ValueError("Unknown checkpoint encoding during pruning")
+        data = envelope["data"]
+        partition = (
+            str(event.scope_id),
+            cast(str | None, event.run_id),
+            checkpoint_execution_id(data),
+        )
+        counts[partition] = counts.get(partition, 0) + 1
+        refs = checkpoint_refs(data)
+        if counts[partition] <= limit or envelope["protocol_event_id"] not in stale:
+            live.update(refs)
+            continue
+        retired.update(refs)
+        cast(Any, event).payload = {
+            "protocol_event_id": envelope["protocol_event_id"],
+            "checkpoint_pruned": True,
+            "original_hash": canonical_json_hash(envelope),
+        }
+    db.flush()
+    for batch in chunks(sorted(retired - live), 400):
+        db.execute(
+            delete(Blob)
+            .where(
+                Blob.task_id == task_id, tuple_(Blob.kind, Blob.content_hash).in_(batch)
+            )
+            .execution_options(synchronize_session=False)
+        )

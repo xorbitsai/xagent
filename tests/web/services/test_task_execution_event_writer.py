@@ -291,6 +291,7 @@ async def test_real_react_loop_records_batch_before_tool_and_retains_identity(
             row
             for row in rows
             if row.kind == "recovery_state"
+            and not row.payload.get("checkpoint_pruned")
             and row.payload["data"]["snapshot"]["label"] == "after_llm"
         )
         snapshot = event_checkpoint_data(db, state)["snapshot"]

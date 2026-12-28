@@ -184,6 +184,7 @@ def _read_event_checkpoint(
         TaskExecutionEvent.task_id == task_id,
         TaskExecutionEvent.scope_id == scope_id,
         TaskExecutionEvent.kind == "recovery_state",
+        TaskExecutionEvent.payload["checkpoint_pruned"].as_boolean().is_(None),
         TaskExecutionEvent.sequence <= horizon,
     )
     if filter_run:
@@ -437,6 +438,7 @@ def find_event_checkpoint_anchor(
             TaskExecutionEvent.task_id == task_id,
             TaskExecutionEvent.scope_id == "root",
             TaskExecutionEvent.kind == "recovery_state",
+            TaskExecutionEvent.payload["checkpoint_pruned"].as_boolean().is_(None),
             TaskExecutionEvent.run_id == run_id,
             TaskExecutionEvent.payload["protocol_event_id"].as_string()
             == protocol_event_id,

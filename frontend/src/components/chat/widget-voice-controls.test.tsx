@@ -1,7 +1,8 @@
 import React from "react"
 import { readFileSync } from "node:fs"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { parse, type Container } from "postcss"
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest"
 import type { VoiceCall } from "@/hooks/use-voice-call"
 import { VoiceCallBar } from "./voice-call-ui"
 import { VoiceModeButton } from "./voice-mode-button"
@@ -69,6 +70,34 @@ describe("widget voice controls", () => {
     expect(getComputedStyle(unmute).backgroundColor).not.toContain("--widget-voice-accent")
     fireEvent.click(end)
     expect(active.end).toHaveBeenCalledOnce()
+  })
+
+  it("declares the narrow layout relative to the compact voice bar", () => {
+    // jsdom does not evaluate container queries in computed styles.
+    const css = parse(styles.textContent!)
+    function declarations(scope: Container, selector: string) {
+      const values: Record<string, string> = {}
+      for (const rule of scope.nodes ?? []) {
+        if (rule.type !== "rule" || !rule.selectors.includes(selector)) continue
+        for (const node of rule.nodes) {
+          if (node.type === "decl") values[node.prop] = node.value
+        }
+      }
+      return values
+    }
+
+    const compact = '[data-widget-voice] [data-voice-controls="compact"]'
+    expect(declarations(css, compact).container).toBe("voice-bar / inline-size")
+    const narrow = css.nodes.find((node) =>
+      node.type === "atrule" && node.name === "container" && node.params === "voice-bar (max-width: 32rem)",
+    )
+    assert(narrow?.type === "atrule", "Missing 32rem voice-bar container query")
+    expect(declarations(narrow, `${compact} [data-voice-copy]`).flex).toBe("0 0 100%")
+    for (const attr of ["data-voice-action", "aria-pressed"]) {
+      expect(declarations(narrow, `[data-widget-voice] [data-voice-controls] button[${attr}]`))
+        .toMatchObject({ "min-height": "2.75rem", "min-width": "2.75rem" })
+    }
+    expect(declarations(narrow, "[data-voice-controls] canvas")).toMatchObject({ flex: "1 1 2rem", width: "0" })
   })
 
   it("wraps long errors and keeps retry separate from end", () => {

@@ -48,6 +48,8 @@ const BAR_VIEW_KEYS = ["type", "x", "y"] as const;
 const TABLE_VIEW_KEYS = ["type"] as const;
 
 const ISO_DATE_PATTERN = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
+const PYTHON_WHITESPACE_PATTERN =
+  /^[\t\n\r\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
 function readPlainObject(value: unknown): PlainRecord | undefined {
@@ -173,7 +175,7 @@ function countCodePoints(value: string): number {
 }
 
 function isNonBlankString(value: unknown, maxCodePoints?: number): value is string {
-  if (!isWellFormedString(value) || value.trim().length === 0) {
+  if (!isWellFormedString(value) || PYTHON_WHITESPACE_PATTERN.test(value)) {
     return false;
   }
   return maxCodePoints === undefined || countCodePoints(value) <= maxCodePoints;

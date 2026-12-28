@@ -25,19 +25,34 @@ export interface VisualizationBlockProps {
 interface VisualizationErrorBoundaryProps {
   fallback: React.ReactNode
   children: React.ReactNode
+  resetIdentity: unknown
 }
 
 interface VisualizationErrorBoundaryState {
   hasError: boolean
+  resetIdentity: unknown
 }
 
 class VisualizationErrorBoundary extends React.Component<
   VisualizationErrorBoundaryProps,
   VisualizationErrorBoundaryState
 > {
-  state: VisualizationErrorBoundaryState = { hasError: false }
+  constructor(props: VisualizationErrorBoundaryProps) {
+    super(props)
+    this.state = { hasError: false, resetIdentity: props.resetIdentity }
+  }
 
-  static getDerivedStateFromError(): VisualizationErrorBoundaryState {
+  static getDerivedStateFromProps(
+    props: VisualizationErrorBoundaryProps,
+    state: VisualizationErrorBoundaryState,
+  ): Partial<VisualizationErrorBoundaryState> | null {
+    if (props.resetIdentity !== state.resetIdentity) {
+      return { hasError: false, resetIdentity: props.resetIdentity }
+    }
+    return null
+  }
+
+  static getDerivedStateFromError(): Partial<VisualizationErrorBoundaryState> {
     return { hasError: true }
   }
 
@@ -138,7 +153,11 @@ export function VisualizationBlock({ visualization, content }: VisualizationBloc
     width > 0
   ) {
     body = (
-      <VisualizationErrorBoundary key={validatedVisualization.id} fallback={fallback}>
+      <VisualizationErrorBoundary
+        key={validatedVisualization.id}
+        resetIdentity={validatedVisualization}
+        fallback={fallback}
+      >
         <Suspense fallback={fallback}>
           <>
             <ValidatedVisualizationRenderer

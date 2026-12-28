@@ -587,6 +587,20 @@ export function TaskConversationPanel({
       lastMessageItem.status === "failed"
     )
 
+  // A visualization payload (including the null fallback marker) is visible
+  // content for the latest turn, so the turn does not render an empty process
+  // or virtual status beside it. It is not a final answer: waiting prompts and
+  // failure placeholders still render through the virtual message.
+  const latestTurnHasVisualization = useMemo(() => {
+    for (let i = messageItems.length - 1; i >= 0; i--) {
+      const item = messageItems[i]
+      if (item.isSystemNotice) continue
+      if (item.role === "user") return false
+      if (item.role === "assistant" && item.visualization !== undefined) return true
+    }
+    return false
+  }, [messageItems])
+
   const waitingPrompt = useMemo(
     () => findWaitingPrompt(state.currentTask, managerTraceEvents),
     [managerTraceEvents, state.currentTask]
@@ -968,8 +982,11 @@ export function TaskConversationPanel({
       if (boundaryBefore && groupTimestamp <= boundaryBefore.timestamp) {
         groupTimestamp = boundaryBefore.timestamp + 1
       }
+      const isVisitorStoppedGroup =
+        !!anchor && state.stoppedTurnAnchorIds.includes(anchor.id)
       const shouldShowEmptyStatus =
         !hasFinalAssistantMessage &&
+        (!latestTurnHasVisualization || isVisitorStoppedGroup) &&
         groupIndex === latestGroupIndex &&
         groupIndex >= userTurnCount &&
         startsAfterLatestCard
@@ -1001,8 +1018,6 @@ export function TaskConversationPanel({
       // process does not repeat it; when nothing follows (the group still
       // shows the empty status), the process keeps its "Interrupted" line,
       // since nothing else on screen says so.
-      const isVisitorStoppedGroup =
-        !!anchor && state.stoppedTurnAnchorIds.includes(anchor.id)
       const processStatus = isVisitorStoppedGroup
         ? "interrupted"
         : failedProviderGroup
@@ -1051,6 +1066,7 @@ export function TaskConversationPanel({
   }, [
     currentSnapshotWaitingCard,
     hasFinalAssistantMessage,
+    latestTurnHasVisualization,
     managerTraceEvents,
     messageItems,
     snapshotWaitingCards,
@@ -1101,7 +1117,7 @@ export function TaskConversationPanel({
   }, [timelineItems, state.currentTask?.status, state.stoppedTurnAnchorIds])
 
   const currentTurnTraceEvents = useMemo(() => {
-    if (managerTraceEvents.length === 0) {
+    if (latestTurnHasVisualization || managerTraceEvents.length === 0) {
       return []
     }
 
@@ -1116,7 +1132,7 @@ export function TaskConversationPanel({
       const eventTime = toTimestampMs(event?.timestamp)
       return getProcessGroupIndex(userTurnAnchors, eventTime) >= userTurnCount
     })
-  }, [managerTraceEvents, messageItems])
+  }, [latestTurnHasVisualization, managerTraceEvents, messageItems])
 
   const activeWaitingMessageId = useMemo(() => {
     if (state.currentTask?.status !== "waiting_for_user") {
@@ -1454,6 +1470,9 @@ export function TaskConversationPanel({
       state.currentTask?.status === "failed") &&
     !hasFinalAssistantMessage &&
     !(state.currentTask?.status === "failed" && lastTurnHasFailureReference) &&
+    (!latestTurnHasVisualization ||
+      state.currentTask?.status === "waiting_for_user" ||
+      state.currentTask?.status === "failed") &&
     !timelineItems.some((item) => item.showEmptyStatus)
   const virtualWaitingContent =
     state.currentTask?.status === "waiting_for_user" && !hasActiveWaitingConnectorCard

@@ -1340,6 +1340,115 @@ describe("TaskConversationPanel", () => {
     expect(screen.getAllByTestId("chat-message")).toHaveLength(3)
   })
 
+  describe("latest-turn visualization", () => {
+    const visualization = {
+      version: 1, id: "counts", title: "Counts",
+      columns: [{ key: "n", label: "N", type: "integer" }],
+      rows: [[1]], views: [{ type: "table" }],
+    }
+    const toolTrace: PanelTraceEvent = {
+      event_id: "trace-1",
+      event_type: "tool_execution_start",
+      timestamp: 1500,
+      data: { tool_name: "web_search" },
+    }
+    const task = (status = "completed", extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+      id: "42", title: "Task", description: "Task", status,
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+      ...extra,
+    })
+    const messages = (visualizationValue: unknown = visualization): Array<Record<string, unknown>> => [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      { id: "msg-viz", role: "assistant", content: "Counts", timestamp: "2000", visualization: visualizationValue },
+    ]
+
+    beforeEach(() => {
+      appState.messages = messages()
+      appState.traceEvents = [toolTrace]
+      appState.currentTask = task()
+      appState.isHistoryLoading = false
+    })
+
+    it.each([
+      ["visualization payload", visualization],
+      ["null fallback marker", null],
+    ])("does not show an empty process status beside a latest-turn %s", (_label, visualizationValue) => {
+      appState.messages = messages(visualizationValue)
+      render(<TaskConversationPanel mode="page" />)
+
+      const processRow = screen
+        .getAllByTestId("chat-message")
+        .find((message) => message.getAttribute("data-trace-count") === "1")
+      expect(processRow).toBeDefined()
+      expect(processRow).toHaveAttribute("data-show-empty-status", "false")
+      expect(processRow).toHaveAttribute("data-task-status", "")
+      expect(screen.getByText("Counts")).toBeInTheDocument()
+    })
+
+    it.each([
+      ["running", true],
+      ["paused", false],
+    ] as const)("does not show a virtual status or duplicate trace beside a latest-turn visualization (%s)", (status, isProcessing) => {
+      appState.currentTask = task(status)
+      appState.isProcessing = isProcessing
+      render(<TaskConversationPanel mode="page" />)
+
+      const rendered = screen.getAllByTestId("chat-message")
+      const traceRows = rendered.filter((message) => message.getAttribute("data-trace-count") === "1")
+      expect(traceRows).toHaveLength(1)
+      expect(traceRows[0]).toHaveAttribute("data-show-empty-status", "false")
+      expect(traceRows[0]).toHaveAttribute("data-task-status", "")
+      expect(rendered.some((message) => message.getAttribute("data-task-status") === status)).toBe(false)
+    })
+
+    it("does not let an earlier turn's visualization hide the latest turn's empty process status", () => {
+      appState.messages = [
+        { id: "msg-user-1", role: "user", content: "First", timestamp: "1000" },
+        { id: "msg-viz-1", role: "assistant", content: "Counts", timestamp: "1500", visualization },
+        { id: "msg-user-2", role: "user", content: "Second", timestamp: "2000" },
+      ]
+      appState.traceEvents = [{ ...toolTrace, event_id: "trace-latest", timestamp: 2500 }]
+      appState.currentTask = task("running")
+      appState.isProcessing = true
+      render(<TaskConversationPanel mode="page" />)
+
+      const processRow = screen
+        .getAllByTestId("chat-message")
+        .find((message) => message.getAttribute("data-trace-count") === "1")
+      expect(processRow).toHaveAttribute("data-show-empty-status", "true")
+      expect(processRow).toHaveAttribute("data-task-status", "running")
+    })
+
+    it("keeps a waiting prompt visible beside a latest-turn visualization and its trace", () => {
+      appState.currentTask = task("waiting_for_user", {
+        waitingQuestion: "Which dataset should I use?",
+      })
+      render(<TaskConversationPanel mode="embedded-preview" />)
+
+      expect(screen.getByText("Which dataset should I use?")).toBeInTheDocument()
+      const traceRows = screen
+        .getAllByTestId("chat-message")
+        .filter((message) => message.getAttribute("data-trace-count") === "1")
+      expect(traceRows).toHaveLength(1)
+    })
+
+    it("keeps the failed state for a latest-turn visualization with a failed trace", () => {
+      appState.messages = messages(null)
+      appState.traceEvents = [
+        { event_id: "start", event_type: "task_start", timestamp: 1500, data: {} },
+        { event_id: "fail", event_type: "task_failed", timestamp: 1600, data: { error: "boom" } },
+      ]
+      appState.currentTask = { id: "42", title: "Task", status: "failed" }
+      render(<TaskConversationPanel mode="page" />)
+
+      const failedRows = screen
+        .getAllByTestId("chat-message")
+        .filter((message) => message.getAttribute("data-failure-task-id") === "42")
+      expect(failedRows).toHaveLength(1)
+      expect(failedRows[0]).toHaveAttribute("data-process-status", "failed")
+    })
+  })
+
   it("renders waiting-for-user prompts from normal task state", () => {
     appState.messages = []
     appState.traceEvents = []

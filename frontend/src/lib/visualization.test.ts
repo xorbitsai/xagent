@@ -185,6 +185,26 @@ describe("parseVisualization", () => {
     ).not.toBeUndefined();
   });
 
+  it("matches Python str.strip() blank detection for U+0085 and U+FEFF", () => {
+    const valid = createWeeklyVisualization();
+    const withColumn = (overrides: { key?: string; label?: string }) => ({
+      ...valid,
+      columns: [{ key: "value", label: "Value", type: "string", ...overrides }],
+      rows: [["cell"]],
+      views: [{ type: "table" }],
+    });
+
+    expect(parseVisualization({ ...valid, id: "\u0085" })).toBeUndefined();
+    expect(parseVisualization({ ...valid, title: "\u0085" })).toBeUndefined();
+    expect(parseVisualization(withColumn({ key: "\u0085" }))).toBeUndefined();
+    expect(parseVisualization(withColumn({ label: "\u0085" }))).toBeUndefined();
+
+    expect(parseVisualization({ ...valid, id: "\uFEFF" })).not.toBeUndefined();
+    expect(parseVisualization({ ...valid, title: "\uFEFF" })).not.toBeUndefined();
+    expect(parseVisualization(withColumn({ key: "\uFEFF" }))).not.toBeUndefined();
+    expect(parseVisualization(withColumn({ label: "\uFEFF" }))).not.toBeUndefined();
+  });
+
   it("validates rectangular row bounds, cell unions, and typed cell values", () => {
     const valid = createWeeklyVisualization();
 

@@ -364,6 +364,73 @@ describe("VisualizationBlock", () => {
     expect(container.querySelector("[data-visualization-fallback]")).toBeNull()
   })
 
+  it("resets the error fallback when the renderer changes with the same visualization id", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ width: 375 } as DOMRect)
+    const preventUncaughtError = (event: ErrorEvent) => event.preventDefault()
+    window.addEventListener("error", preventUncaughtError)
+
+    function ErroringRenderer(): never {
+      throw new Error("renderer failed")
+    }
+
+    const { container, rerender } = renderBlock({ renderer: ErroringRenderer })
+
+    expect(container.querySelector("[data-visualization-fallback]")).toBeInTheDocument()
+    expect(screen.queryByTestId("visualization-renderer")).toBeNull()
+
+    rerender(
+      <VisualizationRendererContext.Provider value={FakeRenderer}>
+        <VisualizationBlock visualization={baseVisualization} content="raw **fallback**" />
+      </VisualizationRendererContext.Provider>,
+    )
+
+    window.removeEventListener("error", preventUncaughtError)
+    expect(await screen.findByTestId("visualization-renderer")).toBeInTheDocument()
+    expect(lastRendererProps().visualization.id).toBe(baseVisualization.id)
+    expect(lastRendererProps().width).toBe(375)
+    expect(container.querySelector("[data-visualization-fallback]")).toBeNull()
+  })
+
+  it("resets the error fallback when the validated visualization changes with the same id", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ width: 375 } as DOMRect)
+    const preventUncaughtError = (event: ErrorEvent) => event.preventDefault()
+    window.addEventListener("error", preventUncaughtError)
+
+    function TitleSensitiveRenderer(props: VisualizationRendererProps) {
+      if (props.visualization.title === "Broken") {
+        throw new Error("renderer failed")
+      }
+      return <FakeRenderer {...props} />
+    }
+
+    const { container, rerender } = renderBlock({
+      visualization: { ...baseVisualization, title: "Broken" },
+      renderer: TitleSensitiveRenderer,
+    })
+
+    expect(container.querySelector("[data-visualization-fallback]")).toBeInTheDocument()
+    expect(screen.queryByTestId("visualization-renderer")).toBeNull()
+
+    rerender(
+      <VisualizationRendererContext.Provider value={TitleSensitiveRenderer}>
+        <VisualizationBlock
+          visualization={{ ...baseVisualization, title: "Fixed" }}
+          content="raw **fallback**"
+        />
+      </VisualizationRendererContext.Provider>,
+    )
+
+    window.removeEventListener("error", preventUncaughtError)
+    expect(await screen.findByTestId("visualization-renderer")).toBeInTheDocument()
+    expect(lastRendererProps().visualization).toMatchObject({
+      id: baseVisualization.id,
+      title: "Fixed",
+    })
+    expect(container.querySelector("[data-visualization-fallback]")).toBeNull()
+  })
+
   it("renders with the default theme when the host has no theme provider", () => {
     themeMock.available = false
     renderBlock()

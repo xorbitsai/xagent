@@ -401,6 +401,11 @@ def register_task_extension(
 ) -> None:
     """Register one process-wide task runtime provider.
 
+    Providers may set optional attributes to literal True. For newly bound
+    web chat tasks, prefer_execution_events opts into eligible V2 storage
+    and prefer_auto_tool_choice defaults tool selection to auto. Explicit
+    Agent settings take precedence. Existing tasks keep their stored defaults.
+
     Registration is deliberately not idempotent: re-registering a name raises
     so a second provider cannot silently shadow the first. Replacing a live
     provider is an ``unregister_task_extension`` followed by a fresh register.

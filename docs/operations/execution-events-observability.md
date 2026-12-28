@@ -60,14 +60,15 @@ at the end of its per-minute `runtime diagnostics` line (`degradations=`, `-`
 when none).
 
 `execution_events_unobserved` is set at startup, in the web process and in each
-worker, when `XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES` enables at least one entry
-(independent of `XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS`) but that process is
-not exporting runtime telemetry; the process also logs a WARNING naming the
-entries. V2 tasks would then run without the metrics in this document. It is
-never cleared at runtime. To resolve it, enable runtime telemetry export on that
-process, or remove the entries and restart. Limitation: after the entries are
-removed the signal disappears, although existing V2 tasks may still be
-continued, so keep telemetry enabled for as long as V2 tasks can be resumed.
+worker, when runtime telemetry export is off and either the environment variable
+`XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES` enables an entry or a registered
+extension sets `prefer_execution_events=True`. The owner allowlist does not
+suppress this warning. The log names each enabled entry once and marks
+`web_chat (extension only)` when only an extension enables it.
+
+To clear the signal, enable telemetry export or disable both rollout sources,
+then restart the process. Existing V2 tasks may still resume after rollout is
+disabled, so keep telemetry enabled while those tasks can be resumed.
 
 ## 2. Existing signals by problem class
 

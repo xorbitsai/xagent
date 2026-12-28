@@ -158,7 +158,9 @@ def test_unobserved_silent_when_no_entries(caplog):
     assert EXECUTION_EVENTS_UNOBSERVED not in ops_signals.active_degradations()
 
 
-def test_unobserved_warns_for_extension_only_rollout(monkeypatch, caplog):
+@pytest.mark.parametrize("entries", ["", "web_chat"])
+@pytest.mark.parametrize("started", [False, True])
+def test_extension_rollout_telemetry(monkeypatch, caplog, entries, started):
     from types import SimpleNamespace
 
     from xagent.web.services import task_runtime
@@ -167,7 +169,15 @@ def test_unobserved_warns_for_extension_only_rollout(monkeypatch, caplog):
     monkeypatch.setattr(
         task_runtime, "_registered_extension_items", lambda: (("test", provider),)
     )
+    monkeypatch.setenv(ENTRIES, entries)
     with caplog.at_level(logging.WARNING, logger=csr.logger.name):
-        csr.report_unobserved_execution_events(telemetry_started=False)
-    assert "web_chat (extension only)" in caplog.text
-    assert EXECUTION_EVENTS_UNOBSERVED in ops_signals.active_degradations()
+        csr.report_unobserved_execution_events(telemetry_started=started)
+    if started:
+        assert caplog.text == ""
+        assert EXECUTION_EVENTS_UNOBSERVED not in ops_signals.active_degradations()
+    else:
+        entry = entries or "web_chat (extension only)"
+        assert caplog.text.count("web_chat") == 1
+        assert ops_signals.active_degradations()[EXECUTION_EVENTS_UNOBSERVED] == (
+            f"entries={[entry]}"
+        )

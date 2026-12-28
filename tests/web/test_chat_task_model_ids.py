@@ -2927,3 +2927,10 @@ def test_extension_defaults_preserve_plain_chat_and_explicit_task_choice():
         )
         == "required"
     )
+    assert (
+        resolve_task_tool_choice(
+            {"tool_choice": "auto"},
+            {EXTENSION_AUTO_TOOL_CHOICE_KEY: True, "tool_choice": "required"},
+        )
+        == "auto"
+    )

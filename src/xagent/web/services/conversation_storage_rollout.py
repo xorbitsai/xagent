@@ -134,7 +134,8 @@ def new_task_conversation_storage_version(
 
     ``entry`` names the creation site. ``via`` is the initiating entry for
     composite creations (a workforce run started from a widget); when given it
-    must be enabled too.
+    must be enabled too. The prefer_execution_events flag opts web_chat
+    into V2 without an entry flag. Owner and initiating-entry checks still apply.
     """
     if entry not in STORAGE_ENTRIES:
         raise ValueError(f"Unknown execution event storage entry: {entry!r}")

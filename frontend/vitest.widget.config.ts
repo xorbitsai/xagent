@@ -69,6 +69,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/widget-session-history.ts",
         "src/lib/widget-session-upload.ts",
         "src/lib/widget-appearance.ts",
+        "src/lib/widget-voice-theme.ts",
         "src/contexts/presentation-capabilities.tsx",
         "src/contexts/session-message-queue.ts",
         "src/components/chat/queued-message-list.tsx",
@@ -135,6 +136,9 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
           statements: 95, branches: 90, functions: 95, lines: 95,
         },
         "src/lib/widget-appearance.ts": {
+          statements: 100, branches: 100, functions: 100, lines: 100,
+        },
+        "src/lib/widget-voice-theme.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
         },
         // The link session modules carry the reconnect-token boundary and the

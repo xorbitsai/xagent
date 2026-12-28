@@ -31,7 +31,7 @@ describe("voice colours", () => {
     const theme = widgetVoiceTheme("#ff0000")
     expect(theme?.["--widget-voice-ball"]).toBe("rgb(255, 51, 51) 0%, #ff0000 58%, rgb(204, 0, 0) 100%")
     expect(theme?.["--widget-voice-halo"]).toBe("rgba(255, 0, 0, 0.5) 36%, rgba(255, 0, 0, 0) 72%")
-    expect(theme?.["--widget-voice-light"]).toContain("rgba(255, 191, 191, 0.45) 89%")
+    expect(theme?.["--widget-voice-light"]).toBe("#ffffff 0%, rgb(255, 245, 245) 62%, rgba(255, 217, 217, 0.88) 76%, rgba(255, 191, 191, 0.45) 89%, rgba(255, 191, 191, 0) 100%")
   })
 })
 
@@ -52,7 +52,7 @@ describe("VoiceOrb", () => {
     expect(backgrounds).toEqual(expect.arrayContaining([
       "radial-gradient(circle, var(--widget-voice-halo, rgba(76,96,244,0.5) 36%, rgba(76,96,244,0) 72%))",
       "radial-gradient(circle at 50% 50%, var(--widget-voice-ball, #5767e8 0%, #3f4dd6 58%, #2c37b7 100%))",
-      expect.stringContaining("var(--widget-voice-light, #ffffff 0%, #f6f7ff 62%, rgba(214,220,255,0.88) 76%"),
+      "radial-gradient(circle closest-side at 50% 50%, var(--widget-voice-light, #ffffff 0%, #f6f7ff 62%, rgba(214,220,255,0.88) 76%, rgba(190,199,255,0.45) 89%, rgba(190,199,255,0) 100%))",
     ]))
   })
 

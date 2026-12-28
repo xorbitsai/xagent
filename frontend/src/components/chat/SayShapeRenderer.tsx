@@ -1,0 +1,47 @@
+"use client"
+
+import React, { useMemo } from "react"
+import { darkTheme, lightTheme } from "sayshape"
+import { SayShape, type SayShapeEngineOptions } from "sayshape/react"
+import { buildSayShapeViews } from "@/lib/sayshape-adapter"
+import { themes } from "@/lib/theme"
+import type { VisualizationRendererProps } from "./VisualizationBlock"
+
+const SAYSHAPE_OPTIONS: SayShapeEngineOptions = {
+  context: "chat",
+  animate: false,
+  changeChartShape: false,
+  imageHosts: [],
+  padding: 4,
+}
+
+export default function SayShapeRenderer({
+  visualization,
+  width,
+  locale,
+  theme,
+}: VisualizationRendererProps) {
+  const views = useMemo(
+    () => buildSayShapeViews(visualization, width, locale),
+    [visualization, width, locale],
+  )
+  const sayShapeTheme = themes[theme]?.mode === "dark" ? darkTheme : lightTheme
+
+  return (
+    <div data-testid="sayshape-renderer" className="w-full min-w-0 max-w-full">
+      <h2 className="mb-2 text-sm font-semibold text-foreground">{visualization.title}</h2>
+      <div className="flex w-full min-w-0 flex-col gap-3">
+        {views.map((view, index) => (
+          <SayShape
+            key={`${view.type}-${index}`}
+            spec={view.spec}
+            data={view.data}
+            theme={sayShapeTheme}
+            options={SAYSHAPE_OPTIONS}
+            className="relative w-full min-w-0 overflow-hidden"
+          />
+        ))}
+      </div>
+    </div>
+  )
+}

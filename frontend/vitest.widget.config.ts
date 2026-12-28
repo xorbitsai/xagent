@@ -11,6 +11,8 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/ChatInput.tsx",
         "src/components/chat/ChatMessage.tsx",
         "src/components/chat/VisualizationBlock.tsx",
+        "src/components/chat/SayShapeProvider.tsx",
+        "src/components/chat/SayShapeRenderer.tsx",
         "src/components/chat/ChatStartScreen.tsx",
         "src/components/chat/clarification-form.tsx",
         "src/components/chat/connector-runtime-dialog.tsx",
@@ -64,6 +66,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/connector-runtime-api.ts",
         "src/lib/files-disabled-presentation.ts",
         "src/lib/visualization.ts",
+        "src/lib/sayshape-adapter.ts",
         "src/lib/remark-currency-safe-math.ts",
         "src/lib/remark-preserve-table-content.ts",
         "src/lib/send-failure-notice.ts",
@@ -246,6 +249,15 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/VisualizationBlock.tsx": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
+        "src/components/chat/SayShapeProvider.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/components/chat/SayShapeRenderer.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/lib/sayshape-adapter.ts": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
         "src/lib/visualization.ts": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
@@ -306,6 +318,7 @@ export default defineConfig({
       "src/components/chat/chat-input-public-file-access.test.tsx",
       "src/components/chat/ChatMessage.test.tsx",
       "src/components/chat/VisualizationBlock.test.tsx",
+      "src/components/chat/SayShapeProvider.test.tsx",
       "src/components/chat/ChatStartScreen.test.tsx",
       "src/components/chat/TraceEventRenderer.test.tsx",
       "src/components/chat/trace-event-processing.test.ts",
@@ -392,6 +405,7 @@ export default defineConfig({
       "src/lib/connector-runtime-api.test.ts",
       "src/lib/files-disabled-presentation.test.ts",
       "src/lib/visualization.test.ts",
+      "src/lib/sayshape-adapter.test.ts",
       "src/lib/remark-currency-safe-math.test.ts",
       "src/lib/prompt-context-fields.test.ts",
       "src/components/build/agent-builder-prompt-context-fields.test.tsx",

@@ -89,7 +89,7 @@ def evidence_facts(state: str) -> str:
     return EVIDENCE_REMOVED_FACTS
 
 
-def grounding_rule(*, can_call_tools: bool = True) -> str:
+def grounding_rule(*, can_call_tools: bool = True, common_first: bool = False) -> str:
     """Return the grounding rule for answer text and, optionally, tool arguments.
 
     Args:
@@ -100,6 +100,8 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
             instead of suggesting a tool call it cannot make, and where the
             tool-argument clause is omitted because no work-tool call is
             possible.
+        common_first: Put the sentences shared by both calls of a Flash run
+            before any wording that depends on permission to call work tools.
 
     Returns:
         A prompt fragment forbidding unsupported claims and unsourced values of
@@ -168,12 +170,12 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         "conclusion. "
     )
     source_evidence_rule = (
-        " A citation or search snippet is not evidence that you inspected the "
+        "A citation or search snippet is not evidence that you inspected the "
         "source body: attribute only claims supported by text actually "
         "available in the conversation, retrieved context, or tool results. "
     )
     causal_inference_rule = (
-        " An observed mismatch, age, correlation, missing value, or unusual "
+        "An observed mismatch, age, correlation, missing value, or unusual "
         "distribution does not by itself establish why it happened or that a "
         "field is stale, a workflow or integration is broken, or a system has "
         "a defect. State the observation, but state one of those diagnoses only "
@@ -188,13 +190,14 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         else "If requested source content was not inspected, disclose that "
         "limitation rather than implying that a source was read."
     )
-    return (
+    attribution = (
         "Do not introduce specific entities, incidents, dates, sources, "
         "causal explanations, or quantitative data (metrics, figures, "
         "statistics, percentages, table rows, or time series) that are not "
         "supported by the conversation, retrieved context, or tool results. "
         f"{entity_attribution_rule}"
-        f"{insufficient_context_rule}"
+    )
+    missing_values = (
         f"Never fill a gap with an invented value, whether it is {VALUE_KINDS}: "
         "when nothing in this conversation, the provided context, or a tool "
         "result supports a value the answer needs, leave that value out and "
@@ -218,8 +221,16 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         "value acceptable: if you find yourself about to add a note "
         "explaining that some values are not real, remove those values and "
         "report the gap instead."
-        f"{tool_argument_rule}"
-        f"{source_evidence_rule}{source_inspection_rule}{causal_inference_rule}"
+    )
+    if common_first:
+        return (
+            f"{attribution}{source_evidence_rule}{causal_inference_rule}"
+            f"{missing_values}{tool_argument_rule} {insufficient_context_rule}"
+            f"{source_inspection_rule}"
+        )
+    return (
+        f"{attribution}{insufficient_context_rule}{missing_values}{tool_argument_rule}"
+        f" {source_evidence_rule}{source_inspection_rule} {causal_inference_rule}"
     )
 
 

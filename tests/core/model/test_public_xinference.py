@@ -351,3 +351,97 @@ def test_real_sync_client_close_closes_guarded_session(monkeypatch):
     monkeypatch.setattr(client.session, "close", close)
     client.close()
     close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_native_discovery_shares_only_flags_and_bounds_reuse(monkeypatch):
+    from xagent.core.model import public_xinference as native
+
+    now = 100.0
+    monkeypatch.setattr(native, "monotonic", lambda: now)
+    monkeypatch.setattr(native, "_DISCOVERY_LIMIT", 2)
+    calls = []
+
+    async def describe(self, uid):
+        calls.append(uid)
+        await asyncio.sleep(0)
+        return {
+            "model_type": "LLM",
+            "model_ability": ["chat"],
+            "supports_chat_session_affinity": True,
+            "supports_agent_cache_lifecycle": self._api_key == "first",
+            "supports_chat_priority": now == 100,
+        }
+
+    monkeypatch.setattr(PublicAsyncXinferenceClient, "describe_model", describe)
+
+    async def lookup(uid="one", secret="first", url="https://native.example"):
+        client = PublicAsyncXinferenceClient(url, secret)
+        try:
+            handle, affinity = await client.get_chat_model(uid)
+            try:
+                assert affinity
+                assert client.supports_agent_cache_lifecycle(uid) == (secret == "first")
+                assert client.supports_chat_priority(uid) == (now == 100)
+                assert handle.auth_headers == {"Authorization": f"Bearer {secret}"}
+                assert isinstance(handle.session.connector, PublicTCPConnector)
+                return handle.session
+            finally:
+                await handle.close()
+        finally:
+            await client.close()
+
+    sessions = await asyncio.gather(*(lookup() for _ in range(8)))
+    assert len(set(sessions)) == 8 and all(s.closed for s in sessions)
+    await lookup(url="https://native.example/")
+    assert calls == ["one"]
+    await lookup(secret="other")
+    await lookup(uid="two")
+    await lookup()  # evicted
+    await lookup(url="https://other.example")
+    assert calls == ["one", "one", "two", "one", "one"]
+    now += native._DISCOVERY_TTL
+    await lookup()
+    assert len(calls) == 6
+
+
+@pytest.mark.asyncio
+async def test_cancelled_discovery_releases_waiter_and_failures_are_not_cached(
+    monkeypatch,
+):
+    entered = asyncio.Event()
+    first = PublicAsyncXinferenceClient("https://native.example")
+    second = PublicAsyncXinferenceClient("https://native.example")
+
+    async def block(uid):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(first, "describe_model", block)
+    describe = AsyncMock(
+        side_effect=[
+            RuntimeError("upstream error"),
+            {"model_type": "embedding"},
+            {"model_type": "LLM", "model_ability": ["chat"]},
+        ]
+    )
+    monkeypatch.setattr(second, "describe_model", describe)
+    try:
+        owner = asyncio.create_task(first.get_chat_model("chat"))
+        await entered.wait()
+        waiter = asyncio.create_task(second.get_chat_model("chat"))
+        await asyncio.sleep(0)
+        describe.assert_not_awaited()
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        with pytest.raises(RuntimeError, match="upstream error"):
+            await asyncio.wait_for(waiter, 1)
+        with pytest.raises(ValueError, match="does not support chat"):
+            await second.get_chat_model("chat")
+        handle, affinity = await second.get_chat_model("chat")
+        await handle.close()
+        assert not affinity and describe.await_count == 3
+    finally:
+        await first.close()
+        await second.close()

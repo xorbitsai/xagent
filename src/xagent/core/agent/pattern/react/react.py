@@ -2354,6 +2354,19 @@ class ReActPattern(AgentPattern):
                 ),
             )
         )
+        if not (has_tools or force_final_answer):
+            # The tool_choice="none" path has no ReAct tool instructions.
+            return messages
+
+        # Flash changes tool permissions between its two calls. Keep shared
+        # rules ahead of that boundary, without moving evidence-loss warnings
+        # behind the grounding rule on compacted or legacy contexts.
+        state = tool_evidence_state(context)
+        grounding_first = self.finalize_after_tool_result and state == "intact"
+        grounding = grounding_rule(
+            can_call_tools=not force_final_answer, common_first=grounding_first
+        )
+        inline_grounding = "" if grounding_first else grounding
         if force_final_answer:
             # One body with switched phrases: hand-written duplicates would
             # drift, and the weaker copy lands on the turn that invents a
@@ -2365,7 +2378,6 @@ class ReActPattern(AgentPattern):
             # unavailable -- is the branch a forced turn lands on. The third
             # branch states that the engine cannot tell, because a payload
             # written before the marker existed supports neither answer.
-            state = tool_evidence_state(context)
             if state == "intact":
                 source_phrase = " using the accumulated conversation and tool results"
                 outcome_rule = (
@@ -2437,11 +2449,11 @@ class ReActPattern(AgentPattern):
                 "subset of items or resources, the final answer must cover only "
                 "that subset — leave out anything outside it even if an earlier "
                 "tool call already returned data about it. "
-                f"{grounding_rule(can_call_tools=False)}\n\n"
+                f"{inline_grounding}\n\n"
                 f"{final_deliverable_file_reference_instructions(can_lookup=False)}\n\n"
                 f"{final_answer_language_rule()}"
             )
-        elif has_tools:
+        else:
             active_tool_names = tool_names or []
             # Everything that varies by sender or by call (the date, the tool
             # names, the connector inventory) is in the turn context, see
@@ -2524,7 +2536,7 @@ class ReActPattern(AgentPattern):
                 "instruction for follow-up requests. If the user corrects a previous "
                 "assumption, especially about dates or freshness, revise the answer "
                 "instead of restating prior content. "
-                f"{grounding_rule()}\n\n"
+                f"{inline_grounding}\n\n"
                 "When writing any final user-facing response, including plain "
                 "assistant text: "
                 f"{final_deliverable_file_reference_instructions(can_lookup=can_lookup_output_files, include_heading=False)}\n\n"
@@ -2556,11 +2568,8 @@ class ReActPattern(AgentPattern):
                 instruction = f"{instruction}\n\n{DEFERRED_RULE}"
                 if self._deferred_builtin_categories:
                     instruction = f"{instruction} {BUILTIN_DEFERRED_RULE}"
-        else:
-            # Reachable only with tool_choice="none", which no production
-            # construction site sets. If that ever changes, this branch needs
-            # grounding_rule() too -- it emits a final answer without it today.
-            return messages
+        if grounding_first:
+            instruction = f"{grounding}\n\n{instruction}"
         completion_instruction = self._completion_evidence_instruction(context)
         if completion_instruction:
             instruction = f"{instruction}\n\n{completion_instruction}"

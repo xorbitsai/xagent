@@ -240,6 +240,8 @@ const en = {
     errors: {
       unknown: "Unknown error",
       taskFailed: "Something went wrong. Please try again.",
+      modelAccess: "The model is not configured correctly. Please contact your administrator.",
+      modelUnavailable: "The model provider is having issues right now. Please try again later.",
       taskIdReference: "Task ID: {id}",
     },
   },

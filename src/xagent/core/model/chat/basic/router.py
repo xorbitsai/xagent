@@ -20,9 +20,9 @@ credential, missing model) is sent once more to the fallback, and -- except
 after a rate limit -- that configured candidate is skipped in favour of the
 fallback for a cooldown (``XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS``, per
 process). A stream fails over
-only before its first chunk. While a configured Auto call can still move, it
-also runs against a wall-clock deadline (``auto_deadline``): a slow model is
-cancelled and the call moves on. A failure the request itself caused (context
+only before its first chunk. Every configured Auto call has a total deadline
+(``auto_deadline``) unless disabled. A slow model is cut early only if the
+call can move on. A failure the request itself caused (context
 length, an invalid request, a tool-protocol violation, a refusal that names
 the output budget) never fails over.
 
@@ -1477,10 +1477,9 @@ class _ResolvedRouterLLM(BaseLLM):
         """Start the clock for one call, or ``None`` when it has no deadline.
 
         Per call, not per object: a prepared model may serve several calls.
-        Only configured Auto, and only while the call can move: a call with
-        nowhere to move keeps running as before.
+        Only the per-attempt limit depends on having a fallback.
         """
-        if not self._failover_available or not self._router.uses_configured_candidates:
+        if not self._router.uses_configured_candidates:
             return None
         return AutoCallDeadline.start()
 

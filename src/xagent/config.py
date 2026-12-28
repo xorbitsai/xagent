@@ -4902,10 +4902,9 @@ def get_auto_candidate_cooldown_seconds() -> float:
 
 
 def get_auto_call_deadline_seconds() -> float | None:
-    """Get the wall-clock limit for one configured Auto call that can fail over.
+    """Get the wall-clock limit for one configured Auto call.
 
-    Applies only to a call that can move to a fallback; a call that cannot
-    move is not limited. The clock starts when the call is made and runs on
+    Even with no fallback, the clock starts at call time and runs on
     across the routed candidate's attempts, its retries and every failover,
     through the last model: that model is cancelled when this runs out, and
     the call fails with a timeout. A stream is bounded only until its first

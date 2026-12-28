@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { ChevronDown, ChevronUp, Copy, Check, Laptop } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { traceProviderFailure, type ProviderFailureKey } from "@/lib/provider-failure";
 import { cn } from "@/lib/utils";
 import {
   TraceEventRenderer,
@@ -164,6 +165,8 @@ export interface ChatMessageProps {
   // task to an admin. Rendered beside the content rather than inside it: the
   // stored failure text is replaced on reload and replayed as LLM context.
   failureTaskId?: number | null;
+  providerFailure?: ProviderFailureKey;
+  suppressFailure?: boolean;
   // Notice of the connection this turn streams over. Only a caller whose turns
   // use the app's chat socket passes it; the agent builder streams over its
   // own socket and leaves it unset.
@@ -417,6 +420,8 @@ export function ChatMessage({
   contextBadges,
   taskRuntimeExtensionMetadata,
   failureTaskId,
+  providerFailure,
+  suppressFailure,
   connectionNotice = null,
   agent,
 }: ChatMessageProps) {
@@ -433,7 +438,12 @@ export function ChatMessage({
   // Memoized: the trace is processed both here (to tell whether it draws
   // anything) and in TraceEventRenderer, each keyed on this array.
   const traceEvents = useMemo(
-    () => toolCallsOnly ? publicToolEvents(allTraceEvents) : allTraceEvents,
+    () => {
+      if (toolCallsOnly) return publicToolEvents(allTraceEvents);
+      // The conversation owns provider failures. Keep technical diagnostics
+      // out of expandable steps without changing the admin trace or SDK.
+      return Array.isArray(allTraceEvents) ? allTraceEvents.filter(event => !traceProviderFailure(event)) : [];
+    },
     [toolCallsOnly, allTraceEvents],
   );
 
@@ -619,7 +629,7 @@ export function ChatMessage({
   // unanswered turns are the exception once the trace is hidden (see above).
   // An interrupted process is another exception, unless the caller has turned
   // its own "Interrupted" line off: that line is the message's content.
-  const isProcessOnlyMessage =
+  const isProcessOnlyMessage = suppressFailure || (
     hasTraceEvents &&
     !isUser &&
     !content &&
@@ -631,7 +641,8 @@ export function ChatMessage({
         showEmptyStatus === false &&
         (showProcessView || !isStoppedWithoutAnswer)
       )
-    );
+    )
+  );
 
   // The trace carries the backend's raw error string (a Python exception, more
   // often than not). With the trace hidden the failure line must not become its
@@ -652,8 +663,9 @@ export function ChatMessage({
   // A failed turn's content is failure text by construction (final_answer_error
   // streams str(exc); the terminal handler stores the reason verbatim), so with
   // the trace hidden it needs the same generic replacement as mined errors.
-  const failedMessageText =
-    showProcessView && typeof content === "string" && content.trim()
+  const failedMessageText = providerFailure
+    ? t(providerFailure)
+    : showProcessView && typeof content === "string" && content.trim()
       ? content
       : failureText;
 
@@ -836,7 +848,7 @@ export function ChatMessage({
       )}
 
       {/* Action Row */}
-      {copyableContent && (
+      {!isProcessOnlyMessage && copyableContent && (
         <div
           className={cn(
             "flex items-center gap-1.5 text-xs text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity duration-200",

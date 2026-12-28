@@ -289,16 +289,20 @@ class CuaDriverMCPClient:
                             if not request.future.done():
                                 request.future.set_result(response)
         except FileNotFoundError as exc:
-            failure = CuaDriverError(
-                f"cua-driver executable was not found: {self.command!r}"
-            )
-            failure.__cause__ = exc
+            if failure is None:
+                failure = CuaDriverError(
+                    f"cua-driver executable was not found: {self.command!r}"
+                )
+                failure.__cause__ = exc
         except asyncio.CancelledError:
             failure = CuaDriverError("cua-driver MCP worker was cancelled")
             raise
         except Exception as exc:
-            failure = CuaDriverError(f"could not initialize cua-driver MCP: {exc}")
-            failure.__cause__ = exc
+            # Teardown can fail after version rejection. Preserve the
+            # actionable upgrade message from the handshake in that case.
+            if failure is None:
+                failure = CuaDriverError(f"could not initialize cua-driver MCP: {exc}")
+                failure.__cause__ = exc
         finally:
             if failure is not None and not ready.done():
                 ready.set_exception(failure)

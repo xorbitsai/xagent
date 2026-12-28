@@ -89,8 +89,9 @@ class BlockingInitializeSession(FakeSession):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["0.34.1", "unknown"])
+@pytest.mark.parametrize("teardown_error", [False, True])
 async def test_incompatible_driver_fails_before_health_check(
-    monkeypatch: pytest.MonkeyPatch, version: str
+    monkeypatch: pytest.MonkeyPatch, version: str, teardown_error: bool
 ) -> None:
     session = FakeSession()
     session.version = version
@@ -98,9 +99,14 @@ async def test_incompatible_driver_fails_before_health_check(
     @asynccontextmanager
     async def fake_stdio(*args: Any, **kwargs: Any):
         yield object(), object()
+        if teardown_error:
+            raise RuntimeError("shutdown failed")
 
     monkeypatch.setattr(cua_driver, "stdio_client", fake_stdio)
     monkeypatch.setattr(cua_driver, "ClientSession", lambda *a, **kw: session)
+    client = CuaDriverMCPClient(command="fake-driver", timeout_seconds=1)
+    client._active_sessions["existing"] = {"session": "existing"}
+    monkeypatch.setattr(native_browser_readiness, "CuaDriverMCPClient", lambda: client)
     readiness = await native_browser_readiness._probe_local_browser_readiness()
     assert not readiness.ready
     assert "Upgrade cua-driver to 0.82.1 or later" in readiness.message

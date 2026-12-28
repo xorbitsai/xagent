@@ -601,6 +601,7 @@ async def test_local_browser_replace_text_does_not_use_pixel_occlusion() -> None
     set_value = next(payload for name, payload in driver.calls if name == "set_value")
     assert set_value["element_token"] == "snapshot-1:2"
     assert set_value["value"] == "semantic input"
+    assert "scope" not in set_value
 
 
 @pytest.mark.asyncio

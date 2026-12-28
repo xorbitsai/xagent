@@ -30,6 +30,7 @@ import { useFileAccess } from "@/contexts/file-access-context"
 import { useI18n, type Translate } from "@/contexts/i18n-context"
 import { isStreamingFinalAnswerMessage } from "@/lib/streaming-final-answer"
 import { connectorOccurrenceIdentity } from "@/lib/connector-occurrence"
+import type { VisualizationV1 } from "@/lib/visualization"
 import {
   cancelTaskAutoResume,
   type CancelTaskAutoResumeFailure,
@@ -119,6 +120,7 @@ type CombinedItem = {
   interactions?: any[]
   interactionRequestId?: string
   resultCard?: ResultCardData
+  visualization?: VisualizationV1 | null
   showEmptyStatus?: boolean
   processStatus?: string
   showInterruptedStatus?: boolean
@@ -543,7 +545,7 @@ export function TaskConversationPanel({
 
   const messageItems = useMemo<CombinedItem[]>(() => {
     const items = state.messages
-      .filter((message: any) => message.role === "user" || message.isResult || message.isSystemNotice)
+      .filter((message: any) => message.role === "user" || message.isResult || message.isSystemNotice || message.visualization !== undefined)
       .map((message: any) => {
         const id = message.id || `${message.role}-${toTimestampMs(message.timestamp)}`
         return {
@@ -565,6 +567,7 @@ export function TaskConversationPanel({
           interactions: message.interactions,
           interactionRequestId: message.interactionRequestId,
           resultCard: message.resultCard,
+          visualization: message.visualization,
           isSystemNotice: message.isSystemNotice,
         }
       })
@@ -575,7 +578,7 @@ export function TaskConversationPanel({
 
   const lastMessageItem = [...messageItems]
     .reverse()
-    .find((item) => !item.isSystemNotice)
+    .find((item) => !item.isSystemNotice && item.visualization === undefined)
   const hasFinalAssistantMessage =
     !!lastMessageItem &&
     lastMessageItem.role === "assistant" &&
@@ -583,6 +586,20 @@ export function TaskConversationPanel({
       lastMessageItem.isStreamingFinalAnswer &&
       lastMessageItem.status === "failed"
     )
+
+  // A visualization payload (including the null fallback marker) is visible
+  // content for the latest turn, so the turn does not render an empty process
+  // or virtual status beside it. It is not a final answer: waiting prompts and
+  // failure placeholders still render through the virtual message.
+  const latestTurnHasVisualization = useMemo(() => {
+    for (let i = messageItems.length - 1; i >= 0; i--) {
+      const item = messageItems[i]
+      if (item.isSystemNotice) continue
+      if (item.role === "user") return false
+      if (item.role === "assistant" && item.visualization !== undefined) return true
+    }
+    return false
+  }, [messageItems])
 
   const waitingPrompt = useMemo(
     () => findWaitingPrompt(state.currentTask, managerTraceEvents),
@@ -965,8 +982,11 @@ export function TaskConversationPanel({
       if (boundaryBefore && groupTimestamp <= boundaryBefore.timestamp) {
         groupTimestamp = boundaryBefore.timestamp + 1
       }
+      const isVisitorStoppedGroup =
+        !!anchor && state.stoppedTurnAnchorIds.includes(anchor.id)
       const shouldShowEmptyStatus =
         !hasFinalAssistantMessage &&
+        (!latestTurnHasVisualization || isVisitorStoppedGroup) &&
         groupIndex === latestGroupIndex &&
         groupIndex >= userTurnCount &&
         startsAfterLatestCard
@@ -998,8 +1018,6 @@ export function TaskConversationPanel({
       // process does not repeat it; when nothing follows (the group still
       // shows the empty status), the process keeps its "Interrupted" line,
       // since nothing else on screen says so.
-      const isVisitorStoppedGroup =
-        !!anchor && state.stoppedTurnAnchorIds.includes(anchor.id)
       const processStatus = isVisitorStoppedGroup
         ? "interrupted"
         : failedProviderGroup
@@ -1048,6 +1066,7 @@ export function TaskConversationPanel({
   }, [
     currentSnapshotWaitingCard,
     hasFinalAssistantMessage,
+    latestTurnHasVisualization,
     managerTraceEvents,
     messageItems,
     snapshotWaitingCards,
@@ -1098,7 +1117,7 @@ export function TaskConversationPanel({
   }, [timelineItems, state.currentTask?.status, state.stoppedTurnAnchorIds])
 
   const currentTurnTraceEvents = useMemo(() => {
-    if (managerTraceEvents.length === 0) {
+    if (latestTurnHasVisualization || managerTraceEvents.length === 0) {
       return []
     }
 
@@ -1113,7 +1132,7 @@ export function TaskConversationPanel({
       const eventTime = toTimestampMs(event?.timestamp)
       return getProcessGroupIndex(userTurnAnchors, eventTime) >= userTurnCount
     })
-  }, [managerTraceEvents, messageItems])
+  }, [latestTurnHasVisualization, managerTraceEvents, messageItems])
 
   const activeWaitingMessageId = useMemo(() => {
     if (state.currentTask?.status !== "waiting_for_user") {
@@ -1140,7 +1159,7 @@ export function TaskConversationPanel({
       const normalizedPrompt = waitingPrompt.trim()
       for (let i = timelineItems.length - 1; i >= 0; i--) {
         const item = timelineItems[i]
-        if (item.role === "assistant" && typeof item.content === "string" && item.content.trim() === normalizedPrompt) {
+        if (item.role === "assistant" && typeof item.content === "string" && item.content.trim() === normalizedPrompt && item.visualization === undefined) {
           return item.id
         }
       }
@@ -1451,6 +1470,9 @@ export function TaskConversationPanel({
       state.currentTask?.status === "failed") &&
     !hasFinalAssistantMessage &&
     !(state.currentTask?.status === "failed" && lastTurnHasFailureReference) &&
+    (!latestTurnHasVisualization ||
+      state.currentTask?.status === "waiting_for_user" ||
+      state.currentTask?.status === "failed") &&
     !timelineItems.some((item) => item.showEmptyStatus)
   const virtualWaitingContent =
     state.currentTask?.status === "waiting_for_user" && !hasActiveWaitingConnectorCard
@@ -1578,6 +1600,7 @@ export function TaskConversationPanel({
                         interactions={item.interactions}
                         interactionRequestId={item.interactionRequestId}
                         resultCard={item.resultCard}
+                        visualization={item.visualization}
                         interactionsActive={item.id === activeWaitingMessageId}
                         showEmptyStatus={failureRows.get(item.id) !== undefined || item.showEmptyStatus}
                         contextBadges={item.role === "user" ? userMessageContextBadges : undefined}

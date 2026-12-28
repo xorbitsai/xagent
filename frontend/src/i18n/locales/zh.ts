@@ -240,6 +240,8 @@ const zh = {
     errors: {
       unknown: "未知错误",
       taskFailed: "出了点问题，请重试。",
+      modelAccess: "模型访问配置有误，请联系管理员。",
+      modelUnavailable: "模型服务暂时不可用，请稍后重试。",
       taskIdReference: "任务 ID：{id}",
     },
   },

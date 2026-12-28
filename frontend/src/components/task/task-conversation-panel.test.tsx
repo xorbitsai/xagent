@@ -208,6 +208,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactions,
     failureTaskId,
     agent,
+    visualization,
   }: {
     content?: string | null
     interactionsActive?: boolean
@@ -226,6 +227,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
     interactions?: unknown[]
     failureTaskId?: number | null
     agent?: { name: string; avatar?: string | null }
+    visualization?: unknown
   }) => (
     <div
       data-testid="chat-message"
@@ -241,6 +243,7 @@ vi.mock("@/components/chat/ChatMessage", async () => {
       data-interactions={JSON.stringify(interactions || [])}
       data-failure-task-id={failureTaskId ?? ""}
       data-agent={agent ? JSON.stringify(agent) : ""}
+      data-visualization={visualization ? JSON.stringify(visualization) : ""}
     >
       {content}
       {onOpenExecutionPlan && traceEvents?.some((event) => {
@@ -572,6 +575,24 @@ describe("TaskConversationPanel", () => {
     appState.currentTask = { ...appState.currentTask, status: "running" }
     rerender(<TaskConversationPanel mode="page" />)
     expect(screen.queryByTestId("task-interruption-notice")).not.toBeInTheDocument()
+  })
+
+  it.each(["limit_reached", "expired"])("shows the provider failure and task ID after recovery stops with %s", (stopReason) => {
+    appState.currentTask = {
+      id: "42", status: "paused", autoRecovery: { reason: "llm_unavailable" },
+      autoResume: { status: "scheduled", runId: "run-1", stateVersion: 4 },
+    }
+    const { rerender } = render(<TaskConversationPanel mode="page" />)
+    expect(screen.queryByText(/common.errors.modelUnavailable/)).toBeNull()
+    appState.currentTask = {
+      ...appState.currentTask,
+      autoResume: { status: "stopped", stopReason, runId: "run-1", stateVersion: 4 },
+    }
+    rerender(<TaskConversationPanel mode="page" />)
+    expect(screen.getByTestId("task-interruption-notice")).toHaveTextContent("common.errors.modelUnavailable")
+    expect(screen.getByTestId("task-interruption-notice")).toHaveTextContent("common.errors.taskIdReference")
+    fireEvent.click(screen.getByRole("button", { name: "agent.input.actions.resumeTask" }))
+    expect(resumeTaskMock).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -1242,6 +1263,192 @@ describe("TaskConversationPanel", () => {
     expect(sendMessageMock).not.toHaveBeenCalled()
   })
 
+  it("passes a visualization payload through to ChatMessage with its fallback text", () => {
+    const visualization = {
+      version: 1,
+      id: "counts",
+      title: "Counts",
+      columns: [{ key: "n", label: "N", type: "integer" }],
+      rows: [[1]],
+      views: [{ type: "table" }],
+    }
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      {
+        id: "msg-viz",
+        role: "assistant",
+        content: "Counts",
+        timestamp: "2000",
+        status: "completed",
+        visualization,
+      },
+    ] as any
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Task",
+      description: "Task",
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    } as any
+    appState.isHistoryLoading = false
+
+    render(<TaskConversationPanel mode="page" />)
+
+    const renderedMessages = screen.getAllByTestId("chat-message")
+    expect(renderedMessages).toHaveLength(2)
+    expect(renderedMessages[1]).toHaveTextContent("Counts")
+    expect(renderedMessages[1]).toHaveAttribute("data-visualization", JSON.stringify(visualization))
+    expect(renderedMessages[0]).toHaveAttribute("data-visualization", "")
+  })
+
+  it("does not let a trailing visualization marker hide a waiting prompt", () => {
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      {
+        id: "msg-viz",
+        role: "assistant",
+        content: "Counts",
+        timestamp: "2000",
+        status: "completed",
+        visualization: {
+          version: 1,
+          id: "counts",
+          title: "Counts",
+          columns: [{ key: "n", label: "N", type: "integer" }],
+          rows: [[1]],
+          views: [{ type: "table" }],
+        },
+      },
+    ] as any
+    appState.traceEvents = []
+    appState.currentTask = {
+      id: "42",
+      title: "Preview",
+      description: "Preview",
+      status: "waiting_for_user",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      waitingQuestion: "Which dataset should I use?",
+    } as any
+    appState.isHistoryLoading = false
+
+    render(<TaskConversationPanel mode="embedded-preview" />)
+
+    expect(screen.getByText("Which dataset should I use?")).toBeInTheDocument()
+    expect(screen.getAllByTestId("chat-message")).toHaveLength(3)
+  })
+
+  describe("latest-turn visualization", () => {
+    const visualization = {
+      version: 1, id: "counts", title: "Counts",
+      columns: [{ key: "n", label: "N", type: "integer" }],
+      rows: [[1]], views: [{ type: "table" }],
+    }
+    const toolTrace: PanelTraceEvent = {
+      event_id: "trace-1",
+      event_type: "tool_execution_start",
+      timestamp: 1500,
+      data: { tool_name: "web_search" },
+    }
+    const task = (status = "completed", extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+      id: "42", title: "Task", description: "Task", status,
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+      ...extra,
+    })
+    const messages = (visualizationValue: unknown = visualization): Array<Record<string, unknown>> => [
+      { id: "msg-user", role: "user", content: "Show the counts", timestamp: "1000" },
+      { id: "msg-viz", role: "assistant", content: "Counts", timestamp: "2000", visualization: visualizationValue },
+    ]
+
+    beforeEach(() => {
+      appState.messages = messages()
+      appState.traceEvents = [toolTrace]
+      appState.currentTask = task()
+      appState.isHistoryLoading = false
+    })
+
+    it.each([
+      ["visualization payload", visualization],
+      ["null fallback marker", null],
+    ])("does not show an empty process status beside a latest-turn %s", (_label, visualizationValue) => {
+      appState.messages = messages(visualizationValue)
+      render(<TaskConversationPanel mode="page" />)
+
+      const processRow = screen
+        .getAllByTestId("chat-message")
+        .find((message) => message.getAttribute("data-trace-count") === "1")
+      expect(processRow).toBeDefined()
+      expect(processRow).toHaveAttribute("data-show-empty-status", "false")
+      expect(processRow).toHaveAttribute("data-task-status", "")
+      expect(screen.getByText("Counts")).toBeInTheDocument()
+    })
+
+    it.each([
+      ["running", true],
+      ["paused", false],
+    ] as const)("does not show a virtual status or duplicate trace beside a latest-turn visualization (%s)", (status, isProcessing) => {
+      appState.currentTask = task(status)
+      appState.isProcessing = isProcessing
+      render(<TaskConversationPanel mode="page" />)
+
+      const rendered = screen.getAllByTestId("chat-message")
+      const traceRows = rendered.filter((message) => message.getAttribute("data-trace-count") === "1")
+      expect(traceRows).toHaveLength(1)
+      expect(traceRows[0]).toHaveAttribute("data-show-empty-status", "false")
+      expect(traceRows[0]).toHaveAttribute("data-task-status", "")
+      expect(rendered.some((message) => message.getAttribute("data-task-status") === status)).toBe(false)
+    })
+
+    it("does not let an earlier turn's visualization hide the latest turn's empty process status", () => {
+      appState.messages = [
+        { id: "msg-user-1", role: "user", content: "First", timestamp: "1000" },
+        { id: "msg-viz-1", role: "assistant", content: "Counts", timestamp: "1500", visualization },
+        { id: "msg-user-2", role: "user", content: "Second", timestamp: "2000" },
+      ]
+      appState.traceEvents = [{ ...toolTrace, event_id: "trace-latest", timestamp: 2500 }]
+      appState.currentTask = task("running")
+      appState.isProcessing = true
+      render(<TaskConversationPanel mode="page" />)
+
+      const processRow = screen
+        .getAllByTestId("chat-message")
+        .find((message) => message.getAttribute("data-trace-count") === "1")
+      expect(processRow).toHaveAttribute("data-show-empty-status", "true")
+      expect(processRow).toHaveAttribute("data-task-status", "running")
+    })
+
+    it("keeps a waiting prompt visible beside a latest-turn visualization and its trace", () => {
+      appState.currentTask = task("waiting_for_user", {
+        waitingQuestion: "Which dataset should I use?",
+      })
+      render(<TaskConversationPanel mode="embedded-preview" />)
+
+      expect(screen.getByText("Which dataset should I use?")).toBeInTheDocument()
+      const traceRows = screen
+        .getAllByTestId("chat-message")
+        .filter((message) => message.getAttribute("data-trace-count") === "1")
+      expect(traceRows).toHaveLength(1)
+    })
+
+    it("keeps the failed state for a latest-turn visualization with a failed trace", () => {
+      appState.messages = messages(null)
+      appState.traceEvents = [
+        { event_id: "start", event_type: "task_start", timestamp: 1500, data: {} },
+        { event_id: "fail", event_type: "task_failed", timestamp: 1600, data: { error: "boom" } },
+      ]
+      appState.currentTask = { id: "42", title: "Task", status: "failed" }
+      render(<TaskConversationPanel mode="page" />)
+
+      const failedRows = screen
+        .getAllByTestId("chat-message")
+        .filter((message) => message.getAttribute("data-failure-task-id") === "42")
+      expect(failedRows).toHaveLength(1)
+      expect(failedRows[0]).toHaveAttribute("data-process-status", "failed")
+    })
+  })
+
   it("renders waiting-for-user prompts from normal task state", () => {
     appState.messages = []
     appState.traceEvents = []
@@ -1898,7 +2105,7 @@ describe("TaskConversationPanel", () => {
       updatedAt: "2026-01-01T00:00:10Z",
     }
 
-    render(<TaskConversationPanel mode="embedded-preview" />)
+    const { rerender } = render(<TaskConversationPanel mode="embedded-preview" />)
 
     const rendered = screen.getAllByTestId("chat-message")
     const cardA = rendered.findIndex(
@@ -1919,6 +2126,26 @@ describe("TaskConversationPanel", () => {
     expect(processRows[1].count).toBe(2)
     expect(processRows[1].message).toHaveAttribute("data-process-status", "completed")
     expect(processRows[1].message).toHaveAttribute("data-show-empty-status", "false")
+
+    // A retry after B can fail without opening a new process segment.
+    appState.traceEvents = [...appState.traceEvents, ...[1900, 4500].map(timestamp => ({
+      event_id: `error-${timestamp}`, event_type: "trace_error", timestamp,
+      data: { error_code: "model_error", kind: "timeout" },
+    }))]
+    appState.messages = [...appState.messages, {
+      id: "failed", role: "assistant", content: "Failed", timestamp: 5000, status: "failed", isResult: true,
+    }]
+    appState.currentTask = { id: "42", status: "failed" }
+    rerender(<TaskConversationPanel mode="embedded-preview" />)
+    expect(processRows[0].message).toHaveAttribute("data-process-status", "completed")
+    expect(processRows[1].message).toHaveAttribute("data-process-status", "failed")
+
+    appState.messages = [...appState.messages, { id: "user-2", role: "user", content: "Retry", timestamp: 6000 }]
+    appState.currentTask = { id: "42", status: "running" }
+    rerender(<TaskConversationPanel mode="embedded-preview" />)
+    expect(processRows[0].message).toHaveAttribute("data-process-status", "completed")
+    expect(processRows[1].message).toHaveAttribute("data-process-status", "failed")
+    expect(screen.getByText("Failed")).toHaveAttribute("data-failure-task-id", "42")
   })
 
   it("renders one terminal settlement action with the real trace renderer", () => {
@@ -2293,6 +2520,119 @@ describe("TaskConversationPanel", () => {
     const renderedMessages = screen.getAllByTestId("chat-message")
     expect(renderedMessages.at(-1)).toHaveAttribute("data-failure-task-id", "42")
     expect(renderedMessages[0]).toHaveAttribute("data-failure-task-id", "")
+  })
+
+  it.each(["failed", "completed"] as const)("uses the %s result for an earlier process with a provider error", (status) => {
+    appState.currentTask = { id: "42", status: "running" }
+    appState.messages = [
+      { id: "u1", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "r1", role: "assistant", content: "Result", timestamp: "1700", status, isResult: true },
+      { id: "u2", role: "user", content: "Follow up", timestamp: "2000" },
+    ]
+    appState.traceEvents = [
+      { event_id: "a", event_type: "tool_call", timestamp: 1200, data: {} },
+      { event_id: "b", event_type: "trace_error", timestamp: 1500,
+        data: { error_code: "model_error", kind: "timeout" } },
+    ]
+
+    render(<TaskConversationPanel mode="page" />)
+    const [, process, result] = screen.getAllByTestId("chat-message")
+    expect(process).toHaveAttribute("data-process-status", status)
+    expect(process).toHaveAttribute("data-failure-task-id", "")
+    expect(result).toHaveAttribute("data-failure-task-id", status === "failed" ? "42" : "")
+  })
+
+  it.each([true, false])("shows one provider failure per submitted turn (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+    appState.messages = [
+      { id: "u1", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "r1", role: "assistant", content: "Task execution failed.", timestamp: "1700",
+        status: "failed", isResult: true, providerFailure: "common.errors.modelAccess", traceEvents: [
+          { event_id: "a", event_type: "trace_error", timestamp: 1500,
+            data: { error_code: "model_error", kind: "authentication_failed", error_message: "401 private" } },
+        ] },
+      { id: "u2", role: "user", content: "Try again", timestamp: "2000" },
+      { id: "r2", role: "assistant", content: "Task execution failed.", timestamp: "2700",
+        status: "failed", isResult: true, providerFailure: "common.errors.modelUnavailable" },
+    ]
+    render(<TaskConversationPanel mode="page" showProcessView={showProcessView} />)
+
+    expect(screen.getAllByText("common.errors.modelAccess")).toHaveLength(1)
+    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(2)
+    expect(screen.queryByText(/401 private|Task execution failed|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+  })
+
+  it.each([true, false])("keeps one provider failure between a failed stream and a failed notice (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+    appState.messages = [
+      { id: "u", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "final_answer_1", role: "assistant", content: "private stream error", timestamp: "1300",
+        status: "failed", isResult: true },
+      { id: "r", role: "assistant", content: "Task execution failed.", timestamp: "1700",
+        status: "failed", isResult: true, providerFailure: "common.errors.modelUnavailable" },
+      { id: "notice", role: "assistant", content: "Message outcome unknown", timestamp: "1800",
+        status: "failed", isSystemNotice: true },
+    ]
+    appState.traceEvents = [
+      { event_id: "a", event_type: "trace_error", timestamp: 1500,
+        data: { error_code: "model_error", kind: "timeout", error_message: "private timeout" } },
+    ]
+    render(<TaskConversationPanel mode="page" showProcessView={showProcessView} />)
+    expect(screen.getByText("Message outcome unknown")).toBeInTheDocument()
+    expect(screen.getAllByText("common.errors.modelUnavailable")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(1)
+    expect(screen.queryByText(/private|common.errors.taskFailed|common.errors.unknown/)).toBeNull()
+  })
+
+  it.each([true, false])("keeps a failed stream private while a retry can recover (process view %s)", (showProcessView) => {
+    realChatMessage.enabled = true
+    appState.currentTask = { id: "42", status: "running" }
+    appState.messages = [
+      { id: "u", role: "user", content: "Run analysis", timestamp: "1000" },
+      { id: "final_answer_1", role: "assistant", content: "401 private stream error", timestamp: "1300",
+        status: "failed", isResult: true },
+    ]
+    const panel = () => <TaskConversationPanel mode="page" showProcessView={showProcessView} />
+    const { rerender } = render(panel())
+    expect(screen.queryByText(/private|common.errors.taskFailed/)).toBeNull()
+    expect(screen.queryByTestId("task-failure-reference")).toBeNull()
+
+    appState.currentTask = { id: "42", status: "completed" }
+    appState.messages = [...appState.messages, {
+      id: "answer", role: "assistant", content: "Recovered", timestamp: "1700", status: "completed", isResult: true,
+    }]
+    rerender(panel())
+    expect(screen.getByText("Recovered")).toBeTruthy()
+    expect(screen.queryByText(/private|common.errors.taskFailed/)).toBeNull()
+    expect(screen.queryByTestId("task-failure-reference")).toBeNull()
+  })
+
+  it("shows one error for a failed submission in the widget", () => {
+    realChatMessage.enabled = true
+    appState.messages = [
+      { id: "msg-user", role: "user", content: "Run analysis", timestamp: "1000" },
+      {
+        id: "msg-failed",
+        role: "assistant",
+        content: "Task execution failed.",
+        timestamp: "1700",
+        status: "failed",
+        isResult: true,
+      },
+    ]
+    appState.traceEvents = [
+      { event_id: "start", event_type: "task_start", timestamp: 1500, data: {} },
+      { event_id: "fail", event_type: "task_failed", timestamp: 1600, data: { error: "boom" } },
+    ]
+    appState.currentTask = { id: "42", title: "Task", status: "failed" }
+
+    render(<TaskConversationPanel mode="page" showProcessView={false} />)
+
+    expect(screen.getAllByText("common.errors.taskFailed")).toHaveLength(1)
+    expect(screen.getAllByTestId("task-failure-reference")).toHaveLength(1)
   })
 
   it("labels a failed embedded turn once when trace group and result row both fail", () => {

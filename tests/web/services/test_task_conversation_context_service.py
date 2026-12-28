@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -2573,7 +2574,10 @@ def test_legacy_settlement_supersedes_unambiguous_provider_call():
         db_session.close()
 
 
-def test_result_card_rows_are_not_part_of_the_reconstructed_context():
+@pytest.mark.parametrize("message_type", ["result_card", "visualization"])
+def test_result_card_and_visualization_rows_are_not_part_of_the_reconstructed_context(
+    message_type,
+):
     session = _create_db_session()
     task = _create_task(session)
     _add_chat_message(
@@ -2584,8 +2588,8 @@ def test_result_card_rows_are_not_part_of_the_reconstructed_context():
         user_id=int(task.user_id),
         role="assistant",
         content="Query · top customers",
-        message_type="result_card",
-        message_metadata={"display": "result_card"},
+        message_type=message_type,
+        message_metadata={"display": message_type},
         created_at=_ts(1),
     )
     session.add(card)

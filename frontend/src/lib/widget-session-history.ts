@@ -3,6 +3,8 @@
 // shared API wrapper and never touches the browser's stored login token: the
 // only credential is the session token, sent in a header.
 
+import { parseVisualization, type VisualizationV1 } from "@/lib/visualization"
+
 export const WIDGET_SESSION_CONVERSATIONS_PATH = "/v1/external/chat/sessions/conversations"
 
 // The upper bound on one attempt, from sending the request until its body has
@@ -50,6 +52,7 @@ export interface WidgetConversationMessage {
   content: string
   createdAt: string
   attachments: WidgetConversationAttachment[]
+  visualization?: VisualizationV1 | null
 }
 
 export interface WidgetSessionHistoryPage {
@@ -143,14 +146,26 @@ const parseMessagePage = (
       if (!attachment) return null
       attachments.push(attachment)
     }
-    // A message the server marks metadata.display "none" is never shown.
-    if (isRecord(entry.metadata) && entry.metadata.display === "none") continue
+    // A hidden message is never shown.
+    if (
+      entry.visible === false
+      || entry.display === "none"
+      || (isRecord(entry.metadata) && entry.metadata.display === "none")
+    ) {
+      continue
+    }
+    const visualization = entry.visualization != null
+      && entry.role === "assistant"
+      && entry.content.trim() !== ""
+      ? parseVisualization(entry.visualization) ?? null
+      : undefined
     messages.push({
       id: entry.id,
       role: entry.role,
       content: entry.content,
       createdAt: entry.created_at,
       attachments,
+      ...(visualization !== undefined ? { visualization } : {}),
     })
   }
   return { messages, nextCursor: body.next_cursor }

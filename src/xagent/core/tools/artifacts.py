@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from pathlib import Path
@@ -131,6 +132,11 @@ def markdown_reference_for_artifact(artifact: dict[str, Any]) -> str | None:
     return f"[{filename}]({markdown_ref})"
 
 
+def _format_observation_metadata(metadata: dict[str, Any]) -> str:
+    """Match event storage types while retaining the artifact display format."""
+    return pformat(json.loads(json.dumps(metadata, default=str)), width=sys.maxsize)
+
+
 def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
     """Format tool results for model-facing observations.
 
@@ -149,8 +155,8 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
     if not artifact_lines:
         # A failed download still reports through this path, so it has to be
         # redacted too — it carries the same signed URLs and provider payloads.
-        return pformat(
-            _observation_metadata(sanitized, _UNBOUNDED_PAYLOAD_KEYS), width=sys.maxsize
+        return _format_observation_metadata(
+            _observation_metadata(sanitized, _UNBOUNDED_PAYLOAD_KEYS)
         )
 
     metadata = _observation_metadata(sanitized, _OBSERVATION_EXCLUDED_KEYS)
@@ -161,7 +167,7 @@ def format_tool_result_for_observation(tool_name: str, result: Any) -> str:
         + "When writing HTML for Xagent preview, reference the same file_id "
         + "through the file preview service instead of local filesystem paths."
         + (
-            f" Sanitized result metadata: {pformat(metadata, width=sys.maxsize)}"
+            f" Sanitized result metadata: {_format_observation_metadata(metadata)}"
             if metadata
             else ""
         )

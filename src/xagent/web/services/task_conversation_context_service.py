@@ -48,6 +48,7 @@ from sqlalchemy.orm import Session
 from ...core.agent.attachments import build_image_context_references
 from ...core.agent.result import CONTROL_TOOL_NAMES
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ...core.context_ref import CONTEXT_REFS_KEY, ContextReference
 from ..models.chat_message import TaskChatMessage
 from ..models.task import TraceEvent
@@ -261,6 +262,7 @@ def _load_transcript_rows(
         # Same as ``load_task_transcript``: a result card is not replayed to
         # the model.
         TaskChatMessage.message_type.is_distinct_from(RESULT_CARD_MESSAGE_TYPE),
+        TaskChatMessage.message_type.is_distinct_from(VISUALIZATION_MESSAGE_TYPE),
     )
     if before_message_id is not None:
         query = query.filter(TaskChatMessage.id < before_message_id)

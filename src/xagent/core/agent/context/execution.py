@@ -100,14 +100,9 @@ logger = logging.getLogger(__name__)
 
 
 def stable_tool_json(value: Any) -> str:
-    """Render mixed CSV keys as event storage would before sorting them."""
-    try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    except TypeError:
-        # DictReader uses None for overflow columns. JSON storage converts
-        # this key to "null", which can then be sorted alongside field names.
-        stored = json.loads(json.dumps(value, default=str))
-        return json.dumps(stored, ensure_ascii=False, sort_keys=True)
+    """Normalize keys as JSON storage does before sorting, even for numeric keys."""
+    stored = json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    return json.dumps(stored, ensure_ascii=False, sort_keys=True)
 
 
 def snapshot_container(value: Any) -> Any:
@@ -161,6 +156,7 @@ SPILL_REGISTRY_MAX_RECORDS = 64
 TRANSCRIPT_WATERMARK_METADATA_KEY = "transcript_watermark"
 # Explicit root event-history prefix; never a legacy transcript row id.
 MODEL_CONTEXT_WATERMARK_METADATA_KEY = "model_context_watermark"
+COMPACT_TOOL_ATTEMPTS_KEY = "compact_tool_attempt_ids"
 # Wire name: ``to_dict`` writes ``self.metadata`` unfiltered, so renaming this
 # strands every checkpoint written before the rename, and request_context keys
 # reach this dict verbatim, which is why AgentRunner refuses this one there.
@@ -1494,6 +1490,12 @@ class ExecutionContext:
             return
         messages.insert(0, {"role": "user", "content": turn_context})
 
+    def record_replay_turn_context(self, suffix: str) -> None:
+        """Keep the first public tool-start suffix, matching event projection."""
+        anchor = self._turn_context_anchor([m for m in self.messages if not m.hidden])
+        if anchor is not None:
+            anchor.metadata.setdefault("replay_turn_context", suffix)
+
     @staticmethod
     def _turn_context_anchor(visible_messages: list[Message]) -> Message | None:
         """The message the turn context is appended to: the latest user message
@@ -2022,6 +2024,7 @@ class ExecutionContext:
         child_metadata = dict(self.metadata)
         child_metadata.pop(ACCEPTED_TURN_IDS_METADATA_KEY, None)
         child_metadata.pop(MODEL_CONTEXT_WATERMARK_METADATA_KEY, None)
+        child_metadata.pop(COMPACT_TOOL_ATTEMPTS_KEY, None)
         if metadata:
             child_metadata.update(metadata)
         if task:
@@ -2553,6 +2556,8 @@ class ExecutionContext:
                 ],
             },
         )
+        if attempts := self.metadata.get(COMPACT_TOOL_ATTEMPTS_KEY):
+            result.metadata[COMPACT_TOOL_ATTEMPTS_KEY] = list(dict.fromkeys(attempts))
         event_watermark = self.metadata.get(MODEL_CONTEXT_WATERMARK_METADATA_KEY)
         if event_watermark is not None:
             result.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = dict(

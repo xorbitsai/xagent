@@ -1551,8 +1551,10 @@ async def test_react_pattern_streams_only_final_answer_after_tool_call() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("desktop", [True, False])
-async def test_recovery_records_the_effective_tool_inventory(desktop: bool) -> None:
+@pytest.mark.parametrize("desktop", ["visible", "deferred", ""])
+async def test_recovery_records_the_effective_tool_inventory(desktop: str) -> None:
+    from xagent.core.tools.adapters.vibe.base import ToolCategory
+
     context = ExecutionContext(execution_id="task-1")
     context.add_user_message("Calculate 2+2 and 3+3")
     context.metadata["turn_context"] = "private host note"
@@ -1560,11 +1562,16 @@ async def test_recovery_records_the_effective_tool_inventory(desktop: bool) -> N
     if desktop:
         computer = FakeTool()
         computer.metadata.name = "computer"
+        computer.metadata.category = ToolCategory.BROWSER
         tools.append(computer)
     tracer = TraceEventRecorder()
     tracer.records_execution_events = True
     tracer.load_committed_tool_outcome = AsyncMock(return_value=None)
-    result = await ReActPattern(max_iterations=4, finalize_after_tool_result=True).run(
+    result = await ReActPattern(
+        max_iterations=4,
+        finalize_after_tool_result=True,
+        defer_builtin_tool_categories=("browser",) if desktop == "deferred" else (),
+    ).run(
         context=context,
         tools=tools,
         llm=StreamingUnavailableToolRecoveryLLM(),
@@ -1583,11 +1590,24 @@ async def test_recovery_records_the_effective_tool_inventory(desktop: bool) -> N
             assert "private host note" not in event["replay_turn_context"]
         else:
             assert "replay_turn_context" not in event
+    if desktop:
+        suffix = starts[0]["replay_turn_context"]
+        restored = ExecutionContext.from_dict(context.to_dict())
+        for history in (context, restored):
+            history.add_user_message("Next question")
+            users = [m for m in history.get_messages_for_llm() if m["role"] == "user"]
+            assert users[0]["content"] == f"Calculate 2+2 and 3+3\n\n{suffix}"
 
 
 def test_mixed_keys_preserve_csv_results_and_tool_arguments() -> None:
     import csv
 
+    numeric = {"row": {2: "a", 10: "b"}}
+    assert ExecutionContext().add_tool_result("read", numeric).content == (
+        ExecutionContext()
+        .add_tool_result("read", json.loads(json.dumps(numeric)))
+        .content
+    )
     rows = list(csv.DictReader(["a,b", "1,2,extra"]))
     result = ExecutionContext().add_tool_result("read_csv_file", rows)
     assert "extra" in result.content

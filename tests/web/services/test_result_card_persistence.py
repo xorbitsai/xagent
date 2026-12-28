@@ -339,7 +339,10 @@ async def test_message_type_alone_does_not_make_a_card(
         assert db.scalars(select(TaskChatMessage)).all() == []
 
 
-def test_v1_model_context_leaves_out_a_result_card(db_factory) -> None:
+@pytest.mark.parametrize("message_type", ["result_card", "visualization"])
+def test_v1_model_context_leaves_out_result_cards_and_visualizations(
+    db_factory, message_type
+) -> None:
     """The v2 context skips cards; v1 must give the model the same history."""
     from xagent.web.services.chat_history_service import load_task_transcript
 
@@ -347,7 +350,12 @@ def test_v1_model_context_leaves_out_a_result_card(db_factory) -> None:
         task = db.get(Task, 7)
         for role, content, message_type, metadata in (
             ("user", "Top customers?", "chat", None),
-            ("assistant", "Query · top", "result_card", CARD_METADATA),
+            (
+                "assistant",
+                "Query · top",
+                message_type,
+                {"display": message_type},
+            ),
             ("assistant", "Contoso leads.", "assistant", None),
         ):
             db.add(
@@ -366,3 +374,150 @@ def test_v1_model_context_leaves_out_a_result_card(db_factory) -> None:
         "Top customers?",
         "Contoso leads.",
     ]
+
+
+def _visualization_spec():
+    from xagent.core.agent.visualization import VisualizationSpec
+
+    return VisualizationSpec.model_validate(
+        {
+            "title": "Count",
+            "columns": [{"key": "n", "label": "N", "type": "number"}],
+            "rows": [[-0.0], [1.0]],
+            "views": [{"type": "table"}],
+        }
+    )
+
+
+def _first_published_event(publish):
+    return publish.await_args_list[0].args[0]
+
+
+async def _run_visualization_twice(
+    factory, tid: int, monkeypatch: pytest.MonkeyPatch, *, authoritative: bool
+):
+    from unittest.mock import AsyncMock
+
+    from xagent.core.agent.visualization import visualization_metadata
+    from xagent.web.services import task_execution
+
+    spec = _visualization_spec()
+    monkeypatch.setattr(task_execution, "get_db", lambda: iter([factory()]))
+    publish = AsyncMock()
+    monkeypatch.setattr(task_execution, "publish_task_event", publish)
+    runtime = PatternRuntime(
+        execution_id="exec",
+        outbound_message_handler=make_agent_outbound_handler(
+            tid, authoritative=authoritative
+        ),
+    )
+    for _ in range(2):
+        sent = await runtime.send_visualization(
+            spec,
+            message_source={
+                "tool_attempt_id": "one",
+                "assistant_message_id": "batch",
+            },
+        )
+    metadata = visualization_metadata(sent)
+    assert metadata is not None
+    assert publish.await_count == 2
+    return publish, metadata
+
+
+@pytest.mark.asyncio
+async def test_visualization_message_is_persisted_for_legacy_task(
+    db_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish, metadata = await _run_visualization_twice(
+        db_factory, 7, monkeypatch, authoritative=False
+    )
+
+    with db_factory() as db:
+        rows = db.scalars(
+            select(TaskChatMessage).where(TaskChatMessage.task_id == 7)
+        ).all()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.message_type == "visualization"
+    assert row.message_metadata == metadata
+    published = _first_published_event(publish)
+    assert row.source_event_id == published["event_id"]
+    assert published["data"]["metadata"] == row.message_metadata
+
+
+@pytest.mark.asyncio
+async def test_visualization_message_is_persisted_with_canonical_source(
+    canonical, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory, tid = canonical
+    publish, metadata = await _run_visualization_twice(
+        factory, tid, monkeypatch, authoritative=True
+    )
+
+    with factory() as db:
+        rows = db.scalars(
+            select(TaskChatMessage).where(TaskChatMessage.task_id == tid)
+        ).all()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.message_type == "visualization"
+    assert row.message_metadata == metadata
+
+    published = _first_published_event(publish)
+    assert row.source_event_id == published["event_id"]
+    assert published["data"]["metadata"] == row.message_metadata
+    with factory() as db:
+        fact = db.scalars(
+            select(TaskExecutionEvent).where(
+                TaskExecutionEvent.task_id == tid,
+                TaskExecutionEvent.kind == "agent_message",
+            )
+        ).one()
+        fresh = db.scalars(
+            select(TaskChatMessage).where(TaskChatMessage.task_id == tid)
+        ).one()
+    replay = convert_display_event(fact, replay=True)
+    assert replay["data"]["metadata"] == fresh.message_metadata
+    assert replay["data"]["metadata"] == published["data"]["metadata"]
+    assert replay["data"]["metadata"]["visualization"]["rows"] == [[0.0], [1.0]]
+    assert not any(key.startswith("_") for key in replay)
+    assert not any(key.startswith("_") for key in replay["data"])
+
+
+@pytest.mark.asyncio
+async def test_legacy_visualization_commit_failure_does_not_publish(
+    db_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.orm import Session
+
+    from xagent.web.services import task_execution
+
+    spec = _visualization_spec()
+    monkeypatch.setattr(task_execution, "get_db", lambda: iter([db_factory()]))
+    publish = AsyncMock()
+    monkeypatch.setattr(task_execution, "publish_task_event", publish)
+
+    def fail_commit(self):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(Session, "commit", fail_commit)
+    runtime = PatternRuntime(
+        execution_id="exec",
+        outbound_message_handler=make_agent_outbound_handler(7, authoritative=False),
+    )
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await runtime.send_visualization(
+            spec,
+            message_source={
+                "tool_attempt_id": "one",
+                "assistant_message_id": "batch",
+            },
+        )
+
+    assert publish.await_count == 0

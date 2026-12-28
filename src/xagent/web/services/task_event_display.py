@@ -15,6 +15,10 @@ from sqlalchemy.orm import Session
 
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE, result_card_metadata
 from ...core.agent.trace import normalize_llm_trace_payload
+from ...core.agent.visualization import (
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ..models.task import Task
 from ..models.task_execution_event import TaskExecutionEvent
 from ..utils.db_timezone import safe_timestamp_to_unix
@@ -215,6 +219,7 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
     if is_audit_only_trace_data(data) or is_agent_checkpoint_data(data):
         return None
     card_metadata: dict[str, Any] | None = None
+    inherit_message_metadata = True
     if event.kind in {"input_accepted", "assistant_message"}:
         role = "user" if event.kind == "input_accepted" else "assistant"
         content = data.get("content")
@@ -234,6 +239,28 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
             )
         attachments = data.get("attachments") if safe else None
         interactions = data.get("interactions") if safe else None
+    elif (
+        event.kind == "agent_message"
+        and data.get("message_type") == VISUALIZATION_MESSAGE_TYPE
+    ):
+        message = data.get("message")
+        if data.get("visible", True) is not True:
+            return None
+        metadata = visualization_metadata(data)
+        if metadata is None:
+            if not isinstance(message, str) or not message.strip():
+                return None
+            role, message_type = "assistant", "assistant"
+            content = message
+            interactions = None
+            attachments = None
+            inherit_message_metadata = False
+        else:
+            role, message_type = "assistant", VISUALIZATION_MESSAGE_TYPE
+            content = message
+            interactions = None
+            attachments = None
+            card_metadata = metadata
     elif (
         event.kind == "agent_message"
         and data.get("expect_response")
@@ -273,7 +300,8 @@ def project_event_message(event: TaskExecutionEvent) -> dict[str, Any] | None:
         if card_metadata is not None
         else (
             data.get("message_metadata")
-            if isinstance(data.get("message_metadata"), dict)
+            if inherit_message_metadata
+            and isinstance(data.get("message_metadata"), dict)
             else None
         ),
     }
@@ -360,7 +388,7 @@ def convert_display_event(
             if message is None:
                 project_event_message(event)
             data["message_id"] = f"execution_message_{event.event_id}"
-            if replay:
+            if replay and data.get("message_type") != VISUALIZATION_MESSAGE_TYPE:
                 # Replay must not re-arm the client's wait state, but the
                 # step projection still needs to know this message asked.
                 if data.get("expect_response") is True:

@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -44,6 +45,7 @@ from ...runtime import (
     PatternRuntime,
     prepare_llm_for_context,
 )
+from ...visualization import VisualizationSpec
 from ..base import AgentPattern, PatternResult, RequiredToolCallError
 from ..final_answer_stream import FinalAnswerStreamSession, ToolCallStringFieldStreamer
 from ..partial_delivery import request_partial_delivery
@@ -223,6 +225,19 @@ class _DAGStepRuntime:
             expect_response=expect_response,
             visible=visible,
             metadata=outbound_metadata,
+        )
+
+    async def send_visualization(
+        self,
+        spec: VisualizationSpec,
+        *,
+        message_source: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        outbound_source = dict(message_source)
+        outbound_source.setdefault("step_id", self.step_id)
+        outbound_source.setdefault("dag_step_id", self.step_id)
+        return await self.parent.send_visualization(
+            spec, message_source=outbound_source
         )
 
     async def checkpoint(

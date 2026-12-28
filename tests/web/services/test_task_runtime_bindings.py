@@ -306,6 +306,7 @@ def test_the_reserved_key_set_has_exactly_the_audited_members() -> None:
     assert CLIENT_RESERVED_AGENT_CONFIG_KEYS == frozenset(
         {
             "runtime_extension_bindings",
+            "runtime_extension_auto_tool_choice",
             "execution_scope",
             "__xagent_mcp_runtime_authorization_policy_required",
             "mcp_runtime_authorization_policy_identity",

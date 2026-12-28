@@ -1,6 +1,7 @@
 """Client-safety policy for persisted assistant history."""
 
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from .client_error_messages import CLIENT_SAFE_TASK_FAILURE
 
 LEGACY_ASSISTANT_RESPONSE_MESSAGE_TYPE = "chat_response"
@@ -17,6 +18,7 @@ KNOWN_SAFE_ASSISTANT_MESSAGE_TYPES = frozenset(
         "question",
         "question_superseded",
         RESULT_CARD_MESSAGE_TYPE,
+        VISUALIZATION_MESSAGE_TYPE,
     }
 )
 

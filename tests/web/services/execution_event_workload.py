@@ -67,8 +67,6 @@ MODEL_KINDS = frozenset(
         "action_end_compact",
     }
 )
-# ReAct keeps the newest eight tool calls after the floor in model history.
-HISTORY_TOOL_CALLS = 8
 USER_CHARS = 400
 ANSWER_CHARS = 1500
 SUMMARY_CHARS = 5000
@@ -486,8 +484,7 @@ class Generator:
         for i in window(self.answer_positions):
             sequence, answer = self.answers[i]
             entries.append((sequence, [self._answer(answer)]))
-        calls = window(self.tool_ends)
-        for i in range(max(calls.start, calls.stop - HISTORY_TOOL_CALLS), calls.stop):
+        for i in window(self.tool_ends):
             call = self.tool_calls[i]
             entries.append((call["start"], self._tool_pair(call)))
         return [m for _, group in sorted(entries, key=lambda e: e[0]) for m in group]

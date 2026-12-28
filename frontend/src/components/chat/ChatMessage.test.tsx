@@ -90,6 +90,7 @@ vi.mock("./clarification-form", () => ({
 }))
 
 import { ChatMessage } from "./ChatMessage"
+import type { VisualizationV1 } from "@/lib/visualization"
 
 describe("ChatMessage Session file capability", () => {
   beforeEach(() => {
@@ -1028,5 +1029,73 @@ describe("ChatMessage Session file capability", () => {
     const { container } = render(<ChatMessage role="assistant" content="" />)
     expect(screen.getByText("common.planning")).toBeInTheDocument()
     expect(container.querySelectorAll(".dot")).toHaveLength(3)
+  })
+
+  describe("assistant visualization messages", () => {
+    const visualization: VisualizationV1 = {
+      version: 1,
+      id: "v",
+      title: "T",
+      columns: [{ key: "k", label: "K", type: "integer" }],
+      rows: [[0]],
+      views: [{ type: "table" }],
+    }
+    const invalidVisualization = { ...visualization, version: 99 } as unknown as VisualizationV1
+
+    it.each([
+      ["valid", visualization],
+      ["invalid version", invalidVisualization],
+    ] as const)("falls back to literal text for %s visualizations", (_label, viz) => {
+      const literal = "Counts **not markdown**\nK | 0"
+      const { container } = render(
+        <ChatMessage role="assistant" content={literal} visualization={viz} />,
+      )
+      const fallback = container.querySelector("pre[data-visualization-fallback]")
+      expect(fallback?.textContent).toBe(literal)
+      expect(container.querySelector("strong")).toBeNull()
+      expect(container.querySelector("table")).toBeNull()
+    })
+
+    it("copies the raw visualization string without parsing Markdown", () => {
+      clipboardWriteTextMock.mockResolvedValue(undefined)
+      const content = "# **Heading**\n\n" + JSON.stringify(visualization)
+      const { container } = render(
+        <ChatMessage role="assistant" content={content} visualization={visualization} />,
+      )
+      expect(container.querySelector("h1, strong")).toBeNull()
+      fireEvent.click(screen.getByTitle("common.copy"))
+      expect(clipboardWriteTextMock).toHaveBeenCalledWith(content)
+    })
+
+    it("keeps ordinary Markdown for system messages", () => {
+      const { container } = render(
+        <ChatMessage role="system" content="**not a visualization**" visualization={visualization} />,
+      )
+      expect(container.querySelector("strong")).toHaveTextContent("not a visualization")
+      expect(container.querySelector("pre[data-visualization-fallback]")).toBeNull()
+    })
+
+    it("sanitizes fallback text and copy when files are disabled", () => {
+      appContextMock.filesDisabled = true
+      const content = "Fallback [report.pdf](file:viz-file-id) at /private/viz/report.pdf"
+      const { container } = render(
+        <ChatMessage role="assistant" content={content} visualization={visualization} />,
+      )
+      expect(container).not.toHaveTextContent("viz-file-id")
+      expect(container).not.toHaveTextContent("/private/viz/report.pdf")
+      expect(container).toHaveTextContent("Fallback report.pdf at report.pdf")
+      fireEvent.click(screen.getByTitle("common.copy"))
+      expect(clipboardWriteTextMock).toHaveBeenCalledWith("Fallback report.pdf at report.pdf")
+    })
+
+    it("keeps failure rendering ahead of the visualization payload", () => {
+      const { container } = render(
+        <ChatMessage role="assistant" content="Failed to complete" processStatus="failed" visualization={visualization} />,
+      )
+      expect(container.querySelector("pre[data-visualization-fallback]")).toBeNull()
+      expect(container).toHaveTextContent("Failed to complete")
+      fireEvent.click(screen.getByTitle("common.copy"))
+      expect(clipboardWriteTextMock).toHaveBeenCalledWith("Failed to complete")
+    })
   })
 })

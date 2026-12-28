@@ -1,7 +1,7 @@
 """Frozen pre-bounded-read ``load_task_event_context``, the equivalence-test oracle.
 
 Verbatim copy of the full-history reader at main ``f912c171f``, renamed only.
-Do not edit: it defines the projection the bounded reader must reproduce. It
+Its 8-call and 16-reference caps are historical, not the live contract. It
 imports, rather than copies, the helpers both readers share. Delete in 3.7.
 """
 

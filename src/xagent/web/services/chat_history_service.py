@@ -23,6 +23,7 @@ from ...core.agent.transcript import (
     build_assistant_transcript_content,
     normalize_transcript_messages,
 )
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ...core.context_ref import CONTEXT_REFS_KEY, ContextReference
 from ..models.chat_message import TaskChatMessage
 from ..models.task import TraceEvent
@@ -1052,6 +1053,7 @@ def load_task_transcript_window(
         # card as a title-only assistant turn would mislead the model. The v2
         # context skips it too.
         TaskChatMessage.message_type.is_distinct_from(RESULT_CARD_MESSAGE_TYPE),
+        TaskChatMessage.message_type.is_distinct_from(VISUALIZATION_MESSAGE_TYPE),
         or_(
             TaskChatMessage.role != "user",
             TaskChatMessage.delivery_status.is_distinct_from(DELIVERY_FAILED),

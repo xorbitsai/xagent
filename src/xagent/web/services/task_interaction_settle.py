@@ -35,6 +35,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE
+from ...core.agent.visualization import VISUALIZATION_MESSAGE_TYPE
 from ..models.chat_message import TaskChatMessage
 from ..models.database import get_session_local
 from ..models.task import Task, TaskStatus, TraceEvent
@@ -98,6 +99,8 @@ def open_interaction_ids(db: Session, task: Task) -> frozenset[str]:
             # between the question and now, so they must not use up the scan.
             func.coalesce(TraceEvent.data["message_type"].as_string(), "")
             != RESULT_CARD_MESSAGE_TYPE,
+            func.coalesce(TraceEvent.data["message_type"].as_string(), "")
+            != VISUALIZATION_MESSAGE_TYPE,
         )
         .order_by(TraceEvent.id.desc())
         .limit(_RECENT_WAITING_EVENT_SCAN)

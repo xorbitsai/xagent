@@ -439,3 +439,246 @@ def test_websocket_replay_of_a_legacy_task_carries_a_result_card() -> None:
     assert replayed["Open deals"]["message_type"] == "result_card"
     assert replayed["Open deals"]["metadata"] == metadata
     assert "metadata" not in replayed["Malformed card"]
+
+
+def _visualization(display_id: str):
+    from xagent.core.agent.visualization import VisualizationV1, visualization_fallback
+
+    visualization = VisualizationV1(
+        id=display_id,
+        version=1,
+        title="Count",
+        columns=[{"key": "n", "label": "N", "type": "integer"}],
+        rows=[[1]],
+        views=[{"type": "table"}],
+    )
+    metadata = {
+        "display": "visualization",
+        "visualization": visualization.model_dump(mode="json"),
+    }
+    return visualization_fallback(visualization), metadata
+
+
+def test_websocket_replay_of_a_legacy_task_carries_visualizations_once() -> None:
+    from xagent.web.api.websocket import _load_historical_stream_snapshot_sync
+
+    _admin_headers()
+    user_id = _admin_id()
+    task_id = _create_task_row(user_id=user_id, title="Visualizations")
+    fallback, first_metadata = _visualization("viz-first")
+    _, second_metadata = _visualization("viz-second")
+    with _direct_db_session() as db:
+        db.add(
+            TaskChatMessage(
+                task_id=task_id,
+                user_id=user_id,
+                role="assistant",
+                content=fallback,
+                message_type="visualization",
+                message_metadata=first_metadata,
+                source_event_id="evt-viz-first",
+            )
+        )
+        db.add(
+            TaskChatMessage(
+                task_id=task_id,
+                user_id=user_id,
+                role="assistant",
+                content=fallback,
+                message_type="visualization",
+                message_metadata=second_metadata,
+            )
+        )
+        db.add(
+            TaskChatMessage(
+                task_id=task_id,
+                user_id=user_id,
+                role="assistant",
+                content="Malformed visualization",
+                message_type="visualization",
+                message_metadata={
+                    "display": "visualization",
+                    "visualization": {"id": "broken", "version": 1},
+                },
+            )
+        )
+        db.add(
+            TaskChatMessage(
+                task_id=task_id,
+                user_id=user_id,
+                role="assistant",
+                content="Malformed trace visualization",
+                message_type="visualization",
+                message_metadata={
+                    "display": "visualization",
+                    "visualization": {"id": "broken-trace", "version": 1},
+                },
+                source_event_id="evt-viz-malformed",
+            )
+        )
+        db.add(
+            TraceEvent(
+                task_id=task_id,
+                event_id="evt-viz-first",
+                event_type="agent_message",
+                timestamp=STAMP,
+                data={
+                    "event_id": "evt-viz-first",
+                    "message": fallback,
+                    "message_type": "visualization",
+                    "expect_response": False,
+                    "visible": True,
+                    "metadata": {
+                        **first_metadata,
+                        "tool_attempt_id": "private-attempt",
+                    },
+                },
+            )
+        )
+        db.add(
+            TraceEvent(
+                task_id=task_id,
+                event_id="evt-viz-malformed",
+                event_type="agent_message",
+                timestamp=STAMP,
+                data={
+                    "event_id": "evt-viz-malformed",
+                    "message": "Malformed trace visualization",
+                    "message_type": "visualization",
+                    "expect_response": True,
+                    "visible": True,
+                    "metadata": {
+                        "display": "visualization",
+                        "visualization": {"id": "broken-trace", "version": 1},
+                    },
+                    "message_metadata": {"forged": "metadata"},
+                },
+            )
+        )
+        db.commit()
+    snapshot = _load_historical_stream_snapshot_sync(
+        task_id, actor_user_id=user_id, actor_is_admin=True
+    )
+    assert snapshot is not None
+    agent_messages = [
+        event for event in snapshot.events if event.get("event_type") == "agent_message"
+    ]
+    visualizations = [
+        event
+        for event in agent_messages
+        if event["data"].get("message_type") == "visualization"
+    ]
+    assert len(visualizations) == 2
+    assert sorted(
+        event["data"]["metadata"]["visualization"]["id"] for event in visualizations
+    ) == ["viz-first", "viz-second"]
+    for event in visualizations:
+        assert event["data"]["metadata"]["display"] == "visualization"
+        assert "tool_attempt_id" not in event["data"]
+        assert "tool_attempt_id" not in event["data"]["metadata"]
+    trace = next(
+        event for event in visualizations if event["event_id"] == "evt-viz-first"
+    )
+    assert trace["data"]["metadata"] == first_metadata
+    malformed = next(
+        event["data"]
+        for event in agent_messages
+        if event["data"].get("message") == "Malformed visualization"
+    )
+    assert "message_type" not in malformed
+    assert "metadata" not in malformed
+    malformed_trace_events = [
+        event
+        for event in agent_messages
+        if event["data"].get("message") == "Malformed trace visualization"
+    ]
+    assert len(malformed_trace_events) == 1
+    assert malformed_trace_events[0]["event_id"] == "evt-viz-malformed"
+    malformed_trace = malformed_trace_events[0]["data"]
+    assert "message_type" not in malformed_trace
+    assert "metadata" not in malformed_trace
+    assert "message_metadata" not in malformed_trace
+    assert malformed_trace["visible"] is True
+    assert malformed_trace["expect_response"] is False
+
+
+def test_event_backed_visualization_projects_as_an_assistant_message() -> None:
+    from xagent.web.models.task_execution_event import TaskExecutionEvent
+    from xagent.web.services.task_event_display import (
+        convert_display_event,
+        project_event_message,
+    )
+
+    content, metadata = _visualization("viz-v2")
+    event = TaskExecutionEvent(
+        event_id="evt-viz-v2",
+        task_id=7,
+        sequence=3,
+        scope_id="root",
+        kind="agent_message",
+        payload_version=1,
+        payload={
+            "protocol_event_id": "evt-viz-v2",
+            "data": {
+                "message": content,
+                "message_type": "visualization",
+                "expect_response": False,
+                "visible": True,
+                "metadata": metadata,
+            },
+        },
+        occurred_at=datetime(2026, 11, 17, tzinfo=timezone.utc),
+    )
+    projected = project_event_message(event)
+    assert projected is not None
+    assert projected["role"] == "assistant"
+    assert projected["message_type"] == "visualization"
+    assert projected["content"] == content
+    assert projected["message_metadata"] == metadata
+    wire = convert_display_event(event, replay=True)
+    assert wire is not None
+    assert wire["event_type"] == "agent_message"
+    assert wire["data"]["message"] == content
+    assert wire["data"]["message_type"] == "visualization"
+    assert wire["data"]["metadata"] == metadata
+    assert wire["data"]["expect_response"] is False
+
+    invalid_event = TaskExecutionEvent(
+        event_id="evt-viz-v2-invalid",
+        task_id=7,
+        sequence=4,
+        scope_id="root",
+        kind="agent_message",
+        payload_version=1,
+        payload={
+            "protocol_event_id": "evt-viz-v2-invalid",
+            "data": {
+                "message": "Malformed visualization",
+                "message_type": "visualization",
+                "expect_response": True,
+                "visible": True,
+                "metadata": {
+                    "display": "visualization",
+                    "visualization": {"id": "broken", "version": 1},
+                },
+                "message_metadata": {"forged": "metadata"},
+            },
+        },
+        occurred_at=datetime(2026, 11, 17, tzinfo=timezone.utc),
+    )
+    projected_invalid = project_event_message(invalid_event)
+    assert projected_invalid is not None
+    assert projected_invalid["role"] == "assistant"
+    assert projected_invalid["message_type"] == "assistant"
+    assert projected_invalid["content"] == "Malformed visualization"
+    assert projected_invalid["message_metadata"] is None
+    assert projected_invalid["interactions"] is None
+    wire_invalid = convert_display_event(invalid_event, replay=True)
+    assert wire_invalid is not None
+    assert wire_invalid["event_type"] == "agent_message"
+    assert wire_invalid["data"]["message"] == "Malformed visualization"
+    assert "message_type" not in wire_invalid["data"]
+    assert "metadata" not in wire_invalid["data"]
+    assert "message_metadata" not in wire_invalid["data"]
+    assert "awaiting_response" not in wire_invalid["data"]
+    assert wire_invalid["data"]["expect_response"] is False

@@ -5,7 +5,7 @@ import enum
 import logging
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -4507,15 +4507,58 @@ async def resume_task(
             }
 
         try:
-            agent_service = await get_agent_manager().get_agent_for_task(
-                task_id,
-                None,
-                user=task_setup_snapshot.runtime_user,
-                task_setup_snapshot=task_setup_snapshot,
-                task_owner_user_id=task_owner_user_id,
-                resolved_execution_scope=resolved_execution_scope,
-                **actor_resume_kwargs,
-            )
+
+            async def _handle_setup_failure(exc: Exception) -> ResumeCommandResult:
+                setup_result = _actor_resume_setup_failure(
+                    exc, task_id, message_data, "build scope"
+                )
+                if setup_result.outcome is not ResumeCommandOutcome.DEFERRED:
+                    await reply(
+                        {
+                            "type": "error",
+                            "message": (
+                                "This task cannot be resumed. "
+                                "Please send your message again."
+                            ),
+                        }
+                    )
+                return setup_result
+
+            stack = AsyncExitStack()
+            try:
+                build_scope = (
+                    actor_resume_grant.build_scope
+                    if actor_resume_grant is not None
+                    else None
+                )
+                if build_scope is not None:
+                    await stack.enter_async_context(build_scope())
+            except Exception as exc:
+                return await _handle_setup_failure(exc)
+
+            try:
+                agent_service = await get_agent_manager().get_agent_for_task(
+                    task_id,
+                    None,
+                    user=task_setup_snapshot.runtime_user,
+                    task_setup_snapshot=task_setup_snapshot,
+                    task_owner_user_id=task_owner_user_id,
+                    resolved_execution_scope=resolved_execution_scope,
+                    **actor_resume_kwargs,
+                )
+            except BaseException as exc:
+                try:
+                    await stack.__aexit__(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    logger.exception(
+                        "Failed to exit actor resume scope after lookup failure"
+                    )
+                raise
+
+            try:
+                await stack.__aexit__(None, None, None)
+            except Exception as exc:
+                return await _handle_setup_failure(exc)
         except (
             MCPBuiltinOAuthActorPolicyRequiredError,
             MCPBuiltinOAuthActorPolicyMismatchError,
@@ -4685,6 +4728,9 @@ async def resume_task(
                                     if actor_resume_grant is not None
                                     else None
                                 ),
+                                "actor_resume_attempt_scope": actor_resume_grant.leased_attempt_scope
+                                if actor_resume_grant is not None
+                                else None,
                             }
                             if actor_resume_kwargs
                             else {}

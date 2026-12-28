@@ -142,6 +142,7 @@ from ...context.enrichment import (
 )
 from ...context.execution import (
     CLOCK_TIMEZONE_METADATA_KEY,
+    COMPACT_TOOL_ATTEMPTS_KEY,
     note_compaction_evidence_loss,
     provider_safe_tool_name,
     snapshot_container,
@@ -1480,7 +1481,7 @@ class ReActPattern(AgentPattern):
             )
             tool_names = self._schema_tool_names(tool_schemas)
             turn_text, replay_facts = self._tool_turn_facts(context, tool_names)
-            replay_text = replay_facts if "computer" in tool_names else None
+            replay_text = self._computer_replay_facts(tool_names, replay_facts)
             messages = self._messages_for_llm(
                 context,
                 has_tools=bool(tool_schemas),
@@ -1950,15 +1951,17 @@ class ReActPattern(AgentPattern):
             tool_calls = normalized.get("tool_calls", [])
             if getattr(runtime.tracer, "records_execution_events", False) is True:
                 batch_id = str(uuid4())
+                suffix = None
+                if tool_calls and replay_text is not None:
+                    suffix = context.render_turn_context(replay_text)
+                    context.record_replay_turn_context(suffix)
                 for tool_call in tool_calls:
                     tool_call["assistant_message_id"] = batch_id
                     tool_call["tool_attempt_id"] = str(uuid4())
                     # A desktop turn may also use web or other tools. Its
                     # public facts must not depend on the first tool chosen.
-                    if replay_text is not None:
-                        tool_call["replay_turn_context"] = context.render_turn_context(
-                            replay_text
-                        )
+                    if suffix is not None:
+                        tool_call["replay_turn_context"] = suffix
             if assistant_content is not None or normalized.get("tool_calls"):
                 # A tool-protocol error response never carries tool_calls (see
                 # tool_protocol_error_response), so this guard never mistakes
@@ -2371,6 +2374,19 @@ class ReActPattern(AgentPattern):
                 ),
             )
         )
+        if not (has_tools or force_final_answer):
+            # The tool_choice="none" path has no ReAct tool instructions.
+            return messages
+
+        # Flash changes tool permissions between its two calls. Keep shared
+        # rules ahead of that boundary, without moving evidence-loss warnings
+        # behind the grounding rule on compacted or legacy contexts.
+        state = tool_evidence_state(context)
+        grounding_first = self.finalize_after_tool_result and state == "intact"
+        grounding = grounding_rule(
+            can_call_tools=not force_final_answer, common_first=grounding_first
+        )
+        inline_grounding = "" if grounding_first else grounding
         if force_final_answer:
             # One body with switched phrases: hand-written duplicates would
             # drift, and the weaker copy lands on the turn that invents a
@@ -2382,7 +2398,6 @@ class ReActPattern(AgentPattern):
             # unavailable -- is the branch a forced turn lands on. The third
             # branch states that the engine cannot tell, because a payload
             # written before the marker existed supports neither answer.
-            state = tool_evidence_state(context)
             if state == "intact":
                 source_phrase = " using the accumulated conversation and tool results"
                 outcome_rule = (
@@ -2454,11 +2469,11 @@ class ReActPattern(AgentPattern):
                 "subset of items or resources, the final answer must cover only "
                 "that subset — leave out anything outside it even if an earlier "
                 "tool call already returned data about it. "
-                f"{grounding_rule(can_call_tools=False)}\n\n"
+                f"{inline_grounding}\n\n"
                 f"{final_deliverable_file_reference_instructions(can_lookup=False)}\n\n"
                 f"{final_answer_language_rule()}"
             )
-        elif has_tools:
+        else:
             active_tool_names = tool_names or []
             # Everything that varies by sender or by call (the date, the tool
             # names, the connector inventory) is in the turn context, see
@@ -2541,7 +2556,7 @@ class ReActPattern(AgentPattern):
                 "instruction for follow-up requests. If the user corrects a previous "
                 "assumption, especially about dates or freshness, revise the answer "
                 "instead of restating prior content. "
-                f"{grounding_rule()}\n\n"
+                f"{inline_grounding}\n\n"
                 "When writing any final user-facing response, including plain "
                 "assistant text: "
                 f"{final_deliverable_file_reference_instructions(can_lookup=can_lookup_output_files, include_heading=False)}\n\n"
@@ -2573,11 +2588,8 @@ class ReActPattern(AgentPattern):
                 instruction = f"{instruction}\n\n{DEFERRED_RULE}"
                 if self._deferred_builtin_categories:
                     instruction = f"{instruction} {BUILTIN_DEFERRED_RULE}"
-        else:
-            # Reachable only with tool_choice="none", which no production
-            # construction site sets. If that ever changes, this branch needs
-            # grounding_rule() too -- it emits a final answer without it today.
-            return messages
+        if grounding_first:
+            instruction = f"{grounding}\n\n{instruction}"
         completion_instruction = self._completion_evidence_instruction(context)
         if completion_instruction:
             instruction = f"{instruction}\n\n{completion_instruction}"
@@ -2901,7 +2913,7 @@ class ReActPattern(AgentPattern):
         return (
             normalized,
             answer_streamer,
-            replay_facts if "computer" in tool_names else None,
+            self._computer_replay_facts(tool_names, replay_facts),
         )
 
     def _response_requires_tool_protocol_retry(
@@ -4513,6 +4525,10 @@ class ReActPattern(AgentPattern):
             invocation_id=record.invocation_id,
             result=result,
         )
+        if record.tool_attempt_id:
+            context.metadata.setdefault(COMPACT_TOOL_ATTEMPTS_KEY, []).append(
+                record.tool_attempt_id
+            )
         self._record_settled_tool_call(
             record=record,
             settlement=settlement,
@@ -5118,6 +5134,12 @@ class ReActPattern(AgentPattern):
                 not in USER_INTERACTION_CONTROL_TOOL_NAMES
             ]
         return schemas
+
+    def _computer_replay_facts(self, tool_names: list[str], facts: str) -> str | None:
+        """Deferred computer schemas still contribute to the turn catalog."""
+        if "computer" in tool_names or "computer" in self._deferred_tool_names:
+            return facts
+        return None
 
     def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> tuple[str, str]:
         """Return live and replay-safe facts for the same turn
@@ -6247,7 +6269,12 @@ class ReActPattern(AgentPattern):
         return segment, "concurrent"
 
     def _backfill_result(
-        self, tool_call: dict[str, Any], result: Any, context: Any
+        self,
+        tool_call: dict[str, Any],
+        result: Any,
+        context: Any,
+        *,
+        executed: bool = True,
     ) -> None:
         """Record one tool result into the context and drop its cached content.
 
@@ -6262,6 +6289,10 @@ class ReActPattern(AgentPattern):
                 tool_call.get("invocation_id")
             ),
         )
+        # Anchor only results already added to the live context. A stream
+        # head read at summary write time can include unrelated later work.
+        if executed and (attempt := tool_call.get("tool_attempt_id")):
+            context.metadata.setdefault(COMPACT_TOOL_ATTEMPTS_KEY, []).append(attempt)
         self._forget_tool_call_content(tool_call)
 
     async def _checkpoint_rejected_question(
@@ -6306,7 +6337,7 @@ class ReActPattern(AgentPattern):
 
         for tool_call in tool_calls:
             result = {"success": False, "status": "cancelled", "error": reason}
-            self._backfill_result(tool_call, result, context)
+            self._backfill_result(tool_call, result, context, executed=False)
             self._record_tool_call(
                 tool_call,
                 status="cancelled",
@@ -6325,7 +6356,7 @@ class ReActPattern(AgentPattern):
         is where a tool invocation is metered, and this read never ran.
         """
         result = {"success": False, "status": "refused", "error": refusal}
-        self._backfill_result(tool_call, result, context)
+        self._backfill_result(tool_call, result, context, executed=False)
         self._record_tool_call(tool_call, status="refused", result=result)
 
     async def _pause_for_tool_results(

@@ -38,12 +38,14 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import uuid
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -80,6 +82,7 @@ from ...core.agent.result_card import (
 )
 from ...core.agent.runner import (
     InjectionDisposition,
+    RestoredPromptTransformError,
     UserMessageInjectionOutcome,
     classify_injection,
     track_user_message_injection,
@@ -90,6 +93,11 @@ from ...core.agent.structured_output import (
     output_requirement_block,
 )
 from ...core.agent.turn_stop import TurnStopSignal
+from ...core.agent.visualization import (
+    VISUALIZATION_DISPLAY,
+    VISUALIZATION_MESSAGE_TYPE,
+    visualization_metadata,
+)
 from ...core.execution_scope import (
     EXECUTION_SCOPE_NOT_PROVIDED,
     ExecutionScope,
@@ -152,7 +160,7 @@ from .turn_settlement import (
 )
 
 if TYPE_CHECKING:
-    from .task_actor_resume import AgentServiceConfigurator
+    from .task_actor_resume import AgentServiceConfigurator, LeasedAttemptScopeFactory
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -866,6 +874,22 @@ def _outbound_message_business_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _outbound_event_metadata(payload: Dict[str, Any]) -> Any:
+    metadata = payload.get("metadata") or {}
+    if visualization_metadata(payload) is not None:
+        return metadata
+    claims_visualization = isinstance(metadata, dict) and (
+        metadata.get("display") == VISUALIZATION_DISPLAY or "visualization" in metadata
+    )
+    if not claims_visualization:
+        return metadata
+    sanitized = dict(metadata)
+    sanitized.pop("visualization", None)
+    if sanitized.get("display") == VISUALIZATION_DISPLAY:
+        sanitized.pop("display")
+    return sanitized
+
+
 def _persist_agent_outbound_event(
     task_id: int,
     event: Dict[str, Any],
@@ -884,6 +908,15 @@ def _persist_agent_outbound_event(
     from .chat_history_service import persist_assistant_message_no_commit
 
     execution_event_id: str | None = None
+    raw_event_data = event.get("data")
+    if authoritative and raw_event_data is None:
+        raw_event_data = dict(event)
+    public_visualization = (
+        visualization_metadata(raw_event_data)
+        if isinstance(raw_event_data, dict)
+        else None
+    )
+    is_visualization = public_visualization is not None
     db_gen = get_db()
     db = next(db_gen)
     try:
@@ -908,9 +941,7 @@ def _persist_agent_outbound_event(
             ):
                 raise TaskLeaseLostError("Outbound event producer lost its task lease")
             return
-        event_data = event.get("data")
-        if authoritative and event_data is None:
-            event_data = dict(event)
+        event_data = raw_event_data
         data: Dict[str, Any] = cast(
             Dict[str, Any], event_data if isinstance(event_data, dict) else {}
         )
@@ -919,12 +950,18 @@ def _persist_agent_outbound_event(
         # note), so it must sanitize for itself: PostgreSQL's jsonb rejects
         # NUL and unpaired-surrogate code points at INSERT (#1248).
         data = sanitize_json_payload(data)
+        public_data = data
+        if is_visualization and public_visualization is not None:
+            public_data = {**data, "metadata": public_visualization}
+        if not authoritative:
+            data = public_data
         timestamp = event.get("timestamp")
         if isinstance(timestamp, (int, float)):
             event_time = datetime.fromtimestamp(float(timestamp), timezone.utc)
         else:
             event_time = datetime.now(timezone.utc)
 
+        trace_data = public_data if is_visualization else data
         trace_event = DatabaseTraceEvent(
             task_id=task_id,
             event_id=str(data.get("event_id") or event.get("event_id") or uuid.uuid4()),
@@ -934,7 +971,7 @@ def _persist_agent_outbound_event(
             timestamp=event_time,
             step_id=str(data["step_id"]) if data.get("step_id") else None,
             parent_event_id=None,
-            data=data,
+            data=trace_data,
         )
         if lease is not None and (
             lease.task_id != task_id or not lock_task_lease_no_commit(db, lease)
@@ -953,7 +990,10 @@ def _persist_agent_outbound_event(
             assert task is not None
             metadata = data.get("metadata") or {}
             sources = metadata.get("tool_calls") or [metadata]
-            if all(source.get("tool_attempt_id") for source in sources):
+            if (
+                all(source.get("tool_attempt_id") for source in sources)
+                or is_visualization
+            ):
                 existing = (
                     db.query(TaskExecutionEvent)
                     .filter(
@@ -1003,7 +1043,13 @@ def _persist_agent_outbound_event(
                 payload={"data": data, "protocol_event_id": trace_event.event_id},
                 occurred_at=event_time,
             )
-            setattr(trace_event, "data", fact.payload["data"])
+            setattr(
+                trace_event,
+                "data",
+                trace_data
+                if is_visualization
+                else cast(Dict[str, Any], fact.payload)["data"],
+            )
             if trace_event.event_type.startswith("final_answer_"):
                 from .task_event_display import convert_display_event
 
@@ -1027,6 +1073,46 @@ def _persist_agent_outbound_event(
                     event_id=cast(Dict[str, Any], fact.payload)["protocol_event_id"],
                 )
             )
+        elif is_visualization:
+            from .task_execution_event_store import (
+                ExecutionEventConflict,
+                lock_task_execution_events_no_commit,
+            )
+
+            lock_task_execution_events_no_commit(db, task_id)
+            existing_trace = (
+                db.query(DatabaseTraceEvent)
+                .filter(
+                    DatabaseTraceEvent.task_id == task_id,
+                    DatabaseTraceEvent.event_id == trace_event.event_id,
+                )
+                .first()
+            )
+            if existing_trace is not None:
+                existing_data: Dict[str, Any] = (
+                    cast(Dict[str, Any], existing_trace.data)
+                    if isinstance(existing_trace.data, dict)
+                    else {}
+                )
+                if existing_trace.event_type != trace_event.event_type or json.dumps(
+                    _outbound_message_business_payload(existing_data), sort_keys=True
+                ) != json.dumps(
+                    _outbound_message_business_payload(data), sort_keys=True
+                ):
+                    raise ExecutionEventConflict(
+                        "Outbound event identity identifies a different message"
+                    )
+                replayed = create_stream_event(
+                    str(existing_trace.event_type),
+                    task_id,
+                    deepcopy(existing_data),
+                    timestamp=existing_trace.timestamp,
+                    event_id=str(existing_trace.event_id),
+                )
+                event.clear()
+                event.update(replayed)
+                db.commit()
+                return
         if not authoritative or not (
             db.query(DatabaseTraceEvent.id)
             .filter(
@@ -1077,6 +1163,30 @@ def _persist_agent_outbound_event(
                     turn_id=turn_id,
                 )
 
+        elif is_visualization and public_visualization is not None:
+            task = db.query(DatabaseTask).filter(DatabaseTask.id == task_id).first()
+            task_user_id = _task_user_id(task) if task else None
+            if task is None or task_user_id is None:
+                raise RuntimeError(
+                    f"Visualization message for task {task_id} has no owner"
+                )
+            staged = persist_assistant_message_no_commit(
+                db,
+                task_id=task_id,
+                user_id=task_user_id,
+                content=str(data.get("message") or ""),
+                message_type=VISUALIZATION_MESSAGE_TYPE,
+                message_metadata=public_visualization,
+                content_is_reconciled=True,
+                source_event_id=str(trace_event.event_id),
+                execution_event_id=execution_event_id,
+                turn_id=turn_id,
+            )
+            if staged is None:
+                raise RuntimeError(
+                    f"Visualization message for task {task_id} was not staged"
+                )
+
         if authoritative:
             from .task_event_display import convert_display_event
 
@@ -1084,6 +1194,17 @@ def _persist_agent_outbound_event(
             assert public_event is not None
             event.clear()
             event.update(public_event)
+        elif is_visualization and public_visualization is not None:
+            event.clear()
+            event.update(
+                create_stream_event(
+                    str(trace_event.event_type),
+                    task_id,
+                    deepcopy(data),
+                    timestamp=trace_event.timestamp,
+                    event_id=str(trace_event.event_id),
+                )
+            )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -1094,6 +1215,8 @@ def _persist_agent_outbound_event(
                 "Outbound event commit failed"
             ) from exc
         if isinstance(exc, TaskLeaseLostError):
+            raise
+        if is_visualization:
             raise
         logger.exception(
             "Failed to persist agent outbound message for task %s", task_id
@@ -1108,6 +1231,7 @@ def _agent_outbound_event_type(payload: Dict[str, Any]) -> str:
         bool(payload.get("expect_response"))
         or message_type == "question"
         or result_card_metadata(payload) is not None
+        or visualization_metadata(payload) is not None
     ):
         return "agent_message"
     return "agent_progress"
@@ -1221,6 +1345,12 @@ def make_agent_outbound_handler(
         if payload.get("visible") is False:
             return None
 
+        if (
+            payload.get("message_type") == VISUALIZATION_MESSAGE_TYPE
+            and visualization_metadata(payload) is None
+        ):
+            raise ValueError("Malformed visualization message")
+
         event_type = _agent_outbound_event_type(payload)
         event = create_stream_event(
             event_type,
@@ -1234,7 +1364,7 @@ def make_agent_outbound_handler(
                 "expect_response": bool(payload.get("expect_response", False)),
                 "display": "chat" if event_type == "agent_message" else "timeline",
                 "visible": bool(payload.get("visible", True)),
-                "metadata": payload.get("metadata") or {},
+                "metadata": _outbound_event_metadata(payload),
             },
             event_id=payload.get("event_id"),
         )
@@ -3982,6 +4112,7 @@ def _settle_resumed_task_lease(
     report: SettlementReport | None = None,
     classify_unknown_tool_effect: bool = False,
     run_usage: TurnUsage | None = None,
+    host_stopped: bool = False,
 ) -> bool:
     """Delegate resume cleanup to the shared run/runner-fenced lifecycle.
 
@@ -3989,16 +4120,23 @@ def _settle_resumed_task_lease(
     for a new run (see ``settle_task_lease_isolated``). ``run_usage`` is the
     usage of the resumed run being cleaned up; it is stored on the failure
     row the settlement writes.
+    host_stopped changes durable external interruption to user cancellation
+    iff the host confirms user stop; preserves client-facing interruption.
     """
     from .assistant_history_safety import CLIENT_SAFE_FAILURE_MESSAGE_TYPE
-    from .external_task_cancel import EXTERNAL_TURN_INTERRUPTED_MESSAGE
+    from .external_task_cancel import (
+        EXTERNAL_CANCEL_ERROR_MESSAGE,
+        EXTERNAL_TURN_INTERRUPTED_MESSAGE,
+    )
     from .task_orchestrator import settle_task_lease_isolated
 
     if error_message == EXTERNAL_TURN_INTERRUPTED_MESSAGE:
-        # Written for the external visitor, as a cancelled run writes it.
+        # host_stopped=True only on explicitly confirmed actor user stop;
+        # swap durable error text but preserve client-facing message.
+        durable_error = EXTERNAL_CANCEL_ERROR_MESSAGE if host_stopped else error_message
         return settle_task_lease_isolated(
             lease,
-            error_message=error_message,
+            error_message=durable_error,
             client_error_message=error_message,
             client_message_type=CLIENT_SAFE_FAILURE_MESSAGE_TYPE,
             turn_id=turn_id,
@@ -4200,6 +4338,10 @@ async def execute_resume_background(
     # Given, a claim refused for a changed run writes nothing and appends
     # ``True``: the delivery row stays PENDING for the caller to settle.
     run_mismatch_out: list[bool] | None = None,
+    # Set only when actor_resume_policy is configured.
+    # Entered before identity binding on the resume task.
+    # Exits in the same task before resource cleanup.
+    actor_resume_attempt_scope: "LeasedAttemptScopeFactory | None" = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4235,6 +4377,11 @@ async def execute_resume_background(
     lease_released = False
     restore_reported_to_caller = False
     settlement_error: str | None = None
+    resume_resource_stack = AsyncExitStack()
+    resume_stop_requested: "Callable[[], bool] | None" = None
+    resume_caught_error: BaseException | None = None
+    resume_committed_success = False
+    host_stopped = False
     settlement_interruption: InterruptionReason | None = None
     # As for a new run that raised: a started tool attempt with no committed
     # outcome settles as an unknown tool effect, automatic resume on or off.
@@ -4710,6 +4857,26 @@ async def execute_resume_background(
             # Before the resume is announced, so a failure here leaves the task
             # in its resting status rather than failing it.
             assert lease is not None
+            if actor_resume_attempt_scope is not None:
+                if not lease.run_id or not lease.attempt_id:
+                    raise ActorResumeSetupFailed("lease missing run_id or attempt_id")
+                try:
+                    scope_value = await resume_resource_stack.enter_async_context(
+                        actor_resume_attempt_scope(
+                            task_id, lease.run_id, lease.attempt_id
+                        )
+                    )
+                except ActorResumeSetupFailed:
+                    raise
+                except Exception as exc:
+                    raise ActorResumeSetupFailed(
+                        "resume attempt scope entry failed"
+                    ) from exc
+                if scope_value is not None and not callable(scope_value):
+                    raise ActorResumeSetupFailed(
+                        "resume attempt scope must yield Callable[[], bool] | None"
+                    )
+                resume_stop_requested = scope_value
             actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
                 lambda: _load_actor_resume_turn_id(task_id)
             )
@@ -5191,6 +5358,7 @@ async def execute_resume_background(
         agent_logo_url = finalized["agent_logo_url"]
         final_status = finalized["final_status"]
         lease_released = bool(finalized["lease_released"])
+        resume_committed_success = lease_released
         report = finalized["report"]
 
         if delivery_turn_id is not None:
@@ -5262,6 +5430,7 @@ async def execute_resume_background(
             task_id,
         )
     except TaskLeaseLostError as lease_lost:
+        resume_caught_error = lease_lost
         if outcome_out is not None:
             outcome_out.error = lease_lost
         if delivery_outcome_unknown:
@@ -5273,12 +5442,18 @@ async def execute_resume_background(
             task_id,
         )
         return
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
+        resume_caught_error = exc
+        if resume_stop_requested is not None:
+            try:
+                predicate_result = resume_stop_requested()
+                host_stopped = predicate_result is True
+            except Exception:
+                logger.exception("resume_stop_requested predicate failed")
         settlement_error = _resume_cancel_settlement_error(
             trusted_task_source,
-            explicit_cancel=background_task_manager.cancel_was_requested(
-                resume_owner_task
-            ),
+            explicit_cancel=host_stopped
+            or background_task_manager.cancel_was_requested(resume_owner_task),
         )
         logger.info(f"V2 resume background task {task_id} cancelled")
         await record_accepted_delivery()
@@ -5291,6 +5466,7 @@ async def execute_resume_background(
             )
         raise
     except Exception as e:
+        resume_caught_error = e
         error_message = str(e)
         if outcome_out is not None:
             outcome_out.error = e
@@ -5386,6 +5562,7 @@ async def execute_resume_background(
                         CheckpointAccessRefusedError,
                         ActorResumeIdentityUnavailable,
                         ActorResumeSetupFailed,
+                        RestoredPromptTransformError,
                     ),
                 )
                 or (
@@ -5648,8 +5825,11 @@ async def execute_resume_background(
                     and not defer_db_cleanup_to_ttl_recovery
                 ):
                     try:
-                        explicit_cancel = background_task_manager.cancel_was_requested(
-                            resume_owner_task
+                        explicit_cancel = (
+                            host_stopped
+                            or background_task_manager.cancel_was_requested(
+                                resume_owner_task
+                            )
                         )
                         pause_for_input = (
                             delivery_outcome_unknown or pause_rejected_lease
@@ -5698,6 +5878,7 @@ async def execute_resume_background(
                                     ),
                                     report=settlement_report,
                                     run_usage=facts.usage,
+                                    **({"host_stopped": True} if host_stopped else {}),
                                 )
                             )
                         # Returned, not raised: no retention to record, even
@@ -5843,8 +6024,33 @@ async def execute_resume_background(
                         exc_info=True,
                     )
 
-        cleanup_task = asyncio.create_task(finalize_resume_resources())
-        await drain_async_task_cancellation_safe(cleanup_task)
+        pending_exc_type, pending_exc, pending_exc_tb = sys.exc_info()
+        exit_error = pending_exc if pending_exc is not None else resume_caught_error
+        try:
+            if exit_error is None:
+                await resume_resource_stack.__aexit__(None, None, None)
+            else:
+                await resume_resource_stack.__aexit__(
+                    pending_exc_type or type(exit_error),
+                    exit_error,
+                    pending_exc_tb or exit_error.__traceback__,
+                )
+        except Exception:
+            if pending_exc is not None:
+                logger.exception(
+                    "host __aexit__ failed during resume", extra={"task_id": task_id}
+                )
+                raise pending_exc from None
+            if resume_committed_success:
+                logger.exception(
+                    "host __aexit__ failed after committed resume",
+                    extra={"task_id": task_id},
+                )
+            else:
+                raise
+        finally:
+            cleanup_task = asyncio.create_task(finalize_resume_resources())
+            await drain_async_task_cancellation_safe(cleanup_task)
 
 
 def _read_resume_identity_sync(

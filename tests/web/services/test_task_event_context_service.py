@@ -16,6 +16,7 @@ from tests.web.services.test_task_execution_event_writer import (
 )
 from xagent.core.agent.context import ExecutionContext
 from xagent.core.agent.context.execution import (
+    COMPACT_TOOL_ATTEMPTS_KEY,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
     TURN_CONTEXT_HEADER,
 )
@@ -355,7 +356,7 @@ def test_legacy_summary_covers_transcript_only_and_historical_cutoff(canonical):
     assert len([m for m in after.messages if m["role"] == "tool"]) == 1
 
 
-def test_window_keeps_entire_boundary_batch(canonical):
+def test_replay_keeps_all_uncompacted_tool_batches(canonical):
     factory, task_id = canonical
     with factory() as db:
         for index in range(12):
@@ -371,9 +372,10 @@ def test_window_keeps_entire_boundary_batch(canonical):
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == [
-        str(i) for i in range(3, 12)
+        str(i) for i in range(12)
     ]
     assert [len(m["tool_calls"]) for m in messages if m["role"] == "assistant"] == [
+        3,
         3,
         3,
         3,
@@ -390,10 +392,24 @@ def test_question_and_unknown_tool_outcome(canonical):
             "question",
             {"data": {"message": "Which file?", "expect_response": True}},
         )
+        fact(
+            db,
+            task_id,
+            "agent_message",
+            "malformed-visualization",
+            {
+                "data": {
+                    "message": "Malformed visualization",
+                    "message_type": "visualization",
+                    "expect_response": True,
+                }
+            },
+        )
         tool(db, task_id, "batch", "unknown")
         db.commit()
         messages = load_task_event_context(db, task_id).messages
     assert messages[0]["content"] == "Which file?"
+    assert "Malformed visualization" not in [m.get("content") for m in messages]
     assert messages[-1]["raw_result"]["status"] == "unknown"
 
 
@@ -552,7 +568,7 @@ async def test_native_compaction_roundtrip_without_projection(canonical):
     )
 
 
-def test_attachment_budget_prefers_recent_images_over_summary(canonical):
+def test_replay_preserves_summary_and_all_later_image_references(canonical):
     from xagent.core.agent.attachments import build_image_context_references
     from xagent.core.context_ref import CONTEXT_REFS_KEY
 
@@ -588,14 +604,12 @@ def test_attachment_budget_prefers_recent_images_over_summary(canonical):
             apply(db, task_id, str(i))
         purge_legacy(db, task_id)
         after = load_task_event_context(db, task_id)
-    assert CONTEXT_REFS_KEY not in after.messages[0]
-    references = [
-        ref for msg in after.messages for ref in msg.get(CONTEXT_REFS_KEY, [])
-    ]
-    assert len(references) == 16
-    assert [ref["file_ref"]["file_id"] for ref in references] == [
-        f"image-{i}" for i in range(1, 17)
-    ]
+    assert after.messages[0][CONTEXT_REFS_KEY] == summary_refs
+    assert [
+        ref["file_ref"]["file_id"]
+        for msg in after.messages[1:]
+        for ref in msg.get(CONTEXT_REFS_KEY, [])
+    ] == [f"image-{i}" for i in range(17)]
 
 
 @pytest.mark.asyncio
@@ -1093,12 +1107,12 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
                 task_id,
                 kind,
                 kind,
-                # Event storage may reorder nested object keys.
+                # Keep the source order distinct from canonical replay order.
                 {
                     "data": {
                         "tool_name": name,
                         "tool_call_id": "a",
-                        **json.loads(json.dumps(extra, sort_keys=True)),
+                        **extra,
                     }
                 },
                 turn_id="old",
@@ -1120,5 +1134,76 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
     service.set_conversation_history(loaded.messages, event_watermark=loaded.watermark)
     await service.execute_task("inspect", task_id="computer-replay")
     messages = llm.calls[0]["messages"]
+    arguments = messages[2]["tool_calls"][0]["function"]["arguments"]
+    assert arguments == json.dumps(params, sort_keys=True)
     assert messages[1:4] == live
     assert suffix not in messages[4]["content"]
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("case", ["serial", "concurrent", "settled", "cancelled"])
+@pytest.mark.asyncio
+async def test_compact_covers_backfilled_result_but_not_later_work(
+    canonical, prior, case, monkeypatch
+):
+    from tests.web.services.test_execution_event_read_contract import compact_event
+    from xagent.core.agent.pattern.react.react import ReActPattern
+    from xagent.web.tracing import ExecutionEventTraceAdapter
+
+    # Force the out-of-order siblings onto separate lookup pages.
+    monkeypatch.setattr(
+        "xagent.web.services.task_execution_event_writer.MAX_EXECUTION_EVENT_PAGE_SIZE",
+        1,
+    )
+    factory, task_id = canonical
+    context = ExecutionContext(execution_id="native")
+    with factory() as db:
+        if prior:
+            accept(db, task_id, "previous")
+            apply(db, task_id, "previous")
+            db.commit()
+            context.metadata[MODEL_CONTEXT_WATERMARK_METADATA_KEY] = (
+                load_task_event_context(db, task_id).watermark
+            )
+        pattern = ReActPattern()
+        call = {"name": "search", "id": "a", "tool_attempt_id": "a"}
+        sibling = {"name": "search", "id": "c", "tool_attempt_id": "c"}
+        tool(db, task_id, "first", "a")
+        if case == "concurrent":
+            tool(db, task_id, "first", "c")
+            tool(db, task_id, "first", "c", kind="tool_execution_end", result="early")
+        if case == "settled":
+            fact(
+                db,
+                task_id,
+                "tool_execution_end",
+                "waiting",
+                {
+                    "data": {
+                        "result": {"status": "waiting_for_user"},
+                        "tool_name": "search",
+                        "tool_call_id": "a",
+                    }
+                },
+                tool_attempt_id="a",
+                assistant_message_id="first",
+                scope_id="root",
+            )
+        tool(db, task_id, "first", "a", kind="tool_execution_end", result="done")
+        pattern._backfill_result(call, "done", context)
+        if case == "concurrent":
+            pattern._backfill_result(sibling, "early", context)
+        if case == "cancelled":
+            pattern._cancel_tool_calls([sibling], context, reason="invalid question")
+        assert context.metadata[COMPACT_TOOL_ATTEMPTS_KEY] == (
+            ["a", "c"] if case == "concurrent" else ["a"]
+        )
+        data = context.compact_with_llm_response({"content": "Finished a."}).metadata
+        tool(db, task_id, "later", "b")
+        tool(db, task_id, "later", "b", kind="tool_execution_end", result="new")
+        db.commit()
+    await ExecutionEventTraceAdapter(task_id).commit_event(compact_event(task_id, data))
+    with factory() as db:
+        messages = load_task_event_context(db, task_id).messages
+    assert "Finished a." in messages[0]["content"]
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["b"]

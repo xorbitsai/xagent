@@ -76,6 +76,15 @@ const MESSAGES_RESULT = {
   nextCursor: null,
 }
 
+const VALID_VISUALIZATION = {
+  version: 1,
+  id: "counts",
+  title: "Counts",
+  columns: [{ key: "n", label: "N", type: "integer" }],
+  rows: [[1]],
+  views: [{ type: "table" }],
+}
+
 interface Endpoint {
   call: (auth: WidgetSessionHistoryAuth, signal?: AbortSignal) => Promise<unknown>
   path: string
@@ -464,6 +473,78 @@ describe("the response shape", () => {
     }))
     const page = await readWidgetConversation(ORIGIN, makeAuth(), 7, {})
     expect(page.messages.map((m) => m.content)).toEqual(["Check it"])
+  })
+
+  it.each([
+    ["visible false", { visible: false }],
+    ["display none", { display: "none" }],
+    ["metadata display none", { metadata: { display: "none" } }],
+  ])("drops an assistant row marked %s but keeps the cursor", async (_label, hidden) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+      messages: [{ ...MESSAGES_BODY.messages[1], ...hidden, visualization: VALID_VISUALIZATION }],
+      next_cursor: "cursor-2",
+    }))
+
+    expect(await readWidgetConversation(ORIGIN, makeAuth(), 7, {})).toEqual({ messages: [], nextCursor: "cursor-2" })
+  })
+
+  it.each([
+    ["empty", ""],
+    ["whitespace", "   "],
+  ])("omits the visualization when assistant fallback content is %s", async (_label, content) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+      messages: [{ ...MESSAGES_BODY.messages[1], content, visualization: VALID_VISUALIZATION }],
+      next_cursor: "cursor-2",
+    }))
+
+    const page = await readWidgetConversation(ORIGIN, makeAuth(), 7, {})
+    expect(page.messages).toEqual([{ ...MESSAGES_RESULT.messages[1], content }])
+    expect("visualization" in page.messages[0]).toBe(false)
+  })
+
+  it("keeps a validated top-level visualization on an assistant message", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+      messages: [{
+        ...MESSAGES_BODY.messages[1],
+        metadata: { visualization: { ...VALID_VISUALIZATION, id: "from-metadata" } },
+        visualization: VALID_VISUALIZATION,
+      }],
+      next_cursor: "cursor-2",
+    }))
+
+    expect(await readWidgetConversation(ORIGIN, makeAuth(), 7, {})).toEqual({
+      messages: [{ ...MESSAGES_RESULT.messages[1], visualization: VALID_VISUALIZATION }],
+      nextCursor: "cursor-2",
+    })
+  })
+
+  it("ignores visualizations on user messages and in metadata", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+      messages: [
+        { ...MESSAGES_BODY.messages[0], visualization: VALID_VISUALIZATION },
+        { ...MESSAGES_BODY.messages[1], metadata: { visualization: VALID_VISUALIZATION } },
+      ],
+      next_cursor: "cursor-2",
+    }))
+
+    const page = await readWidgetConversation(ORIGIN, makeAuth(), 7, {})
+    expect(page).toEqual({ messages: MESSAGES_RESULT.messages, nextCursor: "cursor-2" })
+    expect(page.messages.every((entry) => !("visualization" in entry))).toBe(true)
+  })
+
+  it.each([
+    ["an unsupported version", { ...VALID_VISUALIZATION, version: 2 }],
+    ["a malformed payload", { ...VALID_VISUALIZATION, rows: "not rows" }],
+  ])("keeps the row and fallback text when the visualization has %s", async (_label, visualization) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+      messages: [{ ...MESSAGES_BODY.messages[1], visualization }],
+      next_cursor: "cursor-2",
+    }))
+
+    expect(await readWidgetConversation(ORIGIN, makeAuth(), 7, {})).toEqual({
+      messages: [{ ...MESSAGES_RESULT.messages[1], visualization: null }],
+      nextCursor: "cursor-2",
+    })
   })
 
   const conversation = { task_id: 101, title: "Support Agent chat", created_at: "2026-01-02T03:04:05Z" }

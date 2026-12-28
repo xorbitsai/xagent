@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -44,6 +45,7 @@ from ...runtime import (
     resolve_compact_llm,
     resolved_llm_metadata,
 )
+from ...visualization import VisualizationSpec
 from ..base import (
     REQUIRED_TOOL_CALL_FAILURE_REASON,
     AgentPattern,
@@ -296,6 +298,14 @@ class _AutoChildRuntime:
             visible=visible,
             metadata=metadata,
         )
+
+    async def send_visualization(
+        self,
+        spec: VisualizationSpec,
+        *,
+        message_source: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return await self.parent.send_visualization(spec, message_source=message_source)
 
     async def checkpoint(
         self,

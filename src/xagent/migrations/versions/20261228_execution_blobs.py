@@ -15,9 +15,20 @@ down_revision = "20261222_slack_user_scopes"
 
 
 def upgrade() -> None:
-    if op.get_context().dialect.name == "postgresql":
+    # Metadata may have created the whole schema already, or Alembic may
+    # run before the metadata-owned task tables exist. Offline SQL targets
+    # an existing installation and cannot inspect its schema.
+    context = op.get_context()
+    schema = None if context.as_sql else sa.inspect(op.get_bind())
+    if context.dialect.name == "postgresql" and (
+        schema is None or schema.has_table("task_execution_events")
+    ):
         op.alter_column("task_execution_events", "id", type_=sa.BigInteger())
         op.execute("ALTER SEQUENCE task_execution_events_id_seq AS bigint")
+    if schema is not None and (
+        not schema.has_table("tasks") or schema.has_table("task_execution_blobs")
+    ):
+        return
     op.create_table(
         "task_execution_blobs",
         sa.Column(
@@ -36,10 +47,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Never discard live references or narrow IDs that no longer fit.
-    if op.get_bind().scalar(sa.text("SELECT 1 FROM task_execution_blobs LIMIT 1")):
+    # Offline SQL cannot check for live references before dropping the table.
+    if op.get_context().as_sql:
+        raise RuntimeError("Execution blob downgrade requires an online connection")
+    bind = op.get_bind()
+    schema = sa.inspect(bind)
+    has_blobs = schema.has_table("task_execution_blobs")
+    if has_blobs and bind.scalar(sa.text("SELECT 1 FROM task_execution_blobs LIMIT 1")):
         raise RuntimeError("Cannot downgrade with live execution blobs")
-    if op.get_context().dialect.name == "postgresql":
+    if bind.dialect.name == "postgresql" and schema.has_table("task_execution_events"):
         op.alter_column("task_execution_events", "id", type_=sa.Integer())
         op.execute("ALTER SEQUENCE task_execution_events_id_seq AS integer")
-    op.drop_table("task_execution_blobs")
+    if has_blobs:
+        op.drop_table("task_execution_blobs")

@@ -1,7 +1,9 @@
+from io import StringIO
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
@@ -9,13 +11,30 @@ from tests.migrations.test_20260905_add_task_execution_events import (
     engine as engine_fixture,
 )
 from tests.shared.postgres_disposable import load_migration_module
-from xagent.web.models.task_execution_event import TaskExecutionBlob
+from xagent.db.config import create_alembic_config
+from xagent.web.models import TaskExecutionBlob
+from xagent.web.models.database import Base
 
 engine = engine_fixture
 migration = load_migration_module(
     Path(__file__).parents[2]
     / "src/xagent/migrations/versions/20261228_execution_blobs.py"
 )
+
+
+def _assert_blob_schema(conn):
+    inspector = sa.inspect(conn)
+    table = TaskExecutionBlob.__table__
+    columns = {c["name"]: c for c in inspector.get_columns(table.name)}
+    assert set(columns) == set(table.columns.keys())
+    assert inspector.get_pk_constraint(table.name)["constrained_columns"] == list(
+        table.primary_key.columns.keys()
+    )
+    (fk,) = inspector.get_foreign_keys(table.name)
+    assert fk["referred_table"] == "tasks" and fk["options"]["ondelete"] == "CASCADE"
+    assert isinstance(columns["payload_bytes"]["type"], sa.BigInteger)
+    if conn.dialect.name == "postgresql":
+        assert isinstance(columns["payload"]["type"], sa.dialects.postgresql.JSONB)
 
 
 def test_event_blobs_upgrade_and_cascade(engine):
@@ -27,6 +46,7 @@ def test_event_blobs_upgrade_and_cascade(engine):
         )
         conn.exec_driver_sql("INSERT INTO task_execution_events DEFAULT VALUES")
         migration.upgrade()
+        _assert_blob_schema(conn)
         if engine.dialect.name == "postgresql":
             assert isinstance(
                 sa.inspect(conn).get_columns("task_execution_events")[0]["type"],
@@ -40,6 +60,12 @@ def test_event_blobs_upgrade_and_cascade(engine):
                 )
                 == 2**63 - 1
             )
+        assert (
+            conn.exec_driver_sql(
+                "INSERT INTO task_execution_events DEFAULT VALUES RETURNING id"
+            ).scalar_one()
+            == 2
+        )
         conn.exec_driver_sql("INSERT INTO tasks VALUES (1)")
         conn.execute(
             sa.insert(TaskExecutionBlob).values(
@@ -50,5 +76,52 @@ def test_event_blobs_upgrade_and_cascade(engine):
             migration.downgrade()
         conn.exec_driver_sql("DELETE FROM tasks")
         migration.downgrade()
-        assert conn.scalar(sa.text("SELECT id FROM task_execution_events")) == 1
+        assert conn.exec_driver_sql(
+            "SELECT id FROM task_execution_events ORDER BY id"
+        ).scalars().all() == [1, 2]
         assert not sa.inspect(conn).has_table("task_execution_blobs")
+
+
+def test_metadata_first_upgrade(engine):
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        migration.upgrade()
+        _assert_blob_schema(conn)
+
+
+@pytest.mark.parametrize("with_tasks", [False, True])
+def test_alembic_round_trip_without_event_table(engine, with_tasks):
+    config = create_alembic_config(engine)
+    with engine.connect() as conn:
+        if with_tasks:
+            conn.exec_driver_sql("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
+        config.attributes["connection"] = conn
+        command.stamp(config, migration.down_revision)
+        conn.commit()
+        command.upgrade(config, migration.revision)
+        conn.commit()
+        assert sa.inspect(conn).has_table("task_execution_blobs") is with_tasks
+        if with_tasks:
+            _assert_blob_schema(conn)
+        conn.rollback()
+        command.downgrade(config, migration.down_revision)
+        conn.commit()
+        assert not sa.inspect(conn).has_table("task_execution_blobs")
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+def test_offline_upgrade_and_downgrade_guard(dialect):
+    output = StringIO()
+    context = MigrationContext.configure(
+        dialect_name=dialect, opts={"as_sql": True, "output_buffer": output}
+    )
+    with Operations.context(context):
+        migration.upgrade()
+        with pytest.raises(RuntimeError, match="online connection"):
+            migration.downgrade()
+    sql = output.getvalue()
+    assert "CREATE TABLE task_execution_blobs" in sql
+    assert ("ALTER SEQUENCE task_execution_events_id_seq AS bigint" in sql) == (
+        dialect == "postgresql"
+    )
+    assert "DROP TABLE" not in sql

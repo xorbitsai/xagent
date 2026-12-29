@@ -629,6 +629,10 @@ class GeminiLLM(BaseLLM):
 
         if system_instruction:
             config["system_instruction"] = system_instruction
+            if not gemini_messages:
+                # Compaction can leave a system-only history, and google-genai
+                # rejects an empty contents list when instructions move to config.
+                gemini_messages = [{"role": "user", "parts": [{"text": "Continue."}]}]
         if tools:
             config.update(self._build_gemini_tool_config(tools, tool_choice))
 

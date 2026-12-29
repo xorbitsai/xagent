@@ -168,3 +168,44 @@ async def test_empty_turns_do_not_create_spurious_model_answers(send, method):
         {"role": "user", "parts": [{"text": "Paris"}]},
         {"role": "user", "parts": [{"text": "Confirm it."}]},
     ]
+
+
+@pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
+async def test_system_only_history_adds_neutral_user_turn(send, method):
+    body = await send(
+        method,
+        [
+            {"role": "system", "content": "Be concise."},
+        ],
+    )
+    assert body["systemInstruction"]["parts"] == [{"text": "Be concise."}]
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "Continue."}]}]
+
+
+@pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
+async def test_system_with_only_empty_turns_adds_neutral_user_turn(send, method):
+    body = await send(
+        method,
+        [
+            {"role": "system", "content": "Use the summary."},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": []},
+        ],
+    )
+    assert body["systemInstruction"]["parts"] == [{"text": "Use the summary."}]
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "Continue."}]}]
+
+
+def test_empty_history_without_system_keeps_empty_contents():
+    llm = GeminiLLM(api_key="fake")
+    params = llm._build_chat_request(
+        [{"role": "system", "content": ""}, {"role": "assistant", "content": ""}],
+        temperature=None,
+        max_tokens=None,
+        tools=None,
+        tool_choice=None,
+        response_format=None,
+        output_config=None,
+    )
+    assert params["contents"] == []
+    assert "config" not in params

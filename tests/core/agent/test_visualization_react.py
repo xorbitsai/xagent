@@ -18,6 +18,9 @@ from xagent.core.agent.visualization import (
     VISUALIZATION_TOOL_NAME,
     current_visualization_context,
 )
+from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+    OutputFilteredToolWrapper,
+)
 from xagent.core.tools.adapters.vibe.visualization_tool import ShowVisualizationTool
 
 SHOW_VISUALIZATION = VISUALIZATION_TOOL_NAME
@@ -63,6 +66,30 @@ class _RecordingVisualizationTool(ShowVisualizationTool):
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         self.executions.append(dict(args))
         return await super().run_json_async(args)
+
+
+class _FakeVisualizationTool:
+    name = SHOW_VISUALIZATION
+
+
+def _visualization_tool_variants() -> list[Any]:
+    return [
+        pytest.param([], False, id="empty-tools"),
+        pytest.param([_FakeVisualizationTool()], False, id="same-name-fake"),
+        pytest.param([_RecordingVisualizationTool()], True, id="real"),
+        pytest.param(
+            [
+                OutputFilteredToolWrapper(
+                    _RecordingVisualizationTool(),
+                    max_chars=1000,
+                    max_fields=50,
+                    max_recursion=5,
+                )
+            ],
+            True,
+            id="wrapped-real",
+        ),
+    ]
 
 
 def _assert_no_nul_or_leak(value: Any, *leaked: str) -> None:
@@ -334,16 +361,47 @@ async def test_react_forged_marker_and_empty_call_are_not_nul_rejected() -> None
         assert _tool_observation(stored_messages, call_id) == record.result
 
 
-def test_fake_visualization_tool_does_not_get_bound_context() -> None:
-    class FakeVisualizationTool:
-        name = SHOW_VISUALIZATION
+@pytest.mark.parametrize(
+    ("tools", "marked"),
+    [
+        pytest.param(None, False, id="missing-tools"),
+        *_visualization_tool_variants(),
+    ],
+)
+def test_visualization_nul_marker_requires_matched_real_tool(
+    tools: list[Any] | None,
+    marked: bool,
+) -> None:
+    args = {"title": "Weekly\x00 shifts"}
+    replacements: dict[int, dict[str, Any]] = {}
+    [normalized] = ReActPattern()._normalize_tool_calls(
+        [_call(SHOW_VISUALIZATION, "viz-nul", **args)],
+        tools=tools,
+        replacements=replacements,
+    )
 
+    if marked:
+        assert normalized[_VISUALIZATION_NUL_REJECTED_KEY] is True
+        assert normalized["args"] == {}
+        assert json.loads(replacements[0]["function"]["arguments"]) == {
+            _VISUALIZATION_NUL_REJECTED_KEY: True
+        }
+    else:
+        assert _VISUALIZATION_NUL_REJECTED_KEY not in normalized
+        assert normalized["args"] == {"title": "Weekly shifts"}
+        assert replacements == {}
+
+
+@pytest.mark.parametrize(("tools", "bound"), _visualization_tool_variants())
+def test_visualization_binding_requires_matched_real_tool(
+    tools: list[Any],
+    bound: bool,
+) -> None:
     runtime = PatternRuntime(outbound_message_handler=_accept)
-    tool_call = {"id": "viz-fake", "name": SHOW_VISUALIZATION}
-    with ReActPattern()._bind_visualization_context(
-        tool_call, [FakeVisualizationTool()], runtime
-    ):
-        assert current_visualization_context() is None
+    tool_call = {"id": "viz-context", "name": SHOW_VISUALIZATION}
+
+    with ReActPattern()._bind_visualization_context(tool_call, tools, runtime):
+        assert (current_visualization_context() is not None) is bound
 
 
 @pytest.mark.asyncio
@@ -367,6 +425,54 @@ async def test_react_does_not_offer_visualization_without_outbound_handler() -> 
     offered = {schema["function"]["name"] for schema in llm.calls[0].get("tools", [])}
     assert SHOW_VISUALIZATION not in offered
     assert runtime.outbound_messages == []
+
+
+@pytest.mark.asyncio
+async def test_react_filtered_visualization_nul_call_is_tool_not_found() -> None:
+    tool = _RecordingVisualizationTool()
+    args = {**_visualization_args(), "title": "Weekly\x00 shifts"}
+    llm = _ScriptedLLM(
+        [
+            {"tool_calls": [_call(SHOW_VISUALIZATION, "viz-filtered-nul", **args)]},
+            {"content": "Answered in text.", "done": True},
+        ]
+    )
+    runtime = PatternRuntime()
+    context = ExecutionContext()
+    context.add_user_message("Show weekly shifts.")
+    pattern = ReActPattern(max_iterations=4)
+
+    result = await pattern.run(
+        context=context,
+        tools=[tool],
+        llm=llm,
+        runtime=runtime,
+    )
+
+    assert result["success"] is True
+    assert result["response"] == "Answered in text."
+    assert len(llm.calls) == 2
+    assert tool.executions == []
+    assert runtime.outbound_messages == []
+    stored_messages = llm.calls[1]["messages"]
+    _assert_no_nul_or_leak(stored_messages)
+    observation = _tool_observation(stored_messages, "viz-filtered-nul")
+    assert observation["success"] is False
+    assert observation["error"].startswith("Tool not found: 'show_visualization'")
+    assert "NUL" not in observation["error"]
+    assert "retry" not in observation["error"].lower()
+    record = pattern._record_for_tool_call_id("viz-filtered-nul")
+    assert record is not None
+    assert record.status == "failed"
+    assert record.args == {**_visualization_args(), "title": "Weekly shifts"}
+    assert record.result == observation
+    stored_call = next(
+        call
+        for message in stored_messages
+        for call in message.get("tool_calls", [])
+        if call.get("id") == "viz-filtered-nul"
+    )
+    assert json.loads(stored_call["function"]["arguments"]) == record.args
 
 
 @pytest.mark.asyncio

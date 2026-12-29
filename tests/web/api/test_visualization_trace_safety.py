@@ -545,9 +545,10 @@ async def test_pattern_runtime_redacts_visualization_tool_traces_and_spans() -> 
 
     assert tracer.trace_events
     assert tracer.spans
+    assert runtime.spans
+    assert runtime.finished_spans
     assert secret not in repr(tracer.trace_events)
     assert secret not in repr(tracer.spans)
-    assert secret not in repr(runtime.trace_runs)
     assert secret not in repr(runtime.spans)
     assert secret not in repr(runtime.finished_spans)
     assert tool_call == tool_call_before

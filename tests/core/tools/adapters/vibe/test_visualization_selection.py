@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from xagent.core.agent.visualization import (
@@ -95,6 +97,31 @@ def test_visualization_tool_name_is_host_opted_in_intrinsic_not_zero_tools() -> 
     assert SHOW_VISUALIZATION_TOOL_NAME in HOST_REGISTERED_INTRINSIC_TOOL_NAMES
     assert SHOW_VISUALIZATION_TOOL_NAME in INTRINSIC_TOOL_NAMES
     assert SHOW_VISUALIZATION_TOOL_NAME not in ZERO_TOOLS_ADMITTED_TOOL_NAMES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(SimpleNamespace(), id="missing-getter"),
+        pytest.param(
+            SimpleNamespace(get_visualization_enabled=True),
+            id="noncallable-getter",
+        ),
+        pytest.param(
+            SimpleNamespace(get_visualization_enabled=lambda: 1),
+            id="truthy-non-bool",
+        ),
+    ],
+)
+async def test_create_visualization_tool_ignores_missing_or_non_bool_opt_in(
+    config,
+) -> None:
+    from xagent.core.tools.adapters.vibe.visualization_tool import (
+        create_visualization_tool,
+    )
+
+    assert await create_visualization_tool(config) == []
 
 
 def test_visualization_opt_in_requires_explicit_true_on_a_root_task() -> None:

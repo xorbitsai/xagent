@@ -4764,7 +4764,10 @@ class ReActPattern(AgentPattern):
                 cleaned_args = strip_nul_from_tool_arguments(
                     coerced_args, tool_name=name
                 )
-                if name == VISUALIZATION_TOOL_NAME and cleaned_args is not coerced_args:
+                if (
+                    cleaned_args is not coerced_args
+                    and self._matched_visualization_tool(name, tools) is not None
+                ):
                     rejection_key = _VISUALIZATION_NUL_REJECTED_KEY
                     args = {}
                 else:
@@ -8086,24 +8089,29 @@ class ReActPattern(AgentPattern):
         scoped to invoked connectors, but they still require a runtime that
         delivers messages and must only apply to the real tool instance.
         """
-        if tool_call.get("name") != VISUALIZATION_TOOL_NAME:
-            return nullcontext()
         if not getattr(runtime, "delivers_messages", False):
             return nullcontext()
-        from ....tools.adapters.vibe.output_filter_wrapper import (
-            OutputFilteredToolWrapper,
-        )
-        from ....tools.adapters.vibe.visualization_tool import ShowVisualizationTool
-
-        tool = self._match_tool(str(tool_call["name"]), tools)
-        if isinstance(tool, OutputFilteredToolWrapper):
-            tool = tool._target
-        if not isinstance(tool, ShowVisualizationTool):
+        if self._matched_visualization_tool(tool_call.get("name"), tools) is None:
             return nullcontext()
         return bind_visualization_context(
             send_visualization=runtime.send_visualization,
             message_source=self._tool_message_source(tool_call),
         )
+
+    def _matched_visualization_tool(
+        self, name: str | None, tools: list[Any] | None
+    ) -> Any | None:
+        if name != VISUALIZATION_TOOL_NAME or not tools:
+            return None
+        from ....tools.adapters.vibe.output_filter_wrapper import (
+            OutputFilteredToolWrapper,
+        )
+        from ....tools.adapters.vibe.visualization_tool import ShowVisualizationTool
+
+        tool = self._match_tool(name, tools)
+        if isinstance(tool, OutputFilteredToolWrapper):
+            tool = tool._target
+        return tool if isinstance(tool, ShowVisualizationTool) else None
 
     def _with_runtime_turn_id(
         self, tool_call: dict[str, Any], runtime: PatternRuntime

@@ -155,7 +155,7 @@ function ToolsPageContent() {
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
   const [isLoading, setIsLoading] = useState(false)
   const [isDeletingServer, setIsDeletingServer] = useState(false)
-  const [personalAppId, setPersonalAppId] = useState<string | undefined>()
+  const [personalApp, setPersonalApp] = useState<{ id: string; serverId: number }>()
   const [isConnectMcpOpen, setIsConnectMcpOpen] = useState(false)
   const [isOfficialAppDialogOpen, setIsOfficialAppDialogOpen] = useState(false)
   const [editingOfficialApp, setEditingOfficialApp] = useState<AppIntegration | null>(null)
@@ -1198,7 +1198,7 @@ function ToolsPageContent() {
             onClick={(event) => {
               event.stopPropagation()
               connectorEditRequestRef.current += 1
-              setPersonalAppId(connectAppId)
+              setPersonalApp({ id: connectAppId, serverId: server.id })
               setIsConnectMcpOpen(true)
             }}
           >
@@ -1638,12 +1638,12 @@ function ToolsPageContent() {
         </DialogContent>
       </Dialog>
       <ConnectMcpDialog
-        key={personalAppId ? `personal-${personalAppId}` : "library"}
-        initialPersonalAppId={personalAppId}
+        key={personalApp ? `personal-${personalApp.serverId}` : "library"}
+        initialPersonalApp={personalApp}
         open={isConnectMcpOpen}
         onOpenChange={(open) => {
           setIsConnectMcpOpen(open)
-          if (!open) setPersonalAppId(undefined)
+          if (!open) setPersonalApp(undefined)
         }}
         selectedMcpServers={[]} // No pre-selection logic on tools page
         onSuccess={loadMCPServers}

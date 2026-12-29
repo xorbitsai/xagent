@@ -96,7 +96,7 @@ import {
 
 interface ConnectMcpDialogProps {
   // A shortcut from a shared connector to the viewer's own catalog sign-in.
-  initialPersonalAppId?: string
+  initialPersonalApp?: { id: string; serverId: number }
   open: boolean
   onOpenChange: (open: boolean) => void
   onConnectCustom?: () => void
@@ -107,7 +107,7 @@ interface ConnectMcpDialogProps {
 }
 
 export function ConnectMcpDialog({
-  initialPersonalAppId,
+  initialPersonalApp,
   open,
   onOpenChange,
   onConnectCustom,
@@ -120,7 +120,7 @@ export function ConnectMcpDialog({
   const { inTeam } = useAuth()
   const { apps: officialApps } = useMcpApps()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
-  const pendingPersonalApp = React.useRef(initialPersonalAppId)
+  const pendingPersonalApp = React.useRef(initialPersonalApp?.id)
   const [searchQuery, setSearchQuery] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   // Per-app-id in-flight set, not a single shared slot: every connect
@@ -259,7 +259,8 @@ export function ConnectMcpDialog({
   })
   const [runtimeValidationError, setRuntimeValidationError] = useState<RuntimeConfigErrorKey | null>(null)
 
-  const isAppConnected = (app: AppIntegration) => Boolean(app.is_connected)
+  const isAppConnected = (app: AppIntegration) =>
+    Boolean(app.is_connected) && !(app.personal_app_id === app.id && app.needs_config)
 
   // Whether select mode may toggle this entry into the agent's selection.
   //
@@ -403,6 +404,7 @@ export function ConnectMcpDialog({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refs }),
+        signal: AbortSignal.timeout(CATALOG_CONNECT_TIMEOUT_MS),
       }, undefined, { shouldSend: () => isCurrentOpening(opening) })
       // Also the original 401 when the opening no longer wanted a replay.
       if (!response.ok) return
@@ -427,6 +429,7 @@ export function ConnectMcpDialog({
       setApps((prev) => prev.map(withStatus))
       // The settings dialog may have been opened before this answer arrived.
       setSelectedApp((prev) => prev && withStatus(prev))
+      return status
     } catch (error) {
       // A retry the opening no longer wanted: nothing was sent, nothing to report.
       if (error instanceof RequestNotSentError) return
@@ -973,6 +976,9 @@ export function ConnectMcpDialog({
     // read after the dialog has since closed and reopened.
     const pollGeneration = mcpOauthPollGenerationRef.current
     const serverId = customMcpServerId(app)
+    const personalServerId = !app.is_custom && initialPersonalApp?.id === app.id
+      ? initialPersonalApp.serverId
+      : !app.is_custom && app.personal_app_id === app.id ? app.server_id : undefined
     const connectUrl = serverId === null
       ? `${getApiUrl()}/api/mcp/apps/${app.id}/oauth/connect`
       : `${getApiUrl()}/api/mcp/${serverId}/oauth/connect`
@@ -1058,7 +1064,8 @@ export function ConnectMcpDialog({
       if (!popup.closed && !expired) return
       window.clearInterval(checkPopup)
       mcpOauthPollTimersRef.current.delete(checkPopup)
-      clearAppLoading(app.id)
+      // Keep a personal reconnect claimed until the sharing check settles.
+      if (!personalServerId || !popup.closed) clearAppLoading(app.id)
       if (!popup.closed) {
         // Timed out with the popup still open: stop the spinner. If the user
         // eventually finishes, the next apps refresh shows the connection.
@@ -1069,9 +1076,19 @@ export function ConnectMcpDialog({
         // shared helper existed: the success actions below stay gated on a
         // positive answer, never on the absence of a negative one.
         const listing = await fetchAppsByLocation(refreshLocation)
+        if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
         const connected = (listing ?? []).some(
           (candidate) => candidate.id === app.id && candidate.is_connected,
         )
+        // Closing the popup can mean cancellation. The catalog still reports
+        // an expired grant as connected, so recheck the exact team card.
+        if (connected && personalServerId) {
+          const id = personalServerId
+          const status = await loadSharingStatus([{ ...app, server_id: id }], openingRef.current)
+          if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
+          const current = status?.[`mcp:${id}`]
+          if (!current?.shared || current.personal_app_id !== app.id || current.needs_config) return
+        }
         loadApps()
         if (!connected) return
         if (onSuccess) onSuccess()
@@ -1081,7 +1098,11 @@ export function ConnectMcpDialog({
         // Same clobber class as connectCatalogApp above: only close this
         // app's settings dialog if the user hasn't since opened another one.
         setSelectedApp(current => current?.id === app.id ? null : current)
-      })()
+      })().finally(() => {
+        if (personalServerId && isMountedRef.current && pollGeneration === mcpOauthPollGenerationRef.current) {
+          clearAppLoading(app.id)
+        }
+      })
     }, 500)
     mcpOauthPollTimersRef.current.add(checkPopup)
   }
@@ -1866,6 +1887,10 @@ export function ConnectMcpDialog({
           loadApps();
         }}
         onDisconnect={(disconnectedApp) => {
+          // Dropping my credentials must not edit the shared agent or commit
+          // unrelated pending choices. The team overlay can still be loading.
+          if (!disconnectedApp.is_custom && disconnectedApp.auth_type === "mcp_oauth" &&
+              (disconnectedApp.shared === true || (inTeam && disconnectedApp.shared === undefined))) return
           setLocalSelectedServers(prev => {
             const newSelection = prev.filter(name =>
               name.toLowerCase() !== disconnectedApp.name.toLowerCase() &&

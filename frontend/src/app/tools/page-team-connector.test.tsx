@@ -65,6 +65,7 @@ vi.mock("@/components/ui/dialog", () => ({
 }))
 
 import { toast } from "@/components/ui/sonner"
+import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import ToolsPage from "./page"
 
 const STOP = "tools.mcp.sharing.stop."
@@ -160,18 +161,51 @@ describe("ToolsPage team connector the viewer does not own", () => {
     vi.unstubAllGlobals()
   })
 
-  it.each([false, true])("connects through the personal catalog even if its listing still says connected (%s)", async (connected) => {
+  it.each([true, false])("keeps the agent selection when disconnecting while status is ready=%s", async (ready) => {
+    const onConnectSelected = vi.fn()
+    const onSuccess = vi.fn()
+    let answer!: () => void
+    const pending = new Promise<void>((resolve) => { answer = resolve })
+    const status = { "mcp:9": { ...adminStatus, personal_app_id: "atlassian" } }
+    installApiMock([], status, (url, init) => {
+      if (url.includes("/api/mcp/apps?")) return jsonResponse([{
+        id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
+        auth_type: "mcp_oauth", transport: "streamable_http", is_connected: true,
+        can_attach: true, can_configure: true, server_id: 9,
+      }])
+      if (!ready && url.endsWith("/api/connectors/status")) return pending.then(() => jsonResponse(status))
+      if (url.endsWith("/api/mcp/servers/9") && init?.method === "DELETE") return jsonResponse({})
+    })
+    render(<ConnectMcpDialog open onOpenChange={vi.fn()} selectedMcpServers={["atlassian", "other"]}
+      onConnectSelected={onConnectSelected} onSuccess={onSuccess} />)
+    if (ready) await screen.findByText(TEAM_TOOL)
+    fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.configure" }))
+    fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.disconnect" }))
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce())
+    await act(async () => {
+      answer()
+      await new Promise(resolve => setTimeout(resolve, 10))
+    })
+    expect(onConnectSelected).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { connected: false, approved: true },
+    { connected: true, approved: false },
+    { connected: true, approved: true },
+  ])("rechecks personal authorization on close (listed=$connected, approved=$approved)", async ({ connected, approved }) => {
     authValue.teamRole = "member"
     authValue.user.is_admin = false
     const personal = { shared: true, is_owner: false, needs_config: true, personal_app_id: "atlassian" }
+    let listed = connected
     const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
     const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
     try {
       installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, (url) => {
         if (url.includes("/api/mcp/apps?")) return jsonResponse([{
           id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
-          auth_type: "mcp_oauth", transport: "streamable_http", is_connected: connected,
-          server_id: connected ? 9 : undefined,
+          auth_type: "mcp_oauth", transport: "streamable_http", is_connected: listed,
+          server_id: listed ? 9 : undefined,
         }])
         if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
           return jsonResponse({ authorization_url: "https://example.test/authorize" })
@@ -190,6 +224,20 @@ describe("ToolsPage team connector the viewer does not own", () => {
       expect(requested("/api/mcp/apps/atlassian/oauth/connect")).toHaveLength(1)
       expect(requested("/api/mcp/9/oauth/connect")).toHaveLength(0)
       expect(requested("/api/mcp/servers/")).toHaveLength(0)
+      const previousLoads = requested("/api/mcp/servers").length
+      const priorCatalog = requested("/api/mcp/apps?").length
+      personal.needs_config = !approved
+      listed = true
+      popup.closed = true
+      await waitFor(() => expect(requested("/api/mcp/apps?").length).toBeGreaterThan(priorCatalog))
+      if (approved) {
+        await waitFor(() => expect(requested("/api/mcp/servers").length).toBeGreaterThan(previousLoads))
+        expect(heading).not.toBeInTheDocument()
+      } else {
+        expect(requested("/api/mcp/servers")).toHaveLength(previousLoads)
+        expect(heading).toBeInTheDocument()
+        expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
+      }
     } finally {
       open.mockRestore()
     }

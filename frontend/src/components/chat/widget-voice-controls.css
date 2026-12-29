@@ -28,6 +28,15 @@
   color: var(--widget-voice-on-accent, hsl(var(--foreground)));
 }
 
+/* Keep the accent pair intact and leave keyboard focus styles alone. */
+[data-widget-voice] [data-voice-action="start"]:enabled:hover:not(:focus-visible),
+[data-widget-voice] [data-voice-controls] button[aria-pressed="false"]:hover:not(:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--widget-voice-on-accent, transparent);
+  /* Forced colors suppress shadows but make this outline visible. */
+  outline: 2px solid transparent;
+  outline-offset: -4px;
+}
+
 [data-widget-voice] [data-voice-action="retry"]:enabled {
   border-color: var(--widget-voice-accent, hsl(var(--border)));
 }
@@ -71,6 +80,13 @@
 [data-widget-voice] [data-voice-controls] canvas {
   min-width: 2rem;
   max-width: 100%;
+}
+
+@supports not (container-type: inline-size) {
+  [data-widget-voice] [data-voice-controls="compact"] [data-voice-copy] p {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @container voice-bar (max-width: 32rem) {

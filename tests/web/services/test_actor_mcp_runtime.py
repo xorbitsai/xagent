@@ -498,7 +498,7 @@ def test_web_tool_config_actor_parameters_are_appended_after_voice() -> None:
 
     # Later parameters are appended after these, never inserted before
     # them, so positional callers keep binding the same values.
-    assert parameters[-7:] == [
+    assert parameters[-8:] == [
         "voice",
         "mcp_actor_stdio_connection_adapter",
         "mcp_actor_execution_identity",
@@ -506,6 +506,7 @@ def test_web_tool_config_actor_parameters_are_appended_after_voice() -> None:
         "excluded_model_ids",
         "mcp_team_member_grants_allowed",
         "allowed_model_ids",
+        "visualization_enabled",
     ]
 
 

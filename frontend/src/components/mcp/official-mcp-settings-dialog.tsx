@@ -20,6 +20,7 @@ import { TeamResourceUsage } from "@/components/team/team-resource-usage"
 import type { ConnectorUsageType } from "@/lib/team-resource-usage"
 
 import type { AppIntegration } from "./types"
+import { personalCatalogConnection } from "./personal-catalog"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
 import { DeleteWithUnshareDialog, StopSharingDialog } from "./connector-unshare-dialogs"
 import { useOAuthAccountStep } from "./oauth-account-dialog"
@@ -375,9 +376,7 @@ export function OfficialMcpSettingsDialog({
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
   // A member may disconnect their own catalog association without editing
   // the definition or removing the team's link.
-  const canDisconnectPersonal = isNonOwnedTeamTool && !app.is_custom &&
-    app.auth_type === "mcp_oauth" && app.personal_app_id === app.id &&
-    app.needs_config === false && Number.isInteger(app.server_id)
+  const canDisconnectPersonal = personalCatalogConnection(app)?.needs_config === false
   // Whether to offer stopping the team's sharing. The backend states it per
   // viewer (can_unshare); a backend that does not state it, or states it as
   // anything but a boolean, falls back to the rule this dialog applied before

@@ -15,6 +15,13 @@ const RESPONSE_ONLY_MCP_CONFIG_FIELDS: ReadonlySet<string> = new Set([
   "auto_start",
 ])
 
+// Match HTTP_MCP_TRANSPORTS in xagent.web.services.mcp_runtime.
+const HTTP_MCP_OAUTH_TRANSPORTS = new Set(["streamable_http", "sse", "websocket"])
+
+export function isHttpMcpOAuthTransport(transport: string): boolean {
+  return HTTP_MCP_OAUTH_TRANSPORTS.has(transport)
+}
+
 // Transports whose connectors may carry signed-upload settings. Must equal
 // SIGNED_UPLOAD_TRANSPORTS in
 // src/xagent/core/tools/adapters/vibe/signed_upload.py; a test compares them.

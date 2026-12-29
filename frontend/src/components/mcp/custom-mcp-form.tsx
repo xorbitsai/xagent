@@ -13,6 +13,7 @@ import { apiRequest } from "@/lib/api-wrapper"
 import { getApiUrl } from "@/lib/utils"
 import { MCPServerFormData } from "./custom-api-form"
 import {
+  isHttpMcpOAuthTransport,
   isSignedUploadTransport,
   parseMcpOAuthErrorMessage,
   type McpOAuthConnectResponse,
@@ -22,6 +23,8 @@ import {
   type RuntimeConfigErrorKey,
 } from "./runtime-inputs-form"
 import { SignedUploadsForm } from "./signed-uploads-form"
+
+export { isHttpMcpOAuthTransport }
 
 interface CustomMcpFormProps {
   mcpFormData: MCPServerFormData
@@ -64,11 +67,6 @@ interface McpOAuthDiscoveryResponse {
 }
 
 const MASKED_SECRET_VALUE = "********"
-const HTTP_MCP_OAUTH_TRANSPORTS = new Set(["streamable_http", "sse", "websocket"])
-
-export function isHttpMcpOAuthTransport(transport: string): boolean {
-  return HTTP_MCP_OAUTH_TRANSPORTS.has(transport)
-}
 
 export function CustomMcpForm({
   mcpFormData,

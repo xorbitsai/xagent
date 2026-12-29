@@ -39,6 +39,7 @@ import { getApiUrl, cn } from "@/lib/utils"
 import { formatToolCategory } from "@/lib/tool-category-labels"
 import { apiRequest } from "@/lib/api-wrapper"
 import { ConnectMcpDialog, AppIntegration } from "@/components/mcp/connect-mcp-dialog"
+import { personalCatalogConnection, personalCatalogTarget, type PersonalCatalogTarget } from "@/components/mcp/personal-catalog"
 import { OfficialMcpSettingsDialog } from "@/components/mcp/official-mcp-settings-dialog"
 import { NeedsReconnectBadge } from "@/components/mcp/needs-reconnect-badge"
 import { needsReconnect, type McpConnectionStatus } from "@/lib/mcp-connection-status"
@@ -155,7 +156,7 @@ function ToolsPageContent() {
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
   const [isLoading, setIsLoading] = useState(false)
   const [isDeletingServer, setIsDeletingServer] = useState(false)
-  const [personalApp, setPersonalApp] = useState<{ id: string; serverId: number }>()
+  const [personalApp, setPersonalApp] = useState<PersonalCatalogTarget>()
   const [isConnectMcpOpen, setIsConnectMcpOpen] = useState(false)
   const [isOfficialAppDialogOpen, setIsOfficialAppDialogOpen] = useState(false)
   const [editingOfficialApp, setEditingOfficialApp] = useState<AppIntegration | null>(null)
@@ -234,6 +235,11 @@ function ToolsPageContent() {
     setIsOfficialAppDialogOpen(nextOpen)
   }
 
+  // A refreshed member grant can leave the settings dialog with no actions.
+  // Return the viewer to the card where they can start a new sign-in.
+  const closePersonalSettings = shownEditingApp?.shared === true && shownEditingApp.is_owner === false &&
+    shownEditingApp.can_unshare !== true && personalCatalogConnection(shownEditingApp)?.needs_config !== false
+
   // The key of the connector the open settings dialog last showed as a team
   // connector the viewer does not own, or null.
   const shownTeamConnectorKeyRef = useRef<string | null>(null)
@@ -260,11 +266,15 @@ function ToolsPageContent() {
       toast.success(t('tools.mcp.sharing.stop.alreadyStopped'))
       return
     }
+    if (closePersonalSettings) {
+      handleOfficialAppDialogOpenChange(false)
+      return
+    }
     shownTeamConnectorKeyRef.current =
       shownEditingApp.shared === true && shownEditingApp.is_owner === false ? editingAppKey : null
     // Runs when what the dialog shows changes; the handler and t are not inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOfficialAppDialogOpen, editingAppKey, shownEditingApp?.shared, shownEditingApp?.is_owner])
+  }, [isOfficialAppDialogOpen, editingAppKey, shownEditingApp?.shared, shownEditingApp?.is_owner, closePersonalSettings])
 
   // F8: strip every mcp_oauth redirect param in both effects below, not just
   // the one each effect owns. The two backend redirects are mutually
@@ -724,10 +734,9 @@ function ToolsPageContent() {
 
   // Only a current sharing response can offer a personal catalog action.
   // Keep admin unshare separate: some admins have no personal account.
-  const personalCatalogId = (server: MCPServer, status: ConnectorStatusEntry | null) =>
-    inTeam && isConnectorStatusLoaded && server.transport === "streamable_http" &&
-    status?.shared && !status.is_owner && status.personal_app_id === server.name
-      ? status.personal_app_id : undefined
+  const personalTarget = (server: MCPServer, status: ConnectorStatusEntry | null) =>
+    inTeam && isConnectorStatusLoaded
+      ? personalCatalogTarget(server.name, server.id, server.transport, status) : undefined
 
   const openTeamConnectorSettings = (server: MCPServer) => {
     // Supersedes an edit request still in flight for another connector, so its
@@ -736,12 +745,12 @@ function ToolsPageContent() {
     const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
     const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
     if (!sharingStatus?.shared) return
-    const connectedApp = !sharingStatus.needs_config && personalCatalogId(server, sharingStatus)
+    const connectedApp = sharingStatus.needs_config ? undefined : personalTarget(server, sharingStatus)
     if (!connectedApp && sharingStatus.can_unshare !== true) return
 
     setEditingOfficialApp({
       ...sharingStatus,
-      id: connectedApp || server.app_id || server.name,
+      id: connectedApp?.id || server.app_id || server.name,
       auth_type: connectedApp ? "mcp_oauth" : undefined,
       server_id: server.id,
       name: server.name,
@@ -1128,10 +1137,9 @@ function ToolsPageContent() {
     const isOwner = status?.is_owner === true
     const isNonOwnedTeamTool = isTeam && !isOwner
     const teamStatus = isNonOwnedTeamTool ? sanitizeConnectorStatusEntry(status) : null
-    const personalId = personalCatalogId(server, teamStatus)
-    const connectAppId = teamStatus?.needs_config ? personalId : undefined
+    const target = personalTarget(server, teamStatus)
     const canOpenTeamConnector = teamStatus?.shared &&
-      (teamStatus.can_unshare === true || Boolean(personalId && !teamStatus.needs_config))
+      (teamStatus.can_unshare === true || Boolean(target && !target.needs_config))
     const isClickable = !isNonOwnedTeamTool || canOpenTeamConnector
     const ownershipLabel = !isTeam
       ? t('tools.mcp.sharing.private')
@@ -1190,7 +1198,7 @@ function ToolsPageContent() {
         <p className="flex-1 break-words text-[12px] leading-[1.5] text-muted-foreground line-clamp-3">
           {server.description || t('tools.list.noDescription')}
         </p>
-        {connectAppId && (
+        {target?.needs_config && (
           <Button
             type="button"
             className="mt-3 self-start"
@@ -1198,7 +1206,7 @@ function ToolsPageContent() {
             onClick={(event) => {
               event.stopPropagation()
               connectorEditRequestRef.current += 1
-              setPersonalApp({ id: connectAppId, serverId: server.id })
+              setPersonalApp(target)
               setIsConnectMcpOpen(true)
             }}
           >
@@ -1638,7 +1646,7 @@ function ToolsPageContent() {
         </DialogContent>
       </Dialog>
       <ConnectMcpDialog
-        key={personalApp ? `personal-${personalApp.serverId}` : "library"}
+        key={personalApp ? `personal-${personalApp.server_id}` : "library"}
         initialPersonalApp={personalApp}
         open={isConnectMcpOpen}
         onOpenChange={(open) => {

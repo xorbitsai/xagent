@@ -42,6 +42,16 @@ describe("team sharing response sanitizers", () => {
     expect(sanitizeAppIntegrations({ apps: [app] })).toEqual([])
   })
 
+  it.each(["atlassian", "app_1", "app-2"])("keeps the exact personal app id %s", personal_app_id => {
+    const status = { shared: true, is_owner: false, needs_config: true, personal_app_id }
+    expect(sanitizeConnectorStatusEntry(status)).toEqual(status)
+  })
+
+  it.each(["", "/app", "app/other", "App", "-app", "a.b", 9, null])("drops an invalid personal app id %s", personal_app_id => {
+    const status = { shared: true, is_owner: false, needs_config: true }
+    expect(sanitizeConnectorStatusEntry({ ...status, personal_app_id })).toEqual(status)
+  })
+
   it("keeps a connector status entry only when all three fields are real booleans", () => {
     expect(
       sanitizeConnectorStatusEntry({ shared: true, is_owner: false, needs_config: true }),

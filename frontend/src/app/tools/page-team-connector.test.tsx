@@ -158,33 +158,42 @@ describe("ToolsPage team connector the viewer does not own", () => {
 
   afterEach(() => {
     cleanup()
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 
+  const connectedApp = {
+    id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
+    auth_type: "mcp_oauth", transport: "streamable_http", is_connected: true,
+    can_attach: true, can_configure: true, server_id: 9,
+  }
+  const personal = { shared: true, is_owner: false, needs_config: true, personal_app_id: "atlassian" }
+
   it.each([
-    { teamAgent: true, inTeam: true, ready: true },
-    { teamAgent: true, inTeam: true, ready: false },
-    { teamAgent: true, inTeam: false, ready: false },
-    { teamAgent: false, inTeam: true, ready: false },
-  ])("disconnect uses agent ownership (team=$teamAgent, membership=$inTeam, status=$ready)", async ({ teamAgent, inTeam, ready }) => {
+    ...["mcp_oauth", "builtin_oauth", "keyless", "api_key"].flatMap(authType =>
+      [true, false].map(ready => ({ authType, teamAgent: true, inTeam: true, ready, shared: true })),
+    ),
+    { authType: "mcp_oauth", teamAgent: true, inTeam: false, ready: false, shared: true },
+    { authType: "mcp_oauth", teamAgent: false, inTeam: true, ready: false, shared: true },
+    { authType: "api_key", teamAgent: true, inTeam: true, ready: true, shared: false },
+  ])("disconnect $authType (team=$teamAgent, shared=$shared, membership=$inTeam, status=$ready)", async ({ authType, teamAgent, inTeam, ready, shared }) => {
     authValue.inTeam = inTeam
     const onConnectSelected = vi.fn()
     const onSuccess = vi.fn()
     let answer!: () => void
     const pending = new Promise<void>((resolve) => { answer = resolve })
-    const status = { "mcp:9": { ...adminStatus, personal_app_id: "atlassian" } }
+    const isOwner = authType !== "mcp_oauth"
+    const status = { "mcp:9": isOwner
+      ? { ...adminStatus, shared, is_owner: true }
+      : { ...adminStatus, personal_app_id: "atlassian" } }
     installApiMock([], status, (url, init) => {
-      if (url.includes("/api/mcp/apps?")) return jsonResponse([{
-        id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
-        auth_type: "mcp_oauth", transport: "streamable_http", is_connected: true,
-        can_attach: true, can_configure: true, server_id: 9,
-      }])
+      if (url.includes("/api/mcp/apps?")) return jsonResponse([{ ...connectedApp, auth_type: authType }])
       if (!ready && url.endsWith("/api/connectors/status")) return pending.then(() => jsonResponse(status))
       if (url.endsWith("/api/mcp/servers/9") && init?.method === "DELETE") return jsonResponse({})
     })
     render(<ConnectMcpDialog open teamAgent={teamAgent} onOpenChange={vi.fn()} selectedMcpServers={["atlassian", "other"]}
       onConnectSelected={onConnectSelected} onSuccess={onSuccess} />)
-    if (ready) await screen.findByText(TEAM_TOOL)
+    if (ready) await screen.findByText(!shared ? "tools.mcp.sharing.private" : isOwner ? "tools.mcp.sharing.shared" : TEAM_TOOL)
     fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.configure" }))
     fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.disconnect" }))
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce())
@@ -192,77 +201,196 @@ describe("ToolsPage team connector the viewer does not own", () => {
       answer()
       await new Promise(resolve => setTimeout(resolve, 10))
     })
-    if (teamAgent) expect(onConnectSelected).not.toHaveBeenCalled()
+    if (teamAgent && shared) expect(onConnectSelected).not.toHaveBeenCalled()
     else expect(onConnectSelected).toHaveBeenCalledWith(["other"])
   })
 
   it.each([
-    { connected: false, approved: true },
-    { connected: true, approved: false },
-    { connected: true, approved: true },
-  ])("rechecks personal authorization on close (listed=$connected, approved=$approved)", async ({ connected, approved }) => {
+    "approved", "renewed", "refreshing", "not listed", "canceled", "unshared", "wrong app",
+    "owner", "missing status", "status error", "different server", "different transport",
+  ])("checks the member's actual consent on popup close: %s", async (outcome) => {
     authValue.teamRole = "member"
     authValue.user.is_admin = false
-    const personal = { shared: true, is_owner: false, needs_config: true, personal_app_id: "atlassian" }
-    let releaseBatch!: () => void
-    const batch = new Promise<void>((resolve) => { releaseBatch = resolve })
-    let listed = connected
+    const approved = ["approved", "renewed", "refreshing"].includes(outcome)
     const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
     const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    let releaseBatch!: () => void
+    const batch = new Promise<void>(resolve => { releaseBatch = resolve })
+    let releaseCheck!: () => void
+    const check = new Promise<void>(resolve => { releaseCheck = resolve })
+    const current = {
+      ...personal, shared: outcome !== "unshared", is_owner: outcome === "owner",
+      needs_config: outcome === "canceled", personal_app_id: outcome === "wrong app" ? "other" : "atlassian",
+    }
+    let checking = false
     try {
       installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, (url, init) => {
-        if (url.endsWith("/api/connectors/status") && String(init?.body).includes('"id":10')) {
-          return batch.then(() => jsonResponse({ "mcp:9": personal, "mcp:10": { ...adminStatus, is_owner: true } }))
+        if (url.endsWith("/api/connectors/status")) {
+          if (String(init?.body).includes('"id":10')) {
+            return batch.then(() => jsonResponse({ "mcp:9": personal, "mcp:10": { ...adminStatus, is_owner: true } }))
+          }
+          if (popup.closed) {
+            checking = true
+            return check.then(() => jsonResponse(outcome === "missing status" ? {} : { "mcp:9": current },
+              outcome === "status error" ? 503 : 200))
+          }
         }
-        if (url.includes("/api/mcp/apps?")) return jsonResponse([{
-          id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
-          auth_type: "mcp_oauth", transport: "streamable_http", is_connected: listed,
-          server_id: listed ? 9 : undefined,
-        }, {
-          id: "other", name: "Other", description: "", icon: "", is_connected: true, server_id: 10,
-        }])
+        if (url.includes("/api/mcp/apps?")) {
+          const listed = popup.closed ? outcome !== "not listed" : ["renewed", "canceled"].includes(outcome)
+          return jsonResponse([{
+            ...connectedApp, is_connected: listed,
+            server_id: !listed ? undefined : popup.closed && outcome === "different server" ? 11 : 9,
+            transport: popup.closed && outcome === "different transport" ? "stdio" : "streamable_http",
+          }, { id: "other", name: "Other", description: "", icon: "", is_connected: true, server_id: 10 }])
+        }
         if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
           return jsonResponse({ authorization_url: "https://example.test/authorize" })
         }
       })
-      await renderPage("atlassian")
-      // The initial private card can be replaced when sharing status arrives.
-      const connect = await waitFor(() =>
-        within(cardOf("atlassian")).getByRole("button", { name: "tools.mcp.dialog.connect" }),
-      )
-      fireEvent.click(connect)
+      const view = render(<ToolsPage />)
+      fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.connect" }))
       const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
       const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
       expect(dialog.queryByRole("button", { name: STOP + "action" })).toBeNull()
       expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeNull()
       expect(open).not.toHaveBeenCalled()
-      fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" }))
-      await waitFor(() => expect(popup.location.href).toBe("https://example.test/authorize"))
+      vi.useFakeTimers()
+      await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })) })
+      expect(popup.location.href).toBe("https://example.test/authorize")
       expect(requested("/api/mcp/apps/atlassian/oauth/connect")).toHaveLength(1)
       expect(requested("/api/mcp/9/oauth/connect")).toHaveLength(0)
       expect(requested("/api/mcp/servers/")).toHaveLength(0)
       const previousLoads = requested("/api/mcp/servers").length
       const priorCatalog = requested("/api/mcp/apps?").length
-      personal.needs_config = !approved
-      listed = true
+      if (outcome === "refreshing") {
+        authValue.inTeam = false
+        view.rerender(<ToolsPage />)
+      }
       popup.closed = true
-      await waitFor(() => expect(requested("/api/mcp/apps?").length).toBeGreaterThan(priorCatalog))
-      if (!approved) {
-        await waitFor(() => expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled())
+      await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+      expect(requested("/api/mcp/apps?").length).toBeGreaterThan(priorCatalog)
+      if (!["not listed", "different server", "different transport"].includes(outcome)) {
+        expect(checking).toBe(true)
+        expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connecting" })).toBeDisabled()
       }
       await act(async () => { releaseBatch() })
+      expect(requested("/api/mcp/servers")).toHaveLength(previousLoads)
+      await act(async () => { releaseCheck() })
       if (approved) {
-        await waitFor(() => expect(requested("/api/mcp/servers").length).toBeGreaterThan(previousLoads))
+        expect(requested("/api/mcp/servers").length).toBeGreaterThan(previousLoads)
         expect(heading).not.toBeInTheDocument()
       } else {
         expect(requested("/api/mcp/servers")).toHaveLength(previousLoads)
         expect(heading).toBeInTheDocument()
-        expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+        expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
         expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
       }
     } finally {
       open.mockRestore()
     }
+  })
+
+  it("keeps the admin renewal shortcut sign-in only after the library status arrives", async () => {
+    let finish!: () => void
+    const batch = new Promise<void>(resolve => { finish = resolve })
+    const status = { "mcp:9": { ...personal, can_unshare: true } }
+    installApiMock([server({ name: "atlassian" })], status, (url, init) => {
+      if (url.includes("/api/mcp/apps?")) return jsonResponse([connectedApp, {
+        ...connectedApp, id: "other", name: "Other", server_id: 10,
+      }])
+      if (url.endsWith("/api/connectors/status") && String(init?.body).includes('"id":10')) {
+        return batch.then(() => jsonResponse({ ...status, "mcp:10": { ...adminStatus, is_owner: true } }))
+      }
+    })
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.connect" }))
+    const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
+    const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
+    await act(async () => { finish() })
+    expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
+    expect(dialog.queryByRole("button", { name: STOP + "action" })).toBeNull()
+  })
+
+  it("offers sign-in in the library when a listed grant needs renewal", async () => {
+    installApiMock([], { "mcp:9": personal }, url =>
+      url.includes("/api/mcp/apps?") ? jsonResponse([connectedApp]) : undefined)
+    render(<ConnectMcpDialog open onOpenChange={vi.fn()} />)
+    await screen.findByText(TEAM_TOOL)
+    fireEvent.click(screen.getByTestId("connector-card-atlassian"))
+    const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
+    const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
+    expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
+    expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeNull()
+  })
+
+  it.each(["sse", "websocket"])("opens a %s personal target using the catalog hint", async transport => {
+    installApiMock([server({ name: "atlassian", transport })], { "mcp:9": personal }, url =>
+      url.includes("/api/mcp/apps?") ? jsonResponse([{ ...connectedApp, transport }]) : undefined)
+    await renderPage("atlassian")
+    await screen.findByText(TEAM_TOOL)
+    fireEvent.click(within(cardOf("atlassian")).getByRole("button", { name: "tools.mcp.dialog.connect" }))
+    expect(await screen.findByRole("heading", { level: 1, name: "Confluence" })).toBeInTheDocument()
+  })
+
+  it.each(["custom tab", "search"])("cancels the shortcut immediately on %s", async action => {
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, url =>
+      url.includes("/api/mcp/apps?") ? pending.then(() => jsonResponse([connectedApp])) : undefined)
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.connect" }))
+    const tab = await screen.findByRole("tab", { name: "tools.mcp.dialog.customApi" })
+    vi.useFakeTimers()
+    if (action === "custom tab") {
+      fireEvent.mouseDown(tab, { button: 0 })
+      expect(tab).toHaveAttribute("aria-selected", "true")
+    } else {
+      fireEvent.change(screen.getByPlaceholderText("tools.mcp.dialog.searchPlaceholder"), { target: { value: "jira" } })
+    }
+    await act(async () => { finish() })
+    expect(requested("/api/mcp/apps?")).toHaveLength(1)
+    expect(screen.queryByRole("heading", { level: 1, name: "Confluence" })).toBeNull()
+  })
+
+  it.each(["failed", "late", "mismatched"])("does not reopen a %s shortcut on a later catalog read", async result => {
+    let finish!: () => void
+    const initial = new Promise<void>(resolve => { finish = resolve })
+    let reads = 0
+    installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, url => {
+      if (!url.includes("/api/mcp/apps?")) return
+      if (++reads === 1) {
+        if (result === "failed") return jsonResponse({}, 503)
+        if (result === "mismatched") return jsonResponse([{ ...connectedApp, server_id: 99 }])
+        return initial.then(() => jsonResponse([connectedApp]))
+      }
+      return jsonResponse(url.includes("location=local") ? [] : [connectedApp])
+    })
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.connect" }))
+    const local = (await screen.findAllByText("tools.mcp.dialog.local"))[0]
+    expect(reads).toBe(1)
+    if (result === "late") {
+      await act(async () => { fireEvent.click(local) })
+      await act(async () => { finish() })
+      expect(screen.queryByTestId("connector-card-atlassian")).toBeNull()
+      await act(async () => { fireEvent.click(screen.getAllByText("tools.mcp.dialog.remote")[0]) })
+    } else {
+      await act(async () => { fireEvent.click(screen.getAllByText("tools.mcp.dialog.verified")[0]) })
+    }
+    expect(screen.getByTestId("connector-card-atlassian")).toBeInTheDocument()
+    expect(screen.queryByRole("heading", { level: 1, name: "Confluence" })).toBeNull()
+  })
+
+  it.each([
+    { transport: "stdio", id: 9 },
+    { transport: "streamable_http", id: 2.5 },
+    { transport: "websocket", id: 0 },
+  ])("does not offer personal sign-in for $transport with id $id", async ({ transport, id }) => {
+    installApiMock([server({ name: "atlassian", transport, id })], { [`mcp:${id}`]: personal })
+    await renderPage("atlassian")
+    await screen.findByText(TEAM_TOOL)
+    expect(within(cardOf("atlassian")).queryByRole("button")).toBeNull()
   })
 
   it.each([undefined, "other", "../atlassian", 42])("ignores invalid or missing personal app hints (%s)", async (hint) => {
@@ -445,6 +573,17 @@ describe("ToolsPage team connector the viewer does not own", () => {
 
     beforeEach(() => {
       vi.mocked(toast.success).mockClear()
+    })
+
+    it("returns to the card if a member must reconnect while settings are open", async () => {
+      const state = installStatus([server({ name: "atlassian" })], { "mcp:9": { ...personal, needs_config: false } })
+      const view = render(<ToolsPage />)
+      fireEvent.click(await screen.findByRole("button", { name: "atlassian" }))
+      expect(await screen.findByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeInTheDocument()
+      state.status = { "mcp:9": personal }
+      refreshTeam(view.rerender)
+      expect(await screen.findByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
+      expect(screen.queryByRole("dialog")).toBeNull()
     })
 
     it.each(["streamable_http", "custom_api"])(

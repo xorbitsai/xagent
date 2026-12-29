@@ -58,6 +58,7 @@ from ..base import (
     truncate_prompt_preview,
 )
 from ..dag import DAGPattern
+from ..delivery_tools import filter_tools_for_runtime
 from ..final_answer_stream import (
     FinalAnswerStreamSession,
     ToolCallStringFieldStreamer,
@@ -520,6 +521,7 @@ class AutoPattern(AgentPattern):
             runtime = PatternRuntime(
                 execution_id=getattr(context, "execution_id", None)
             )
+        tools = filter_tools_for_runtime(tools, runtime)
 
         await runtime.on_pattern_start(context=context, pattern=self)
         try:

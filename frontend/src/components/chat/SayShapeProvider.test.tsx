@@ -182,6 +182,19 @@ describe("SayShapeProvider", () => {
     ])
   })
 
+  it("wraps a 120-character unbroken title", async () => {
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
+    rect.mockReturnValue({ width: 640 } as DOMRect)
+    const title = "A".repeat(120)
+
+    render(blockTree({ ...highPrecision, title }))
+    await screen.findByTestId("sayshape-renderer")
+
+    const heading = screen.getByRole("heading", { level: 2, name: title })
+    expect(heading).toHaveTextContent(title)
+    expect(heading).toHaveClass("break-words")
+  })
+
   it("keeps the fallback for unsupported visualization versions", () => {
     const unsupported = { ...weekly, version: 2 } as unknown as VisualizationV1
     const { container } = render(blockTree(unsupported))

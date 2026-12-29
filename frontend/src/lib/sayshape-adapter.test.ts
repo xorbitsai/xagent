@@ -1,5 +1,5 @@
 import type { AccessibleNode, Value } from "sayshape";
-import { render, type AccessibleSummary, type Rendered } from "sayshape/testing";
+import { render, type Rendered } from "sayshape/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SAYSHAPE_COMPONENTS, SAYSHAPE_OPTIONS } from "@/lib/sayshape-engine";
@@ -12,6 +12,9 @@ type Row = Record<string, unknown>;
 type ChartBarGeometry = { w: number; h: number };
 type ChartSlotGeometry = { bar?: ChartBarGeometry };
 type ChartLayout = { kind: string; slots: ChartSlotGeometry[] };
+type TableColumnGeometry = { align: string; bar?: unknown };
+type TableRowGeometry = { cells: Array<{ bar?: number }> };
+type TableLayout = { columns: TableColumnGeometry[]; rows: TableRowGeometry[] };
 
 const WEEKLY_DATES = ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"];
 const WEEKLY_COUNTS = [5, 8, 0, 7, 6, 3, 9];
@@ -72,9 +75,9 @@ function chartLayout(ui: Rendered): ChartLayout {
   return { kind, slots: data.slots as ChartSlotGeometry[] };
 }
 
-function accessibleNodes(root: AccessibleSummary): AccessibleSummary[] {
-  const nodes: AccessibleSummary[] = [];
-  const visit = (node: AccessibleSummary) => {
+function accessibleNodes<T extends { children?: readonly T[] }>(root: T): T[] {
+  const nodes: T[] = [];
+  const visit = (node: T) => {
     nodes.push(node);
     node.children?.forEach(visit);
   };
@@ -82,14 +85,22 @@ function accessibleNodes(root: AccessibleSummary): AccessibleSummary[] {
   return nodes;
 }
 
-function accessibleFullNodes(root: AccessibleNode): AccessibleNode[] {
-  const nodes: AccessibleNode[] = [];
-  const visit = (node: AccessibleNode) => {
-    nodes.push(node);
-    node.children.forEach(visit);
+function accessibleText(root: AccessibleNode): string {
+  return accessibleNodes(root)
+    .flatMap((node) => [node.roleDescription, node.name, node.description])
+    .filter((value): value is string => typeof value === "string")
+    .join("\n");
+}
+
+function tableLayout(ui: Rendered): TableLayout {
+  const data = ui.find("table").box?.data;
+  if (!data || !Array.isArray(data.columns) || !Array.isArray(data.rows)) {
+    throw new Error("Table geometry was not rendered");
+  }
+  return {
+    columns: data.columns as TableColumnGeometry[],
+    rows: data.rows as TableRowGeometry[],
   };
-  visit(root);
-  return nodes;
 }
 
 beforeEach(() => {
@@ -115,6 +126,17 @@ function renderView(view: SayShapeView, width = 640): Rendered {
 }
 
 const weekly = mustParse(weeklyFixture);
+const zhWeekly = mustParse({
+  id: "weekly-zh",
+  version: 1,
+  title: "每日班次",
+  columns: [
+    { key: "date", label: "日期", type: "date" },
+    { key: "filled", label: "已填班次", type: "integer" },
+  ],
+  rows: WEEKLY_DATES.map((date, index) => [date, WEEKLY_COUNTS[index]]),
+  views: [{ type: "bar", x: "date", y: "filled" }],
+});
 
 describe("buildSayShapeViews", () => {
   it("builds ordered bar and table views from the weekly fixture, keeping zero and the total", () => {
@@ -162,17 +184,6 @@ describe("buildSayShapeViews", () => {
   });
 
   it("keeps en and zh weekly time-series charts upright at 480px and 640px with labelled accessibility", () => {
-    const zhWeekly = mustParse({
-      id: "weekly-zh",
-      version: 1,
-      title: "每日班次",
-      columns: [
-        { key: "date", label: "日期", type: "date" },
-        { key: "filled", label: "已填班次", type: "integer" },
-      ],
-      rows: WEEKLY_DATES.map((date, index) => [date, WEEKLY_COUNTS[index]]),
-      views: [{ type: "bar", x: "date", y: "filled" }],
-    });
     const cases: Array<{
       locale: string;
       visualization: VisualizationV1;
@@ -220,22 +231,105 @@ describe("buildSayShapeViews", () => {
         expect(figure.name).toBe(expectedTitle);
         expect(nodes.filter((node) => node.role === "columnheader").map((node) => node.name)).toEqual(expectedHeaders);
         expect(JSON.stringify(summary)).not.toMatch(/\b(?:c0|c1)\b/);
+        const fullTree = ui.accessibility({ full: true });
+        const fullNodes = accessibleNodes(fullTree);
+        const fullFigure = fullNodes.find((node) => node.role === "figure");
+        if (!fullFigure) throw new Error("Missing chart figure in full accessibility tree");
+        expect(fullFigure.roleDescription).toBe(locale === "zh" ? "柱状图" : "bar chart");
         if (locale === "zh") {
-          const fullFigure = accessibleFullNodes(ui.accessibility({ full: true })).find(
-            (node) => node.role === "figure",
-          );
-          if (!fullFigure) throw new Error("Missing chart figure in full accessibility tree");
-          const description = fullFigure.description ?? "";
+          const chartSummary = bar.data.chartSummary;
+          expect(typeof chartSummary).toBe("string");
+          expect(fullFigure.description).toBe(chartSummary);
+          expect(fullFigure.description).toContain("7 项");
+          expect(fullFigure.description).toContain("最高：2026-12-21，9。");
+          expect(fullFigure.description).toContain("最低：2026-12-17，0。");
           const summaryJson = JSON.stringify(summary);
           for (const label of expectedLabels) {
             expect(summaryJson).toContain(String(label));
           }
-          expect(description).toContain(expectedHeaders[0]);
-          expect(description).toContain(expectedHeaders[1]);
-          expect(description).not.toMatch(/items|Highest|Lowest|Bar chart/i);
+          const chrome = accessibleText(fullTree);
+          expect(chrome).toContain(expectedHeaders[0]);
+          expect(chrome).toContain(expectedHeaders[1]);
+          expect(chrome).not.toMatch(/bar chart|items|Highest|Lowest|Date|Filled shifts/i);
+        } else {
+          expect(fullFigure.description).toBe("7 items. Highest: Dec 21, 9. Lowest: Dec 17, 0.");
         }
       }
     }
+  });
+
+  it("localizes zh narrow chart statuses without replacing them with summaries", () => {
+    const [hbar] = buildSayShapeViews(zhWeekly, 400, "zh");
+    expect(hbar.spec).toContain("chart kind=hbar");
+    const hbarUi = renderView(hbar, 75);
+    expect(hbarUi.diagnostics).toEqual([]);
+    expect(hbarUi.warnings.some((warning) => warning.includes("leave no room"))).toBe(true);
+    const hbarNodes = accessibleNodes(hbarUi.accessibility({ full: true }));
+    const hbarFigure = hbarNodes.find((node) => node.role === "figure");
+    if (!hbarFigure) throw new Error("Missing narrow hbar figure");
+    expect(hbarFigure.roleDescription).toBe("柱状图");
+    expect(hbarFigure.description).toContain("宽度");
+    expect(hbarFigure.description).not.toContain("7 项");
+    expect(hbarFigure.description).not.toMatch(/Too narrow|Highest|Lowest/i);
+    expect(hbarNodes.some((node) => node.role === "table")).toBe(false);
+
+    const [verticalBar] = buildSayShapeViews(zhWeekly, 640, "zh");
+    const barUi = renderView({ ...verticalBar, minWidth: undefined }, 30);
+    expect(barUi.warnings.some((warning) => warning.includes("don't fit"))).toBe(true);
+    const barFigure = accessibleNodes(barUi.accessibility({ full: true })).find((node) => node.role === "figure");
+    if (!barFigure) throw new Error("Missing narrow bar figure");
+    expect(barFigure.description).toContain("宽度");
+    expect(barFigure.description).not.toContain("7 项");
+    expect(barFigure.description).not.toMatch(/Too narrow|Highest|Lowest/i);
+  });
+
+  it("preserves non-narrow zh chart statuses instead of masking them with summaries", () => {
+    const [bar] = buildSayShapeViews(zhWeekly, 640, "zh");
+    const ui = renderView({ ...bar, data: { ...bar.data, rows: [] } });
+    const nodes = accessibleNodes(ui.accessibility({ full: true }));
+    const figure = nodes.find((node) => node.role === "figure");
+    if (!figure) throw new Error("Missing status figure");
+    expect(figure.description).toBe("No data to chart");
+    expect(figure.description).not.toContain("最高");
+    expect(nodes.some((node) => node.role === "table")).toBe(false);
+  });
+
+  it("keeps zh reordered bar labels literal in summaries and headers", () => {
+    const visualization = mustParse({
+      id: "zh-reordered", version: 1, title: "重排柱状图",
+      columns: [
+        { key: "note", label: "备注", type: "string" },
+        { key: "region", label: "Highest", type: "string" },
+        { key: "ignored", label: "无关数值", type: "integer" },
+        { key: "score", label: "数值", type: "integer" },
+      ],
+      rows: [
+        ["一", "甲", 99, 4],
+        ["二", "乙", 88, 9],
+        ["三", "丙", 77, 0],
+        ["四", "丁", 66, 7],
+      ],
+      views: [{ type: "bar", x: "region", y: "score" }],
+    });
+    const [bar] = buildSayShapeViews(visualization, 640, "zh");
+    expect(bar.spec).toContain("x=c1 y=c3");
+    const chartSummary = bar.data.chartSummary;
+    expect(typeof chartSummary).toBe("string");
+    if (typeof chartSummary !== "string") throw new Error("Missing zh chart summary");
+    expect(chartSummary).toContain("Highest");
+    expect(chartSummary).toContain("数值");
+    expect(chartSummary).toContain("4 项");
+    expect(chartSummary).toContain("最高：乙，9。");
+    expect(chartSummary).toContain("最低：丙，0。");
+    expect(chartSummary).not.toContain("无关数值");
+    const ui = renderView(bar);
+    expectNoProblems(ui);
+    const nodes = accessibleNodes(ui.accessibility({ full: true }));
+    const figure = nodes.find((node) => node.role === "figure");
+    if (!figure) throw new Error("Missing reordered figure");
+    expect(figure.description).toBe(chartSummary);
+    expect(figure.description).toContain("Highest");
+    expect(nodes.filter((node) => node.role === "columnheader").map((node) => node.name)).toEqual(["Highest", "数值"]);
   });
 
   it("keeps vertical bars when more than forty-one rows exceed the narrow layout", () => {
@@ -372,7 +466,7 @@ describe("buildSayShapeViews", () => {
     expect(tableLines[1]).not.toContain("format=text");
     expect(tableLines[2]).toContain("field=c1 format=text");
     expect(tableLines[3]).toContain("field=c2");
-    expect(tableLines[3]).not.toContain("format=number");
+    expect(tableLines[3]).toContain("format=number");
     expect(table.spec).not.toMatch(/Date|Code|Count|2026-12-15/);
     const grid = renderView(table);
     expectNoProblems(grid);
@@ -403,7 +497,7 @@ describe("buildSayShapeViews", () => {
     expect(tableLines[1]).toContain("field=c0 format=text");
     expect(tableLines[2]).toContain("field=c1 format=text");
     expect(tableLines[3]).toContain("field=c2");
-    expect(tableLines[3]).not.toContain("format=number");
+    expect(tableLines[3]).toContain("format=number");
     expect(table.spec).not.toMatch(/日期|编号|数量|2026-01-01/);
     expect(bar.data.chartTitle).toBe("中文表格");
     expect(bar.data.xLabel).toBe("日期");
@@ -417,6 +511,10 @@ describe("buildSayShapeViews", () => {
     expect(chartNodes.filter((node) => node.role === "columnheader").map((node) => node.name)).toEqual(["日期", "数量"]);
     const grid = renderView(table);
     expectNoProblems(grid);
+    const gridLayout = tableLayout(grid);
+    expect(gridLayout.columns[2].align).toBe("right");
+    expect(gridLayout.columns[2].bar).toBeDefined();
+    expect(gridLayout.rows.some((row) => (row.cells[2].bar ?? 0) > 0)).toBe(true);
     const drawn = grid.text().join("\n");
     expect(drawn).not.toMatch(/[A-Za-z]/);
     expect(grid.text()).toEqual(expect.arrayContaining(["日期", "编号", "数量", "2026-01-01", "2026-01-12", "5.5", "6.25"]));
@@ -435,6 +533,77 @@ describe("buildSayShapeViews", () => {
       "12.25", "11.5", "10.25", "9.5", "8.75", "7.75", "6.25", "5.5", "4.5", "3.75", "2.5", "1.25",
     ]);
     expect(grid.text().join("\n")).not.toMatch(/[A-Za-z]/);
+  });
+
+  it("keeps en numeric columns unchanged with currency-looking labels", () => {
+    const visualization = mustParse({
+      id: "currency-labels", version: 1, title: "Currency labels",
+      columns: [
+        { key: "item", label: "Item", type: "string" },
+        { key: "amount", label: "Amount ($)", type: "number" },
+        { key: "price", label: "Price (USD)", type: "number" },
+      ],
+      rows: [["A", 12.5, 10], ["B", 10, 0], ["C", 0, 12.5], ["D", 4, 7]],
+      views: [{ type: "table" }],
+    });
+    const [table] = build(visualization);
+    expect(table.spec).toContain("field=c1 format=number");
+    expect(table.spec).toContain("field=c2 format=number");
+    expect(table.spec).not.toContain("format=money");
+    const ui = renderView(table);
+    expectNoProblems(ui);
+    expect(ui.text()).toEqual(expect.arrayContaining(["Amount ($)", "Price (USD)", "12.5", "10", "0"]));
+    const copied = ui.copyText();
+    expect(copied).toContain("Item\tAmount ($)\tPrice (USD)\nA\t12.5\t10");
+    expect(copied).toContain("B\t10\t0");
+    expect(copied).not.toMatch(/\$\d/);
+  });
+
+  it("adds zh table bars only for one nonnegative numeric column with at least four rows", () => {
+    const enTable = build(weekly).find((view) => view.type === "table");
+    if (!enTable) throw new Error("Missing en table view");
+    expect(enTable.spec).not.toContain("bar=true");
+    const ineligible = [
+      mustParse({
+        id: "zh-negative", version: 1, title: "负数",
+        columns: [{ key: "name", label: "名称", type: "string" }, { key: "value", label: "数值", type: "number" }],
+        rows: [["甲", 1], ["乙", -2], ["丙", 3], ["丁", 4]],
+        views: [{ type: "table" }],
+      }),
+      mustParse({
+        id: "zh-multi", version: 1, title: "多列",
+        columns: [
+          { key: "name", label: "名称", type: "string" },
+          { key: "a", label: "甲列", type: "number" },
+          { key: "b", label: "乙列", type: "number" },
+        ],
+        rows: [["甲", 1, 2], ["乙", 3, 4], ["丙", 5, 6], ["丁", 7, 8]],
+        views: [{ type: "table" }],
+      }),
+      mustParse({
+        id: "zh-short", version: 1, title: "短表",
+        columns: [{ key: "name", label: "名称", type: "string" }, { key: "value", label: "数值", type: "number" }],
+        rows: [["甲", 1], ["乙", 2], ["丙", 3]],
+        views: [{ type: "table" }],
+      }),
+      mustParse({
+        id: "zh-zero", version: 1, title: "全零",
+        columns: [{ key: "name", label: "名称", type: "string" }, { key: "value", label: "数值", type: "number" }],
+        rows: [["甲", 0], ["乙", 0], ["丙", 0], ["丁", 0]],
+        views: [{ type: "table" }],
+      }),
+    ];
+    for (const visualization of ineligible) {
+      const [table] = buildSayShapeViews(visualization, 640, "zh");
+      const ui = renderView(table);
+      expectNoProblems(ui);
+      const layout = tableLayout(ui);
+      layout.columns.forEach((column, index) => {
+        expect(column.align).toBe(index === 0 ? "left" : "right");
+        expect(column.bar).toBeUndefined();
+      });
+      expect(layout.rows.every((row) => row.cells.every((cell) => cell.bar === undefined))).toBe(true);
+    }
   });
 
   it("preserves the SDK default figure name when adapter chart metadata is missing", () => {

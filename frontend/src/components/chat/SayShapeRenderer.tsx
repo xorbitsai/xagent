@@ -23,7 +23,7 @@ export default function SayShapeRenderer({
 
   return (
     <div data-testid="sayshape-renderer" className="w-full min-w-0 max-w-full">
-      <h2 className="mb-2 text-sm font-semibold text-foreground">{visualization.title}</h2>
+      <h2 className="mb-2 break-words text-sm font-semibold text-foreground">{visualization.title}</h2>
       <div className="flex w-full min-w-0 flex-col gap-3">
         {views.map((view, index) => {
           const key = `${view.type}-${index}`

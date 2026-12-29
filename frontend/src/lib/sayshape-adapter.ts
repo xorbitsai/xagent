@@ -28,11 +28,7 @@ function verticalBarMinWidth(rowCount: number): number {
 function buildChartRows(
   visualization: VisualizationV1,
   locale: string,
-  neutralDates: boolean,
 ): PositionalRow[] {
-  if (neutralDates) {
-    return buildTableRows(visualization);
-  }
   const formatters = new Map<number, Intl.DateTimeFormat>();
   visualization.columns.forEach((column, index) => {
     if (column.type !== "date") return;
@@ -63,17 +59,59 @@ function buildTableRows(visualization: VisualizationV1): PositionalRow[] {
   );
 }
 
-function buildTableSpec(visualization: VisualizationV1, neutralDates: boolean): string {
+function isInCellBarEligible(visualization: VisualizationV1): boolean {
+  const numericColumns = visualization.columns.filter(
+    (column) => column.type === "integer" || column.type === "number",
+  );
+  if (numericColumns.length !== 1 || visualization.rows.length < 4) {
+    return false;
+  }
+  const numericColumnIndex = visualization.columns.indexOf(numericColumns[0]);
+  const values = visualization.rows.map((row) => Number(row[numericColumnIndex]));
+  return values.every((value) => value >= 0) && values.some((value) => value > 0);
+}
+
+function buildTableSpec(visualization: VisualizationV1, isChinese: boolean): string {
+  const showBar = isChinese && isInCellBarEligible(visualization);
   return [
-    neutralDates ? `${TABLE_SPEC_HEADER} dress=false` : TABLE_SPEC_HEADER,
+    isChinese ? `${TABLE_SPEC_HEADER} dress=false` : TABLE_SPEC_HEADER,
     ...visualization.columns.map((column, index) => {
-      const format =
-        column.type === "string" || (column.type === "date" && neutralDates)
-          ? " format=text"
+      let format = "";
+      if (column.type === "integer" || column.type === "number") {
+        format = " format=number";
+      } else if (column.type === "string" || (isChinese && column.type === "date")) {
+        format = " format=text";
+      }
+      const bar =
+        showBar && (column.type === "integer" || column.type === "number")
+          ? " bar=true"
           : "";
-      return `  table-column "{h${index}}" field=c${index}${format}`;
+      return `  table-column "{h${index}}" field=c${index}${format}${bar}`;
     }),
   ].join("\n");
+}
+
+function buildChineseChartSummary(
+  visualization: VisualizationV1,
+  xIndex: number,
+  yIndex: number,
+): string {
+  const rows = visualization.rows;
+  let highestRow = rows[0];
+  let lowestRow = rows[0];
+  for (const row of rows) {
+    const value = row[yIndex] as number;
+    if (value > (highestRow[yIndex] as number)) {
+      highestRow = row;
+    }
+    if (value < (lowestRow[yIndex] as number)) {
+      lowestRow = row;
+    }
+  }
+
+  const xLabel = visualization.columns[xIndex].label;
+  const yLabel = visualization.columns[yIndex].label;
+  return `${xLabel}与${yLabel}，共 ${rows.length} 项。最高：${highestRow[xIndex]}，${highestRow[yIndex]}。最低：${lowestRow[xIndex]}，${lowestRow[yIndex]}。`;
 }
 
 function buildTableData(visualization: VisualizationV1): Record<string, unknown> {
@@ -89,12 +127,12 @@ export function buildSayShapeViews(
   width: number,
   locale: string,
 ): SayShapeView[] {
-  const neutralDates = isChineseLocale(locale);
+  const isChinese = isChineseLocale(locale);
   return visualization.views.map((view): SayShapeView => {
     if (view.type === "table") {
       return {
         type: "table",
-        spec: buildTableSpec(visualization, neutralDates),
+        spec: buildTableSpec(visualization, isChinese),
         data: buildTableData(visualization),
       };
     }
@@ -103,15 +141,21 @@ export function buildSayShapeViews(
     const rowCount = visualization.rows.length;
     const chartKind =
       width > 0 && width < NARROW_WIDTH && rowCount <= NARROW_HBAR_MAX_ROWS ? "hbar" : "bar";
+    const chartRows = isChinese
+      ? buildTableRows(visualization)
+      : buildChartRows(visualization, locale);
     return {
       type: "bar",
       spec: `chart kind=${chartKind} items=rows x=c${xIndex} y=c${yIndex} format=number values=true`,
       data: {
-        rows: buildChartRows(visualization, locale, neutralDates),
+        rows: chartRows,
         chartTitle: visualization.title,
         xLabel: visualization.columns[xIndex].label,
         yLabel: visualization.columns[yIndex].label,
         chartLocale: locale,
+        ...(isChinese
+          ? { chartSummary: buildChineseChartSummary(visualization, xIndex, yIndex) }
+          : {}),
       },
       ...(chartKind === "bar" ? { minWidth: verticalBarMinWidth(rowCount) } : {}),
     };

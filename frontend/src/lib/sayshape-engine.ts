@@ -15,6 +15,9 @@ export const SAYSHAPE_OPTIONS = {
   padding: 4,
 } satisfies SayShapeEngineOptions
 
+const ZH_CHART_ROLE_DESCRIPTION = "柱状图"
+const NARROW_CHART_DESCRIPTION = "宽度不足，无法绘制图表"
+
 export const SAYSHAPE_COMPONENTS: ComponentDef[] = coreComponents.map((component) => {
   const original = component.semantics
   if (component.type !== "chart" || !original) return component
@@ -28,6 +31,7 @@ export const SAYSHAPE_COMPONENTS: ComponentDef[] = coreComponents.map((component
       const xLabel = scope("xLabel")
       const yLabel = scope("yLabel")
       const chartLocale = scope("chartLocale")
+      const chartSummary = scope("chartSummary")
       if (
         typeof chartTitle !== "string" ||
         typeof xLabel !== "string" ||
@@ -38,22 +42,33 @@ export const SAYSHAPE_COMPONENTS: ComponentDef[] = coreComponents.map((component
       }
       const zh = chartLocale.toLowerCase().startsWith("zh")
       const headers = [xLabel, yLabel]
-      let headerIndex = 0
-      const parts = result.parts?.map((part) => {
-        if (part.role === "table") return { ...part, name: chartTitle }
-        if (part.role === "columnheader") {
-          const name = headers[headerIndex]
-          headerIndex += 1
-          return { ...part, name }
+      const hasTableParts = result.parts?.some((part) => part.role === "table") ?? false
+      const narrow = result.description?.startsWith("Too narrow to chart") ?? false
+      let description = result.description
+      if (zh) {
+        if (narrow) {
+          description = NARROW_CHART_DESCRIPTION
+        } else if (hasTableParts && typeof chartSummary === "string" && chartSummary.length > 0) {
+          description = chartSummary
         }
-        return part
-      })
+      }
+      let headerIndex = 0
+      const parts = hasTableParts
+        ? result.parts?.map((part) => {
+            if (part.role === "table") return { ...part, name: chartTitle }
+            if (part.role === "columnheader") {
+              const name = headers[headerIndex]
+              headerIndex += 1
+              return { ...part, name }
+            }
+            return part
+          })
+        : result.parts
       return {
         ...result,
         name: chartTitle,
-        ...(zh
-          ? { roleDescription: "柱状图", description: `${xLabel}和${yLabel}的柱状图` }
-          : {}),
+        ...(description !== result.description ? { description } : {}),
+        ...(zh ? { roleDescription: ZH_CHART_ROLE_DESCRIPTION } : {}),
         ...(parts ? { parts } : {}),
       }
     },

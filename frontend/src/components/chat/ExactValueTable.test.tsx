@@ -161,6 +161,7 @@ describe("ExactValueTable", () => {
     const table = screen.getByRole("table")
 
     expect(table.tagName).toBe("TABLE")
+    expect(table).toHaveAccessibleName(visualization.title)
     expect(screen.queryByRole("heading")).toBeNull()
     expect(screen.queryByText(visualization.title)).toBeNull()
     expect(screen.getAllByRole("button")).toHaveLength(COLUMNS.length)
@@ -252,5 +253,27 @@ describe("ExactValueTable", () => {
     fireEvent.click(button)
     expect(header).toHaveAttribute("aria-sort", "ascending")
     expect(columnTexts(0)).toEqual(["a", "b"])
+  })
+
+  it("sorts strings by locale and re-sorts when the locale changes while sorted", () => {
+    const visualization = createVisualization({
+      columns: [{ key: "code", label: "Code", type: "string" }],
+      rows: [["李"], ["陈"], ["张"]],
+    })
+    const { rerender } = render(<ExactValueTable visualization={visualization} locale="en" />)
+    const header = screen.getByRole("columnheader", { name: "Code" })
+    const button = screen.getByRole("button", { name: "Code" })
+
+    fireEvent.click(button)
+    expect(header).toHaveAttribute("aria-sort", "descending")
+    expect(columnTexts(0)).toEqual(["陈", "李", "张"])
+
+    rerender(<ExactValueTable visualization={visualization} locale="zh" />)
+    expect(header).toHaveAttribute("aria-sort", "descending")
+    expect(columnTexts(0)).toEqual(["张", "李", "陈"])
+
+    fireEvent.click(button)
+    expect(header).toHaveAttribute("aria-sort", "ascending")
+    expect(columnTexts(0)).toEqual(["陈", "李", "张"])
   })
 })

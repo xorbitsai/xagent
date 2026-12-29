@@ -10,7 +10,7 @@ const DATE_FORMAT: Intl.DateTimeFormatOptions = { timeZone: "UTC", year: "numeri
 
 // SayShape 1.4.0 groups thousands, rounds decimals, and uses scientific notation even for format=text.
 function changesInSayShape(value: number): boolean {
-  return Math.abs(value) >= 1000 || (value !== 0 && Math.abs(value) < 0.01) || Number(value.toFixed(2)) !== value
+  return Math.abs(value) >= 1000 || Number(value.toFixed(2)) !== value
 }
 
 export function needsExactTable(visualization: VisualizationV1): boolean {
@@ -25,9 +25,18 @@ export function needsExactTable(visualization: VisualizationV1): boolean {
   )
 }
 
-function compareCells(left: VisualizationCell, right: VisualizationCell, type: VisualizationColumnType): number {
-  if (type === "date") return Date.parse(`${String(left)}T00:00:00Z`) - Date.parse(`${String(right)}T00:00:00Z`)
-  if (type === "string") return String(left).localeCompare(String(right))
+function compareCells(
+  left: VisualizationCell,
+  right: VisualizationCell,
+  type: VisualizationColumnType,
+  locale: string,
+): number {
+  if (type === "date") {
+    const leftDate = String(left)
+    const rightDate = String(right)
+    return leftDate < rightDate ? -1 : leftDate > rightDate ? 1 : 0
+  }
+  if (type === "string") return String(left).localeCompare(String(right), locale)
   const leftNumber = Number(left)
   const rightNumber = Number(right)
   return leftNumber < rightNumber ? -1 : leftNumber > rightNumber ? 1 : 0
@@ -48,19 +57,21 @@ export default function ExactValueTable({ visualization, locale }: { visualizati
   const [sort, setSort] = useState<SortState>(null)
   const dateFormatter = useMemo(() => (locale.toLowerCase().startsWith("zh") ? null : new Intl.DateTimeFormat(locale, DATE_FORMAT)), [locale])
   const orderedRows = useMemo(() => {
-    const indexed = visualization.rows.map((row, index) => ({ row, index }))
     const columnIndex = sort ? visualization.columns.findIndex((column) => column.key === sort.key) : -1
-    if (!sort || columnIndex < 0) return indexed
+    if (!sort || columnIndex < 0) return visualization.rows
     const type = visualization.columns[columnIndex].type
-    return indexed.sort((left, right) => {
-      const compared = compareCells(left.row[columnIndex], right.row[columnIndex], type)
-      return (sort.direction === "desc" ? -compared : compared) || left.index - right.index
+    return [...visualization.rows].sort((left, right) => {
+      const compared = compareCells(left[columnIndex], right[columnIndex], type, locale)
+      return sort.direction === "desc" ? -compared : compared
     })
-  }, [visualization, sort])
+  }, [locale, visualization, sort])
 
   return (
     <div className="w-full min-w-0 max-w-full overflow-x-auto overscroll-x-contain rounded-md border border-border bg-card">
-      <table className="w-max min-w-full border-collapse text-left text-sm text-card-foreground">
+      <table
+        aria-label={visualization.title}
+        className="w-max min-w-full border-collapse text-left text-sm text-card-foreground"
+      >
         <thead className="bg-muted text-muted-foreground">
           <tr className="border-b border-border">
             {visualization.columns.map((column) => {
@@ -92,7 +103,7 @@ export default function ExactValueTable({ visualization, locale }: { visualizati
           </tr>
         </thead>
         <tbody>
-          {orderedRows.map(({ row, index }) => (
+          {orderedRows.map((row, index) => (
             <tr key={index} className="border-b border-border last:border-0">
               {visualization.columns.map((column, columnIndex) => (
                 <td key={column.key} className="whitespace-nowrap px-3 py-1.5 tabular-nums">

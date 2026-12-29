@@ -97,6 +97,8 @@ import {
 interface ConnectMcpDialogProps {
   // A shortcut from a shared connector to the viewer's own catalog sign-in.
   initialPersonalApp?: { id: string; serverId: number }
+  // The agent being edited already belongs to a team or is being shared.
+  teamAgent?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   onConnectCustom?: () => void
@@ -108,6 +110,7 @@ interface ConnectMcpDialogProps {
 
 export function ConnectMcpDialog({
   initialPersonalApp,
+  teamAgent = false,
   open,
   onOpenChange,
   onConnectCustom,
@@ -386,19 +389,12 @@ export function ConnectMcpDialog({
     }
   }
 
-  // Batch-fetch team-sharing status for connected connectors and merge it into
-  // the apps list so cards/settings can show Shared/Private/Needs-config.
-  // `opening` is the dialog opening the caller started in; once it is no
-  // longer current, no attempt of the request, first, retry or replay, is
-  // sent, and an answer that arrives anyway is dropped.
-  const loadSharingStatus = async (list: AppIntegration[], opening: { readonly open: boolean }) => {
-    if (!isCurrentOpening(opening)) return
-    // /api/connectors/status is an overlay-only route; standalone has no team
-    // sharing, so skip it entirely when the user is not in a team.
-    if (!inTeamRef.current) return
-    const refs = list.map(connectorRef).filter((r): r is { type: string; id: number } => r !== null)
-    if (refs.length === 0) return
-    const request = ++sharingStatusRequestRef.current
+  // A single-app consent check must neither supersede nor be superseded by
+  // an independent refresh of the whole catalog.
+  const fetchSharingStatus = async (
+    refs: { type: string; id: number }[], opening: { readonly open: boolean },
+  ) => {
+    if (!isCurrentOpening(opening) || !inTeamRef.current) return
     try {
       const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
         method: "POST",
@@ -409,32 +405,38 @@ export function ConnectMcpDialog({
       // Also the original 401 when the opening no longer wanted a replay.
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
-      // Only the latest read may set the status, and only for its own opening:
-      // a newer opening whose list read failed sends no newer read.
-      if (request !== sharingStatusRequestRef.current || !isCurrentOpening(opening)) return
-      const withStatus = (app: AppIntegration): AppIntegration => {
-        const ref = connectorRef(app)
-        const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
-        return s
-          ? {
-              ...app,
-              shared: s.shared,
-              is_owner: s.is_owner,
-              needs_config: s.needs_config,
-              can_unshare: s.can_unshare,
-              personal_app_id: s.personal_app_id,
-            }
-          : app
-      }
-      setApps((prev) => prev.map(withStatus))
-      // The settings dialog may have been opened before this answer arrived.
-      setSelectedApp((prev) => prev && withStatus(prev))
-      return status
+      if (isCurrentOpening(opening)) return status
     } catch (error) {
       // A retry the opening no longer wanted: nothing was sent, nothing to report.
       if (error instanceof RequestNotSentError) return
       console.error("Failed to load connector sharing status:", error)
     }
+  }
+
+  const loadSharingStatus = async (list: AppIntegration[], opening: { readonly open: boolean }) => {
+    if (!isCurrentOpening(opening) || !inTeamRef.current) return
+    const refs = list.map(connectorRef).filter((r): r is { type: string; id: number } => r !== null)
+    if (refs.length === 0) return
+    const request = ++sharingStatusRequestRef.current
+    const status = await fetchSharingStatus(refs, opening)
+    if (!status || request !== sharingStatusRequestRef.current || !isCurrentOpening(opening)) return
+    const withStatus = (app: AppIntegration): AppIntegration => {
+      const ref = connectorRef(app)
+      const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
+      return s
+        ? {
+            ...app,
+            shared: s.shared,
+            is_owner: s.is_owner,
+            needs_config: s.needs_config,
+            can_unshare: s.can_unshare,
+            personal_app_id: s.personal_app_id,
+          }
+        : app
+    }
+    setApps((prev) => prev.map(withStatus))
+    // The settings dialog may have been opened before this answer arrived.
+    setSelectedApp((prev) => prev && withStatus(prev))
   }
 
   // Share a just-connected/created connector with the team. Returns false (and
@@ -1084,7 +1086,7 @@ export function ConnectMcpDialog({
         // an expired grant as connected, so recheck the exact team card.
         if (connected && personalServerId) {
           const id = personalServerId
-          const status = await loadSharingStatus([{ ...app, server_id: id }], openingRef.current)
+          const status = await fetchSharingStatus([{ type: "mcp", id }], openingRef.current)
           if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
           const current = status?.[`mcp:${id}`]
           if (!current?.shared || current.personal_app_id !== app.id || current.needs_config) return
@@ -1889,8 +1891,8 @@ export function ConnectMcpDialog({
         onDisconnect={(disconnectedApp) => {
           // Dropping my credentials must not edit the shared agent or commit
           // unrelated pending choices. The team overlay can still be loading.
-          if (!disconnectedApp.is_custom && disconnectedApp.auth_type === "mcp_oauth" &&
-              (disconnectedApp.shared === true || (inTeam && disconnectedApp.shared === undefined))) return
+          if (teamAgent && !disconnectedApp.is_custom && disconnectedApp.auth_type === "mcp_oauth" &&
+              disconnectedApp.shared !== false) return
           setLocalSelectedServers(prev => {
             const newSelection = prev.filter(name =>
               name.toLowerCase() !== disconnectedApp.name.toLowerCase() &&

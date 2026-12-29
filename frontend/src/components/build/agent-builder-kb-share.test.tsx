@@ -107,8 +107,8 @@ vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
 vi.mock("@/components/mcp/connect-mcp-dialog", () => ({
-  ConnectMcpDialog: ({ open }: { open: boolean }) => (
-    <output data-testid="connect-mcp-dialog">{String(open)}</output>
+  ConnectMcpDialog: ({ open, teamAgent }: { open: boolean; teamAgent: boolean }) => (
+    <output data-testid="connect-mcp-dialog" data-team={String(teamAgent)}>{String(open)}</output>
   ),
 }))
 vi.mock("@/components/chat/FileMentionDropdown", () => ({ FileMentionDropdown: () => null }))
@@ -285,7 +285,9 @@ describe("AgentBuilder KB-promotion 202 handling", () => {
     // Only the ownership select exists until ownership === "team".
     const ownershipSelect = document.querySelector("select") as HTMLSelectElement
     expect(ownershipSelect).not.toBeNull()
+    expect(screen.getByTestId("connect-mcp-dialog")).toHaveAttribute("data-team", "false")
     fireEvent.change(ownershipSelect, { target: { value: "team" } })
+    expect(screen.getByTestId("connect-mcp-dialog")).toHaveAttribute("data-team", "true")
 
     const updateButton = await screen.findByRole("button", {
       name: "builds.editor.header.update",

@@ -161,7 +161,13 @@ describe("ToolsPage team connector the viewer does not own", () => {
     vi.unstubAllGlobals()
   })
 
-  it.each([true, false])("keeps the agent selection when disconnecting while status is ready=%s", async (ready) => {
+  it.each([
+    { teamAgent: true, inTeam: true, ready: true },
+    { teamAgent: true, inTeam: true, ready: false },
+    { teamAgent: true, inTeam: false, ready: false },
+    { teamAgent: false, inTeam: true, ready: false },
+  ])("disconnect uses agent ownership (team=$teamAgent, membership=$inTeam, status=$ready)", async ({ teamAgent, inTeam, ready }) => {
+    authValue.inTeam = inTeam
     const onConnectSelected = vi.fn()
     const onSuccess = vi.fn()
     let answer!: () => void
@@ -176,7 +182,7 @@ describe("ToolsPage team connector the viewer does not own", () => {
       if (!ready && url.endsWith("/api/connectors/status")) return pending.then(() => jsonResponse(status))
       if (url.endsWith("/api/mcp/servers/9") && init?.method === "DELETE") return jsonResponse({})
     })
-    render(<ConnectMcpDialog open onOpenChange={vi.fn()} selectedMcpServers={["atlassian", "other"]}
+    render(<ConnectMcpDialog open teamAgent={teamAgent} onOpenChange={vi.fn()} selectedMcpServers={["atlassian", "other"]}
       onConnectSelected={onConnectSelected} onSuccess={onSuccess} />)
     if (ready) await screen.findByText(TEAM_TOOL)
     fireEvent.click(await screen.findByRole("button", { name: "tools.mcp.dialog.configure" }))
@@ -186,7 +192,8 @@ describe("ToolsPage team connector the viewer does not own", () => {
       answer()
       await new Promise(resolve => setTimeout(resolve, 10))
     })
-    expect(onConnectSelected).not.toHaveBeenCalled()
+    if (teamAgent) expect(onConnectSelected).not.toHaveBeenCalled()
+    else expect(onConnectSelected).toHaveBeenCalledWith(["other"])
   })
 
   it.each([
@@ -197,15 +204,22 @@ describe("ToolsPage team connector the viewer does not own", () => {
     authValue.teamRole = "member"
     authValue.user.is_admin = false
     const personal = { shared: true, is_owner: false, needs_config: true, personal_app_id: "atlassian" }
+    let releaseBatch!: () => void
+    const batch = new Promise<void>((resolve) => { releaseBatch = resolve })
     let listed = connected
     const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
     const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
     try {
-      installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, (url) => {
+      installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, (url, init) => {
+        if (url.endsWith("/api/connectors/status") && String(init?.body).includes('"id":10')) {
+          return batch.then(() => jsonResponse({ "mcp:9": personal, "mcp:10": { ...adminStatus, is_owner: true } }))
+        }
         if (url.includes("/api/mcp/apps?")) return jsonResponse([{
           id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
           auth_type: "mcp_oauth", transport: "streamable_http", is_connected: listed,
           server_id: listed ? 9 : undefined,
+        }, {
+          id: "other", name: "Other", description: "", icon: "", is_connected: true, server_id: 10,
         }])
         if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
           return jsonResponse({ authorization_url: "https://example.test/authorize" })
@@ -230,12 +244,17 @@ describe("ToolsPage team connector the viewer does not own", () => {
       listed = true
       popup.closed = true
       await waitFor(() => expect(requested("/api/mcp/apps?").length).toBeGreaterThan(priorCatalog))
+      if (!approved) {
+        await waitFor(() => expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled())
+      }
+      await act(async () => { releaseBatch() })
       if (approved) {
         await waitFor(() => expect(requested("/api/mcp/servers").length).toBeGreaterThan(previousLoads))
         expect(heading).not.toBeInTheDocument()
       } else {
         expect(requested("/api/mcp/servers")).toHaveLength(previousLoads)
         expect(heading).toBeInTheDocument()
+        expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
         expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
       }
     } finally {

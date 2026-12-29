@@ -52,8 +52,9 @@ describe("widget voice controls", () => {
     const rule = css.nodes.find(node => node.type === "rule" && node.selectors.includes(selector))
     assert(rule?.type === "rule")
     expect(rule.nodes).toContainEqual(expect.objectContaining({
-      prop: "outline", value: "2px solid var(--widget-voice-on-accent, transparent)",
+      prop: "box-shadow", value: "inset 0 0 0 2px var(--widget-voice-on-accent, transparent)",
     }))
+    expect(rule.nodes).toContainEqual(expect.objectContaining({ prop: "outline", value: "2px solid transparent" }))
   })
 
   it("keeps the white agent foreground as the fallback under a widget override", () => {

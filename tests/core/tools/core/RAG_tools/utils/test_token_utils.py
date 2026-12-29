@@ -98,3 +98,18 @@ class TestSplitTextByTokens:
         assert len(with_overlap) >= len(no_overlap)
         # With overlap we have more segments (or same) and segments are smaller in step
         assert all(len(s) for s in with_overlap)
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("overlap_tokens", [10, 15])
+    def test_overlap_at_or_above_max_tokens_raises_value_error(
+        self, overlap_tokens: int
+    ) -> None:
+        with pytest.raises(ValueError, match="overlap_tokens must be less than"):
+            split_text_by_tokens(
+                "word " * 50, max_tokens=10, overlap_tokens=overlap_tokens
+            )
+
+    @pytest.mark.timeout(10)
+    def test_negative_overlap_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match="overlap_tokens must be non-negative"):
+            split_text_by_tokens("word " * 50, max_tokens=10, overlap_tokens=-1)

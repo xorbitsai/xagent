@@ -13,6 +13,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/VisualizationBlock.tsx",
         "src/components/chat/SayShapeProvider.tsx",
         "src/components/chat/SayShapeRenderer.tsx",
+        "src/components/chat/ExactValueTable.tsx",
         "src/components/chat/ChatStartScreen.tsx",
         "src/components/chat/clarification-form.tsx",
         "src/components/chat/connector-runtime-dialog.tsx",
@@ -67,6 +68,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/files-disabled-presentation.ts",
         "src/lib/visualization.ts",
         "src/lib/sayshape-adapter.ts",
+        "src/lib/sayshape-engine.ts",
         "src/lib/remark-currency-safe-math.ts",
         "src/lib/remark-preserve-table-content.ts",
         "src/lib/send-failure-notice.ts",
@@ -255,7 +257,13 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/SayShapeRenderer.tsx": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
+        "src/components/chat/ExactValueTable.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
         "src/lib/sayshape-adapter.ts": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/lib/sayshape-engine.ts": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
         "src/lib/visualization.ts": {
@@ -320,6 +328,8 @@ export default defineConfig({
       "src/components/chat/VisualizationBlock.test.tsx",
       "src/components/chat/SayShapeProvider.test.tsx",
       "src/components/chat/SayShapeProvider.lazy.test.tsx",
+      "src/components/chat/SayShapeProvider.rejection.test.tsx",
+      "src/components/chat/ExactValueTable.test.tsx",
       "src/components/chat/ChatStartScreen.test.tsx",
       "src/components/chat/TraceEventRenderer.test.tsx",
       "src/components/chat/trace-event-processing.test.ts",

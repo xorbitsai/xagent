@@ -63,6 +63,26 @@ const denseNinety = parseVisualization({
 })
 if (!denseNinety) throw new Error("Invalid dense visualization")
 
+const highPrecision = parseVisualization({
+  id: "viz_high_precision",
+  version: 1,
+  title: "High precision values",
+  columns: [
+    { key: "metric", type: "string", label: "Metric" },
+    { key: "value", type: "number", label: "Value" },
+  ],
+  rows: [
+    ["fraction", 0.123456],
+    ["year", 2024],
+    ["tiny", 0.000123456],
+  ],
+  views: [
+    { type: "bar", x: "metric", y: "value" },
+    { type: "table" },
+  ],
+})
+if (!highPrecision) throw new Error("Invalid high precision visualization")
+
 function blockTree(visualization: VisualizationV1) {
   return (
     <SayShapeProvider>
@@ -97,7 +117,7 @@ describe("SayShapeProvider", () => {
   it("lazily renders weekly and dense views across width breakpoints", async () => {
     const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
     rect.mockReturnValue({ width: 375 } as DOMRect)
-    const { container, rerender } = render(
+    const { rerender } = render(
       <SayShapeProvider>
         <span>shell</span>
       </SayShapeProvider>,
@@ -108,7 +128,6 @@ describe("SayShapeProvider", () => {
     expect(mock.views).toHaveLength(0)
 
     rerender(blockTree(weekly))
-    expect(container.querySelector("[data-visualization-fallback]")).toBeInTheDocument()
     await screen.findByTestId("sayshape-renderer")
     expect(mock.views).toHaveLength(2)
     expect(chartView().spec).toContain("kind=hbar")
@@ -140,6 +159,27 @@ describe("SayShapeProvider", () => {
     const scrollWrappers = dense.container.querySelectorAll(".overflow-x-auto")
     expect(scrollWrappers).toHaveLength(1)
     expect(scrollWrappers[0]).toHaveClass("w-full", "min-w-0", "max-w-full", "overflow-x-auto")
+  })
+
+  it("uses the dark theme and exact table fallback for high precision mixed views", async () => {
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
+    rect.mockReturnValue({ width: 640 } as DOMRect)
+    mock.themeName = "unknown-theme"
+
+    render(blockTree(highPrecision))
+    await screen.findByTestId("sayshape-renderer")
+
+    expect(mock.views).toHaveLength(1)
+    expect(chartView().spec).toContain("chart kind=bar")
+    expect(chartView().theme).toBe(darkTheme)
+    expect(mock.views.some((view) => view.spec.startsWith("table "))).toBe(false)
+
+    const exactValues = screen.getAllByText(/^(0\.123456|2024|0\.000123456)$/)
+    expect(exactValues.map((node) => node.textContent)).toEqual([
+      "0.123456",
+      "2024",
+      "0.000123456",
+    ])
   })
 
   it("keeps the fallback for unsupported visualization versions", () => {

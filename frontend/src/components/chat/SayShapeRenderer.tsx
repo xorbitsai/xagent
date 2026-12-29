@@ -2,18 +2,12 @@
 
 import React, { useMemo } from "react"
 import { darkTheme, lightTheme } from "sayshape"
-import { SayShape, type SayShapeEngineOptions } from "sayshape/react"
+import { SayShape } from "sayshape/react"
 import { buildSayShapeViews } from "@/lib/sayshape-adapter"
+import { SAYSHAPE_OPTIONS, SAYSHAPE_COMPONENTS } from "@/lib/sayshape-engine"
 import { themes } from "@/lib/theme"
+import ExactValueTable, { needsExactTable } from "./ExactValueTable"
 import type { VisualizationRendererProps } from "./VisualizationBlock"
-
-const SAYSHAPE_OPTIONS: SayShapeEngineOptions = {
-  context: "chat",
-  animate: false,
-  changeChartShape: false,
-  imageHosts: [],
-  padding: 4,
-}
 
 export default function SayShapeRenderer({
   visualization,
@@ -25,7 +19,7 @@ export default function SayShapeRenderer({
     () => buildSayShapeViews(visualization, width, locale),
     [visualization, width, locale],
   )
-  const sayShapeTheme = themes[theme]?.mode === "dark" ? darkTheme : lightTheme
+  const sayShapeTheme = (themes[theme] ?? themes.dark).mode === "dark" ? darkTheme : lightTheme
 
   return (
     <div data-testid="sayshape-renderer" className="w-full min-w-0 max-w-full">
@@ -33,6 +27,9 @@ export default function SayShapeRenderer({
       <div className="flex w-full min-w-0 flex-col gap-3">
         {views.map((view, index) => {
           const key = `${view.type}-${index}`
+          if (view.type === "table" && needsExactTable(visualization)) {
+            return <ExactValueTable key={key} visualization={visualization} locale={locale} />
+          }
           const minWidth = view.type === "bar" ? view.minWidth : undefined
           const chart = (
             <SayShape
@@ -40,6 +37,7 @@ export default function SayShapeRenderer({
               data={view.data}
               theme={sayShapeTheme}
               options={SAYSHAPE_OPTIONS}
+              components={SAYSHAPE_COMPONENTS}
               className="relative w-full min-w-0 overflow-hidden"
               style={minWidth === undefined ? undefined : { minWidth }}
             />

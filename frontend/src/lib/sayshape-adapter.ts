@@ -25,7 +25,14 @@ function verticalBarMinWidth(rowCount: number): number {
   return Math.max(MIN_BAR_WIDTH, countedRows * BAR_ROW_WIDTH + BAR_CHROME_WIDTH);
 }
 
-function buildChartRows(visualization: VisualizationV1, locale: string): PositionalRow[] {
+function buildChartRows(
+  visualization: VisualizationV1,
+  locale: string,
+  neutralDates: boolean,
+): PositionalRow[] {
+  if (neutralDates) {
+    return buildTableRows(visualization);
+  }
   const formatters = new Map<number, Intl.DateTimeFormat>();
   visualization.columns.forEach((column, index) => {
     if (column.type !== "date") return;
@@ -99,7 +106,13 @@ export function buildSayShapeViews(
     return {
       type: "bar",
       spec: `chart kind=${chartKind} items=rows x=c${xIndex} y=c${yIndex} format=number values=true`,
-      data: { rows: buildChartRows(visualization, locale) },
+      data: {
+        rows: buildChartRows(visualization, locale, neutralDates),
+        chartTitle: visualization.title,
+        xLabel: visualization.columns[xIndex].label,
+        yLabel: visualization.columns[yIndex].label,
+        chartLocale: locale,
+      },
       ...(chartKind === "bar" ? { minWidth: verticalBarMinWidth(rowCount) } : {}),
     };
   });

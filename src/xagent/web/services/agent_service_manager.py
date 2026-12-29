@@ -168,6 +168,7 @@ from .task_runtime import (
     resolve_task_tool_choice,
 )
 from .task_setup_snapshot import (
+    TASK_FIELD_NOT_LOADED,
     MemoryPolicyTaskFields,
     RuntimeUserFields,
     TaskModelOverride,
@@ -861,6 +862,27 @@ def _mcp_failure_policy_for_task_source(source: object) -> MCPFailurePolicy:
     return MCPFailurePolicy.BEST_EFFORT
 
 
+def _visualization_enabled_for_task(task: Any) -> bool:
+    """Whether a persisted user-facing web or widget task opts into visualization."""
+    if task is None:
+        return False
+
+    agent_config = getattr(task, "agent_config", None)
+    if isinstance(agent_config, Mapping) and agent_config.get("is_preview") is True:
+        return False
+
+    source = getattr(task, "source", None)
+    if source == "widget":
+        return True
+    if source != "internal":
+        return False
+
+    return all(
+        getattr(task, field, TASK_FIELD_NOT_LOADED) is None
+        for field in ("channel_id", "channel_name", "telegram_user_id")
+    )
+
+
 def _build_allowed_external_dirs(
     user_id: Optional[int],
     *,
@@ -963,6 +985,7 @@ async def create_default_tools(
     excluded_model_ids: frozenset[str] = frozenset(),
     mcp_team_member_grants_allowed: bool = False,
     allowed_model_ids: frozenset[str] | None = None,
+    visualization_enabled: bool = False,
 ) -> tuple[list[Any], Any]:
     """Create default tools and tool_config for AgentService using ToolFactory.
 
@@ -1085,6 +1108,7 @@ async def create_default_tools(
         excluded_model_ids=excluded_model_ids,
         mcp_team_member_grants_allowed=mcp_team_member_grants_allowed,
         allowed_model_ids=allowed_model_ids,
+        visualization_enabled=visualization_enabled,
     )
 
     # Store excluded_agent_id in tool_config for agent tool filtering
@@ -2546,6 +2570,7 @@ class AgentServiceManager:
                 task
             ),
             allowed_model_ids=allowed_model_ids,
+            visualization_enabled=_visualization_enabled_for_task(task),
         )
 
     @agent_setup.measure()
@@ -3472,6 +3497,7 @@ class AgentServiceManager:
                         team_member_mcp_grants_allowed_for_task(task)
                     ),
                     allowed_model_ids=allowed_model_ids,
+                    visualization_enabled=_visualization_enabled_for_task(task),
                 )
 
                 with UserContext(runtime_user_id):

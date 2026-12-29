@@ -587,6 +587,23 @@ class TestMergeUnitsByTokenLimitTermination:
         assert "bbbbbbb" in windows[-1]["text"]
 
     @pytest.mark.timeout(10)
+    def test_oversized_unit_after_zero_token_trailing_unit_emits_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            chunk_strategies,
+            "split_text_by_tokens",
+            lambda text, **_kwargs: [text],
+        )
+        windows = _merge_units_by_token_limit(
+            [{"text": "aaaa"}, {"text": " "}, {"text": "x" * 15}],
+            chunk_token_size=10,
+            chunk_token_overlap=5,
+            num_tokens_fn=lambda s: 0 if not s.strip() else len(s),
+        )
+        assert [w["text"] for w in windows] == ["aaaa ", "x" * 15]
+
+    @pytest.mark.timeout(10)
     @pytest.mark.parametrize(
         ("chunk_size", "chunk_overlap", "first_len", "second_len"),
         [

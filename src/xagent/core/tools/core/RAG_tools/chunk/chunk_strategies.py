@@ -346,20 +346,20 @@ def _merge_units_by_token_limit(
         chunk_text = "".join(u["text"] for u, _ in current_units)
         first_para = current_units[0][0].get("source_paragraph")
         windows.append({"text": chunk_text, "source_paragraph": first_para})
-        # Overlap: take trailing units that fit in chunk_token_overlap, then
-        # drop from the front until the next unit fits so we always advance.
-        overlap_units: List[tuple[Dict[str, Any], int]] = []
+        # Overlap: keep the longest trailing suffix fitting in both
+        # chunk_token_overlap and the budget left before rec. A negative limit
+        # (when t > chunk_token_size) excludes zero-token units too so the
+        # oversized-segment branch handles rec on the next iteration.
+        overlap_limit = min(chunk_token_overlap, chunk_token_size - t)
         overlap_tokens = 0
-        for unit, ut in reversed(current_units):
-            if overlap_tokens + ut <= chunk_token_overlap:
-                overlap_units.insert(0, (unit, ut))
-                overlap_tokens += ut
-            else:
+        start = len(current_units)
+        while start > 0:
+            ut = current_units[start - 1][1]
+            if overlap_tokens + ut > overlap_limit:
                 break
-        while overlap_units and overlap_tokens + t > chunk_token_size:
-            _, dropped_tokens = overlap_units.pop(0)
-            overlap_tokens -= dropped_tokens
-        current_units = overlap_units
+            overlap_tokens += ut
+            start -= 1
+        current_units = current_units[start:]
         current_tokens = overlap_tokens
         # Do not advance i so we re-process rec in next iteration
     if current_units:

@@ -875,3 +875,24 @@ def test_session_closes_even_when_loader_raises(db_session) -> None:
 
     result = db_session.execute(text("SELECT 1")).scalar()
     assert result == 1
+
+
+def test_existing_v2_task_reports_missing_telemetry(db_session, monkeypatch):
+    from xagent.web.services import conversation_storage_rollout as rollout
+    from xagent.web.services import ops_signals
+
+    user = _create_user(db_session)
+    task = _create_task(
+        db_session, user_id=int(user.id), conversation_storage_version=2
+    )
+    monkeypatch.setattr(rollout, "_warn_on_v2_use", True)
+    signal = ops_signals.EXECUTION_EVENTS_UNOBSERVED
+    ops_signals.clear_degradation(signal)
+    try:
+        snapshot = load_task_setup_snapshot_sync(
+            task_id=int(task.id), task_owner_user_id=int(user.id)
+        )
+        assert snapshot is not None
+        assert signal in ops_signals.active_degradations()
+    finally:
+        ops_signals.clear_degradation(signal)

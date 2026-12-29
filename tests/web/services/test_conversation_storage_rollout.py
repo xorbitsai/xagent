@@ -124,7 +124,7 @@ def test_startup_logs_one_info_line(monkeypatch, caplog):
     assert policy.entries == frozenset({"sdk", "trigger"})
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert lines == [
-        "Conversation storage rollout configured: "
+        "Conversation storage rollout environment defaults: "
         "entries=['sdk', 'trigger'] owner_user_ids=3"
     ]
 
@@ -231,7 +231,7 @@ def test_live_activation_reports_decisions_and_missing_telemetry(db, monkeypatch
     monkeypatch.setattr(
         csr,
         "increment_counter",
-        lambda name, *, attributes: decisions.append(attributes),
+        lambda name, *, attributes: decisions.append((name, attributes)),
     )
     csr.report_unobserved_execution_events(telemetry_started=False)
     select = partial(
@@ -244,7 +244,8 @@ def test_live_activation_reports_decisions_and_missing_telemetry(db, monkeypatch
     db.commit()
     assert select() == 2
     assert EXECUTION_EVENTS_UNOBSERVED in ops_signals.active_degradations()
+    metric = "xagent.execution_event.rollout.decisions"
     assert decisions == [
-        {"site": "sdk", "storage": "v1"},
-        {"site": "sdk", "storage": "v2"},
+        (metric, {"site": "sdk", "storage": "v1"}),
+        (metric, {"site": "sdk", "storage": "v2"}),
     ]

@@ -36,6 +36,9 @@ To stop new V2 tasks, send `{"enabled": false}` to the same endpoint in
 each affected region. Keep V2-capable readers and workers running. To resume,
 send the full enabled policy again. A disabled override persists even when
 the environment changes. There is no implicit reset to extension defaults.
+Before rolling task creators back to a release without database overrides,
+check its environment entries and extension defaults. Older creators ignore
+the stored policy and can re-enable V2 even when the override is disabled.
 
 Only the two input fields above are writable. Percentages are integers from
 0 to 100. Invalid input returns 422. On a 409 concurrent write, read the

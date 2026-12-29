@@ -162,7 +162,7 @@ def validate_conversation_storage_rollout_at_startup() -> ConversationStoragePol
     """Fail fast on bad configuration and log the resolved policy once."""
     policy = load_conversation_storage_policy()
     logger.info(
-        "Conversation storage rollout configured: entries=%s owner_user_ids=%s",
+        "Conversation storage rollout environment defaults: entries=%s owner_user_ids=%s",
         sorted(policy.entries),
         "all" if policy.owner_user_ids is None else len(policy.owner_user_ids),
     )

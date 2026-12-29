@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -68,8 +69,13 @@ def get_task_execution_event_diagnostics(
     return diagnostics
 
 
+class RolloutSource(StrEnum):
+    ENVIRONMENT = "environment"
+    DATABASE = "database"
+
+
 class RolloutStatus(BaseModel):
-    source: Literal["environment", "database"]
+    source: RolloutSource
     enabled: bool
     percentages: dict[str, int]
     owner_allowlist_active: bool
@@ -81,7 +87,7 @@ def _rollout_status(override: StorageRollout | None) -> RolloutStatus:
     restricted = policy.owner_user_ids is not None
     if override is not None:
         return RolloutStatus(
-            source="database",
+            source=RolloutSource.DATABASE,
             enabled=override.enabled,
             percentages=override.percentages,
             owner_allowlist_active=restricted,
@@ -91,7 +97,7 @@ def _rollout_status(override: StorageRollout | None) -> RolloutStatus:
     # must never be presented as 100% of all web chat traffic.
     extensions = task_extension_defaults(registered_task_extensions()).execution_events
     return RolloutStatus(
-        source="environment",
+        source=RolloutSource.ENVIRONMENT,
         enabled=bool(policy.entries or extensions),
         percentages={entry: 100 for entry in sorted(policy.entries)},
         owner_allowlist_active=restricted,

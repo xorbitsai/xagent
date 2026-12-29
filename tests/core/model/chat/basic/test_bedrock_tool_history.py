@@ -156,6 +156,31 @@ class _FakeStreamClient:
         return {"stream": iter(self._events)}
 
 
+def _tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Look up weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "clock",
+                "description": "Return the current local time.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+
+
 @pytest.mark.parametrize("content_kind", ["null", "missing"])
 @pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
 @pytest.mark.asyncio
@@ -163,11 +188,37 @@ async def test_tool_only_history_reaches_bedrock_converse(
     content_kind: str, method: str
 ) -> None:
     history = _history(content_kind)
+    tools = _tools()
     _, expected_messages = BedrockLLM._convert_messages(_history("empty"))
     expected_params = {
         "modelId": "us.anthropic.claude-sonnet-4-6",
         "messages": expected_messages,
         "inferenceConfig": {"maxTokens": 4096},
+        "toolConfig": {
+            "tools": [
+                {
+                    "toolSpec": {
+                        "name": "weather",
+                        "description": "Look up weather for a city.",
+                        "inputSchema": {
+                            "json": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            }
+                        },
+                    }
+                },
+                {
+                    "toolSpec": {
+                        "name": "clock",
+                        "description": "Return the current local time.",
+                        "inputSchema": {"json": {"type": "object", "properties": {}}},
+                    }
+                },
+            ],
+            "toolChoice": {"auto": {}},
+        },
     }
     if method == "stream_chat":
         stream_client = _FakeStreamClient(
@@ -183,7 +234,7 @@ async def test_tool_only_history_reaches_bedrock_converse(
             ]
         )
         llm = BedrockLLM("us.anthropic.claude-sonnet-4-6", client=stream_client)
-        chunks = [chunk async for chunk in llm.stream_chat(history)]
+        chunks = [chunk async for chunk in llm.stream_chat(history, tools=tools)]
         assert any(
             chunk.type == ChunkType.TOKEN and chunk.content == "Sunny, 12:00"
             for chunk in chunks
@@ -212,7 +263,7 @@ async def test_tool_only_history_reaches_bedrock_converse(
 
     llm = BedrockLLM("us.anthropic.claude-sonnet-4-6", client=client)
     with stubber:
-        result = await getattr(llm, method)(history)
+        result = await getattr(llm, method)(history, tools=tools)
         assert isinstance(result, dict)
         assert result["content"] == "Sunny, 12:00"
     stubber.assert_no_pending_responses()

@@ -329,7 +329,7 @@ def _create_run_and_task_no_commit(
         is_visible=request.is_visible,
         conversation_storage_version=(
             new_task_conversation_storage_version(
-                entry="workforce", owner_user_id=int(user.id), via=storage_via
+                db, entry="workforce", owner_user_id=int(user.id), via=storage_via
             )
             if storage_via is not None
             else 1

@@ -71,17 +71,29 @@ def test_only_enabled_entries_create_v2_tasks(shared_app):
     assert (_storage_version(sdk_id), _storage_version(web_id)) == (2, 1)
 
 
-def test_switch_off_keeps_existing_v2_task_and_new_tasks_are_v1(shared_app):
+@pytest.mark.parametrize("switch", ["environment", "admin"])
+def test_switch_off_keeps_existing_v2_task_and_new_tasks_are_v1(shared_app, switch):
     app = shared_app
     agent_id, headers = app.create_agent()
-    task_id, _ = _sdk_task(app, agent_id, headers, "e2e:ask")
+    create_headers = {**headers, "Idempotency-Key": "e2e-rollout-create"}
+    task_id, run_id = _sdk_task(app, agent_id, create_headers, "e2e:ask")
     assert _storage_version(task_id) == 2
     waiting = app.wait_task(task_id, status="waiting_for_user")
-    events_before_restart = len(_event_kinds(task_id))
+    events_before_change = len(_event_kinds(task_id))
 
-    # Roll back: every host restarts with the switch off.
-    restart_hosts(app, "web", "worker", **{ENTRIES: ""})
+    if switch == "environment":
+        restart_hosts(app, "web", "worker", **{ENTRIES: ""})
+    else:
+        # Keep both hosts running, including the worker waiting for this reply.
+        response = app.client.put(
+            "/api/admin/execution-events/rollout",
+            headers=app.headers,
+            json={"enabled": False},
+        )
+        assert response.status_code == 200, response.text
 
+    # A retried create after disabling V2 must replay the original acceptance.
+    assert _sdk_task(app, agent_id, create_headers, "e2e:ask") == (task_id, run_id)
     response = app.client.post(
         f"/v1/chat/tasks/{task_id}/reply",
         headers=headers,
@@ -98,13 +110,24 @@ def test_switch_off_keeps_existing_v2_task_and_new_tasks_are_v1(shared_app):
     assert _storage_version(task_id) == 2
     # The answered turn is still written as V2 events, not only the column.
     assert {"user_message", "assistant_message"} <= set(
-        _event_kinds(task_id)[events_before_restart:]
+        _event_kinds(task_id)[events_before_change:]
     )
 
     later_id, later_run = _sdk_task(app, agent_id, headers, "after rollback")
     assert _storage_version(later_id) == 1
     assert "Shared E2E answer" in app.wait_task(later_id, run_id=later_run)["output"]
     assert _storage_version(task_id) == 2
+
+    if switch == "admin":
+        response = app.client.put(
+            "/api/admin/execution-events/rollout",
+            headers=app.headers,
+            json={"enabled": True, "percentages": {"sdk": 100}},
+        )
+        assert response.status_code == 200, response.text
+        new_id, new_run = _sdk_task(app, agent_id, headers, "after reactivation")
+        app.wait_task(new_id, run_id=new_run)
+        assert (_storage_version(later_id), _storage_version(new_id)) == (1, 2)
 
 
 def _sdk_task(app, agent_id, headers, content) -> tuple[int, str]:

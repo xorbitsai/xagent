@@ -1456,7 +1456,7 @@ async def create_public_chat_task(
         source="widget",
         is_visible=False,
         conversation_storage_version=new_task_conversation_storage_version(
-            entry="widget", owner_user_id=int(access_context.user.id)
+            db, entry="widget", owner_user_id=int(access_context.user.id)
         ),
     )
     selected_refs = prepare_connector_runtime_selection_snapshot(
@@ -1618,7 +1618,7 @@ async def create_share_chat_task(
         source="shared_link",
         is_visible=False,
         conversation_storage_version=new_task_conversation_storage_version(
-            entry="shared_link", owner_user_id=int(access_context.user.id)
+            db, entry="shared_link", owner_user_id=int(access_context.user.id)
         ),
     )
     selected_refs = prepare_connector_runtime_selection_snapshot(

@@ -18,8 +18,12 @@ Operating rules
       exist; ``report_unobserved_execution_events`` flags processes that
       enable V2 entries while telemetry export is not running.
 
-Configuration (read from the environment on every call; there is no frozen
-singleton, so tests and creation sites need no initialization)
+Before the first admin PUT, entry selection uses environment and extension
+defaults. Once present, the database policy replaces both. The environment
+owner allowlist always applies. Each creation reads its own transaction's
+policy without a process cache.
+
+Environment settings:
     ``XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES``: comma-separated entry names
     from ``STORAGE_ENTRIES``. Empty disables entry-wide rollout.
     ``XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS``: optional comma-separated
@@ -33,11 +37,19 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from random import randrange
+from typing import Annotated, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from ...config import (
     get_execution_event_storage_entries,
     get_execution_event_storage_user_ids,
 )
+from ...core.runtime_performance import increment_counter
+from ..models.system_setting import SystemSetting
 from .ops_signals import EXECUTION_EVENTS_UNOBSERVED, register_degradation
 
 logger = logging.getLogger(__name__)
@@ -55,6 +67,40 @@ STORAGE_ENTRIES = frozenset(
         "workforce",
     }
 )
+
+
+ROLLOUT_KEY = "execution_event_storage_rollout"
+
+# A host may start with no enabled entries and receive its first V2 task
+# much later, after an admin PUT on another host.
+_warn_on_v2_use = False
+
+
+class StorageRollout(BaseModel):
+    """Full regional override. Only explicitly listed entries can use V2."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+    percentages: dict[str, Annotated[int, Field(ge=0, le=100)]] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def validate_entries(self) -> Self:
+        if self.percentages.keys() - STORAGE_ENTRIES:
+            raise ValueError(f"Allowed storage entries: {sorted(STORAGE_ENTRIES)}")
+        if self.enabled and not self.percentages:
+            raise ValueError("An enabled rollout requires entry percentages")
+        return self
+
+
+def read_storage_rollout(db: Session) -> StorageRollout | None:
+    """Select the scalar so an earlier ORM identity cannot hide a committed PUT."""
+    value = db.scalar(
+        select(SystemSetting.value).where(SystemSetting.key == ROLLOUT_KEY)
+    )
+    return StorageRollout.model_validate_json(value) if value is not None else None
 
 
 class ConversationStorageConfigError(ValueError):
@@ -116,7 +162,7 @@ def validate_conversation_storage_rollout_at_startup() -> ConversationStoragePol
     """Fail fast on bad configuration and log the resolved policy once."""
     policy = load_conversation_storage_policy()
     logger.info(
-        "Conversation storage rollout configured: entries=%s owner_user_ids=%s",
+        "Conversation storage rollout environment defaults: entries=%s owner_user_ids=%s",
         sorted(policy.entries),
         "all" if policy.owner_user_ids is None else len(policy.owner_user_ids),
     )
@@ -124,6 +170,7 @@ def validate_conversation_storage_rollout_at_startup() -> ConversationStoragePol
 
 
 def new_task_conversation_storage_version(
+    db: Session,
     *,
     entry: str,
     owner_user_id: int,
@@ -142,17 +189,56 @@ def new_task_conversation_storage_version(
     if via is not None and via not in STORAGE_ENTRIES:
         raise ValueError(f"Unknown execution event storage entry: {via!r}")
 
+    percentage = _entry_percentage(
+        db, entry, owner_user_id, via, prefer_execution_events
+    )
+    use_events = percentage == 100 or (percentage > 0 and randrange(100) < percentage)
+    if use_events:
+        report_v2_use()
+    # Selection precedes INSERT. Use persisted tasks for committed counts.
+    increment_counter(
+        "xagent.execution_event.rollout.decisions",
+        attributes={"site": entry, "storage": "v2" if use_events else "v1"},
+    )
+    return 2 if use_events else 1
+
+
+def _entry_percentage(
+    db: Session,
+    entry: str,
+    owner_user_id: int,
+    via: str | None,
+    prefer_execution_events: bool,
+) -> int:
     policy = load_conversation_storage_policy()
-    # Extension preferences never widen previews or bypass the owner allowlist.
-    if entry not in policy.entries and not (
-        entry == "web_chat" and prefer_execution_events
-    ):
-        return 1
-    if via is not None and via not in policy.entries:
-        return 1
     if policy.owner_user_ids is not None and owner_user_id not in policy.owner_user_ids:
-        return 1
-    return 2
+        return 0
+
+    rollout = read_storage_rollout(db)
+    if rollout is None:
+        # Preserve opt-in by extensions until an administrator takes control.
+        if entry not in policy.entries and not (
+            entry == "web_chat" and prefer_execution_events
+        ):
+            return 0
+        return 100 if via is None or via in policy.entries else 0
+
+    if not rollout.enabled:
+        return 0
+    percentage = rollout.percentages.get(entry, 0)
+    if via is not None:
+        # One draw satisfies both caps. Two draws would multiply the rates.
+        percentage = min(percentage, rollout.percentages.get(via, 0))
+    return percentage
+
+
+def report_v2_use() -> None:
+    """Warn once on a host that started without telemetry or enabled entries."""
+    global _warn_on_v2_use
+    if _warn_on_v2_use:
+        _warn_on_v2_use = False
+        logger.warning("V2 task observed without runtime telemetry export")
+        register_degradation(EXECUTION_EVENTS_UNOBSERVED, "V2 task observed")
 
 
 def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
@@ -161,6 +247,8 @@ def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
     Independent of the user allowlist: any enabled entry may produce V2 tasks.
     The log carries entry names only, never endpoints, secrets or payloads.
     """
+    global _warn_on_v2_use
+    _warn_on_v2_use = False
     if telemetry_started:
         return
     from .task_runtime import registered_task_extensions, task_extension_defaults
@@ -172,6 +260,7 @@ def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
     ):
         entries.append("web_chat (extension only)")
     if not entries:
+        _warn_on_v2_use = True
         return
     logger.warning(
         "Execution event storage V2 is enabled for new tasks (entries=%s) "

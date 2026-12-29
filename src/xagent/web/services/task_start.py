@@ -369,7 +369,7 @@ def _prepare_created_task_isolated(
             requested_dispatch_class=requested_dispatch_class,
             dispatch_priority=requested_priority,
             conversation_storage_version=new_task_conversation_storage_version(
-                entry="sdk", owner_user_id=task_owner_user_id
+                db, entry="sdk", owner_user_id=task_owner_user_id
             ),
         )
         new_task_agent_config = store_response_format(
@@ -1096,7 +1096,7 @@ def _prepare_a2a_turn_sync(
                 execution_mode=agent_execution_mode,
                 agent_config={"a2a_context_id": context_id},
                 conversation_storage_version=new_task_conversation_storage_version(
-                    entry="a2a", owner_user_id=task_owner_user_id
+                    db, entry="a2a", owner_user_id=task_owner_user_id
                 ),
             )
             db.add(task)

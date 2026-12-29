@@ -32,13 +32,19 @@ def _assert_blob_schema(conn):
     )
     (fk,) = inspector.get_foreign_keys(table.name)
     assert fk["referred_table"] == "tasks" and fk["options"]["ondelete"] == "CASCADE"
+    assert columns["payload"]["nullable"] is False
+    assert columns["payload_bytes"]["nullable"] is False
     assert isinstance(columns["payload_bytes"]["type"], sa.BigInteger)
     if conn.dialect.name == "postgresql":
         assert isinstance(columns["payload"]["type"], sa.dialects.postgresql.JSONB)
 
 
 def test_event_blobs_upgrade_and_cascade(engine):
-    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+    with (
+        engine.connect() as conn,
+        Operations.context(context := MigrationContext.configure(conn)),
+        context.begin_transaction(),
+    ):
         conn.exec_driver_sql("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
         pk = "SERIAL" if engine.dialect.name == "postgresql" else "INTEGER"
         conn.exec_driver_sql(
@@ -84,7 +90,11 @@ def test_event_blobs_upgrade_and_cascade(engine):
 
 def test_metadata_first_upgrade(engine):
     Base.metadata.create_all(engine)
-    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+    with (
+        engine.connect() as conn,
+        Operations.context(context := MigrationContext.configure(conn)),
+        context.begin_transaction(),
+    ):
         migration.upgrade()
         _assert_blob_schema(conn)
 
@@ -124,4 +134,7 @@ def test_offline_upgrade_and_downgrade_guard(dialect):
     assert ("ALTER SEQUENCE task_execution_events_id_seq AS bigint" in sql) == (
         dialect == "postgresql"
     )
+    if dialect == "postgresql":
+        assert sql.index("SET lock_timeout = '5s'") < sql.index("ALTER TABLE")
+        assert sql.index("ALTER SEQUENCE") < sql.index("RESET lock_timeout")
     assert "DROP TABLE" not in sql

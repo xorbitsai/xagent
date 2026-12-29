@@ -10,8 +10,27 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
+from xagent.migrations.ddl_lock_retry import (
+    offline_ddl_with_lock_timeout,
+    run_ddl_with_lock_retry,
+)
+
 revision = "20261228_execution_blobs"
 down_revision = "20261222_slack_user_scopes"
+
+
+def _resize_event_ids(sql_type: str) -> None:
+    # The retry helper commits each statement independently. Keep both
+    # changes atomic so that a sequence failure also rolls back the column.
+    statement = f"""DO $$
+    BEGIN
+        ALTER TABLE task_execution_events ALTER COLUMN id TYPE {sql_type};
+        ALTER SEQUENCE task_execution_events_id_seq AS {sql_type};
+    END $$"""
+    if op.get_context().as_sql:
+        offline_ddl_with_lock_timeout(statement)
+    else:
+        run_ddl_with_lock_retry(statement, table="task_execution_events")
 
 
 def upgrade() -> None:
@@ -23,8 +42,7 @@ def upgrade() -> None:
     if context.dialect.name == "postgresql" and (
         schema is None or schema.has_table("task_execution_events")
     ):
-        op.alter_column("task_execution_events", "id", type_=sa.BigInteger())
-        op.execute("ALTER SEQUENCE task_execution_events_id_seq AS bigint")
+        _resize_event_ids("bigint")
     if schema is not None and (
         not schema.has_table("tasks") or schema.has_table("task_execution_blobs")
     ):
@@ -56,7 +74,6 @@ def downgrade() -> None:
     if has_blobs and bind.scalar(sa.text("SELECT 1 FROM task_execution_blobs LIMIT 1")):
         raise RuntimeError("Cannot downgrade with live execution blobs")
     if bind.dialect.name == "postgresql" and schema.has_table("task_execution_events"):
-        op.alter_column("task_execution_events", "id", type_=sa.Integer())
-        op.execute("ALTER SEQUENCE task_execution_events_id_seq AS integer")
+        _resize_event_ids("integer")
     if has_blobs:
         op.drop_table("task_execution_blobs")

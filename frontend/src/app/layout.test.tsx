@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import RootLayout, { metadata } from "@/app/layout"
+import { VisualizationRendererContext } from "@/components/chat/VisualizationBlock"
 import { useAuth } from "@/contexts/auth-context"
 import { useConnectorRuntimeDialog } from "@/contexts/connector-runtime-dialog-context"
 import { apiRequest, refreshStoredAccessToken } from "@/lib/api-wrapper"
@@ -42,6 +43,11 @@ function AuthProbe() {
   return <span data-testid="auth-probe">{`${user?.username ?? "anonymous"}:${token ?? "none"}:${isLoading}`}</span>
 }
 
+function VisualizationRendererProbe() {
+  const renderer = React.useContext(VisualizationRendererContext)
+  return <span data-testid="visualization-renderer-probe">{renderer ? "present" : "missing"}</span>
+}
+
 function seedPersonalAuthCache() {
   const now = Date.now()
   localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify({
@@ -75,7 +81,7 @@ describe("RootLayout provider boundary", () => {
     seedPersonalAuthCache()
     const getItem = vi.spyOn(localStorage, "getItem")
 
-    render(<RootLayout><AuthProbe /></RootLayout>)
+    render(<RootLayout><AuthProbe /><VisualizationRendererProbe /></RootLayout>)
 
     await waitFor(() => {
       expect(screen.getByTestId("auth-probe")).toHaveTextContent("anonymous:none:false")
@@ -87,6 +93,7 @@ describe("RootLayout provider boundary", () => {
     expect(screen.queryByTestId("layout-content")).not.toBeInTheDocument()
     expect(screen.queryByTestId("voice-controller")).not.toBeInTheDocument()
     expect(screen.queryByTestId("task-error-controller")).not.toBeInTheDocument()
+    expect(screen.getByTestId("visualization-renderer-probe")).toHaveTextContent("present")
   })
 
   it("withholds route content while the pathname is unresolved", () => {
@@ -103,7 +110,7 @@ describe("RootLayout provider boundary", () => {
     route.pathname = "/settings"
     seedPersonalAuthCache()
 
-    render(<RootLayout><AuthProbe /></RootLayout>)
+    render(<RootLayout><AuthProbe /><VisualizationRendererProbe /></RootLayout>)
 
     await waitFor(() => {
       expect(apiRequest).toHaveBeenCalledWith(expect.stringContaining("/api/teams/my-team"))
@@ -113,6 +120,7 @@ describe("RootLayout provider boundary", () => {
     expect(screen.getByTestId("layout-content")).toBeInTheDocument()
     expect(screen.getByTestId("voice-controller")).toBeInTheDocument()
     expect(screen.getByTestId("task-error-controller")).toBeInTheDocument()
+    expect(screen.getByTestId("visualization-renderer-probe")).toHaveTextContent("present")
   })
 })
 

@@ -3,6 +3,7 @@ import React, { type CSSProperties } from "react";
 import "./globals.css";
 import { ThemeProvider } from "@/contexts/theme-context";
 import { ApplicationShell } from "@/components/layout/application-shell";
+import { SayShapeProvider } from "@/components/chat/SayShapeProvider";
 import { getBrandingFromEnv, resolveMetadataBase } from "@/lib/branding";
 import { I18nProvider } from "@/contexts/i18n-context";
 import { getThemeFromEnv, themes } from "@/lib/theme";
@@ -130,7 +131,9 @@ export default function RootLayout({
       >
         <I18nProvider initialLocale={initialLocale}>
           <ThemeProvider>
-            <ApplicationShell>{children}</ApplicationShell>
+            <SayShapeProvider>
+              <ApplicationShell>{children}</ApplicationShell>
+            </SayShapeProvider>
             <Toaster />
           </ThemeProvider>
         </I18nProvider>

@@ -176,7 +176,6 @@ class ShowVisualizationTool(AbstractBaseTool):
 @register_tool(selection_gate="intrinsic")
 async def create_visualization_tool(config: BaseToolConfig) -> list[AbstractBaseTool]:
     """Offer the tool only when the host enabled visualizations."""
-    getter = getattr(config, "get_visualization_enabled", None)
-    if callable(getter) and getter() is True:
+    if config.get_visualization_enabled() is True:
         return [ShowVisualizationTool()]
     return []

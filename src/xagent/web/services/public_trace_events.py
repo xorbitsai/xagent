@@ -132,6 +132,7 @@ PUBLIC_AUDIENCE_LLM_FIELDS = frozenset(
 VISUALIZATION_TOOL_INPUT_FIELDS = frozenset(
     {
         "args",
+        "input",
         "tool_params",
         "tool_args",
         "arguments",

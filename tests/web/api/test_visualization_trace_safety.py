@@ -1,5 +1,7 @@
 import copy
 import json
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -7,6 +9,7 @@ from xagent.core.agent.checkpoint import CHECKPOINT_EVENT_TYPE
 from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.agent.visualization import VisualizationV1, visualization_fallback
 from xagent.web.api.websocket import _rewrite_links_in_payload
+from xagent.web.models.task import TraceEvent
 from xagent.web.services.public_trace_events import (
     normalize_public_trace_event,
     public_audience_frame,
@@ -416,6 +419,97 @@ def test_normalize_public_trace_event_nested_checkpoint_redacts_visualization_to
         ordinary_call,
     ]
     assert checkpoint == snapshot
+
+
+@pytest.mark.parametrize("provider_shape", ("claude", "bedrock"))
+def test_visualization_tool_inputs_redacted_across_checkpoint_trace_surfaces(
+    provider_shape: str,
+) -> None:
+    from xagent.web.api import conversation_logs
+    from xagent.web.services import task_agent_execution
+
+    secret = "SENSITIVE_RAW_TOOL_INPUT"
+    viz = {"name": "show_visualization", "input": {"rows": [[secret]]}}
+    calc = {"name": "calculator", "input": {"expression": "1 + 1"}}
+    if provider_shape == "claude":
+        content = [
+            {"type": "tool_use", "id": "toolu-viz", **viz},
+            {"type": "tool_use", "id": "toolu-ordinary", **calc},
+        ]
+        raw = {"content": content}
+    else:
+        content = [
+            {"toolUse": {"toolUseId": "toolu-viz", **viz}},
+            {"toolUse": {"toolUseId": "toolu-ordinary", **calc}},
+        ]
+        raw = {"output": {"message": {"content": content}}}
+    checkpoint = {
+        "checkpoint_type": "agent_execution_checkpoint",
+        "agent_id": "checkpoint-agent-id",
+        "agent_name": "checkpoint-agent-name",
+        "snapshot": {"pattern_state": {"last_response": {"raw": raw}}},
+    }
+    original = copy.deepcopy(checkpoint)
+
+    event_type, public_data = normalize_public_trace_event(
+        CHECKPOINT_EVENT_TYPE.value, checkpoint
+    )
+
+    assert event_type == CHECKPOINT_EVENT_TYPE.value
+    assert secret not in json.dumps(public_data)
+    projected = public_data["snapshot"]["pattern_state"]["last_response"]["raw"]
+    if provider_shape == "claude":
+        projected_content = projected["content"]
+        first = projected_content[0]
+    else:
+        projected_content = projected["output"]["message"]["content"]
+        first = projected_content[0]["toolUse"]
+    assert "input" not in first
+    assert first["name"] == "show_visualization"
+    assert projected_content[1] == content[1]
+    assert checkpoint == original
+
+    ordinary = {
+        "agent_id": "visible-agent-id",
+        "agent_name": "visible-agent-name",
+        "status": "started",
+    }
+    fields = {
+        "task_id": 7,
+        "event_type": "system_update_general",
+        "timestamp": datetime(2026, 12, 29, tzinfo=timezone.utc),
+    }
+    rows = [
+        TraceEvent(id=1, event_id="checkpoint-row", data=checkpoint, **fields),
+        TraceEvent(id=2, event_id="ordinary-row", data=ordinary, **fields),
+    ]
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value.all.return_value = (
+        rows
+    )
+
+    events = conversation_logs._serialize_trace_events(db, 7)
+    assert [event["event_id"] for event in events] == [
+        "checkpoint-row",
+        "ordinary-row",
+    ]
+    assert secret not in json.dumps(events)
+    assert events[0]["data"]["checkpoint_type"] == "agent_execution_checkpoint"
+    assert events[0]["data"]["agent_id"] == "checkpoint-agent-id"
+    assert events[1]["data"] == ordinary
+    assert rows[0].data == original
+
+    events, metadata = task_agent_execution._serialize_agent_execution_traces(
+        db, task_id=7, worker_task_id="worker-1"
+    )
+    assert [event["event_id"] for event in events] == ["ordinary-row"]
+    assert events[0]["data"] == ordinary
+    assert "checkpoint-agent" not in json.dumps([events, metadata])
+    assert metadata == {
+        "worker_task_id": "worker-1",
+        "agent_id": "visible-agent-id",
+        "agent_name": "visible-agent-name",
+    }
 
 
 class _RecordingTracer:

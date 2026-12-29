@@ -12,6 +12,7 @@ from .public_trace_events import (
     is_audit_only_trace_data,
     normalize_public_trace_event,
 )
+from .task_event_trace_handler import is_agent_checkpoint_data
 from .trace_event_types import GENERAL_ERROR_EVENT_TYPES
 from .trace_message_storage import decode_trace_events_data
 
@@ -147,7 +148,7 @@ def _serialize_agent_execution_traces(
     public_events: list[dict[str, Any]] = []
     metadata: dict[str, Any] = {"worker_task_id": worker_task_id}
     for event, data in zip(events, decoded):
-        if is_audit_only_trace_data(data):
+        if is_audit_only_trace_data(data) or is_agent_checkpoint_data(data):
             continue
         if isinstance(data, dict):
             _merge_agent_execution_metadata(metadata, data)

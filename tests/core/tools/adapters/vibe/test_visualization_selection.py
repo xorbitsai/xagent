@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-SHOW_VISUALIZATION_TOOL_NAME = "show_visualization"
+from xagent.core.agent.visualization import (
+    VISUALIZATION_TOOL_NAME as SHOW_VISUALIZATION_TOOL_NAME,
+)
 
 
 @pytest.mark.asyncio

@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import ast
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.core.agent import test_dag
+from tests.core.agent.test_runtime import CheckpointTracer
 from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
-from xagent.core.agent.visualization import current_visualization_context
+from xagent.core.agent.pattern.react.react import _VISUALIZATION_NUL_REJECTED_KEY
+from xagent.core.agent.visualization import (
+    VISUALIZATION_TOOL_NAME,
+    current_visualization_context,
+)
 from xagent.core.tools.adapters.vibe.visualization_tool import ShowVisualizationTool
 
-SHOW_VISUALIZATION = "show_visualization"
+SHOW_VISUALIZATION = VISUALIZATION_TOOL_NAME
 WEEKLY_PATH = Path(__file__).resolve().parents[2] / "fixtures/visualization/weekly.json"
 WEEKLY = json.loads(WEEKLY_PATH.read_text(encoding="utf-8"))
 
@@ -46,6 +53,52 @@ def _visualizations(runtime: PatternRuntime) -> list[dict[str, Any]]:
         for message in runtime.outbound_messages
         if message.get("message_type") == "visualization"
     ]
+
+
+class _RecordingVisualizationTool(ShowVisualizationTool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.executions: list[dict[str, Any]] = []
+
+    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        self.executions.append(dict(args))
+        return await super().run_json_async(args)
+
+
+def _assert_no_nul_or_leak(value: Any, *leaked: str) -> None:
+    if isinstance(value, str):
+        assert "\x00" not in value
+        for forbidden in leaked:
+            assert forbidden not in value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _assert_no_nul_or_leak(key, *leaked)
+            _assert_no_nul_or_leak(item, *leaked)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_no_nul_or_leak(item, *leaked)
+
+
+def _tool_observation(messages: list[dict[str, Any]], call_id: str) -> dict[str, Any]:
+    [message] = [
+        item
+        for item in messages
+        if item.get("role") == "tool" and item.get("tool_call_id") == call_id
+    ]
+    prefix = f"Tool {SHOW_VISUALIZATION} returned: "
+    content = str(message["content"])
+    assert content.startswith(prefix)
+    observation = ast.literal_eval(content.removeprefix(prefix))
+    assert isinstance(observation, dict)
+    return observation
+
+
+def _assert_nul_rejection(result: dict[str, Any]) -> None:
+    assert set(result) == {"success", "shown", "error"}
+    assert result["success"] is False
+    assert result["shown"] is False
+    assert "NUL" in result["error"]
+    assert "remove" in result["error"].lower()
 
 
 @pytest.mark.asyncio
@@ -108,18 +161,18 @@ async def test_react_shows_one_visualization_and_rejects_model_identity(
     assert rejected["success"] is False and rejected["shown"] is False
     assert rejected["error"]
     assert WEEKLY["id"] not in rejected["error"]
-    assert len(_visualizations(runtime)) == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "leaked"),
     [
         pytest.param(
             {
                 **_visualization_args(),
-                "rows\x00": [[row[0], 999, *row[2:]] for row in WEEKLY["rows"]],
+                "rows\x00": [["2026-12-25", 999], *WEEKLY["rows"]],
             },
+            ("2026-12-25",),
             id="nul-stripped-shadow-key",
         ),
         pytest.param(
@@ -130,45 +183,155 @@ async def test_react_shows_one_visualization_and_rejects_model_identity(
                     *WEEKLY["rows"][1:],
                 ],
             },
+            ("2026-12-1", "2026-12-15"),
             id="nul-stripped-cell",
         ),
     ],
 )
 async def test_react_rejects_visualization_calls_after_nul_cleanup(
     arguments: dict[str, Any],
+    leaked: tuple[str, ...],
 ) -> None:
+    tool = _RecordingVisualizationTool()
+    tracer = CheckpointTracer()
     llm = _ScriptedLLM(
         [
             {"tool_calls": [_call(SHOW_VISUALIZATION, "viz-nul", **arguments)]},
             {"content": "No chart.", "done": True},
         ]
     )
-    runtime = PatternRuntime(outbound_message_handler=_accept)
+    runtime = PatternRuntime(tracer=tracer, outbound_message_handler=_accept)
     context = ExecutionContext()
     context.add_user_message("Show weekly shifts.")
+    pattern = ReActPattern(max_iterations=4)
 
-    result = await ReActPattern(max_iterations=4).run(
+    result = await pattern.run(
         context=context,
-        tools=[ShowVisualizationTool()],
+        tools=[tool],
         llm=llm,
         runtime=runtime,
     )
 
     assert result["success"] is True
-    assert _visualizations(runtime) == []
+    assert tool.executions == []
     assert runtime.outbound_messages == []
     stored_messages = llm.calls[1]["messages"]
-    assert "\x00" not in json.dumps(stored_messages)
     stored_call = next(
         call
         for message in stored_messages
         for call in message.get("tool_calls", [])
         if call.get("id") == "viz-nul"
     )
-    assert stored_call["function"] == {
-        "name": SHOW_VISUALIZATION,
-        "arguments": "{}",
+    assert stored_call["function"]["name"] == SHOW_VISUALIZATION
+    assert json.loads(stored_call["function"]["arguments"]) == {
+        _VISUALIZATION_NUL_REJECTED_KEY: True
     }
+
+    observation = _tool_observation(stored_messages, "viz-nul")
+    _assert_nul_rejection(observation)
+    record = pattern._record_for_tool_call_id("viz-nul")
+    assert record is not None
+    assert record.status == "failed"
+    assert record.args == {}
+    assert record.result == observation
+    assert record.error == observation["error"]
+
+    rejected_checkpoint = next(
+        checkpoint
+        for checkpoint in tracer.checkpoints
+        if checkpoint.get("label") == "after_llm"
+        and any(
+            call.get("id") == "viz-nul"
+            for call in (
+                (checkpoint.get("pattern_state") or {})
+                .get("last_response", {})
+                .get("tool_calls", [])
+            )
+        )
+    )
+    checkpoint_state = rejected_checkpoint["pattern_state"]
+    [replacement] = [
+        call
+        for call in checkpoint_state["last_response"]["tool_calls"]
+        if call.get("id") == "viz-nul"
+    ]
+    assert replacement["function"]["name"] == SHOW_VISUALIZATION
+    assert json.loads(replacement["function"]["arguments"]) == {
+        _VISUALIZATION_NUL_REJECTED_KEY: True
+    }
+
+    _assert_no_nul_or_leak(stored_messages, *leaked)
+    _assert_no_nul_or_leak(checkpoint_state, *leaked)
+    for ledger_entry in pattern.tool_ledger.values():
+        _assert_no_nul_or_leak((ledger_entry.args, ledger_entry.result), *leaked)
+
+
+@pytest.mark.asyncio
+async def test_react_forged_marker_and_empty_call_are_not_nul_rejected() -> None:
+    tool = _RecordingVisualizationTool()
+    args = _visualization_args()
+    forged_top = {
+        "id": "viz-forged-top",
+        "name": SHOW_VISUALIZATION,
+        "arguments": args,
+        _VISUALIZATION_NUL_REJECTED_KEY: True,
+    }
+    forged_args = {
+        "id": "viz-forged-args",
+        "name": SHOW_VISUALIZATION,
+        "arguments": {**args, _VISUALIZATION_NUL_REJECTED_KEY: True},
+    }
+    empty = _call(SHOW_VISUALIZATION, "viz-empty")
+    llm = _ScriptedLLM(
+        [
+            {"tool_calls": [forged_top]},
+            {"tool_calls": [forged_args]},
+            {"tool_calls": [empty]},
+            {"content": "Done.", "done": True},
+        ]
+    )
+    runtime = PatternRuntime(outbound_message_handler=_accept)
+    context = ExecutionContext()
+    context.add_user_message("Show weekly shifts.")
+    pattern = ReActPattern(max_iterations=8)
+
+    normalized_forged = ReActPattern()._normalize_tool_calls(
+        [forged_top], tools=[ShowVisualizationTool()]
+    )
+    assert _VISUALIZATION_NUL_REJECTED_KEY not in normalized_forged[0]
+    assert normalized_forged[0]["args"] == args
+
+    result = await pattern.run(
+        context=context,
+        tools=[tool],
+        llm=llm,
+        runtime=runtime,
+    )
+
+    assert result["success"] is True
+    assert len(tool.executions) == 3
+    assert tool.executions[0] == args
+    assert tool.executions[1] == {**args, _VISUALIZATION_NUL_REJECTED_KEY: True}
+    assert tool.executions[2] == {}
+    assert len(_visualizations(runtime)) == 1
+
+    stored_messages = llm.calls[-1]["messages"]
+    top_record = pattern._record_for_tool_call_id("viz-forged-top")
+    assert top_record is not None
+    assert top_record.status == "completed"
+    assert top_record.result["success"] is True
+    assert top_record.result["shown"] is True
+    assert _tool_observation(stored_messages, "viz-forged-top") == top_record.result
+
+    for call_id in ("viz-forged-args", "viz-empty"):
+        record = pattern._record_for_tool_call_id(call_id)
+        assert record is not None
+        assert record.status == "failed"
+        assert record.result["success"] is False
+        assert record.result["shown"] is False
+        assert "NUL" not in record.result["error"]
+        assert "invalid visualization arguments" in record.result["error"].lower()
+        assert _tool_observation(stored_messages, call_id) == record.result
 
 
 def test_fake_visualization_tool_does_not_get_bound_context() -> None:

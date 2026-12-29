@@ -226,8 +226,11 @@ describe("ToolsPage team connector the viewer does not own", () => {
         }
       })
       await renderPage("atlassian")
-      const card = within(cardOf("atlassian"))
-      fireEvent.click(await card.findByRole("button", { name: "tools.mcp.dialog.connect" }))
+      // The initial private card can be replaced when sharing status arrives.
+      const connect = await waitFor(() =>
+        within(cardOf("atlassian")).getByRole("button", { name: "tools.mcp.dialog.connect" }),
+      )
+      fireEvent.click(connect)
       const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
       const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
       expect(dialog.queryByRole("button", { name: STOP + "action" })).toBeNull()

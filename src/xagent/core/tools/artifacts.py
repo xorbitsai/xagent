@@ -134,7 +134,13 @@ def markdown_reference_for_artifact(artifact: dict[str, Any]) -> str | None:
 
 def _format_observation_metadata(metadata: dict[str, Any]) -> str:
     """Match event storage types while retaining the artifact display format."""
-    return pformat(json.loads(json.dumps(metadata, default=str)), width=sys.maxsize)
+    try:
+        normalized = json.loads(json.dumps(metadata, default=str))
+    except (TypeError, ValueError, RecursionError):
+        # Custom tools may use non-JSON keys. Preserve the already-redacted
+        # metadata in that case, never the original tool result.
+        normalized = metadata
+    return pformat(normalized, width=sys.maxsize)
 
 
 def format_tool_result_for_observation(tool_name: str, result: Any) -> str:

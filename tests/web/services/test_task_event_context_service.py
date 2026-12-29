@@ -1051,7 +1051,10 @@ def test_question_metadata_may_be_absent_null_or_an_object(canonical, fields):
         ["fetch_web_content", "computer", "api_call"],
     ],
 )
-async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, names):
+@pytest.mark.parametrize("preamble", ["\n\n", "  I will inspect it. \n"])
+async def test_tool_replay_preserves_model_prefix_without_host_notes(
+    canonical, names, preamble
+):
     from tests.core.agent.test_execution_adapter import FakeLLM, FakeTool
     from xagent.core.agent.context.execution import ExecutionContext
     from xagent.core.agent.pattern.react.react import ReActPattern
@@ -1066,9 +1069,13 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
         if name == "fetch_web_content"
         else {"target": {"y": 5, "x": 4}, "action": "click"}
     )
-    result = {"success": True, "assets": [{"width": 40, "height": 30}]}
+    result = {
+        "success": True,
+        "assets": [{"width": 40, "height": 30}],
+        "columns": {2: "a", 10: "b"},
+    }
     call = pattern._tool_call_for_context({"id": "a", "name": name, "args": params})
-    context.add_assistant_message("\n\n", tool_calls=[call])
+    context.add_assistant_message(preamble, tool_calls=[call])
     context.add_tool_result(name, result, "a")
     facts, replay = pattern._tool_turn_facts(context, names)
     context.metadata["turn_context"] = "private host note"
@@ -1098,7 +1105,11 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
         for kind, extra in (
             (
                 "tool_execution_start",
-                {"tool_params": params, "replay_turn_context": suffix},
+                {
+                    "tool_params": params,
+                    "replay_turn_context": suffix,
+                    "assistant_content": preamble.strip(),
+                },
             ),
             ("tool_execution_end", {"result": result}),
         ):
@@ -1119,6 +1130,8 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
                 assistant_message_id="batch",
                 tool_attempt_id="a",
             )
+        db.commit()
+    with factory() as db:
         loaded = load_task_event_context(db, task_id)
     assert loaded.messages[0]["content"] == "inspect"
     llm = FakeLLM(["done"])
@@ -1136,6 +1149,7 @@ async def test_tool_replay_preserves_model_prefix_without_host_notes(canonical, 
     messages = llm.calls[0]["messages"]
     arguments = messages[2]["tool_calls"][0]["function"]["arguments"]
     assert arguments == json.dumps(params, sort_keys=True)
+    assert messages[2]["content"] == preamble.strip()
     assert messages[1:4] == live
     assert suffix not in messages[4]["content"]
 

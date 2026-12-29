@@ -465,3 +465,4 @@ def test_artifact_observation_is_independent_of_metadata_order():
     assert "details" in first
     assert first == render({"a": 1, "b": 2})
     assert render({"dimensions": (2, 3)}) == render({"dimensions": [2, 3]})
+    assert "custom-key" in render({("custom-key", 1): 3})

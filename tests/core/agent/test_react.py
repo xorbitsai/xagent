@@ -1558,6 +1558,7 @@ async def test_recovery_records_the_effective_tool_inventory(desktop: str) -> No
     context = ExecutionContext(execution_id="task-1")
     context.add_user_message("Calculate 2+2 and 3+3")
     context.metadata["turn_context"] = "private host note"
+    before_start = context.to_dict()
     tools = [FakeTool()]
     if desktop:
         computer = FakeTool()
@@ -1592,6 +1593,10 @@ async def test_recovery_records_the_effective_tool_inventory(desktop: str) -> No
             assert "replay_turn_context" not in event
     if desktop:
         suffix = starts[0]["replay_turn_context"]
+        assert (
+            "replay_turn_context"
+            not in ExecutionContext.from_dict(before_start).messages[0].metadata
+        )
         restored = ExecutionContext.from_dict(context.to_dict())
         for history in (context, restored):
             history.add_user_message("Next question")
@@ -2736,18 +2741,23 @@ async def test_react_keeps_control_only_final_answer_batch(
     pattern = ReActPattern(max_iterations=1)
     context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
     context.add_user_message("Do the thing")
-    runtime = PatternRuntime(execution_id="task-1")
+    tracer = TraceEventRecorder()
+    tracer.records_execution_events = True
+    runtime = PatternRuntime(execution_id="task-1", tracer=tracer)
+    computer = FakeTool()
+    computer.metadata.name = "computer"
 
     with caplog.at_level(
         logging.WARNING, logger="xagent.core.agent.pattern.react.react"
     ):
         result = await pattern.run(
             context=context,
-            tools=[],
+            tools=[computer],
             llm=llm,
             runtime=runtime,
         )
 
+    assert "replay_turn_context" not in context.messages[0].metadata
     assert result["success"] is True
     assert result["response"] == "Done."
     assert caplog.records == []
@@ -15549,7 +15559,10 @@ async def test_react_does_not_wait_on_an_empty_question_after_a_work_tool() -> N
 async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
     """Work meant to follow the user's reply must not run without one."""
 
-    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    pattern, context, runtime, _outbound, tracer = _react_empty_final_answer_fixture()
+    tracer.records_execution_events = True
+    computer = FakeTool()
+    computer.metadata.name = "computer"
     tool = FakeTool()
     llm = FakeLLM(
         [
@@ -15560,10 +15573,13 @@ async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
         ]
     )
 
-    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+    result = await pattern.run(
+        context=context, tools=[tool, computer], llm=llm, runtime=runtime
+    )
 
     assert result["success"] is True
     assert tool.calls == []
+    assert "replay_turn_context" not in context.messages[0].metadata
     assert pattern._record_for_tool_call_id("call_1_calculator").status == "cancelled"
     assert pattern.pending_tool_calls == []
 

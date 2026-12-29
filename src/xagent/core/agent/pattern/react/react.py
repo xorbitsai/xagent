@@ -1954,7 +1954,6 @@ class ReActPattern(AgentPattern):
                 suffix = None
                 if tool_calls and replay_text is not None:
                     suffix = context.render_turn_context(replay_text)
-                    context.record_replay_turn_context(suffix)
                 for tool_call in tool_calls:
                     tool_call["assistant_message_id"] = batch_id
                     tool_call["tool_attempt_id"] = str(uuid4())
@@ -7764,6 +7763,17 @@ class ReActPattern(AgentPattern):
             ]
         return tool_call
 
+    @staticmethod
+    async def _start_tool(
+        runtime: PatternRuntime, tool_call: dict[str, Any], context: Any
+    ) -> None:
+        # Only started work has a matching replay event. Control tools and
+        # calls refused before dispatch must not change historical prompts.
+        await runtime.on_tool_start(tool_call=tool_call)
+        suffix = tool_call.get("replay_turn_context")
+        if context is not None and isinstance(suffix, str):
+            context.record_replay_turn_context(suffix)
+
     async def _execute_tool_safely(
         self,
         tool_call: dict[str, Any],
@@ -7825,7 +7835,7 @@ class ReActPattern(AgentPattern):
                         str(tool_call["id"]) not in self.tool_call_id_index
                     ),
                 )
-                await runtime.on_tool_start(tool_call=tool_call)
+                await self._start_tool(runtime, tool_call, context)
                 await runtime.on_tool_end(tool_call=tool_call, result=suppressed)
                 return suppressed
         self._record_tool_call(tool_call, status="running", connector=connector)
@@ -7843,7 +7853,7 @@ class ReActPattern(AgentPattern):
                 )
                 recorded_terminal = True
                 return result
-            await runtime.on_tool_start(tool_call=tool_call)
+            await self._start_tool(runtime, tool_call, context)
             timing = _ToolTiming()
             try:
                 # A call made without an execution context is outside any

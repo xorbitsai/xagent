@@ -1493,8 +1493,14 @@ class ExecutionContext:
     def record_replay_turn_context(self, suffix: str) -> None:
         """Keep the first public tool-start suffix, matching event projection."""
         anchor = self._turn_context_anchor([m for m in self.messages if not m.hidden])
-        if anchor is not None:
-            anchor.metadata.setdefault("replay_turn_context", suffix)
+        if anchor is None or "replay_turn_context" in anchor.metadata:
+            return
+        # Earlier checkpoints share metadata with frozen messages. Replace
+        # this exact turn's anchor, even if two requests have identical text.
+        index = next(i for i, message in enumerate(self.messages) if message is anchor)
+        self.messages[index] = replace(
+            anchor, metadata={**anchor.metadata, "replay_turn_context": suffix}
+        )
 
     @staticmethod
     def _turn_context_anchor(visible_messages: list[Message]) -> Message | None:

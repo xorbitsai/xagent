@@ -975,13 +975,22 @@ async def test_only_explicit_payload_rejection_reduces_frames_for_one_call(
             yield StreamChunk(type=ChunkType.TOKEN, delta=await self.chat(**kwargs))
 
     urls = {f"frame-{i}": f"data:image/png;base64,{i}AAA" for i in range(3)}
+    urls["upload"] = "data:image/png;base64,AAAA"
     runtime = PatternRuntime(context_ref_resolver=RecordingResolver(urls=urls))
     model = Model()
-    messages = computer_history()
+    messages = [
+        {
+            "role": "user",
+            "content": "Compare",
+            CONTEXT_REFS_KEY: [uploaded_image_reference("upload").durable_dict()],
+        },
+        *computer_history(),
+    ]
     call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
     assert await call(model, messages=messages) == "ok"
     assert await call(model, messages=messages) == "ok"
-    assert [data.count("data:image/") for data in attempts] == [3, 1, 3]
+    assert [data.count("data:image/") for data in attempts] == [4, 2, 4]
+    assert urls["upload"] in attempts[1]
     assert urls["frame-2"] in attempts[1]
     assert attempts[1].count("[Earlier screenshot omitted after HTTP 413.]") == 2
     assert all(f"page {i}" in attempts[1] for i in range(3))
@@ -1061,7 +1070,8 @@ async def test_reject_first_chunk_only_retries_explicit_413(guarded, status, sou
 
 
 @pytest.mark.asyncio
-async def test_stream_retry_requires_fresh_budget_admission(monkeypatch):
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_retry_requires_fresh_budget_admission(monkeypatch, streaming):
     from unittest.mock import AsyncMock
 
     from xagent.core.agent.runtime import LLMCallInterrupted
@@ -1070,6 +1080,9 @@ async def test_stream_retry_requires_fresh_budget_admission(monkeypatch):
         status_code = 413
 
     class Model(VisionLLM):
+        async def chat(self, **kwargs):
+            raise TooLarge()
+
         async def stream_chat(self, **kwargs):
             yield StreamChunk(type=ChunkType.ERROR, content="rejected", raw=TooLarge())
 
@@ -1077,8 +1090,9 @@ async def test_stream_retry_requires_fresh_budget_admission(monkeypatch):
     monkeypatch.setattr(
         runtime, "_before_work_call", AsyncMock(side_effect=[False, True])
     )
+    call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
     with pytest.raises(LLMCallInterrupted):
-        await runtime.run_streaming_llm_call(Model(), messages=computer_history())
+        await call(Model(), messages=computer_history())
 
 
 @pytest.mark.asyncio
@@ -1124,7 +1138,8 @@ async def test_rejected_reduced_request_is_not_retried_again(streaming):
 
 
 @pytest.mark.asyncio
-async def test_new_input_preempts_frame_reduction_retry():
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_new_input_preempts_frame_reduction_retry(streaming):
     from unittest.mock import Mock
 
     from xagent.core.agent.runtime import LLMCallPreempted
@@ -1137,6 +1152,11 @@ async def test_new_input_preempts_frame_reduction_retry():
         status_code = 413
 
     class Model(VisionLLM):
+        async def chat(self, **kwargs):
+            calls.append(1)
+            mailbox.pending.return_value = True
+            raise TooLarge()
+
         async def stream_chat(self, **kwargs):
             calls.append(1)
             mailbox.pending.return_value = True
@@ -1145,8 +1165,7 @@ async def test_new_input_preempts_frame_reduction_retry():
     runtime = PatternRuntime(
         context_ref_resolver=RecordingResolver(), live_input=mailbox
     )
+    call = runtime.run_streaming_llm_call if streaming else runtime.run_llm_call
     with pytest.raises(LLMCallPreempted):
-        await runtime.run_streaming_llm_call(
-            Model(), messages=computer_history(), preemptible=True
-        )
+        await call(Model(), messages=computer_history(), preemptible=True)
     assert calls == [1]

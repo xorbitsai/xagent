@@ -224,7 +224,11 @@ class ProviderCallError(RuntimeError):
 
 
 class ProviderContextLengthError(LLMContextLengthError):
-    """A context-window rejection with the provider's text removed."""
+    """A context-window rejection with the provider's text removed.
+
+    ``payload_too_large`` distinguishes an explicit HTTP 413 from other
+    context limits so only that rejection can trigger screenshot reduction.
+    """
 
     def __init__(self, *, payload_too_large: bool = False) -> None:
         self.payload_too_large = bool(payload_too_large)

@@ -42,7 +42,7 @@ import { ConnectMcpDialog, AppIntegration } from "@/components/mcp/connect-mcp-d
 import { OfficialMcpSettingsDialog } from "@/components/mcp/official-mcp-settings-dialog"
 import { NeedsReconnectBadge } from "@/components/mcp/needs-reconnect-badge"
 import { needsReconnect, type McpConnectionStatus } from "@/lib/mcp-connection-status"
-import { sanitizeConnectorStatusEntry } from "@/lib/team-sharing-sanitizers"
+import { sanitizeConnectorStatusEntry, type ConnectorStatusEntry } from "@/lib/team-sharing-sanitizers"
 import { CustomApiForm, MCPServerFormData } from "@/components/mcp/custom-api-form"
 import { CustomMcpForm } from "@/components/mcp/custom-mcp-form"
 import {
@@ -145,7 +145,7 @@ function ToolsPageContent() {
   const searchParams = useSearchParams()
   const [tools, setTools] = useState<Tool[]>([])
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([])
-  const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean; can_unshare?: boolean }>>({})
+  const [connectorStatus, setConnectorStatus] = useState<Record<string, ConnectorStatusEntry>>({})
   // The connector list the status was last read for. Delete waits until that
   // is the list on screen, so a read for an earlier list never vouches for a
   // later one, whichever order their answers arrive in.
@@ -155,6 +155,7 @@ function ToolsPageContent() {
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
   const [isLoading, setIsLoading] = useState(false)
   const [isDeletingServer, setIsDeletingServer] = useState(false)
+  const [personalAppId, setPersonalAppId] = useState<string | undefined>()
   const [isConnectMcpOpen, setIsConnectMcpOpen] = useState(false)
   const [isOfficialAppDialogOpen, setIsOfficialAppDialogOpen] = useState(false)
   const [editingOfficialApp, setEditingOfficialApp] = useState<AppIntegration | null>(null)
@@ -222,6 +223,7 @@ function ToolsPageContent() {
         is_owner: editingAppStatus.is_owner,
         needs_config: editingAppStatus.needs_config,
         can_unshare: editingAppStatus.can_unshare,
+        personal_app_id: editingAppStatus.personal_app_id,
       }
     : editingOfficialApp
   const { getAppIcon, apps: catalogApps } = useMcpApps()
@@ -720,29 +722,34 @@ function ToolsPageContent() {
     }
   }
 
-  // A team connector the viewer does not own has no row of their own to edit,
-  // and the detail route answers 404 for it. A team admin who may stop the
-  // sharing gets the settings dialog instead, built from the list entry and the
-  // sharing status alone. It carries no auth_type, so it never offers a
-  // reconnect for a sign-in this viewer does not have.
+  // Only a current sharing response can offer a personal catalog action.
+  // Keep admin unshare separate: some admins have no personal account.
+  const personalCatalogId = (server: MCPServer, status: ConnectorStatusEntry | null) =>
+    inTeam && isConnectorStatusLoaded && server.transport === "streamable_http" &&
+    status?.shared && !status.is_owner && status.personal_app_id === server.name
+      ? status.personal_app_id : undefined
+
   const openTeamConnectorSettings = (server: MCPServer) => {
     // Supersedes an edit request still in flight for another connector, so its
     // answer cannot open an editor over this dialog.
     connectorEditRequestRef.current += 1
     const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
     const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
-    if (!sharingStatus || !sharingStatus.shared || sharingStatus.can_unshare !== true) return
+    if (!sharingStatus?.shared) return
+    const connectedApp = !sharingStatus.needs_config && personalCatalogId(server, sharingStatus)
+    if (!connectedApp && sharingStatus.can_unshare !== true) return
 
     setEditingOfficialApp({
       ...sharingStatus,
-      id: server.app_id || server.name,
+      id: connectedApp || server.app_id || server.name,
+      auth_type: connectedApp ? "mcp_oauth" : undefined,
       server_id: server.id,
       name: server.name,
       description: server.description || "",
       icon: getAppIcon(server.name) || "",
       transport: server.transport,
       is_connected: true,
-      is_custom: server.transport !== 'oauth',
+      is_custom: !connectedApp && server.transport !== 'oauth',
     })
     setIsOfficialAppDialogOpen(true)
   }
@@ -1120,11 +1127,11 @@ function ToolsPageContent() {
     const isTeam = !!status?.shared
     const isOwner = status?.is_owner === true
     const isNonOwnedTeamTool = isTeam && !isOwner
-    // A team connector the viewer does not own opens only for a team admin the
-    // backend says may stop the sharing. The raw status is checked through the
-    // sanitizer so a malformed entry never opens the dialog.
     const teamStatus = isNonOwnedTeamTool ? sanitizeConnectorStatusEntry(status) : null
-    const canOpenTeamConnector = teamStatus !== null && teamStatus.shared && teamStatus.can_unshare === true
+    const personalId = personalCatalogId(server, teamStatus)
+    const connectAppId = teamStatus?.needs_config ? personalId : undefined
+    const canOpenTeamConnector = teamStatus?.shared &&
+      (teamStatus.can_unshare === true || Boolean(personalId && !teamStatus.needs_config))
     const isClickable = !isNonOwnedTeamTool || canOpenTeamConnector
     const ownershipLabel = !isTeam
       ? t('tools.mcp.sharing.private')
@@ -1183,6 +1190,21 @@ function ToolsPageContent() {
         <p className="flex-1 break-words text-[12px] leading-[1.5] text-muted-foreground line-clamp-3">
           {server.description || t('tools.list.noDescription')}
         </p>
+        {connectAppId && (
+          <Button
+            type="button"
+            className="mt-3 self-start"
+            size="sm"
+            onClick={(event) => {
+              event.stopPropagation()
+              connectorEditRequestRef.current += 1
+              setPersonalAppId(connectAppId)
+              setIsConnectMcpOpen(true)
+            }}
+          >
+            {t('tools.mcp.dialog.connect')}
+          </Button>
+        )}
       </div>
     )
   }
@@ -1616,8 +1638,13 @@ function ToolsPageContent() {
         </DialogContent>
       </Dialog>
       <ConnectMcpDialog
+        key={personalAppId ? `personal-${personalAppId}` : "library"}
+        initialPersonalAppId={personalAppId}
         open={isConnectMcpOpen}
-        onOpenChange={setIsConnectMcpOpen}
+        onOpenChange={(open) => {
+          setIsConnectMcpOpen(open)
+          if (!open) setPersonalAppId(undefined)
+        }}
         selectedMcpServers={[]} // No pre-selection logic on tools page
         onSuccess={loadMCPServers}
       />

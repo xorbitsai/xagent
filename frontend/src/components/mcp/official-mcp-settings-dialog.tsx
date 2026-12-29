@@ -370,10 +370,14 @@ export function OfficialMcpSettingsDialog({
   // Keyless apps have no key and no editable config — once connected,
   // disconnect is the only sensible action.
   const isKeyless = app.auth_type === "keyless"
-  // Team tool the viewer doesn't own: they can use it, but the backend
-  // rejects edit and delete (403), so don't render those buttons. Stopping the
-  // sharing is a separate button, offered on canUnshare below.
+  // A team link by itself never grants edit or delete rights. Stopping
+  // sharing has its own check below.
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
+  // A member may disconnect their own catalog association without editing
+  // the definition or removing the team's link.
+  const canDisconnectPersonal = isNonOwnedTeamTool && !app.is_custom &&
+    app.auth_type === "mcp_oauth" && app.personal_app_id === app.id &&
+    app.needs_config === false && Number.isInteger(app.server_id)
   // Whether to offer stopping the team's sharing. The backend states it per
   // viewer (can_unshare); a backend that does not state it, or states it as
   // anything but a boolean, falls back to the rule this dialog applied before
@@ -590,7 +594,7 @@ export function OfficialMcpSettingsDialog({
                 grants — unlike Configure it keeps its own is_connected-based
                 door, which is a separate, pre-existing gate mismatch tracked
                 on its own and not addressed here. */}
-            {isGloballyConnected && !isNonOwnedTeamTool && (
+            {isGloballyConnected && (!isNonOwnedTeamTool || canDisconnectPersonal) && (
               <Button
                 variant="outline"
                 className="w-full max-w-[200px] rounded-full h-11 font-medium text-red-600 hover:text-red-700 hover:bg-red-50 border-red-200"

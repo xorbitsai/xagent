@@ -4,10 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { McpApp } from "@/contexts/mcp-apps-context"
 
-// A team admin has no personal row for a connector a member shared. The
-// connector's card opens a dialog whose only action is stopping the sharing,
-// and only when the backend says the viewer may; everyone else keeps the card
-// unclickable.
+// Shared connectors never open the team definition editor. The server can
+// separately offer a personal catalog connection and admin unsharing.
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const routerMock = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
@@ -153,12 +151,88 @@ describe("ToolsPage team connector the viewer does not own", () => {
     apiRequestMock.mockReset()
     authValue.inTeam = true
     authValue.teamRole = "admin"
+    authValue.user.is_admin = true
     mcpAppsValue.apps = []
   })
 
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+  })
+
+  it.each([false, true])("connects through the personal catalog even if its listing still says connected (%s)", async (connected) => {
+    authValue.teamRole = "member"
+    authValue.user.is_admin = false
+    const personal = { shared: true, is_owner: false, needs_config: true, personal_app_id: "atlassian" }
+    const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
+    const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    try {
+      installApiMock([server({ name: "atlassian" })], { "mcp:9": personal }, (url) => {
+        if (url.includes("/api/mcp/apps?")) return jsonResponse([{
+          id: "atlassian", name: "Confluence", description: "Team pages", icon: "",
+          auth_type: "mcp_oauth", transport: "streamable_http", is_connected: connected,
+          server_id: connected ? 9 : undefined,
+        }])
+        if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
+          return jsonResponse({ authorization_url: "https://example.test/authorize" })
+        }
+      })
+      await renderPage("atlassian")
+      const card = within(cardOf("atlassian"))
+      fireEvent.click(await card.findByRole("button", { name: "tools.mcp.dialog.connect" }))
+      const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
+      const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
+      expect(dialog.queryByRole("button", { name: STOP + "action" })).toBeNull()
+      expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeNull()
+      expect(open).not.toHaveBeenCalled()
+      fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" }))
+      await waitFor(() => expect(popup.location.href).toBe("https://example.test/authorize"))
+      expect(requested("/api/mcp/apps/atlassian/oauth/connect")).toHaveLength(1)
+      expect(requested("/api/mcp/9/oauth/connect")).toHaveLength(0)
+      expect(requested("/api/mcp/servers/")).toHaveLength(0)
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it.each([undefined, "other", "../atlassian", 42])("ignores invalid or missing personal app hints (%s)", async (hint) => {
+    const status = { shared: true, is_owner: false, needs_config: true, personal_app_id: hint }
+    installApiMock([server({ name: "atlassian" })], { "mcp:9": status })
+    await renderPage("atlassian")
+    await screen.findByText(TEAM_TOOL)
+    expect(within(cardOf("atlassian")).queryByRole("button")).toBeNull()
+  })
+
+  it("lets a connected member disconnect only their account while the team keeps the connector", async () => {
+    authValue.teamRole = "member"
+    authValue.user.is_admin = false
+    installApiMock([server({ name: "atlassian" })], {
+      "mcp:9": { ...adminStatus, can_unshare: false, personal_app_id: "atlassian" },
+    }, (url, init) => {
+      if (url.endsWith("/api/mcp/servers/9") && init?.method === "DELETE") return jsonResponse({})
+    })
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "atlassian" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    const disconnect = dialog.getByRole("button", { name: "tools.mcp.dialog.disconnect" })
+    expect(dialog.getAllByRole("button")).toEqual([disconnect])
+    fireEvent.click(disconnect)
+    await waitFor(() => expect(requested("/api/mcp/servers/9")).toHaveLength(1))
+    expect(requested("/api/mcp/servers/9")[0][1].method).toBe("DELETE")
+    expect(requested("/unshare")).toHaveLength(0)
+  })
+
+  it("keeps stopping sharing separate from an admin's personal disconnect", async () => {
+    installApiMock([server({ name: "atlassian" })], {
+      "mcp:9": { ...adminStatus, personal_app_id: "atlassian" },
+    })
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "atlassian" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByRole("button", { name: STOP + "action" })).toBeInTheDocument()
+    expect(dialog.getByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeInTheDocument()
+    expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.configure" })).toBeNull()
+    expect(requested("/api/mcp/servers/")).toHaveLength(0)
   })
 
   it("opens a dialog whose only action is stopping the sharing, without loading the connector's detail", async () => {

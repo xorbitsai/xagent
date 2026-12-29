@@ -85,6 +85,8 @@ export interface AppIntegration {
   shared?: boolean
   is_owner?: boolean
   needs_config?: boolean
+  // The team shares a catalog entry. Each viewer manages their own connection.
+  personal_app_id?: string
   // Whether the viewer may stop sharing this connector, decided by the backend
   // for the viewer's team role. Undefined when the backend does not state it.
   can_unshare?: boolean

@@ -95,6 +95,8 @@ import {
 } from "./runtime-inputs-form"
 
 interface ConnectMcpDialogProps {
+  // A shortcut from a shared connector to the viewer's own catalog sign-in.
+  initialPersonalAppId?: string
   open: boolean
   onOpenChange: (open: boolean) => void
   onConnectCustom?: () => void
@@ -105,6 +107,7 @@ interface ConnectMcpDialogProps {
 }
 
 export function ConnectMcpDialog({
+  initialPersonalAppId,
   open,
   onOpenChange,
   onConnectCustom,
@@ -117,6 +120,7 @@ export function ConnectMcpDialog({
   const { inTeam } = useAuth()
   const { apps: officialApps } = useMcpApps()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
+  const pendingPersonalApp = React.useRef(initialPersonalAppId)
   const [searchQuery, setSearchQuery] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   // Per-app-id in-flight set, not a single shared slot: every connect
@@ -332,6 +336,15 @@ export function ConnectMcpDialog({
         const data = sanitizeAppIntegrations(await response.json())
         if (!isCurrentOpening(opening)) return
         setApps(data)
+        const target = pendingPersonalApp.current
+        pendingPersonalApp.current = undefined
+        if (target && activeLocation === "remote") {
+          const app = data.find((entry) => entry.id === target && !entry.is_custom &&
+            entry.auth_type === "mcp_oauth" && entry.transport === "streamable_http")
+          // The sharing status can require fresh consent even if the catalog still
+          // lists an expired grant. Only offer the personal connect action here.
+          if (app) setSelectedApp({ ...app, server_id: undefined, is_connected: false, can_configure: false })
+        }
         void loadSharingStatus(data, opening)
       }
     } catch (error) {
@@ -407,6 +420,7 @@ export function ConnectMcpDialog({
               is_owner: s.is_owner,
               needs_config: s.needs_config,
               can_unshare: s.can_unshare,
+              personal_app_id: s.personal_app_id,
             }
           : app
       }

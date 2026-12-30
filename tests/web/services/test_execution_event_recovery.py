@@ -100,7 +100,7 @@ async def test_checkpoint_scan_fetches_the_newest_state_alone_first(canonical, n
         patch.setattr(Session, "scalars", counted)
         checkpoint = await store.load_latest_checkpoint("execution")
     assert checkpoint is not None and checkpoint["label"] == "4"
-    # Each state inlines a whole snapshot: never page in older ones eagerly.
+    # Legacy events can inline whole snapshots. Avoid reading them eagerly.
     assert pages == ([1] if newest == "execution" else [1, 5])
 
 

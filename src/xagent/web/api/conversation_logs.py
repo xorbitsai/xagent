@@ -1650,9 +1650,7 @@ def get_conversation_log_detail(
         # write new trace rows, so a non-null value does not mean
         # ``trace_events`` is empty: it means the events from before this
         # moment are gone and the timeline may be incomplete.
-        "trace_events_expired_at": format_datetime_for_api(task.traces_expired_at)
-        if task.conversation_storage_version == 1
-        else None,
+        "trace_events_expired_at": format_datetime_for_api(task.traces_expired_at),
         "metadata": {
             "task": {
                 "task_id": int(task.id),

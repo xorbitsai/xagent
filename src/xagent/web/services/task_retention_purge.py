@@ -124,6 +124,7 @@ from ..models.task import (
     TraceEvent,
     TraceMessageBlob,
 )
+from ..models.task_execution_event import TaskExecutionBlob, TaskExecutionEvent
 from ..models.task_interaction import TaskInteractionRequest
 from ..models.tool_call_duration import ToolCallDuration
 from .expired_tasks import record_task_expiry_no_commit
@@ -306,6 +307,20 @@ def ensure_retention_purge_supported(db: Session) -> None:
         )
 
 
+def _unexpired_event_history() -> ColumnElement[bool]:
+    """Only the latest task-wide sequence can be the current expiry boundary."""
+    return and_(
+        Task.conversation_storage_version == 2,
+        exists(
+            select(1).where(
+                TaskExecutionEvent.task_id == Task.id,
+                TaskExecutionEvent.sequence == Task.conversation_event_sequence,
+                TaskExecutionEvent.kind != "trace_expired",
+            )
+        ),
+    )
+
+
 def select_purge_candidates(
     db: Session,
     *,
@@ -351,7 +366,8 @@ def select_purge_candidates(
     behind ``xagent retention preview``: adding it there would silently change
     what that diagnostic reports, and it cannot be applied to both legs
     anyway. ``ix_trace_events_task_id_event_type`` makes it a leading-column
-    lookup.
+    lookup. V2 checks the task sequence against its last event so a new
+    turn after an expiry marker becomes eligible again.
 
     ``overrides`` applies per-team periods (#2600) by partitioning this
     condition by user; omitted, the scan uses the two periods alone.
@@ -362,7 +378,10 @@ def select_purge_candidates(
             retention_expiry_condition(now=now, days=periods.conversation_days),
             and_(
                 retention_expiry_condition(now=now, days=periods.trace_days),
-                exists(select(1).where(TraceEvent.task_id == Task.id)),
+                or_(
+                    exists(select(1).where(TraceEvent.task_id == Task.id)),
+                    _unexpired_event_history(),
+                ),
             ),
         )
 
@@ -416,6 +435,62 @@ def _rowcount(result: object) -> int:
     return int(getattr(result, "rowcount", 0) or 0)
 
 
+def _expire_execution_history(db: Session, task_id: int, now: datetime) -> None:
+    """Expire terminal diagnostics under the retention assessment's task lock.
+
+    Preserve content needed for follow-ups and business state. The sequence
+    marker invalidates history caches and separates future steps, even when
+    their producer timestamps predate this cleanup. Keep recovery identities
+    because input_applied and summaries may still point to them.
+    """
+    from .task_event_context_service import _MODEL_KINDS, settlement_history_payload
+    from .task_execution_event_store import expired_trace_sequence
+    from .task_execution_event_writer import append_fact_no_commit
+
+    floor = expired_trace_sequence(db, task_id)
+    event = TaskExecutionEvent
+    window = (event.task_id == task_id, event.sequence > floor)
+    # Only runtime envelopes carry a protocol event ID. Leave independent
+    # business facts intact, including kinds added by newer writers.
+    db.execute(
+        update(event)
+        .where(
+            *window,
+            event.payload["protocol_event_id"].as_string().is_not(None),
+            event.kind.not_in(_MODEL_KINDS | {"recovery_state"}),
+        )
+        .values(payload={"trace_expired": True})
+        .execution_options(synchronize_session=False)
+    )
+    db.execute(
+        update(event)
+        .where(
+            *window,
+            event.kind == "recovery_state",
+            event.payload["checkpoint_pruned"].as_boolean().is_(None),
+        )
+        .values(payload={"checkpoint_pruned": True, "trace_expired": True})
+        .execution_options(synchronize_session=False)
+    )
+    db.execute(
+        update(event)
+        .where(*window, event.kind == "execution_settled")
+        .values(payload=settlement_history_payload(db))
+        .execution_options(synchronize_session=False)
+    )
+    # All V2 blobs currently belong to checkpoints or the full LLM archive.
+    # Tool observations, message attachments and summaries stay inline.
+    db.execute(delete(TaskExecutionBlob).where(TaskExecutionBlob.task_id == task_id))
+    append_fact_no_commit(
+        db,
+        task_id=task_id,
+        kind="trace_expired",
+        key=f"trace-expired:{floor}",
+        payload={},
+        occurred_at=now,
+    )
+
+
 def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
     """Delete one task's trace, keeping the task and its conversation.
 
@@ -439,7 +514,8 @@ def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
     diverges from ``purge_task_rows`` beyond keeping the task itself: a DAG
     execution is the task's own plan and progress, not a trace of how it ran,
     and the task survives this path. Trace expiry removes ``trace_events``, the
-    two blob tables and the task's tool call durations, and nothing else.
+    compatibility blobs and tool durations. V2 also expires diagnostics while
+    keeping the model history and business records for later turns.
 
     ``updated_at`` is pinned rather than allowed to fire its ``onupdate``.
     Expiring a trace is maintenance, not execution activity, and #2557's
@@ -479,6 +555,12 @@ def _purge_trace_rows(db: Session, task_id: int, *, now: datetime) -> int:
             )
         )
     ).scalar_one()
+    if (
+        db.scalar(select(Task.id).where(Task.id == task_id, _unexpired_event_history()))
+        is not None
+    ):
+        _expire_execution_history(db, task_id, now)
+        trace_rows_exist = True
     if pointers_set is None and not trace_rows_exist:
         return 0
     values: dict[str, Any] = {

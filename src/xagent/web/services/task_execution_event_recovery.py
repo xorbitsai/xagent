@@ -55,7 +55,7 @@ def _refused(
     return error
 
 
-def event_checkpoint_data(event: TaskExecutionEvent) -> dict[str, Any]:
+def event_checkpoint_data(db: Session, event: TaskExecutionEvent) -> dict[str, Any]:
     """Validate the persisted recovery envelope before trusting its snapshot."""
     payload = event.payload
     data = payload.get("data") if isinstance(payload, dict) else None
@@ -70,7 +70,17 @@ def event_checkpoint_data(event: TaskExecutionEvent) -> dict[str, Any]:
         or not isinstance(data["snapshot"].get("context"), dict)
     ):
         raise CheckpointCorruptError("Execution event has an unreadable recovery state")
-    return data
+    if event.payload.get("checkpoint_encoding") is None:
+        return data
+    if event.payload["checkpoint_encoding"] != "refs-v1":
+        raise CheckpointCorruptError("Unsupported execution checkpoint encoding")
+    from .execution_event_blob_storage import decode_checkpoint
+    from .trace_message_storage import CheckpointMessageDecodeError
+
+    try:
+        return decode_checkpoint(db, int(event.task_id), data)
+    except CheckpointMessageDecodeError as exc:
+        raise CheckpointCorruptError("Invalid execution checkpoint blobs") from exc
 
 
 def check_recovery_owner(db: Session, task_id: int) -> None:
@@ -174,12 +184,13 @@ def _read_event_checkpoint(
         TaskExecutionEvent.task_id == task_id,
         TaskExecutionEvent.scope_id == scope_id,
         TaskExecutionEvent.kind == "recovery_state",
+        TaskExecutionEvent.payload["checkpoint_pruned"].as_boolean().is_(None),
         TaskExecutionEvent.sequence <= horizon,
     )
     if filter_run:
         query = query.where(TaskExecutionEvent.run_id == run_id)
     # Keyset pages also bound work when other executions share a build scope.
-    # The newest state usually matches, and each one inlines a whole snapshot:
+    # The newest state usually matches. Older states can inline whole snapshots:
     # fetch it alone first, then page through the rest of the same scan bound.
     before, limit = int(horizon) + 1, 1
     for _ in range(51):
@@ -202,7 +213,7 @@ def _read_event_checkpoint(
                 if identity and identity != execution_id:
                     continue
             try:
-                data = event_checkpoint_data(event)
+                data = event_checkpoint_data(db, event)
             except CheckpointCorruptError as error:
                 raise _refused(
                     error, "checkpoint", "corrupt", task_id=task_id, run_id=run_id
@@ -427,6 +438,7 @@ def find_event_checkpoint_anchor(
             TaskExecutionEvent.task_id == task_id,
             TaskExecutionEvent.scope_id == "root",
             TaskExecutionEvent.kind == "recovery_state",
+            TaskExecutionEvent.payload["checkpoint_pruned"].as_boolean().is_(None),
             TaskExecutionEvent.run_id == run_id,
             TaskExecutionEvent.payload["protocol_event_id"].as_string()
             == protocol_event_id,
@@ -434,7 +446,7 @@ def find_event_checkpoint_anchor(
     )
     if event is None:
         return None
-    data = event_checkpoint_data(event)
+    data = event_checkpoint_data(db, event)
     if checkpoint_execution_id(data) != execution_id:
         return None
     return event

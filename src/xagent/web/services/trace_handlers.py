@@ -1246,6 +1246,29 @@ class DatabaseTraceHandler(BaseTraceHandler):
                     )
                     if watermark is not None:
                         payload["transcript_watermark"] = watermark
+                if is_state or event.event_type.category == TraceCategory.LLM:
+                    from ..utils.json_payload_sanitizer import sanitize_json_payload
+                    from .execution_event_blob_storage import (
+                        store_checkpoint,
+                        store_llm_fields,
+                    )
+                    from .trace_message_storage import prepare_checkpoint_data
+
+                    # Hash the exact JSON the database will retain. The task lock
+                    # already serializes this write with competing checkpoints.
+                    data = sanitize_json_payload(data)
+                    if is_state:
+                        encoded = prepare_checkpoint_data(
+                            self.task_id, data, use_v2=True, canonical=False
+                        )
+                        payload["data"] = encoded.data
+                        payload["checkpoint_encoding"] = "refs-v1"
+                    else:
+                        preview = normalize_llm_trace_payload(data)
+                        refs = store_llm_fields(db, self.task_id, data, preview)
+                        payload["data"] = preview
+                        if refs:
+                            payload["llm_refs"] = refs
                 fact = append_fact_no_commit(
                     db,
                     task_id=self.task_id,
@@ -1263,16 +1286,27 @@ class DatabaseTraceHandler(BaseTraceHandler):
                     # Recorded before commit: once COMMIT is sent, a retryable
                     # error no longer says whether this row exists.
                     commit_state.start_event_id = str(fact.event_id)
-                data = cast(dict[str, Any], fact.payload["data"])
-                if event.event_type.category == TraceCategory.LLM:
-                    # Keep complete facts, but preserve the legacy projection cap.
-                    data = normalize_llm_trace_payload(data)
+                if not is_state:
+                    data = cast(dict[str, Any], fact.payload["data"])
                 if is_state:
                     from .task_execution_event_writer import (
                         stage_applied_inputs_no_commit,
                     )
 
-                    stage_applied_inputs_no_commit(db, fact)
+                    if fact.payload.get("checkpoint_pruned") is True:
+                        db.commit()
+                        return
+                    store_checkpoint(db, self.task_id, encoded)
+                    stage_applied_inputs_no_commit(db, fact, snapshot=data["snapshot"])
+                    # Reuse the exact same hashes for the independent compatibility
+                    # rows. A fleet still writing the old Trace codec must retain it.
+                    from ...config import get_checkpoint_encoding_v2_enabled
+                    from .trace_message_storage import store_prepared_checkpoint
+
+                    if get_checkpoint_encoding_v2_enabled():
+                        data = store_prepared_checkpoint(
+                            db, task_id=self.task_id, prepared=encoded
+                        )
                 if (
                     db.query(DatabaseTraceEvent.id)
                     .filter(
@@ -1592,6 +1626,10 @@ class DatabaseTraceHandler(BaseTraceHandler):
             ]
             if not stale_ids:
                 return
+            if self.authoritative:
+                from .execution_event_blob_storage import prune_checkpoint_bodies
+
+                prune_checkpoint_bodies(db, self.task_id, stale_ids, limit)
             # Chunk the IN clause: a backlog from previously-disabled pruning
             # can exceed SQLite's bind-parameter limit in one statement.
             for chunk in chunks(stale_ids, SQL_IN_CLAUSE_CHUNK_SIZE):

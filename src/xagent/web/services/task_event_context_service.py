@@ -198,7 +198,7 @@ def _page_root_events(
         cursor = int(page[-1].sequence)
 
 
-def _settlement_payload(db: Session) -> Any:
+def settlement_history_payload(db: Session) -> Any:
     """The settlement payload without ``result.agent_result``, computed in SQL.
 
     The projection never reads the embedded agent context, which dominates the
@@ -251,7 +251,7 @@ def _root_events(
     columns = [c for c in TaskExecutionEvent.__table__.c if c.name != "payload"]
     rows = _page_root_events(
         db,
-        scoped(*columns, _settlement_payload(db).label("payload")).where(
+        scoped(*columns, settlement_history_payload(db).label("payload")).where(
             TaskExecutionEvent.kind == "execution_settled"
         ),
         after,

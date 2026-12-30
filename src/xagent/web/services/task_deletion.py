@@ -21,7 +21,7 @@ from ..models.task import (
 from ..models.task_auto_recovery import TaskAutoRecovery, TaskRecoveryEvent
 from ..models.task_channel_delivery import TaskChannelDelivery
 from ..models.task_command import TaskExecutionCommand
-from ..models.task_execution_event import TaskExecutionEvent
+from ..models.task_execution_event import TaskExecutionBlob, TaskExecutionEvent
 from ..models.task_interaction import TaskInteractionRequest
 from ..models.task_runtime_secret import TaskRuntimeSecret
 from ..models.tool_call_duration import ToolCallDuration
@@ -332,6 +332,9 @@ def redact_task_rows(db: Session, task: Task, *, now: datetime) -> None:
         synchronize_session=False
     )
     db.query(TaskExecutionEvent).filter(TaskExecutionEvent.task_id == task_id).delete(
+        synchronize_session=False
+    )
+    db.query(TaskExecutionBlob).filter(TaskExecutionBlob.task_id == task_id).delete(
         synchronize_session=False
     )
     task_commands = select(TaskExecutionCommand.id).where(

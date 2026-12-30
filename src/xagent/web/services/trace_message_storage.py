@@ -85,12 +85,14 @@ class PreparedCheckpoint:
     blobs: dict[tuple[str, str], BlobCandidate]
 
 
-def prepare_checkpoint_data(task_id: int, data: Any) -> PreparedCheckpoint:
+def prepare_checkpoint_data(
+    task_id: int, data: Any, *, use_v2: bool | None = None, canonical: bool = True
+) -> PreparedCheckpoint:
     """Pure preparation: never accepts a Session or touches the database."""
     encoded = copy.deepcopy(data)
     messages: dict[str, BlobCandidate] = {}
     blobs: dict[tuple[str, str], BlobCandidate] = {}
-    if _resolve_use_v2(None):
+    if _resolve_use_v2(use_v2):
         payloads = _find_v2_encodable_payloads(encoded)
         for payload in payloads:
             if payload.kind == "messages":
@@ -98,21 +100,21 @@ def prepare_checkpoint_data(task_id: int, data: Any) -> PreparedCheckpoint:
                     payload.value,
                     task_id=task_id,
                     message_blobs=messages,
-                    canonical=True,
+                    canonical=canonical,
                 )
             elif payload.kind == "tool_ledger":
                 payload.parent[payload.kind] = _encode_ledger_payload(
                     payload.value,
                     task_id=task_id,
                     blob_candidates=blobs,
-                    canonical=True,
+                    canonical=canonical,
                 )
             else:
                 payload.parent[payload.kind] = _encode_blob_ref_payload(
                     payload.value,
                     task_id=task_id,
                     blob_candidates=blobs,
-                    canonical=True,
+                    canonical=canonical,
                     kind=CONTEXT_SYSTEM_PROMPT_KIND
                     if payload.kind == "system_prompt"
                     else CONTEXT_METADATA_KIND,
@@ -123,7 +125,7 @@ def prepare_checkpoint_data(task_id: int, data: Any) -> PreparedCheckpoint:
                 _get_checkpoint_messages_payload(encoded),
                 task_id=task_id,
                 message_blobs=messages,
-                canonical=True,
+                canonical=canonical,
             )
         for field, value in _checkpoint_blob_fields_to_encode(encoded):
             _set_nested(
@@ -134,7 +136,7 @@ def prepare_checkpoint_data(task_id: int, data: Any) -> PreparedCheckpoint:
                     kind=field.kind,
                     task_id=task_id,
                     blob_candidates=blobs,
-                    canonical=True,
+                    canonical=canonical,
                 ),
             )
     return PreparedCheckpoint(encoded, messages, blobs)
@@ -314,51 +316,8 @@ def _encode_checkpoint_data_v2(
     if not _has_v2_encodable_payloads(data):
         return data
 
-    encoded = copy.deepcopy(data)
-    message_blobs: dict[str, BlobCandidate] = {}
-    blob_candidates: dict[tuple[str, str], BlobCandidate] = {}
-    for payload in _find_v2_encodable_payloads(encoded):
-        if payload.kind == "messages":
-            payload.parent[payload.kind] = _encode_messages_payload(
-                payload.value,
-                task_id=task_id,
-                message_blobs=message_blobs,
-            )
-        elif payload.kind == "system_prompt":
-            payload.parent[payload.kind] = _encode_blob_ref_payload(
-                payload.value,
-                kind=CONTEXT_SYSTEM_PROMPT_KIND,
-                task_id=task_id,
-                blob_candidates=blob_candidates,
-            )
-        elif payload.kind == "metadata":
-            payload.parent[payload.kind] = _encode_blob_ref_payload(
-                payload.value,
-                kind=CONTEXT_METADATA_KIND,
-                task_id=task_id,
-                blob_candidates=blob_candidates,
-            )
-        else:
-            payload.parent[payload.kind] = _encode_ledger_payload(
-                payload.value,
-                task_id=task_id,
-                blob_candidates=blob_candidates,
-            )
-
-    execution_id = checkpoint_execution_id(encoded)
-    _upsert_message_blobs(
-        db,
-        task_id=task_id,
-        execution_id=execution_id,
-        blobs_by_hash=message_blobs,
-    )
-    _upsert_checkpoint_blobs(
-        db,
-        task_id=task_id,
-        execution_id=execution_id,
-        blobs_by_ref=blob_candidates,
-    )
-    return encoded
+    prepared = prepare_checkpoint_data(task_id, data, use_v2=True, canonical=False)
+    return store_prepared_checkpoint(db, task_id=task_id, prepared=prepared)
 
 
 def _encode_messages_payload(

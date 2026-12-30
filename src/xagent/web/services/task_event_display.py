@@ -30,12 +30,16 @@ from .client_error_messages import CLIENT_SAFE_TASK_FAILURE
 from .execution_event_signals import measure_execution_event_read
 from .public_trace_events import is_audit_only_trace_data, normalize_public_trace_event
 from .task_event_trace_handler import is_agent_checkpoint_data, serialize_trace_data
-from .task_execution_event_store import MAX_EXECUTION_EVENT_PAGE_SIZE
+from .task_execution_event_store import (
+    MAX_EXECUTION_EVENT_PAGE_SIZE,
+    trace_expiry_query,
+)
 
 # Control/recovery facts are not display data. In particular, avoid fetching
 # checkpoint bodies merely to discard them after deserialization.
 _INTERNAL_KINDS = frozenset(
     {
+        "trace_expired",
         "recovery_state",
         "input_applied",
         "input_delivery_changed",
@@ -140,6 +144,14 @@ def _load_display_facts(
         TaskExecutionEvent.sequence <= through_sequence,
         TaskExecutionEvent.kind.not_in(_INTERNAL_KINDS),
     )
+    # Only transcript bubbles survive expiry on the root replay. A child
+    # inspector is a trace surface, so its whole prefix is hidden.
+    visible = (
+        TaskExecutionEvent.sequence > trace_expiry_query(task_id).scalar_subquery()
+    )
+    if scope_id == "root" and source is None:
+        visible = visible | TaskExecutionEvent.kind.in_(MESSAGE_EVENT_KINDS)
+    query = query.where(visible)
     if source is not None:
         query = query.where(
             TaskExecutionEvent.payload["data"]["source"].as_string() == source
@@ -316,7 +328,14 @@ def convert_display_event(
     stream_interrupted: bool = False,
 ) -> dict[str, Any] | None:
     """Convert one durable occurrence for both live delivery and history."""
-    if event.kind in _INTERNAL_KINDS or event.kind == "execution_settled":
+    if (
+        event.kind in _INTERNAL_KINDS
+        or event.kind == "execution_settled"
+        or (
+            isinstance(event.payload, dict)
+            and event.payload.get("trace_expired") is True
+        )
+    ):
         return None
     data = event_data(event)
     if is_audit_only_trace_data(data) or is_agent_checkpoint_data(data):

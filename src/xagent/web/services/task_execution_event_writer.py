@@ -352,25 +352,37 @@ def stage_result_fact_no_commit(
     )
 
 
-def stage_applied_inputs_no_commit(db: Session, state: TaskExecutionEvent) -> None:
-    """Record first application alongside the durable state that proves it."""
-    snapshot = state.payload["data"]["snapshot"]
+def stage_applied_inputs_no_commit(
+    db: Session, state: TaskExecutionEvent, *, snapshot: dict[str, Any] | None = None
+) -> None:
+    """Record first application in message order using the pre-encoding snapshot."""
+    from .trace_message_storage import chunks
+
+    if snapshot is None:
+        from .task_execution_event_recovery import event_checkpoint_data
+
+        snapshot = event_checkpoint_data(db, state)["snapshot"]
     context = snapshot.get("context") or {}
-    for message in context.get("messages", []):
-        if message.get("role") != "user":
-            continue
-        turn_id = (message.get("metadata") or {}).get("turn_id")
-        if not turn_id:
-            continue
-        key = f"input-applied:{turn_id}"
-        existing = db.scalar(
-            select(TaskExecutionEvent.id).where(
-                TaskExecutionEvent.task_id == state.task_id,
-                TaskExecutionEvent.scope_id == state.scope_id,
-                TaskExecutionEvent.idempotency_key == key,
+    turns = {
+        f"input-applied:{turn_id}": turn_id
+        for message in context.get("messages", [])
+        if message.get("role") == "user"
+        and (turn_id := (message.get("metadata") or {}).get("turn_id"))
+    }
+    for page in chunks(list(turns), 400):
+        existing = set(
+            db.scalars(
+                select(TaskExecutionEvent.idempotency_key).where(
+                    TaskExecutionEvent.task_id == state.task_id,
+                    TaskExecutionEvent.scope_id == state.scope_id,
+                    TaskExecutionEvent.idempotency_key.in_(page),
+                )
             )
         )
-        if existing is None:
+        for key in page:
+            if key in existing:
+                continue
+            turn_id = turns[key]
             append_fact_no_commit(
                 db,
                 task_id=int(state.task_id),

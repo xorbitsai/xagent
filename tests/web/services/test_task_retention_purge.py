@@ -1215,3 +1215,125 @@ async def test_the_loop_survives_a_failing_batch(sessions, monkeypatch) -> None:
     )
 
     assert calls["n"] == 2, "the loop stopped at the failing batch"
+
+
+def test_v2_trace_expiry_preserves_context_and_only_displays_later_steps(
+    sessions, monkeypatch
+):
+    """An expired run can be continued without republishing its tool trace."""
+    from tests.web.services.test_task_event_context_service import apply
+    from tests.web.services.test_task_event_display import fact
+    from xagent.web.api.v1 import tasks
+    from xagent.web.models.agent import Agent
+    from xagent.web.models.task_execution_event import (
+        TaskExecutionBlob,
+        TaskExecutionEvent,
+    )
+    from xagent.web.services.task_event_context_service import load_task_event_context
+    from xagent.web.services.task_event_display import load_event_display_snapshot
+    from xagent.web.services.task_execution_event_recovery import read_event_checkpoint
+
+    with sessions.begin() as db:
+        owner = _make_user(db, "v2-history")
+        tid = _make_task(db, user_id=owner, anchor=_age(100))
+        agent = Agent(name="history", user_id=owner)
+        db.add(agent)
+        db.flush()
+        task = db.get(Task, tid)
+        task.agent_id = agent.id
+        task.conversation_storage_version = 2
+        db.flush()
+        fact(
+            db,
+            tid,
+            "input_accepted",
+            "input",
+            {"role": "user", "content": "find order"},
+            flat=True,
+            turn_id="t",
+        )
+        apply(db, tid, "t")
+        for kind, fields in [
+            ("tool_execution_start", {"tool_params": {"query": "order"}}),
+            ("tool_execution_end", {"result": "found-42"}),
+        ]:
+            fact(
+                db,
+                tid,
+                kind,
+                kind,
+                {"tool_name": "search", "tool_call_id": "call", **fields},
+                tool_attempt_id="attempt",
+                assistant_message_id="batch",
+            )
+        fact(db, tid, "llm_call_start", "request", {"messages": ["private prompt"]})
+        fact(
+            db,
+            tid,
+            "execution_settled",
+            "done",
+            {
+                "status": "completed",
+                "result": {"agent_result": {"context": "private snapshot"}},
+            },
+            flat=True,
+        )
+        for kind in ("message", "llm.list"):
+            db.add(
+                TaskExecutionBlob(
+                    task_id=tid,
+                    kind=kind,
+                    content_hash="abc",
+                    payload="private",
+                    payload_bytes=7,
+                )
+            )
+        before = load_task_event_context(db, tid).messages
+        assert "found-42" in str(before)
+        assert "order" in str(before)
+    monkeypatch.setattr(tasks, "get_session_local", lambda: sessions)
+    monkeypatch.setattr(
+        tasks,
+        "_resolve_task_or_404",
+        lambda task_id, _principal, db: db.get(Task, task_id),
+    )
+    assert _purge(sessions, tid) == RetentionPurgeAction.PURGED_TRACES
+    assert _purge(sessions, tid) == RetentionPurgeAction.NOTHING_TO_PURGE
+    with sessions.begin() as db:
+        assert tid not in select_purge_candidates(
+            db, now=NOW, conversation_days=365, trace_days=90, limit=10
+        )
+        assert db.query(TaskExecutionBlob).count() == 0
+        assert "private" not in str(
+            list(db.scalars(sa.select(TaskExecutionEvent.payload)))
+        )
+        assert load_task_event_context(db, tid).messages == before
+        assert (
+            read_event_checkpoint(
+                db,
+                task_id=tid,
+                scope_id="root",
+                execution_id="root-execution",
+                run_id=None,
+            )
+            is None
+        )
+        view = load_event_display_snapshot(db, tid)
+        assert [m["content"] for m in view.messages] == ["find order"]
+        assert "found-42" not in str(view.events)
+        assert not tasks._load_task_steps_snapshot(tid, None).events
+        fact(db, tid, "react_task_start", "next", {"step_id": "new"})
+    snapshot = tasks._load_task_steps_snapshot(tid, None)
+    assert snapshot.traces_expired_at is not None
+    assert [e.event_id for e in snapshot.events] == ["next"]
+    assert _purge(sessions, tid) == RetentionPurgeAction.PURGED_TRACES
+    assert not tasks._load_task_steps_snapshot(tid, None).events
+
+    # Tool history has the same lifetime as the conversation.
+    assert (
+        _purge(sessions, tid, conversation_days=95)
+        == RetentionPurgeAction.PURGED_CONVERSATION
+    )
+    with sessions() as db:
+        assert db.get(Task, tid) is None
+        assert db.query(TaskExecutionEvent).filter_by(task_id=tid).count() == 0

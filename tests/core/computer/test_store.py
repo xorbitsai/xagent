@@ -640,3 +640,22 @@ def test_internal_file_miss_warns_about_process_local_scope(
         assert "Process-local internal file is unavailable" in caplog.text
     finally:
         workspace.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_execution_keeps_first_frame_after_forty_more_observations(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace(tmp_path / "workspace")
+    store = ObservationStore(workspace)
+    frames = [
+        await store.save_screenshot(
+            session_id="one",
+            frame_id=f"frame-{index}",
+            image_bytes=_png_bytes(),
+            mime_type="image/png",
+        )
+        for index in range(41)
+    ]
+    first = await WorkspaceContextReferenceResolver(workspace).resolve_image(frames[0])
+    assert first.startswith("data:image/png;base64,")

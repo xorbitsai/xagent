@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .file_ref import sanitize_file_ref_for_context
 
 CONTEXT_REFS_KEY = "_xagent_context_refs"
+# Legacy observations can still carry this marker during checkpoint replay.
 SUPERSEDES_SCOPE_KEY = "_xagent_supersedes_scope"
 
 _PATH_METADATA_PARTS = {

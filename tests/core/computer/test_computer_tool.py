@@ -746,34 +746,37 @@ async def test_computer_tool_teardown_closes_created_environments(
     assert tool._environments == {}
 
 
-def test_new_computer_observation_supersedes_stale_live_context() -> None:
+@pytest.mark.asyncio
+async def test_computer_history_is_append_only_but_actions_require_latest_frame() -> (
+    None
+):
     context = ExecutionContext()
+    factory = EnvironmentFactory()
     tool = ComputerTool(
-        task_id="task-1",
-        workspace=object(),  # type: ignore[arg-type]
-        environment_factory=EnvironmentFactory(),
+        task_id="task-1", workspace=object(), environment_factory=factory
+    )  # type: ignore[arg-type]
+    first = await tool.run_json_async({"action": "observe"})
+    context.add_tool_result(tool.name, first, "call-1")
+    prefix = context.messages[0].to_dict()
+    second = await tool.run_json_async({"action": "observe"})
+    context.add_tool_result(tool.name, second, "call-2")
+
+    old, current = context.messages
+    assert old.to_dict() == prefix
+    assert old.metadata["raw_result"]["frame_id"] == "frame-1"
+    assert "about:blank" in old.content
+    assert old.context_refs_token_estimate() > 0
+    assert [
+        msg.to_dict()[CONTEXT_REFS_KEY][0]["file_ref"]["file_id"]
+        for msg in (old, current)
+    ] == ["image-1", "image-2"]
+
+    click = {"action": "click", "target": {"point": {"x": 0.5, "y": 0.5}}}
+    stale = await tool.run_json_async({**click, "expected_frame_id": first["frame_id"]})
+    assert not stale["success"]
+    assert not factory.environments[0].executed
+    valid = await tool.run_json_async(
+        {**click, "expected_frame_id": second["frame_id"]}
     )
-    first = make_observation("task-1", 1)
-    second = make_observation("task-1", 2)
-
-    for observation in (first, second):
-        result = {
-            "success": True,
-            "frame_id": observation.frame_id,
-            "observation": observation.model_dump(mode="json"),
-            CONTEXT_REFS_KEY: [observation.screenshot.durable_dict()],
-            "_xagent_supersedes_scope": f"{tool.name}:task-1",
-        }
-        context.add_tool_result("computer", result)
-
-    old_message, current_message = context.messages
-    assert old_message.metadata["superseded"] is True
-    assert old_message.metadata["raw_result"] == {
-        "success": True,
-        "superseded": True,
-    }
-    assert old_message.context_refs
-    assert CONTEXT_REFS_KEY not in old_message.to_dict()
-    assert old_message.context_refs_token_estimate() == 0
-    assert "superseded by a later observation" in old_message.content
-    assert CONTEXT_REFS_KEY in current_message.to_dict()
+    assert valid["success"]
+    assert len(factory.environments[0].executed) == 1

@@ -90,6 +90,25 @@ def test_tool_name_and_four_field_schema() -> None:
     assert schema.get("additionalProperties") is False
 
 
+def test_description_guides_implicit_bar_table_and_output_boundaries() -> None:
+    description = ShowVisualizationTool().description
+    assert "in-chat visualization" in description
+    assert "bar view" in description
+    assert "trends" in description
+    assert "does not call it a chart" in description
+    assert "table view" in description
+    assert "row-level detail" in description
+    assert "requested format" in description
+    assert "text only" in description
+    assert "x must be a string or date column" in description
+    assert "y an integer or number column" in description
+    assert "column keys" in description
+    assert "YYYY-MM-DD" in description
+    assert "missing" in description
+    assert "simulated" in description
+    assert "never invent values" in description
+
+
 @pytest.mark.parametrize(
     "views", [[BAR], [TABLE], [BAR, TABLE]], ids=["bar", "table", "both"]
 )

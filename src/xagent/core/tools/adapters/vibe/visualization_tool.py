@@ -120,17 +120,22 @@ class ShowVisualizationTool(AbstractBaseTool):
     @property
     def description(self) -> str:
         return (
-            "Show the user a visualization of data the user supplied or that "
-            "tools returned. Honor what the user asked to see by combining one "
-            "or both views: use a bar view for a categorical or date x column "
-            "plotted against a numeric y column, and a table view for details. "
-            "x and y are column keys, not labels. Use only supplied or "
-            "tool-retrieved data and never invent values. If the data needed for "
-            "the requested view is missing, ask the user for it instead of "
-            "calling this tool. Only use simulated values for an explicit demo "
-            "request, and clearly label them as simulated. Do not repeat a "
-            "visualization after it has been shown; this tool only displays the "
-            "visualization and does not complete the task."
+            "Show the user an in-chat visualization of data the user supplied "
+            "or that tools returned. Use a bar view for trends, series over "
+            "time (such as values per day), or comparisons by category even "
+            "when the user does not call it a chart, and use a table view when "
+            "the user asks for row-level detail. Respect the user's requested "
+            "format and combine views only when the user asks for them; if the "
+            "user asks for text only, do not call this tool. For a bar view, x "
+            "must be a string or date column and y an integer or number column; "
+            "both are column keys, not labels. Date column values must use "
+            "YYYY-MM-DD (use a string column for display labels). Use only "
+            "supplied or tool-retrieved data and never invent values. If the "
+            "data needed for the requested view is missing, ask the user for it "
+            "instead of calling this tool. Only use simulated values for an "
+            "explicit demo request, and clearly label them as simulated. Do not "
+            "repeat a visualization after it has been shown; this tool only "
+            "displays the visualization and does not complete the task."
         )
 
     def args_type(self) -> Type[BaseModel]:

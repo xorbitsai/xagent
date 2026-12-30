@@ -16,6 +16,7 @@ from tests.core.agent.test_visualization_react import (
     _visualization_args,
 )
 from tests.web.api.test_chat_team_scope_wiring_behavioral import _make_snapshot
+from tests.web.api.test_chat_visualization_wiring import _with_workforce
 from tests.web.services.test_task_execution_event_store import engine as engine_fixture
 from tests.web.services.test_task_execution_event_store import (
     task_id as task_id_fixture,
@@ -146,3 +147,39 @@ async def test_visualization_requires_root_non_none_selection(
     assert VISUALIZATION_TOOL_NAME in await names(["web_tools"], None)
     assert VISUALIZATION_TOOL_NAME not in await names([], None)
     assert VISUALIZATION_TOOL_NAME not in await names(["web_tools"], "parent-task")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "preview"),
+    [
+        pytest.param("internal", False, id="internal"),
+        pytest.param("widget", False, id="widget"),
+        pytest.param("internal", True, id="preview"),
+    ],
+)
+async def test_workforce_tasks_never_receive_visualization(
+    canonical,
+    isolated_chat_env,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    preview: bool,
+) -> None:
+    _, tid = canonical
+    snapshot = _with_workforce(_chat_snapshot(tid, source), preview=preview)
+    manager = AgentServiceManager()
+    monkeypatch.setattr(
+        manager, "_get_or_create_task_sandbox", AsyncMock(return_value=None)
+    )
+    tools, tool_config = await manager._build_tools_for_task(
+        task_id=snapshot.task.id,
+        task=snapshot.task,
+        db=None,
+        user=snapshot.runtime_user,
+        agent_config=snapshot.agent_config,
+        task_llm=None,
+        task_vision_llm=None,
+        task_setup_snapshot=snapshot,
+    )
+    assert VISUALIZATION_TOOL_NAME not in {tool.name for tool in tools}
+    assert tool_config.get_parent_task_id() == str(snapshot.task.id)

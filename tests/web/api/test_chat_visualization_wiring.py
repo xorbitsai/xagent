@@ -20,6 +20,7 @@ from xagent.web.services.task_setup_snapshot import (
     TaskSetupSnapshot,
     _TaskFields,
 )
+from xagent.web.services.workforce_runtime import WorkforceTaskRuntime
 
 _WIDGET = {"channel_id": 12, "channel_name": "Web Widget"}
 
@@ -35,6 +36,35 @@ def _snapshot(task: _TaskFields, *, opt_in: bool) -> TaskSetupSnapshot:
         base,
         task=task,
         agent_config={**(base.agent_config or {}), "visualization_enabled": opt_in},
+    )
+
+
+def _with_workforce(snapshot: TaskSetupSnapshot, *, preview: bool) -> TaskSetupSnapshot:
+    workforce_id = None if preview else 17
+    config = {
+        "workforce_run_id": 101,
+        "workforce_id": workforce_id,
+        "workforce_snapshot": {
+            "workforce": {"id": workforce_id},
+            "manager": {"agent_id": 7},
+            "workers": [{"agent_id": 11, "enabled": True}],
+        },
+    }
+    runtime = WorkforceTaskRuntime(
+        workforce_run_id=101,
+        workforce_id=workforce_id or 0,
+        snapshot=config["workforce_snapshot"],
+        allowed_agent_ids=[11],
+        agent_tool_overrides={},
+        worker_tool_names={"agent_11"},
+        manager_system_prompt=None,
+        manager_agent_id=7,
+    )
+    return replace(
+        snapshot,
+        task=replace(snapshot.task, agent_config=config),
+        agent_config={**(snapshot.agent_config or {}), **config},
+        workforce_runtime=runtime,
     )
 
 
@@ -89,7 +119,13 @@ def test_visualization_enabled_for_task(task: Any, expected: bool) -> None:
     assert _visualization_enabled_for_task(task) is expected
 
 
-async def _run_build(path: str, snapshot: TaskSetupSnapshot) -> bool:
+@pytest.mark.parametrize("source", ["internal", "widget"])
+def test_visualization_enabled_rejects_each_workforce_signal(source: str) -> None:
+    task = _task(source, agent_config={"workforce_run_id": 101})
+    assert _visualization_enabled_for_task(task) is False
+
+
+async def _run_build(path: str, snapshot: TaskSetupSnapshot) -> tuple[bool, str | None]:
     manager = AgentServiceManager(request=SimpleNamespace(visualization_enabled=True))
     manager._default_llm = MagicMock()
     create_tools = AsyncMock(return_value=([], MagicMock()))
@@ -124,7 +160,10 @@ async def _run_build(path: str, snapshot: TaskSetupSnapshot) -> bool:
                 task_setup_snapshot=snapshot,
                 resolved_execution_scope=None,
             )
-    return create_tools.await_args.kwargs["visualization_enabled"]
+    return (
+        create_tools.await_args.kwargs["visualization_enabled"],
+        create_tools.await_args.kwargs["parent_task_id"],
+    )
 
 
 @pytest.mark.asyncio
@@ -150,4 +189,45 @@ async def _run_build(path: str, snapshot: TaskSetupSnapshot) -> bool:
 async def test_build_path_forwards_visualization_enabled(
     path: str, task: _TaskFields, expected: bool
 ) -> None:
-    assert await _run_build(path, _snapshot(task, opt_in=not expected)) is expected
+    visualization_enabled, parent_task_id = await _run_build(
+        path, _snapshot(task, opt_in=not expected)
+    )
+    assert visualization_enabled is expected
+    assert parent_task_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["reconstruct", "snapshot-new"])
+@pytest.mark.parametrize(
+    ("source", "preview"),
+    [
+        pytest.param("internal", False, id="internal"),
+        pytest.param("widget", False, id="widget"),
+        pytest.param("internal", True, id="preview"),
+    ],
+)
+async def test_build_paths_suppress_visualization_for_workforce_tasks(
+    path: str, source: str, preview: bool
+) -> None:
+    snapshot = _with_workforce(_snapshot(_task(source), opt_in=True), preview=preview)
+    if preview:
+        assert "is_preview" not in snapshot.task.agent_config
+
+    visualization_enabled, parent_task_id = await _run_build(path, snapshot)
+    assert visualization_enabled is False
+    assert parent_task_id == str(snapshot.task.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["reconstruct", "snapshot-new"])
+async def test_build_paths_reject_resolved_runtime_without_task_marker(
+    path: str,
+) -> None:
+    base = _snapshot(_task("widget"), opt_in=True)
+    snapshot = replace(
+        base,
+        workforce_runtime=_with_workforce(base, preview=False).workforce_runtime,
+    )
+    visualization_enabled, parent_task_id = await _run_build(path, snapshot)
+    assert visualization_enabled is False
+    assert parent_task_id == str(snapshot.task.id)

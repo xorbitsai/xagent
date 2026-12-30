@@ -188,6 +188,7 @@ from .task_workspace_cleanup import (
 from .turn_settlement import TurnUsage
 from .workforce_runtime import (
     WorkforceTaskRuntime,
+    is_workforce_task,
     release_task_lease_with_workforce_sync,
     resolve_workforce_task_runtime,
     sync_workforce_run_status_for_task_id_isolated,
@@ -862,9 +863,21 @@ def _mcp_failure_policy_for_task_source(source: object) -> MCPFailurePolicy:
     return MCPFailurePolicy.BEST_EFFORT
 
 
-def _visualization_enabled_for_task(task: Any) -> bool:
-    """Whether a persisted user-facing web or widget task opts into visualization."""
+def _visualization_enabled_for_task(
+    task: Any,
+    *,
+    workforce_runtime: WorkforceTaskRuntime | None = None,
+) -> bool:
+    """Whether a persisted single-agent web-chat or widget task opts in.
+
+    Workforce tasks -- including workforce previews -- are excluded by the
+    persisted ``workforce_run_id`` marker or by a resolved
+    :class:`WorkforceTaskRuntime`, even when a snapshot lacks that marker.
+    Delegation's ``parent_task_id`` remains separate and unchanged.
+    """
     if task is None:
+        return False
+    if is_workforce_task(task) or workforce_runtime is not None:
         return False
 
     agent_config = getattr(task, "agent_config", None)
@@ -1023,6 +1036,13 @@ async def create_default_tools(
     ``mcp_team_member_grants_allowed`` is the task-source gate's verdict (see
     :func:`team_member_mcp_grants_allowed_for_task`). It defaults to ``False``;
     only the two task builders pass it, so every other caller is closed.
+
+    ``visualization_enabled`` is the persisted-task visualization gate's
+    verdict (see :func:`_visualization_enabled_for_task`). It defaults to
+    ``False`` and only the two task builders pass it, deriving it from
+    persisted source/channel/preview state and workforce identity, with no
+    request or agent-level opt-in. ``WebToolConfig`` independently suppresses
+    the tool whenever ``parent_task_id`` is set.
     """
     if not user:
         raise ValueError("User is required for tool creation")
@@ -2570,7 +2590,9 @@ class AgentServiceManager:
                 task
             ),
             allowed_model_ids=allowed_model_ids,
-            visualization_enabled=_visualization_enabled_for_task(task),
+            visualization_enabled=_visualization_enabled_for_task(
+                task, workforce_runtime=workforce_runtime
+            ),
         )
 
     @agent_setup.measure()
@@ -3497,7 +3519,9 @@ class AgentServiceManager:
                         team_member_mcp_grants_allowed_for_task(task)
                     ),
                     allowed_model_ids=allowed_model_ids,
-                    visualization_enabled=_visualization_enabled_for_task(task),
+                    visualization_enabled=_visualization_enabled_for_task(
+                        task, workforce_runtime=workforce_runtime
+                    ),
                 )
 
                 with UserContext(runtime_user_id):

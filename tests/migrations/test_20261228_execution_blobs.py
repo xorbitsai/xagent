@@ -135,6 +135,73 @@ def test_offline_upgrade_and_downgrade_guard(dialect):
         dialect == "postgresql"
     )
     if dialect == "postgresql":
-        assert sql.index("SET lock_timeout = '5s'") < sql.index("ALTER TABLE")
-        assert sql.index("ALTER SEQUENCE") < sql.index("RESET lock_timeout")
+        assert sql.index("SET LOCAL lock_timeout = '5s'") < sql.index("ALTER TABLE")
+        assert (
+            sql.index("ALTER SEQUENCE")
+            < sql.index("CREATE TABLE task_execution_blobs")
+            < sql.index("SET LOCAL lock_timeout TO DEFAULT")
+        )
     assert "DROP TABLE" not in sql
+
+
+@pytest.mark.postgresql
+def test_postgres_atomic_ddl_and_retry(monkeypatch):
+    from tests.shared.postgres_disposable import disposable_database_factory
+
+    monkeypatch.setattr(migration, "_LOCK_TIMEOUT", "100ms")
+    waits = []
+    monkeypatch.setattr(migration, "sleep", waits.append)
+    with disposable_database_factory("blob_locks") as make:
+        db = make("atomic")
+        with db.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
+            conn.exec_driver_sql("INSERT INTO tasks VALUES (1)")
+            conn.exec_driver_sql(
+                "CREATE TABLE task_execution_events (id SERIAL PRIMARY KEY)"
+            )
+
+        def run(change):
+            with (
+                db.begin() as conn,
+                Operations.context(MigrationContext.configure(conn)),
+            ):
+                change()
+
+        def check(expected, has_blobs):
+            with db.connect() as conn:
+                assert (
+                    conn.exec_driver_sql(
+                        "SELECT atttypid::regtype::text FROM pg_attribute WHERE attrelid='task_execution_events'::regclass AND attname='id'"
+                    ).scalar_one()
+                    == expected
+                )
+                assert (
+                    conn.exec_driver_sql(
+                        "SELECT seqtypid::regtype::text FROM pg_sequence WHERE seqrelid='task_execution_events_id_seq'::regclass"
+                    ).scalar_one()
+                    == expected
+                )
+                assert sa.inspect(conn).has_table("task_execution_blobs") is has_blobs
+
+        for change, expected in [
+            (migration.upgrade, "integer"),
+            (migration.downgrade, "bigint"),
+        ]:
+            with db.connect() as blocker:
+                blocker.exec_driver_sql("UPDATE tasks SET id = id")
+                waits.clear()
+                with pytest.raises(RuntimeError, match="Could not lock"):
+                    run(change)
+                assert waits == [2, 4]
+                check(expected, change is migration.downgrade)
+                monkeypatch.setattr(migration, "sleep", lambda _: blocker.rollback())
+                run(change)
+                monkeypatch.setattr(migration, "sleep", waits.append)
+            with db.connect() as reader:
+                reader.exec_driver_sql("SELECT id FROM task_execution_events")
+                # A redundant ALTER would block on the reader.
+                run(change)
+            check(
+                "bigint" if change is migration.upgrade else "integer",
+                change is migration.upgrade,
+            )

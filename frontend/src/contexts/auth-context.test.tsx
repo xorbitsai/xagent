@@ -140,6 +140,11 @@ function AnonymousAuthProbe() {
   </>
 }
 
+function TeamLookupProbe() {
+  const { teamNotFound, inTeam } = useAuth()
+  return <span>{teamNotFound ? "no team" : inTeam ? "team" : "unknown"}</span>
+}
+
 describe("AuthProvider storage synchronization", () => {
   beforeEach(() => {
     localStorage.clear()
@@ -153,6 +158,25 @@ describe("AuthProvider storage synchronization", () => {
     vi.mocked(apiRequest).mockImplementation(
       async () => new Response(null, { status: 404 })
     )
+  })
+
+  it("distinguishes a confirmed missing team from a failed or pending membership refresh", async () => {
+    writeAuthCache({ id: "1", username: "alice" }, "first-token")
+    render(<AuthProvider><TeamLookupProbe /></AuthProvider>)
+    await screen.findByText("no team")
+    const lookup = deferred<Response>()
+    vi.mocked(apiRequest).mockImplementationOnce(() => lookup.promise)
+    const changeToken = (token: string) => act(() => {
+      writeAuthCache({ id: "1", username: "alice" }, token)
+      window.dispatchEvent(new Event(AUTH_TOKEN_UPDATED_EVENT))
+    })
+    changeToken("second-token")
+    expect(screen.getByText("unknown")).toBeInTheDocument()
+    await act(async () => { lookup.resolve(new Response(null, { status: 503 })) })
+    expect(screen.getByText("unknown")).toBeInTheDocument()
+    vi.mocked(apiRequest).mockResolvedValueOnce(Response.json({ team_role: "member" }))
+    changeToken("third-token")
+    await screen.findByText("team")
   })
 
   it.each(["not_current", "invalid_response", "transport_failed"] as const)(

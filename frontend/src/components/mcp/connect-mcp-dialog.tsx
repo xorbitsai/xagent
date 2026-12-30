@@ -85,7 +85,13 @@ const connectorRef = (app: unknown) =>
 export type { AppIntegration } from "./types"
 import type { AppIntegration } from "./types"
 
-import { matchesPersonalCatalogApp, personalCatalogConnection, personalCatalogTarget, type PersonalCatalogTarget } from "./personal-catalog"
+import {
+  catalogServerIdentity,
+  matchesPersonalCatalogApp,
+  personalCatalogConnection,
+  personalCatalogTarget,
+  type PersonalCatalogTarget,
+} from "./personal-catalog"
 import { OfficialMcpSettingsDialog } from "./official-mcp-settings-dialog"
 import { useOAuthAccountStep } from "./oauth-account-dialog"
 import { CustomApiForm, MCPServerFormData } from "./custom-api-form"
@@ -121,7 +127,7 @@ export function ConnectMcpDialog({
   onSuccess
 }: ConnectMcpDialogProps) {
   const { t } = useI18n()
-  const { inTeam } = useAuth()
+  const { inTeam, teamNotFound } = useAuth()
   const { apps: officialApps } = useMcpApps()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
   const pendingPersonalApp = React.useRef(initialPersonalApp)
@@ -214,6 +220,8 @@ export function ConnectMcpDialog({
   // in flight. That read checks this, not the team it started with.
   const inTeamRef = React.useRef(inTeam)
   inTeamRef.current = inTeam
+  const teamNotFoundRef = React.useRef(teamNotFound)
+  teamNotFoundRef.current = teamNotFound
   // Popup-closed poll intervals for in-flight mcp_oauth/builtin_oauth
   // connects, so they can be cleared on unmount or dialog-close instead of
   // leaking (N3: the poll otherwise has no unmount cleanup, unlike
@@ -1001,8 +1009,12 @@ export function ConnectMcpDialog({
     // read after the dialog has since closed and reopened.
     const pollGeneration = mcpOauthPollGenerationRef.current
     const serverId = customMcpServerId(app)
-    const personalTarget = signInOnly.current?.app === app
-      ? signInOnly.current.target : personalCatalogConnection(app)
+    // Save the server identity for verification. The sharing response
+    // may still be in flight when the user clicks Configure.
+    const shortcut = signInOnly.current?.app === app ? signInOnly.current.target : undefined
+    const originalId = shortcut?.server_id ?? app.server_id
+    const catalog = !app.is_custom
+    const wasShared = !!shortcut || app.shared === true
     const connectUrl = serverId === null
       ? `${getApiUrl()}/api/mcp/apps/${app.id}/oauth/connect`
       : `${getApiUrl()}/api/mcp/${serverId}/oauth/connect`
@@ -1088,8 +1100,8 @@ export function ConnectMcpDialog({
       if (!popup.closed && !expired) return
       window.clearInterval(checkPopup)
       mcpOauthPollTimersRef.current.delete(checkPopup)
-      // Keep a personal reconnect claimed until the sharing check settles.
-      if (!personalTarget || !popup.closed) clearAppLoading(app.id)
+      // Keep catalog sign-in claimed until the sharing check settles.
+      if (!catalog || !popup.closed) clearAppLoading(app.id)
       if (!popup.closed) {
         // Timed out with the popup still open: stop the spinner. If the user
         // eventually finishes, the next apps refresh shows the connection.
@@ -1101,19 +1113,27 @@ export function ConnectMcpDialog({
         // positive answer, never on the absence of a negative one.
         const listing = await fetchAppsByLocation(refreshLocation)
         if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
-        const connected = listing?.some(candidate =>
-          candidate.id === app.id && candidate.is_connected &&
-          (!personalTarget || matchesPersonalCatalogApp(candidate, personalTarget)),
-        )
-        // Closing the popup can mean cancellation. The catalog still reports
-        // an expired grant as connected, so recheck the exact team card.
-        if (personalTarget) {
-          if (!connected) return
-          const id = personalTarget.server_id
-          const status = await fetchSharingStatus([{ type: "mcp", id }], openingRef.current)
-          if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
-          const current = personalCatalogTarget(app.id, id, app.transport, status?.[`mcp:${id}`])
-          if (current?.needs_config !== false) return
+        const connected = listing?.find(candidate => candidate.id === app.id && candidate.is_connected === true)
+        if (catalog) {
+          // Connecting can reactivate an old association before consent. Its
+          // ID may first appear on the post-popup list, even after cancellation.
+          const identity = catalogServerIdentity(app.id, originalId ?? connected?.server_id, app.transport)
+          if (!connected || !identity || !matchesPersonalCatalogApp(connected, identity)) return
+
+          // Standalone has no sharing endpoint. An unresolved membership
+          // (including during token refresh) must still verify the exact row.
+          if (wasShared || inTeam || !teamNotFoundRef.current) {
+            const id = identity.server_id
+            const status = await fetchSharingStatus([{ type: "mcp", id }], openingRef.current)
+            if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
+            const current = status?.[`mcp:${id}`]
+            if (!current || current.needs_config) return
+            if (current.shared) {
+              if (!personalCatalogTarget(app.id, id, app.transport, current)) return
+            } else if (wasShared) {
+              return
+            }
+          }
         }
         loadApps()
         if (!connected) return
@@ -1125,7 +1145,7 @@ export function ConnectMcpDialog({
         // app's settings dialog if the user hasn't since opened another one.
         setSelectedApp(current => current?.id === app.id ? null : current)
       })().finally(() => {
-        if (personalTarget && isMountedRef.current && pollGeneration === mcpOauthPollGenerationRef.current) {
+        if (catalog && isMountedRef.current && pollGeneration === mcpOauthPollGenerationRef.current) {
           clearAppLoading(app.id)
         }
       })

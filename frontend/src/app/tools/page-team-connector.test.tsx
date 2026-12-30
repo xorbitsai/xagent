@@ -12,6 +12,7 @@ const routerMock = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
 const authValue = vi.hoisted(() => ({
   token: "token",
   inTeam: true,
+  teamNotFound: false,
   teamRole: "admin",
   user: { is_admin: true },
 }))
@@ -151,6 +152,7 @@ describe("ToolsPage team connector the viewer does not own", () => {
     vi.stubGlobal("React", React)
     apiRequestMock.mockReset()
     authValue.inTeam = true
+    authValue.teamNotFound = false
     authValue.teamRole = "admin"
     authValue.user.is_admin = true
     mcpAppsValue.apps = []
@@ -236,7 +238,7 @@ describe("ToolsPage team connector the viewer does not own", () => {
           }
         }
         if (url.includes("/api/mcp/apps?")) {
-          const listed = popup.closed ? outcome !== "not listed" : ["renewed", "canceled"].includes(outcome)
+          const listed = popup.closed ? outcome !== "not listed" : !["approved", "refreshing"].includes(outcome)
           return jsonResponse([{
             ...connectedApp, is_connected: listed,
             server_id: !listed ? undefined : popup.closed && outcome === "different server" ? 11 : 9,
@@ -282,9 +284,102 @@ describe("ToolsPage team connector the viewer does not own", () => {
       } else {
         expect(requested("/api/mcp/servers")).toHaveLength(previousLoads)
         expect(heading).toBeInTheDocument()
-        expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+        expect(within(screen.getByTestId("connector-card-atlassian")).getByText(TEAM_TOOL)).toBeInTheDocument()
         expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
       }
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it.each([
+    "pending", "failed", "refreshing", "late status", "missing recheck", "failed recheck",
+    "wrong hint", "different server", "different transport", "renewed", "private", "standalone",
+    "new canceled", "new missing status", "new confirmed", "new missing id",
+  ])("verifies catalog sign-in started before sharing status arrives: %s", async outcome => {
+    authValue.inTeam = !["refreshing", "standalone"].includes(outcome)
+    authValue.teamNotFound = outcome === "standalone"
+    const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
+    const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    const onSuccess = vi.fn()
+    const onConnectSelected = vi.fn()
+    const onOpenChange = vi.fn()
+    let releaseList!: () => void
+    const list = new Promise<void>(resolve => { releaseList = resolve })
+    let releaseCheck!: () => void
+    const check = new Promise<void>(resolve => { releaseCheck = resolve })
+    const recheck = vi.fn()
+    const firstConnect = outcome.startsWith("new ")
+    const fresh = {
+      ...personal,
+      shared: outcome !== "private",
+      needs_config: !["renewed", "private", "wrong hint", "new confirmed", "new missing status", "new missing id"].includes(outcome),
+      personal_app_id: outcome === "private" ? undefined : outcome === "wrong hint" ? "other" : "atlassian",
+    }
+    try {
+      installApiMock([], {}, (url, init) => {
+        if (url.includes("/api/mcp/apps?")) return jsonResponse([{
+          ...connectedApp,
+          ...(!popup.closed && firstConnect ? { is_connected: false, can_attach: false, can_configure: false } : {}),
+          server_id: (!popup.closed && firstConnect) || outcome === "new missing id" ? undefined
+            : popup.closed && outcome === "different server" ? 10 : 9,
+          transport: popup.closed && outcome === "different transport" ? "sse" : "streamable_http",
+        }])
+        if (url.endsWith("/api/connectors/status")) {
+          if (!popup.closed) {
+            if (outcome === "failed") return jsonResponse({}, 503)
+            return list.then(() => jsonResponse({ "mcp:9": personal }))
+          }
+          recheck(JSON.parse(String(init?.body)))
+          return check.then(() => jsonResponse(["missing recheck", "new missing status"].includes(outcome) ? {} : { "mcp:9": fresh },
+            outcome === "failed recheck" ? 503 : 200))
+        }
+        if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
+          return jsonResponse({ authorization_url: "https://example.test/authorize" })
+        }
+      })
+      render(<ConnectMcpDialog open onOpenChange={onOpenChange} onSuccess={onSuccess}
+        selectedMcpServers={[]} onConnectSelected={onConnectSelected} />)
+      const card = await screen.findByTestId("connector-card-atlassian")
+      const configure = "tools.mcp.dialog.configure"
+      fireEvent.click(firstConnect ? card : within(card).getByRole("button", { name: configure }))
+      const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
+      const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
+      vi.useFakeTimers()
+      await act(async () => { fireEvent.click(dialog.getByRole("button", { name: firstConnect ? "tools.mcp.dialog.connect" : configure })) })
+      expect(popup.location.href).toBe("https://example.test/authorize")
+      if (outcome === "late status") {
+        await act(async () => { releaseList() })
+        expect(within(card).getByText(TEAM_TOOL)).toBeInTheDocument()
+      }
+      const reads = requested("/api/mcp/apps?").length
+      popup.closed = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+      const success = ["renewed", "private", "standalone", "new confirmed"].includes(outcome)
+      if (outcome !== "standalone") {
+        expect(onSuccess).not.toHaveBeenCalled()
+        expect(heading).toBeInTheDocument()
+        expect(screen.getByTestId("connector-card-atlassian")).toHaveAttribute("data-selected", "false")
+      }
+      if (!["standalone", "different server", "different transport", "new missing id"].includes(outcome)) {
+        expect(recheck).toHaveBeenCalledWith({ refs: [{ type: "mcp", id: 9 }] })
+        if (firstConnect) expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connecting" })).toBeDisabled()
+        expect(requested("/api/mcp/apps?")).toHaveLength(reads + 1)
+      }
+      await act(async () => { releaseCheck() })
+      if (success) {
+        expect(onSuccess).toHaveBeenCalledOnce()
+        expect(heading).not.toBeInTheDocument()
+        expect(screen.getByTestId("connector-card-atlassian")).toHaveAttribute("data-selected", "true")
+      } else {
+        expect(onSuccess).not.toHaveBeenCalled()
+        expect(onConnectSelected).not.toHaveBeenCalled()
+        expect(onOpenChange).not.toHaveBeenCalled()
+        expect(heading).toBeInTheDocument()
+        expect(screen.getByTestId("connector-card-atlassian")).toHaveAttribute("data-selected", "false")
+        expect(requested("/api/mcp/apps?")).toHaveLength(reads + 1)
+      }
+      if (outcome === "standalone") expect(requested("/api/connectors/status")).toHaveLength(0)
     } finally {
       open.mockRestore()
     }
@@ -307,7 +402,7 @@ describe("ToolsPage team connector the viewer does not own", () => {
     const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
     const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
     await act(async () => { finish() })
-    expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(within(screen.getByTestId("connector-card-atlassian")).getByText(TEAM_TOOL)).toBeInTheDocument()
     expect(dialog.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeEnabled()
     expect(dialog.queryByRole("button", { name: STOP + "action" })).toBeNull()
   })

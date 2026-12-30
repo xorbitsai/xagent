@@ -24,8 +24,6 @@ import {
 } from "./runtime-inputs-form"
 import { SignedUploadsForm } from "./signed-uploads-form"
 
-export { isHttpMcpOAuthTransport }
-
 interface CustomMcpFormProps {
   mcpFormData: MCPServerFormData
   setMcpFormData: React.Dispatch<React.SetStateAction<MCPServerFormData>>

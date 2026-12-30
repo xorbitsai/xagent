@@ -1662,7 +1662,13 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
         if (url === "http://api.local/api/mcp/apps?location=remote") {
           return Promise.resolve({
             ok: true,
-            json: async () => [{ id: "granola", name: "Granola", description: "", icon: "", is_connected: true }],
+            json: async () => [{ ...mcpOauthApp(), is_connected: true, server_id: 43 }],
+          })
+        }
+        if (url.endsWith("/api/connectors/status")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ "mcp:43": { shared: false, is_owner: false, needs_config: false } }),
           })
         }
         if (url.includes("/api/mcp/apps?")) {

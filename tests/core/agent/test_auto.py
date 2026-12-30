@@ -30,6 +30,7 @@ from xagent.core.agent.language import (
 )
 from xagent.core.agent.pattern.auto.auto import DECISION_TOOL_NAME, _AutoChildRuntime
 from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
+from xagent.core.agent.visualization import VISUALIZATION_TOOL_NAME
 from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.model.chat.basic.router import RouterLLM
 from xagent.core.model.chat.cache_lifecycle import agent_cache_session
@@ -39,6 +40,7 @@ from xagent.core.model.chat.tool_protocol import (
     tool_protocol_error_response,
 )
 from xagent.core.model.chat.types import ChunkType, StreamChunk
+from xagent.core.tools.adapters.vibe.visualization_tool import ShowVisualizationTool
 
 
 def _without_turn_context(content: object) -> str:
@@ -1188,6 +1190,59 @@ async def test_auto_decision_prompt_exposes_execution_tool_names() -> None:
         "Available execution tool names: list_knowledge_bases, zhipu_web_search."
         in decision_prompt
     )
+
+
+@pytest.mark.asyncio
+async def test_auto_decision_prompt_guides_visualization_when_tool_available() -> None:
+    llm = FakeLLM(
+        [decision_tool_response("final_answer", "Text reply.", answer="done")]
+    )
+    context = ExecutionContext()
+    context.add_user_message("Show shifts filled per day for the last 7 days")
+    runtime = PatternRuntime(outbound_message_handler=lambda _payload: None)
+
+    result = await AutoPattern().run(
+        context=context,
+        tools=[ShowVisualizationTool()],
+        llm=llm,
+        runtime=runtime,
+    )
+
+    assert result["success"] is True
+    prompt = llm.calls[0]["messages"][-1]["content"]
+    assert f"Available execution tool names: {VISUALIZATION_TOOL_NAME}." in prompt
+    assert f"choose react so the agent can use {VISUALIZATION_TOOL_NAME}" in prompt
+    assert "grouped numeric series" in prompt
+    assert "per-day totals" in prompt
+    assert "in-chat bar chart" in prompt
+    assert "without the word 'chart'" in prompt
+    assert "already in the conversation" in prompt
+    assert "text-only" in prompt
+    assert "single total" in prompt
+    assert "fact-checking" in prompt
+    assert "never invent values" in prompt
+
+
+@pytest.mark.asyncio
+async def test_auto_decision_prompt_omits_visualization_rule_without_visible_tool() -> (
+    None
+):
+    llm = FakeLLM(
+        [decision_tool_response("final_answer", "Text reply.", answer="done")]
+    )
+    context = ExecutionContext()
+    context.add_user_message("Summarize the status")
+    result = await AutoPattern().run(
+        context=context,
+        tools=[FakeSearchTool()],
+        llm=llm,
+        runtime=PatternRuntime(outbound_message_handler=lambda _payload: None),
+    )
+
+    assert result["success"] is True
+    prompt = str(llm.calls[0]["messages"][-1]["content"])
+    assert VISUALIZATION_TOOL_NAME not in prompt
+    assert "bar chart" not in prompt
 
 
 @pytest.mark.asyncio

@@ -46,7 +46,7 @@ from ...runtime import (
     resolve_compact_llm,
     resolved_llm_metadata,
 )
-from ...visualization import VisualizationSpec
+from ...visualization import VISUALIZATION_TOOL_NAME, VisualizationSpec
 from ..base import (
     REQUIRED_TOOL_CALL_FAILURE_REASON,
     AgentPattern,
@@ -1349,6 +1349,19 @@ class AutoPattern(AgentPattern):
             if tool_count
             else "No execution tools are available to the downstream execution pattern."
         )
+        visualization_rule = (
+            "If the latest user request asks for an in-chat chart or data table, "
+            "or for a grouped numeric series by period or category (including "
+            "per-day totals) that implies an in-chat bar chart even without the "
+            "word 'chart', choose react so the agent can use "
+            f"{VISUALIZATION_TOOL_NAME}, even if the data is already in the "
+            "conversation. Respect text-only requests and requests for a single "
+            "total: do not choose react for this reason in those cases. Do not "
+            "override the fact-checking or evidence rules above, and never invent "
+            "values for a visualization. "
+            if VISUALIZATION_TOOL_NAME in tool_names
+            else ""
+        )
         available_actions = ", ".join(self._available_auto_actions())
         skill_rule = (
             "The system context lists available skills. Before choosing an "
@@ -1397,7 +1410,7 @@ class AutoPattern(AgentPattern):
             "tool, to pause for user input, or to wait for a user choice, choose "
             "react; do not choose final_answer merely to restate or paraphrase the "
             "requested tool action. "
-            f"{memory_rule}"
+            f"{memory_rule}{visualization_rule}"
             "A final answer means the latest user request is already complete and "
             "no tool or other work will happen after this routing decision. If the "
             "user-facing answer would describe a future tool action, ask the user "

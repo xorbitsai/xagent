@@ -36,7 +36,7 @@ from uuid import UUID
 
 import httpx
 import idna
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import String
@@ -96,7 +96,7 @@ from ..models.mcp_oauth import (
 )
 from ..models.public_mcp import PublicMCPApp
 from ..models.user import User
-from ..models.user_oauth import UserOAuth
+from ..models.user_oauth import COMPOSIO_TOKEN_TYPE, UserOAuth
 from ..services.connector_name_policy import (
     catalog_app_name_detail,
     folded_name_conflict_detail,
@@ -3503,11 +3503,18 @@ def _is_oauth_server_for_app(server: MCPServer, app: dict) -> bool:
     return bool(server_name and server_name in _catalog_app_keys(app))
 
 
-def _connected_oauth_server_for_app(
+def _connected_oauth_grant_for_app(
     app: dict,
     oauth_server_lookup: dict[str, list[MCPServer]],
     oauth_account_lookup: dict[str, object],
-) -> tuple[Optional[int], Optional[str]]:
+) -> tuple[Optional[int], Optional[str], object | None]:
+    """The connected server id, account address and the resolved ordinary grant.
+
+    The grant is the exact ``UserOAuth`` row the listing resolved, kept so a
+    caller that reports credential metadata reads the same row rather than
+    looking one up again. It never leaves the server: the listing exposes
+    only the derived backend name (below).
+    """
     oauth_account = next(
         (
             oauth_account_lookup[key]
@@ -3517,14 +3524,31 @@ def _connected_oauth_server_for_app(
         None,
     )
     if not oauth_account:
-        return None, None
+        return None, None, None
 
     server = _lookup_oauth_server_for_app(app, oauth_server_lookup)
     if not server:
-        return None, None
+        return None, None, None
 
     email = getattr(oauth_account, "email", None)
-    return cast(int, server.id), str(email) if email else None
+    return cast(int, server.id), str(email) if email else None, oauth_account
+
+
+def _connected_oauth_server_for_app(
+    app: dict,
+    oauth_server_lookup: dict[str, list[MCPServer]],
+    oauth_account_lookup: dict[str, object],
+) -> tuple[Optional[int], Optional[str]]:
+    """The connected server id and account address.
+
+    Long-standing two-tuple contract: callers (including tests) unpack exactly
+    these two values. Credential metadata goes through
+    ``_connected_oauth_grant_for_app`` instead.
+    """
+    server_id, connected_account, _grant = _connected_oauth_grant_for_app(
+        app, oauth_server_lookup, oauth_account_lookup
+    )
+    return server_id, connected_account
 
 
 def _build_oauth_account_lookup(oauth_accounts: list[object]) -> dict[str, object]:
@@ -4077,8 +4101,25 @@ def list_mcp_apps(
     if location in ["remote", "all"]:
         for app in library_apps:
             if app.get("auth_type") == "builtin_oauth":
-                server_id, connected_account = _connected_oauth_server_for_app(
-                    app, oauth_server_lookup, oauth_account_lookup
+                server_id, connected_account, connected_grant = (
+                    _connected_oauth_grant_for_app(
+                        app, oauth_server_lookup, oauth_account_lookup
+                    )
+                )
+                # Metadata about the exact grant the listing resolved: a
+                # Composio-backed grant's token is a Composio connected
+                # account id, not a provider token. Clients use it to route
+                # the builder's Gmail disconnect to the credential-only
+                # route; nothing secret or identifying is exposed.
+                credential_backend = (
+                    (
+                        "composio"
+                        if getattr(connected_grant, "token_type", None)
+                        == COMPOSIO_TOKEN_TYPE
+                        else "native"
+                    )
+                    if connected_grant is not None
+                    else None
                 )
                 app_shared_env = False
                 app_platform_env = False
@@ -4090,6 +4131,7 @@ def list_mcp_apps(
                     app, non_oauth_server_lookup
                 )
                 connected_account = None
+                credential_backend = None
                 # Resolve the shared row once and reuse it for all key-source flags.
                 shared_server = _shared_server_for_app(app, server_by_key)
                 if (
@@ -4182,6 +4224,8 @@ def list_mcp_apps(
 
                 if connected_account:
                     app_copy["connected_account"] = connected_account
+                if credential_backend is not None:
+                    app_copy["connected_credential_backend"] = credential_backend
 
             if status == "verified" and not app_copy["is_connected"]:
                 continue
@@ -4456,6 +4500,58 @@ def list_mcp_apps(
             )
 
     return results
+
+
+# --- The agent builder's Gmail-only operations ---------------------------------
+#
+# These two operations belong to the mounted MCP router, not the shared auth
+# router: the SaaS registry contract compares the complete core auth_router
+# route set against its own ownership list, so adding an auth route would fail
+# that reconciliation even though the route itself runs. The implementation
+# stays in ``api.auth`` (the launch/ticket and credential code it reuses), and
+# these are thin registrations of it: same ``get_current_user`` dependency, the
+# same signed ticket and the same callback path as every ordinary connect.
+# In the schema they stay hidden from the public API surface.
+
+
+@mcp_router.post("/apps/gmail/builder-login", include_in_schema=False)
+def start_builder_gmail_authorization(
+    request: Request,
+    payload: dict[str, Any] | None = Body(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Any:
+    """Start the agent builder's approved Gmail connect (google/gmail only).
+
+    ``payload`` is validated with the implementation's own model: the import
+    stays local (see the TYPE_CHECKING note above), and a malformed body still
+    answers 422 instead of reaching the launch code.
+    """
+    from fastapi.exceptions import RequestValidationError
+    from pydantic import ValidationError
+
+    from . import auth
+
+    try:
+        options = (
+            auth.BuilderGmailLaunchRequest.model_validate(payload)
+            if payload is not None
+            else None
+        )
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from None
+    return auth.start_builder_gmail_authorization(request, options, db, user)
+
+
+@mcp_router.delete("/apps/gmail/builder-credential", include_in_schema=False)
+def disconnect_builder_gmail_credential(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Drop only the caller's ordinary Composio Gmail credential."""
+    from . import auth
+
+    return auth.disconnect_builder_gmail_credential(db=db, user=user)
 
 
 @mcp_router.get("/servers", response_model=List[MCPServerResponse])

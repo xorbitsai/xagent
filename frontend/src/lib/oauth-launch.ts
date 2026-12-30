@@ -19,6 +19,11 @@ export function openOAuthAuthorizationPopup(options: {
   account?: string
   name: string
   features: string
+  // Set only by the agent builder's two Gmail entry points. It selects the
+  // dedicated google/gmail endpoint, which binds the connector server-side
+  // and mints the approved launch intent into the signed ticket. Every other
+  // caller, and every other app, keeps the ordinary authenticated POST.
+  builderGmail?: boolean
   onError?: () => void
 }): Window | null {
   const popup = window.open("about:blank", options.name, options.features)
@@ -27,21 +32,29 @@ export function openOAuthAuthorizationPopup(options: {
   // its old callback origin while the new authenticated POST is pending.
   callbackOrigins.delete(popup)
 
+  const builderGmail = options.builderGmail === true
+    && options.provider === "google" && options.appId === "gmail"
+  // The Gmail-only operations live on the mounted MCP router, not the shared
+  // auth router (whose route set the SaaS registry reconciles). The returned
+  // authorization_url is still the ordinary /api/auth/google/login ticket.
+  const loginPath = builderGmail
+    ? "/api/mcp/apps/gmail/builder-login"
+    : `/api/auth/${encodeURIComponent(options.provider)}/login`
+  const body = builderGmail
+    ? { redirect: window.location.origin }
+    : { app_id: options.appId, account: options.account, redirect: window.location.origin }
+
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), 30_000)
   void (async () => {
     try {
       const response = await apiRequest(
-        `${getApiUrl()}/api/auth/${encodeURIComponent(options.provider)}/login`,
+        `${getApiUrl()}${loginPath}`,
         {
           method: "POST",
           credentials: "include",
           headers: { "X-XAgent-OAuth-Launch-Version": "2", "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({
-            app_id: options.appId,
-            account: options.account,
-            redirect: window.location.origin,
-          }),
+          body: JSON.stringify(body),
           signal: controller.signal,
         },
       )

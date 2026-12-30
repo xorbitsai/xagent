@@ -16,6 +16,12 @@ export interface AppIntegration {
   server_id?: number
   transport?: string
   connected_account?: string
+  // Which backend issued the exact ordinary grant the listing resolved:
+  // "composio" means the stored access token is a Composio connected account
+  // id (no provider token), "native" means our own OAuth client issued it.
+  // Metadata only — no id or secret — used to route the builder's Gmail
+  // disconnect to the credential-only endpoint; absent when not connected.
+  connected_credential_backend?: "composio" | "native"
   // Persisted grant state of a builtin OAuth server row, carried over from
   // GET /api/mcp/servers. The /api/mcp/apps catalog does not send it.
   connection_status?: McpConnectionStatus | null

@@ -4057,6 +4057,48 @@ def test_scan_due_gmail_watch_renewals_filters_mismatch_before_limit(
         db.close()
 
 
+def test_scan_due_gmail_watch_renewals_skips_a_preceding_composio_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Composio grant ordered before the native one must not take the single
+    batch slot: renewal is native-only, so the following Bearer account still
+    has to be the one renewed."""
+    monkeypatch.setenv("XAGENT_GMAIL_WATCH_ENABLED", "true")
+    db = _direct_db_session()
+    try:
+        composio_user = _create_user(db, "gmail-renewal-composio-first-user")
+        native_user = _create_user(db, "gmail-renewal-native-second-user")
+        composio_oauth = _create_gmail_oauth(db, composio_user)
+        composio_oauth.token_type = "composio"
+        native_oauth = _create_gmail_oauth(db, native_user)
+        native_oauth.token_type = "Bearer"
+        db.commit()
+        _create_gmail_trigger(db, composio_user)
+        _create_gmail_trigger(db, native_user)
+        renewed_ids: list[int] = []
+
+        def record_renewal(_db, account, *, service_factory):
+            renewed_ids.append(int(account.id))
+            return object()
+
+        monkeypatch.setattr(
+            gmail_triggers,
+            "_renew_watch_for_account",
+            record_renewal,
+        )
+
+        renewed = scan_due_gmail_watch_renewals(
+            db,
+            now=datetime(2026, 6, 29, tzinfo=timezone.utc),
+            limit=1,
+        )
+
+        assert renewed == 1
+        assert renewed_ids == [int(native_oauth.id)]
+    finally:
+        db.close()
+
+
 def test_scan_due_gmail_watch_renewals_applies_batch_limit(
     monkeypatch: pytest.MonkeyPatch, per_mailbox_pubsub_env
 ) -> None:

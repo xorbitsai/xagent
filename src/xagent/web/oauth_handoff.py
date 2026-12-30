@@ -342,9 +342,19 @@ def redeem_handoff(
             options = auth.OAuthLaunchRequest.model_validate(resource.get("options"))
         except ValueError:
             reject()
+        # Signed by the entry that issued this handoff; an absent field is the
+        # ordinary flow, and only the exact provider/app pair may use it.
+        launch_intent = resource.get("launch_intent")
+        if launch_intent is not None and not isinstance(launch_intent, str):
+            reject()
         # The same web-start decision the entries make, taken in the region
-        # that actually starts the flow.
-        composio_app = composio_auth.composio_web_app(provider, options.app_id)
+        # that actually starts the flow, including the builder's signed intent.
+        builder_app = composio_auth.composio_builder_gmail_app(
+            provider, options.app_id, launch_intent
+        )
+        composio_app = builder_app or composio_auth.composio_web_app(
+            provider, options.app_id
+        )
         db_provider = (
             db.query(OAuthProvider)
             .filter(OAuthProvider.provider_name == provider)
@@ -374,7 +384,13 @@ def redeem_handoff(
             != served_origin
         ):
             reject()
-        if db_provider is not None:
+        if builder_app is not None:
+            # The dedicated Gmail entry names its own approved flow, so its
+            # confirmation may say Gmail even when a native google provider
+            # row exists. Every other Composio flow keeps the provider row's
+            # title exactly as before.
+            target = builder_app.label
+        elif db_provider is not None:
             target = str(db_provider.name)
         else:
             assert composio_app is not None

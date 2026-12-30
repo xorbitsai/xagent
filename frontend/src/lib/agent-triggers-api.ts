@@ -238,8 +238,11 @@ async function parseApiError(response: Response, fallback: string): Promise<Erro
 }
 
 export async function listGmailAccounts(): Promise<GmailAccount[]> {
+  // Gmail triggers run on Google's own API; purpose=gmail_trigger keeps a
+  // Composio-backed Gmail grant (whose token is a Composio account id) out
+  // of the choices. Other cloud-account callers keep the plain provider query.
   const response = await apiRequest(
-    `${getApiUrl()}/api/cloud/accounts?provider=gmail`,
+    `${getApiUrl()}/api/cloud/accounts?provider=gmail&purpose=gmail_trigger`,
   )
   if (!response.ok) {
     throw await parseApiError(response, "Failed to load Gmail accounts")

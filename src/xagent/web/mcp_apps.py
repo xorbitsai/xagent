@@ -24,7 +24,12 @@ from .builtin_mcp_registry import (
     _persisted_builtin_provenance_matches,
     get_builtin_execution_fields_and_optional_scopes,
 )
-from .composio_apps import normalize_oauth_grant_key
+from .composio_apps import (
+    GMAIL_APP_ID,
+    GOOGLE_PROVIDER,
+    composio_app,
+    normalize_oauth_grant_key,
+)
 from .connect_cards import CONNECT_CARDS
 from .models.public_mcp import PublicMCPApp
 from .oauth_account_hosts import get_oauth_account_host
@@ -223,6 +228,17 @@ def requires_app_scoped_oauth_grant(app_or_id: object) -> bool:
     """
     app_id = _oauth_policy_app_id(app_or_id)
     normalized_app_id = _normalize_oauth_grant_key(app_id)
+    # Gmail's approved web connect stores a Composio-backed grant under the
+    # app key, while a bare Google sign-in grant holds no Gmail token at all,
+    # so only within that flow may the bare provider key not stand in for
+    # Gmail. With the Gmail backend switch off the web connect is native, so
+    # the native (bare google) grant is the real connection and must keep
+    # being selected; with Google's restricted scopes allowed the native web
+    # flow exists again for the same reason.
+    if normalized_app_id == GMAIL_APP_ID:
+        if get_google_restricted_scopes():
+            return False
+        return composio_app(GOOGLE_PROVIDER, GMAIL_APP_ID) is not None
     if normalized_app_id not in APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT:
         return False
 
@@ -248,8 +264,9 @@ def restrict_to_app_scoped_oauth_grant(
     """Narrow OAuth provider/grant candidates to app-scoped ones where required.
 
     ``candidates`` is typically ``(provider_name, app_id)`` or a list of
-    ``UserOAuth.provider`` values to try. For an app in
-    ``APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT``, only the candidate matching
+    ``UserOAuth.provider`` values to try. For an app that
+    ``requires_app_scoped_oauth_grant`` accepts (the static set, plus Gmail
+    while Composio is its only web flow), only the candidate matching
     ``app_id`` (normalized) survives — a bare provider-level grant is dropped.
     For every other app, candidates pass through unchanged (deduped, order
     preserved). Candidates are returned in their original casing/whitespace:
@@ -278,9 +295,9 @@ def oauth_grant_keys_rejected_by_app_scope(
     A persisted grant under one of these keys is a connection the user made
     that no longer counts for this app: reconnecting the app (which stores an
     app-scoped grant) fixes it, so callers report that instead of "no grant".
-    Empty wherever the policy narrows nothing: an app outside
-    ``APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT``, an operator-owned ``word`` row,
-    or an app whose provider key is its own app_id.
+    Empty wherever the policy narrows nothing: an app
+    ``requires_app_scoped_oauth_grant`` rejects, an operator-owned ``word``
+    row, or an app whose provider key is its own app_id.
     """
     deduped = list(dict.fromkeys(c for c in candidates if isinstance(c, str) and c))
     accepted = set(restrict_to_app_scoped_oauth_grant(app_or_id, deduped))

@@ -43,6 +43,46 @@ describe("OAuth navigation launch", () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it("posts the builder Gmail connect to the MCP entry and keeps the ordinary ticket GET", async () => {
+    const popup = { closed: false, close: vi.fn(), location: { replace: vi.fn() } }
+    vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    apiRequestMock.mockResolvedValue(response({
+      authorization_url: "/api/auth/google/login?ticket=builder-proof",
+      callback_origin: "https://callback.example",
+    }))
+    expect(openOAuthAuthorizationPopup({
+      ...options, provider: "google", appId: "gmail", builderGmail: true,
+    })).toBe(popup)
+    // The Gmail-only operation lives on the mounted MCP router; the caller
+    // supplies no connector, account or backend, only the return origin.
+    expect(apiRequestMock).toHaveBeenCalledWith("https://api.example/api/mcp/apps/gmail/builder-login", expect.objectContaining({
+      method: "POST", headers: { "X-XAgent-OAuth-Launch-Version": "2", "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ redirect: window.location.origin }),
+      signal: expect.any(AbortSignal),
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+    // Same popup destination rule as every other app: the ordinary, signed
+    // ticket GET — never the MCP launch path itself.
+    expect(popup.location.replace).toHaveBeenCalledWith("https://api.example/api/auth/google/login?ticket=builder-proof")
+  })
+
+  it("rejects a builder navigation that is not the ordinary ticket GET", async () => {
+    const popup = { closed: false, close: vi.fn(), location: { replace: vi.fn() } }
+    vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    apiRequestMock.mockResolvedValue(response({
+      authorization_url: "/api/mcp/apps/gmail/builder-login?ticket=proof",
+      callback_origin: "https://callback.example",
+    }))
+    const onError = vi.fn()
+    openOAuthAuthorizationPopup({
+      ...options, provider: "google", appId: "gmail", builderGmail: true, onError,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(popup.location.replace).not.toHaveBeenCalled()
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(onError).toHaveBeenCalledOnce()
+  })
+
   it("makes no credential request when popups are blocked", () => {
     vi.spyOn(window, "open").mockReturnValue(null)
     expect(openOAuthAuthorizationPopup(options)).toBeNull()

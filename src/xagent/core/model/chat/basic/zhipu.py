@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, TypeGuard, Union
 
 import httpx
 
@@ -44,6 +44,16 @@ def _close_stream_response(stream: Any) -> None:
         logger.debug("Closing Zhipu stream response failed (%s)", type(exc).__name__)
 
 
+def _is_stream_index(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _zhipu_tool_call_has_payload(func: Any) -> bool:
+    if not isinstance(func, dict):
+        return False
+    return bool(func.get("name") or func.get("arguments"))
+
+
 def _zhipu_stream_tool_calls(
     accumulated_tool_calls: Dict[str, Dict],
 ) -> List[Dict[str, Any]]:
@@ -59,7 +69,7 @@ def _zhipu_stream_tool_calls(
             "function": function_payload,
         }
         index = tool_call.get("index")
-        if isinstance(index, int):
+        if _is_stream_index(index):
             item["index"] = index
         tool_calls_list.append(item)
     return tool_calls_list
@@ -568,7 +578,7 @@ class ZhipuLLM(BaseLLM):
                                             "id": getattr(tool_call, "id", None),
                                         }
                                         index = getattr(tool_call, "index", None)
-                                        if isinstance(index, int):
+                                        if _is_stream_index(index):
                                             tool_call_dict["index"] = index
 
                                         if hasattr(tool_call, "function"):
@@ -707,9 +717,10 @@ class ZhipuLLM(BaseLLM):
                             for tool_call in delta["tool_calls"]:
                                 tool_id = tool_call.get("id")
                                 index = tool_call.get("index")
+                                func = tool_call.get("function")
 
                                 # Initialize tool call if not exists
-                                if not tool_id and isinstance(index, int):
+                                if not tool_id and _is_stream_index(index):
                                     for (
                                         existing_id,
                                         existing_tool_call,
@@ -717,13 +728,24 @@ class ZhipuLLM(BaseLLM):
                                         if existing_tool_call.get("index") == index:
                                             tool_id = existing_id
                                             break
-                                if not tool_id and len(accumulated_tool_calls) == 1:
+                                if (
+                                    not tool_id
+                                    and not _is_stream_index(index)
+                                    and len(accumulated_tool_calls) == 1
+                                ):
                                     tool_id = next(iter(accumulated_tool_calls.keys()))
+                                if not tool_id and _is_stream_index(index):
+                                    if not _zhipu_tool_call_has_payload(func):
+                                        continue
+                                    synthetic_id = f"tool_call_{index}"
+                                    if synthetic_id in accumulated_tool_calls:
+                                        synthetic_id = f"call_{uuid.uuid4().hex}"
+                                    tool_id = synthetic_id
                                 if tool_id and tool_id not in accumulated_tool_calls:
                                     accumulated_tool_calls[tool_id] = {
                                         "id": tool_id,
                                         "index": index
-                                        if isinstance(index, int)
+                                        if _is_stream_index(index)
                                         else None,
                                         "name": "",
                                         "arguments": "",
@@ -732,7 +754,6 @@ class ZhipuLLM(BaseLLM):
                                 # Update tool call info
                                 if tool_id:
                                     saw_tool_call_delta = True
-                                    func = tool_call.get("function")
                                     if func:
                                         if func.get("name"):
                                             accumulated_tool_calls[tool_id]["name"] = (
@@ -742,7 +763,7 @@ class ZhipuLLM(BaseLLM):
                                             accumulated_tool_calls[tool_id][
                                                 "arguments"
                                             ] += func["arguments"]
-                                    if isinstance(index, int):
+                                    if _is_stream_index(index):
                                         accumulated_tool_calls[tool_id]["index"] = index
 
                             if saw_tool_call_delta:

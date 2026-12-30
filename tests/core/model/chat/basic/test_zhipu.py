@@ -658,3 +658,302 @@ async def test_chat_and_stream_preserve_the_same_complete_tool_batch():
         {"call_index": 0, "reason": "invalid_json"}
     ]
     assert observe_tool_call_batch(llm, streamed, tools) == expected
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_distinct_index_when_second_call_omits_id():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", '{"city":"', "call_1")]),
+        event([call(1, "clock", '{"tz":"', None)]),
+        event([call(0, None, 'Pokhara"}', None), call(1, None, 'UTC"}', "")]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    assert chunks[-1].tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": '{"city":"Pokhara"}'},
+        },
+        {
+            "id": "tool_call_1",
+            "type": "function",
+            "index": 1,
+            "function": {"name": "clock", "arguments": '{"tz":"UTC"}'},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_first_call_without_id_and_skips_empty_placeholder():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", '{"city":"', "")]),
+        event([call(1, None, None, None)]),
+        event([call(0, None, 'Paris"}', None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    tool_chunks = [chunk for chunk in chunks if chunk.type == ChunkType.TOOL_CALL]
+    assert len(tool_chunks) == 3
+    assert tool_chunks[-1].tool_calls == [
+        {
+            "id": "tool_call_0",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": '{"city":"Paris"}'},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_avoids_synthetic_id_collision_with_existing_call():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", "{}", "tool_call_1")]),
+        event([call(1, "clock", "{}", None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    final_calls = chunks[-1].tool_calls
+    assert len(final_calls) == 2
+    assert final_calls[0]["id"] == "tool_call_1"
+    assert final_calls[0]["function"] == {"name": "weather", "arguments": "{}"}
+    assert final_calls[1]["id"] != "tool_call_1"
+    assert final_calls[1]["index"] == 1
+    assert final_calls[1]["function"] == {"name": "clock", "arguments": "{}"}
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_index_none_single_call_fallback():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", '{"city":"', "call_1")]),
+        event([call(None, None, 'Oslo"}', None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    assert chunks[-1].tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": '{"city":"Oslo"}'},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_ignores_bool_index_for_distinct_call_matching():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", "{}", "call_1")]),
+        event([call(False, None, '{"extra":1}', None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    # With index=False ignored as a non-int index, it still falls back to the
+    # sole call rather than matching index=0 via bool-as-int equality; and when
+    # a second call exists at index=1, a bool index must not match either one.
+    assert chunks[-1].tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": '{}{"extra":1}'},
+        }
+    ]
+
+    client.chat.completions.create.return_value = [
+        event([call(0, "weather", "{}", "call_1"), call(1, "clock", "{}", "call_2")]),
+        event([call(False, None, '{"extra":1}', None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    assert chunks[-1].tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": "{}"},
+        },
+        {
+            "id": "call_2",
+            "type": "function",
+            "index": 1,
+            "function": {"name": "clock", "arguments": "{}"},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_separates_distinct_index_when_first_call_has_no_index():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    client = MagicMock()
+    llm._client = client
+
+    def call(index, name, arguments, call_id=None):
+        return SimpleNamespace(
+            id=call_id,
+            index=index,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    def event(calls, finish_reason=None):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    client.chat.completions.create.return_value = [
+        event([call(None, "weather", "{}", "call_1")]),
+        event([call(1, "clock", "{}", None)]),
+        event(None, "tool_calls"),
+    ]
+
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    assert chunks[-1].tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "weather", "arguments": "{}"},
+        },
+        {
+            "id": "tool_call_1",
+            "type": "function",
+            "index": 1,
+            "function": {"name": "clock", "arguments": "{}"},
+        },
+    ]

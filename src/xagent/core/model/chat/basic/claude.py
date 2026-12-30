@@ -340,7 +340,15 @@ class ClaudeLLM(BaseLLM):
         # and cannot leak into the Anthropic request. Switching any branch
         # here to copy ``msg`` wholesale would reopen that leak.
         anthropic_messages: List[Dict[str, Any]] = []
+        pending_tool_results: List[Dict[str, Any]] = []
         system_message = None
+
+        def flush_tool_results() -> None:
+            if pending_tool_results:
+                anthropic_messages.append(
+                    {"role": "user", "content": list(pending_tool_results)}
+                )
+                pending_tool_results.clear()
 
         for msg in messages:
             role = msg.get("role")
@@ -360,12 +368,9 @@ class ClaudeLLM(BaseLLM):
                 continue
 
             if role == "tool":
-                tool_result: Dict[str, Any] = {
-                    "type": "tool_result",
-                    "tool_use_id": str(msg.get("tool_call_id") or ""),
-                    "content": str(content or ""),
-                }
-                if not tool_result["tool_use_id"]:
+                tool_use_id = str(msg.get("tool_call_id") or "")
+                if not tool_use_id:
+                    flush_tool_results()
                     anthropic_messages.append(
                         {
                             "role": "user",
@@ -373,13 +378,16 @@ class ClaudeLLM(BaseLLM):
                         }
                     )
                 else:
-                    anthropic_messages.append(
+                    pending_tool_results.append(
                         {
-                            "role": "user",
-                            "content": [tool_result],
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": str(content or ""),
                         }
                     )
                 continue
+
+            flush_tool_results()
 
             # Convert roles (Anthropic uses "user" and "assistant")
             anthropic_role = "user" if role == "user" else "assistant"
@@ -463,6 +471,7 @@ class ClaudeLLM(BaseLLM):
                     }
                 )
 
+        flush_tool_results()
         return system_message, anthropic_messages
 
     def _convert_openai_tool_calls_to_anthropic_blocks(

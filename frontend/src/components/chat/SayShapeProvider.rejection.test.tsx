@@ -1,7 +1,7 @@
 import React from "react"
 import { cleanup, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import weeklyFixture from "../../../../tests/fixtures/visualization/weekly.json"
+import weeklyFixture from "../../../tests/fixtures/visualization/weekly.json"
 import { parseVisualization } from "@/lib/visualization"
 
 vi.mock("./SayShapeRenderer", () => {

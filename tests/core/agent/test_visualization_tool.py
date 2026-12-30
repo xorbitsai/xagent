@@ -17,7 +17,7 @@ from xagent.core.agent.visualization import (
 from xagent.core.guardrails.output import BLOCKED_OUTPUT, OutputDecision
 from xagent.core.tools.adapters.vibe.visualization_tool import ShowVisualizationTool
 
-WEEKLY = Path(__file__).parents[2] / "fixtures/visualization/weekly.json"
+WEEKLY = Path(__file__).parents[3] / "frontend/tests/fixtures/visualization/weekly.json"
 FIELDS = ("title", "columns", "rows", "views")
 BAR = {"type": "bar", "x": "date", "y": "filled"}
 TABLE = {"type": "table"}

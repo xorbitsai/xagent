@@ -16,12 +16,16 @@ from xagent.core.agent.visualization import (
 )
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "visualization"
+WEEKLY = (
+    Path(__file__).resolve().parents[3]
+    / "frontend/tests/fixtures/visualization/weekly.json"
+)
 MAX_PAYLOAD_BYTES = 32 * 1024
 
 
 @pytest.fixture
 def weekly() -> dict[str, Any]:
-    return json.loads((FIXTURES_DIR / "weekly.json").read_text(encoding="utf-8"))
+    return json.loads(WEEKLY.read_text(encoding="utf-8"))
 
 
 def test_fixture_and_schema_snapshot(weekly: dict[str, Any]) -> None:

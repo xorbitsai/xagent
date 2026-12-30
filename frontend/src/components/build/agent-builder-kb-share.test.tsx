@@ -107,8 +107,8 @@ vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
 vi.mock("@/components/mcp/connect-mcp-dialog", () => ({
-  ConnectMcpDialog: ({ open }: { open: boolean }) => (
-    <output data-testid="connect-mcp-dialog">{String(open)}</output>
+  ConnectMcpDialog: ({ open, teamAgent }: { open: boolean; teamAgent: boolean }) => (
+    <output data-testid="connect-mcp-dialog" data-team={String(teamAgent)}>{String(open)}</output>
   ),
 }))
 vi.mock("@/components/chat/FileMentionDropdown", () => ({ FileMentionDropdown: () => null }))
@@ -214,7 +214,7 @@ function agentResponse() {
 // Routes every apiRequest call by URL. /api/agents/5 is used for both the
 // mount-time GET and the save PUT, and both return the same agent shape, so
 // the request method doesn't need to be inspected here.
-function installApi() {
+function installApi(teamId: number | null = null) {
   apiRequestMock.mockImplementation((url: string) => {
     if (url.endsWith("/api/kb/collections"))
       return Promise.resolve(new Response(JSON.stringify({ collections: [] }), { status: 200 }))
@@ -249,7 +249,7 @@ function installApi() {
       )
 
     if (url.endsWith(`/api/agents/${AGENT_ID}`))
-      return Promise.resolve(new Response(JSON.stringify(agentResponse()), { status: 200 }))
+      return Promise.resolve(new Response(JSON.stringify({ ...agentResponse(), team_id: teamId }), { status: 200 }))
 
     return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }))
   })
@@ -270,6 +270,17 @@ describe("AgentBuilder KB-promotion 202 handling", () => {
 
   afterEach(() => cleanup())
 
+  it("preserves the saved team's selection until an ownership change is saved", async () => {
+    installApi(42)
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await waitFor(() => expect(screen.getByPlaceholderText("builds.configForm.name.placeholder")).toHaveValue("Some Agent"))
+    const ownership = document.querySelector("select") as HTMLSelectElement
+    expect(ownership.value).toBe("team")
+    fireEvent.change(ownership, { target: { value: "personal" } })
+    expect(ownership.value).toBe("personal")
+    expect(screen.getByTestId("connect-mcp-dialog")).toHaveAttribute("data-team", "true")
+  })
+
   it("surfaces an error and does not re-attempt agent promotion when the KB 202 body is not a valid job", async () => {
     render(<AgentBuilder agentId={AGENT_ID} />)
 
@@ -285,7 +296,9 @@ describe("AgentBuilder KB-promotion 202 handling", () => {
     // Only the ownership select exists until ownership === "team".
     const ownershipSelect = document.querySelector("select") as HTMLSelectElement
     expect(ownershipSelect).not.toBeNull()
+    expect(screen.getByTestId("connect-mcp-dialog")).toHaveAttribute("data-team", "false")
     fireEvent.change(ownershipSelect, { target: { value: "team" } })
+    expect(screen.getByTestId("connect-mcp-dialog")).toHaveAttribute("data-team", "true")
 
     const updateButton = await screen.findByRole("button", {
       name: "builds.editor.header.update",

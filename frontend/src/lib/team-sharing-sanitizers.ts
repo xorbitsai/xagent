@@ -63,6 +63,7 @@ export interface ConnectorStatusEntry {
    * callers read as "not stated" rather than "not allowed".
    */
   can_unshare?: boolean
+  personal_app_id?: string
 }
 
 export const sanitizeConnectorStatusEntry = (value: unknown): ConnectorStatusEntry | null => {
@@ -80,6 +81,9 @@ export const sanitizeConnectorStatusEntry = (value: unknown): ConnectorStatusEnt
     needs_config: value.needs_config,
   }
   if (typeof value.can_unshare === "boolean") entry.can_unshare = value.can_unshare
+  if (typeof value.personal_app_id === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(value.personal_app_id)) {
+    entry.personal_app_id = value.personal_app_id
+  }
   return entry
 }
 

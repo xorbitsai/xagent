@@ -3870,6 +3870,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       {!readOnly && !loadingAgent && (
         <ConnectMcpDialog
           open={isConnectMcpOpen}
+          teamAgent={originalData?.team_id != null || ownership === "team"}
           onOpenChange={setIsConnectMcpOpen}
           selectedMcpServers={selectedMcpServers}
           onConnectSelected={(selectedApps) => {

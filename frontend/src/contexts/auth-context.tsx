@@ -20,6 +20,8 @@ type TeamRole = "admin" | "member" | null
 interface AuthContextType {
   user: AuthCacheUser | null; isAuthenticated: boolean; token: string | null; refreshToken: string | null
   session: AuthSessionSnapshot; isLoading: boolean; inTeam: boolean; teamRole: TeamRole
+  // Only a completed 404 for this session establishes the standalone/no-team case.
+  teamNotFound: boolean
   login: (username: string, password: string) => Promise<boolean>
   logout: () => Promise<boolean>
   checkAuth: () => Promise<boolean>
@@ -29,7 +31,7 @@ const EMPTY_SESSION: AuthSessionSnapshot = { sessionId: null, credentialRevision
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 const ANONYMOUS_AUTH_CONTEXT: AuthContextType = {
   user: null, isAuthenticated: false, token: null, refreshToken: null, session: EMPTY_SESSION,
-  isLoading: false, inTeam: false, teamRole: null,
+  isLoading: false, inTeam: false, teamRole: null, teamNotFound: false,
   login: async () => false, logout: async () => false, checkAuth: async () => false, refreshAccessToken: async () => false,
 }
 const AUTH_REFRESH_UNAVAILABLE_TOAST_ID = "auth-refresh-unavailable"
@@ -49,8 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [projection, setProjection] = useState<AuthSessionProjection | null>(() => currentProjection())
   const [isLoading, setIsLoading] = useState(true)
   const [lastCheck, setLastCheck] = useState<{ key: string | null; at: number }>({ key: null, at: 0 })
-  const [inTeam, setInTeam] = useState(false)
-  const [teamRole, setTeamRole] = useState<TeamRole>(null)
+  const [membership, setMembership] = useState<{ token: string; role: TeamRole } | null>(null)
   const mountedRef = useRef(true)
   const initializationRef = useRef(0)
   const operationRef = useRef(0)
@@ -59,6 +60,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const session = projection?.snapshot ?? EMPTY_SESSION
   const user = projection?.cache.user ?? null
   const token = session.accessToken
+  const teamRole = membership?.token === token ? membership.role : null
+  const inTeam = teamRole !== null
+  const teamNotFound = membership?.token === token && membership.role === null
   const refreshToken = session.refreshToken
 
   useEffect(() => {
@@ -80,15 +84,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { window.removeEventListener(AUTH_TOKEN_UPDATED_EVENT, handler); window.removeEventListener("storage", handler) }
   }, [sync])
   useEffect(() => {
-    setInTeam(false); setTeamRole(null)
+    setMembership(null)
     if (!token) return
     let active = true
     void (async () => {
       try {
         const response = await apiRequest(`${getApiUrl()}/api/teams/my-team`)
-        if (!active || !response.ok) return
+        if (!active) return
+        if (response.status === 404) setMembership({ token, role: null })
+        if (!response.ok) return
         const team = await response.json()
-        if (active) { setInTeam(true); setTeamRole(team?.team_role === "admin" ? "admin" : "member") }
+        if (active) setMembership({ token, role: team?.team_role === "admin" ? "admin" : "member" })
       } catch { /* no team context */ }
     })()
     return () => { active = false }
@@ -222,7 +228,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return false
   }, [projection, t])
   refreshRef.current = refreshAccessToken
-  return <AuthContext.Provider value={{ user, isAuthenticated: Boolean(user && token), token, refreshToken, session, isLoading, inTeam, teamRole, login, logout, checkAuth, refreshAccessToken }}>{children}<IdleSessionManager sessionId={session.sessionId} onSignOut={logout} /></AuthContext.Provider>
+  return <AuthContext.Provider value={{ user, isAuthenticated: Boolean(user && token), token, refreshToken, session, isLoading, inTeam, teamRole, teamNotFound, login, logout, checkAuth, refreshAccessToken }}>{children}<IdleSessionManager sessionId={session.sessionId} onSignOut={logout} /></AuthContext.Provider>
 }
 /** Provides a stable anonymous projection for public routes without reading browser auth state. */
 export function AnonymousAuthProvider({ children }: { children: ReactNode }) {

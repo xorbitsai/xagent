@@ -303,31 +303,45 @@ def _resolve_date_bound(value: str, today: date) -> date | None:
         return None
 
 
-def _pre_creation_range_notes(
+_PROPERTY_CREATION_UNAVAILABLE_NOTE = (
+    "GA4 property creation date unavailable, so baseline coverage unverified; "
+    "do not assert a like-for-like comparison."
+)
+
+
+def _baseline_coverage(
     date_ranges: list[dict[str, Any]], property_resource: dict[str, Any]
-) -> list[str]:
-    """Notes for date_ranges that start before the property existed. GA4
-    returns no data for days before a property was created, so such a range
-    is a partial (or empty) baseline, and a period-over-period change against
-    it overstates growth."""
+) -> tuple[list[str | None], list[str]]:
+    """Per-range baseline coverage statuses (aligned with date_ranges) and
+    notes. GA4 returns no data for days before a property was created, so
+    such a range is a partial (or empty) baseline, and a period-over-period
+    change against it overstates growth. Status is "unknown" when the
+    property creation date is unavailable, "before_creation" when the range
+    ends before creation, "partial" when it starts before creation, or None
+    when there is no known issue (never "complete": late tracking can still
+    leave gaps after creation)."""
     created = _property_create_date(property_resource)
     if created is None:
-        return []
+        return ["unknown"] * len(date_ranges), [_PROPERTY_CREATION_UNAVAILABLE_NOTE]
     today = _property_today(property_resource)
+    statuses: list[str | None] = []
     notes: list[str] = []
     for i, date_range in enumerate(date_ranges):
         name = date_range.get("name") or f"range {i + 1}"
         start = _resolve_date_bound(str(date_range.get("start_date", "")), today)
         end = _resolve_date_bound(str(date_range.get("end_date", "")), today)
         if start is None or start >= created:
+            statuses.append(None)
             continue
         if end is not None and end < created:
+            statuses.append("before_creation")
             notes.append(
                 f'date_range "{name}" ends before this property was created '
                 f"on {created.isoformat()}, so GA4 has no data for any of it; "
                 "its zero or missing values are not real measurements."
             )
         else:
+            statuses.append("partial")
             notes.append(
                 f'date_range "{name}" starts on {start.isoformat()}, before '
                 f"this property was created on {created.isoformat()}; GA4 "
@@ -342,7 +356,7 @@ def _pre_creation_range_notes(
             "the tag or the events being measured went live later, the "
             "baseline is partial from that later day too."
         )
-    return notes
+    return statuses, notes
 
 
 # Dimensions that keep the URL query string (UTM tags, gclid, ...): one page
@@ -423,8 +437,9 @@ _NO_ROWS_CAUSES = (
     "is not tracked on this property (for example ecommerce/purchase events "
     "were never set up), the filters excluded everything, the property had "
     "no data then, or the true value was zero. Tell the user no data was "
-    "returned and that tracking may be missing; to check whether an event is "
-    "tracked at all, query eventCount by eventName over a wider range."
+    "returned and that tracking may be missing; tracking is unverified, not "
+    "necessarily disabled. To check whether an event is tracked at all, "
+    "query eventCount by eventName over a wider range."
 )
 
 _EMPTY_RESULT_NOTE = "GA4 returned no rows for this query. " + _NO_ROWS_CAUSES
@@ -641,6 +656,20 @@ def google_analytics_run_report(
     or one of several date_ranges, that returned no rows (which cannot be
     read as a confirmed zero).
 
+    "baseline_status", when present, is a list aligned with date_ranges in
+    the same order: "partial" (the range starts before property creation),
+    "before_creation" (the range ends before creation), or "unknown" (the
+    property creation date could not be read, so baseline coverage is
+    unverified and must not be treated as a like-for-like comparison).
+    Unaffected ranges are null, and the field is omitted when there are no
+    coverage issues or on later pages; no range is labeled complete because
+    tracking can start later than property creation.
+
+    When the entire first page is empty, data_status is "no_data" and
+    tracking_verified is false (tracking is unverified, not necessarily
+    disabled). These fields are omitted for real zero rows, paginated
+    empty pages, and partially missing multi-range results.
+
     Pagination fields distinguish an incomplete GA4 page from local output
     trimming. When output_truncated is true and next_offset is present,
     continue there because the retained rows are a prefix of the API page. If
@@ -769,13 +798,19 @@ def google_analytics_run_report(
                 f"date_ranges {detail} overlap (share at least one day) -- "
                 "a period comparison should use non-overlapping date_ranges."
             )
-        notes.extend(_pre_creation_range_notes(date_ranges, property_resource))
+        baseline_statuses: list[str | None] | None = None
+        if offset == 0:
+            baseline_statuses, baseline_notes = _baseline_coverage(
+                date_ranges, property_resource
+            )
+            notes.extend(baseline_notes)
         query_string_note = _query_string_dimension_note(dimensions or [])
         if query_string_note:
             notes.append(query_string_note)
         # Only the first page can tell "nothing matched": an empty page past
         # the end of a non-empty result is ordinary pagination.
-        if offset == 0 and api_returned_count == 0 and row_count == 0:
+        empty_first_page = offset == 0 and api_returned_count == 0 and row_count == 0
+        if empty_first_page:
             notes.append(_EMPTY_RESULT_NOTE)
         elif offset == 0 and not has_more and len(date_ranges) > 1:
             missing_range_note = _missing_date_range_note(
@@ -787,6 +822,13 @@ def google_analytics_run_report(
         property_create_date = _property_create_date(property_resource)
         if property_create_date is not None:
             extra_kwargs["property_create_date"] = property_create_date.isoformat()
+        if baseline_statuses is not None and any(
+            status is not None for status in baseline_statuses
+        ):
+            extra_kwargs["baseline_status"] = baseline_statuses
+        if empty_first_page:
+            extra_kwargs["data_status"] = "no_data"
+            extra_kwargs["tracking_verified"] = False
         if notes:
             # Prepended (not appended) so it isn't the first thing an
             # output-length truncation cuts off a large report's response.

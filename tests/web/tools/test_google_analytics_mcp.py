@@ -33,6 +33,8 @@ _ONE_ROW_REPORT = {
     "rowCount": 1,
 }
 
+_EARLY_PROPERTY = {"createTime": "2020-01-01T00:00:00Z", "timeZone": "UTC"}
+
 
 @pytest.fixture(autouse=True)
 def _credentials(monkeypatch):
@@ -373,6 +375,7 @@ def test_run_report_builds_body_and_returns_rows(monkeypatch):
     mock_request = Mock(
         return_value=MockResponse(
             json_data={
+                "createTime": "2020-01-01T00:00:00Z",
                 "dimensionHeaders": [
                     {"name": "sessionDefaultChannelGroup"},
                     {"name": "dateRange"},
@@ -528,7 +531,9 @@ def test_run_report_flags_note_when_a_date_range_ends_today(monkeypatch):
 
 
 def test_run_report_omits_note_when_no_date_range_ends_today(monkeypatch):
-    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
+    mock_request = _route_requests(
+        property_resource=_EARLY_PROPERTY, report=_ONE_ROW_REPORT
+    )
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -541,6 +546,7 @@ def test_run_report_omits_note_when_no_date_range_ends_today(monkeypatch):
 
     assert result["status"] == "success"
     assert "note" not in result
+    assert "baseline_status" not in result
 
 
 def test_run_report_flags_note_when_compared_date_ranges_have_unequal_length(
@@ -641,7 +647,9 @@ def test_run_report_omits_length_note_when_compared_date_ranges_match(monkeypatc
     """Also covers the overlap check via the same fixture: "yesterday" and
     "8daysAgo" are adjacent, distinct days, so this correct back-to-back
     pairing must not false-positive into an overlap note either."""
-    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
+    mock_request = _route_requests(
+        property_resource=_EARLY_PROPERTY, report=_ONE_ROW_REPORT
+    )
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -665,6 +673,7 @@ def test_run_report_omits_length_note_when_compared_date_ranges_match(monkeypatc
 
     assert result["status"] == "success"
     assert "note" not in result
+    assert "baseline_status" not in result
 
 
 def test_run_report_omits_length_note_when_a_bound_is_unrecognized(monkeypatch):
@@ -673,7 +682,9 @@ def test_run_report_omits_length_note_when_a_bound_is_unrecognized(monkeypatch):
     knowing "today"'s actual date -- it must not be false-compared against
     the first range's real 7-day span (which, if it were, would report a
     mismatch here since the two clearly differ in practice)."""
-    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
+    mock_request = _route_requests(
+        property_resource=_EARLY_PROPERTY, report=_ONE_ROW_REPORT
+    )
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -689,6 +700,7 @@ def test_run_report_omits_length_note_when_a_bound_is_unrecognized(monkeypatch):
 
     assert result["status"] == "success"
     assert "note" not in result
+    assert "baseline_status" not in result
 
 
 @pytest.mark.parametrize(
@@ -1299,6 +1311,7 @@ def test_run_report_flags_range_that_starts_before_property_creation(monkeypatch
 
     assert result["status"] == "success"
     assert result["property_create_date"] == "2026-06-02"
+    assert result["baseline_status"] == [None, "partial"]
     assert 'date_range "Q2" starts on 2026-04-01' in result["note"]
     assert "created on 2026-06-02" in result["note"]
     assert "partly covered" in result["note"]
@@ -1331,6 +1344,7 @@ def test_run_report_skips_creation_note_from_the_creation_day_on(monkeypatch):
     assert result["status"] == "success"
     assert result["property_create_date"] == "2026-06-02"
     assert "note" not in result
+    assert "baseline_status" not in result
 
 
 def test_run_report_flags_range_that_ends_before_property_creation(monkeypatch):
@@ -1353,6 +1367,34 @@ def test_run_report_flags_range_that_ends_before_property_creation(monkeypatch):
     assert (
         'date_range "range 1" ends before this property was created' in (result["note"])
     )
+    assert result["baseline_status"] == ["before_creation"]
+
+
+def test_run_report_reports_baseline_status_per_range_in_input_order(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(
+            property_resource={"createTime": "2026-06-01T00:00:00Z", "timeZone": "UTC"},
+            report=_two_range_report(["Q3", "Q2", "Q1"]),
+        ),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30", "name": "Q3"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30", "name": "Q2"},
+                {"start_date": "2026-03-01", "end_date": "2026-05-31", "name": "Q1"},
+            ],
+        )
+    )
+
+    assert result["baseline_status"] == [None, "partial", "before_creation"]
+    assert 'date_range "Q2" starts on 2026-04-01' in result["note"]
+    assert 'date_range "Q1" ends before this property was created' in result["note"]
 
 
 def test_run_report_resolves_relative_dates_for_creation_note(monkeypatch):
@@ -1397,14 +1439,72 @@ def test_run_report_still_succeeds_when_property_lookup_fails(monkeypatch):
     assert result["status"] == "success"
     assert result["rows"] == _ONE_ROW_REPORT["rows"]
     assert "property_create_date" not in result
-    assert "note" not in result
+    assert result["baseline_status"] == ["unknown"]
+    assert "property creation date unavailable" in result["note"]
+    assert "coverage unverified" in result["note"]
+    assert "like-for-like" in result["note"]
+
+
+@pytest.mark.parametrize(
+    "property_resource",
+    [{}, {"createTime": "not-a-timestamp"}, {"createTime": ""}],
+)
+def test_run_report_marks_baseline_unknown_without_creation_date(
+    monkeypatch, property_resource
+):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(property_resource=property_resource),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-04-01", "end_date": "2026-06-30"}],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["baseline_status"] == ["unknown"]
+    assert "property creation date unavailable" in result["note"]
+
+
+def test_run_report_marks_baseline_unknown_when_property_lookup_times_out(
+    monkeypatch,
+):
+    def _request(method, url, **kwargs):
+        if method == "GET":
+            raise requests.Timeout("timed out")
+        return MockResponse(json_data=_ONE_ROW_REPORT)
+
+    mock_request = Mock(side_effect=_request)
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-04-01", "end_date": "2026-06-30"}],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["rows"] == _ONE_ROW_REPORT["rows"]
+    assert result["baseline_status"] == ["unknown"]
+    assert "property creation date unavailable" in result["note"]
+    assert len(_property_calls(mock_request)) == 1
 
 
 def test_run_report_flags_empty_result_as_no_data_not_zero(monkeypatch):
     monkeypatch.setattr(
         google_analytics.requests,
         "request",
-        _route_requests(report={"metricHeaders": [{"name": "totalRevenue"}]}),
+        _route_requests(
+            property_resource=_EARLY_PROPERTY,
+            report={"metricHeaders": [{"name": "totalRevenue"}]},
+        ),
     )
 
     result = json.loads(
@@ -1417,8 +1517,58 @@ def test_run_report_flags_empty_result_as_no_data_not_zero(monkeypatch):
 
     assert result["status"] == "success"
     assert result["rows"] == []
+    assert result["data_status"] == "no_data"
+    assert result["tracking_verified"] is False
     assert "cannot tell a real zero from missing tracking" in result["note"]
     assert "tracking may be missing" in result["note"]
+    assert "tracking is unverified, not necessarily disabled" in result["note"]
+    assert "baseline_status" not in result
+
+
+def test_run_report_does_not_label_zero_metric_rows_as_no_data(monkeypatch):
+    report = {
+        "metricHeaders": [{"name": "sessions"}],
+        "rows": [{"metricValues": [{"value": "0"}]}],
+        "rowCount": 1,
+    }
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(property_resource=_EARLY_PROPERTY, report=report),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+        )
+    )
+
+    assert result["rows"] == report["rows"]
+    assert "data_status" not in result
+    assert "tracking_verified" not in result
+
+
+def test_run_report_does_not_label_paginated_empty_page_as_fully_empty(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(property_resource=_EARLY_PROPERTY, report={"rowCount": 120}),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+        )
+    )
+
+    assert result["has_more"] is True
+    assert "note" not in result
+    assert "data_status" not in result
+    assert "tracking_verified" not in result
 
 
 def test_run_report_omits_empty_result_note_past_the_last_page(monkeypatch):
@@ -1440,6 +1590,8 @@ def test_run_report_omits_empty_result_note_past_the_last_page(monkeypatch):
 
     assert result["status"] == "success"
     assert "note" not in result
+    assert "data_status" not in result
+    assert "tracking_verified" not in result
 
 
 @pytest.mark.parametrize(
@@ -1455,7 +1607,8 @@ def test_run_report_omits_empty_result_note_past_the_last_page(monkeypatch):
 def test_run_report_flags_query_string_page_dimensions(
     monkeypatch, dimension, replacement
 ):
-    monkeypatch.setattr(google_analytics.requests, "request", _route_requests())
+    mock_request = _route_requests(property_resource=_EARLY_PROPERTY)
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
         google_analytics.google_analytics_run_report(
@@ -1468,10 +1621,17 @@ def test_run_report_flags_query_string_page_dimensions(
 
     assert f"{dimension} -> {replacement}" in result["note"]
     assert "gclid" in result["note"]
+    assert "rerun with the path-only dimension" in result["note"]
+    assert f"({dimension} -> {replacement})" in result["note"]
+    assert result["query"]["dimensions"] == [dimension]
+    assert _report_calls(mock_request)[-1].kwargs["json"]["dimensions"] == [
+        {"name": dimension}
+    ]
 
 
 def test_run_report_omits_query_string_note_for_path_only_dimension(monkeypatch):
-    monkeypatch.setattr(google_analytics.requests, "request", _route_requests())
+    mock_request = _route_requests(property_resource=_EARLY_PROPERTY)
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
         google_analytics.google_analytics_run_report(
@@ -1483,6 +1643,17 @@ def test_run_report_omits_query_string_note_for_path_only_dimension(monkeypatch)
     )
 
     assert "note" not in result
+    assert result["query"]["dimensions"] == ["landingPage"]
+    assert _report_calls(mock_request)[-1].kwargs["json"]["dimensions"] == [
+        {"name": "landingPage"}
+    ]
+
+
+def test_run_report_docstring_documents_baseline_and_empty_fields():
+    doc = google_analytics.google_analytics_run_report.__doc__
+    assert "baseline_status" in doc
+    assert "data_status" in doc
+    assert "tracking_verified" in doc
 
 
 def test_run_report_docstring_does_not_suggest_query_string_dimension():
@@ -1563,6 +1734,8 @@ def test_run_report_skips_property_lookup_for_later_pages(monkeypatch):
     )
 
     assert result["status"] == "success"
+    assert "baseline_status" not in result
+    assert "note" not in result
     assert _property_calls(mock_request) == []
 
 
@@ -1587,7 +1760,9 @@ def test_run_report_flags_a_date_range_with_no_rows(monkeypatch):
     monkeypatch.setattr(
         google_analytics.requests,
         "request",
-        _route_requests(report=_two_range_report(["Q3"])),
+        _route_requests(
+            property_resource=_EARLY_PROPERTY, report=_two_range_report(["Q3"])
+        ),
     )
 
     result = json.loads(
@@ -1603,6 +1778,8 @@ def test_run_report_flags_a_date_range_with_no_rows(monkeypatch):
 
     assert "no rows for date_range(s) Q2." in result["note"]
     assert "cannot tell a real zero from missing tracking" in result["note"]
+    assert "data_status" not in result
+    assert "tracking_verified" not in result
 
 
 def test_run_report_names_unnamed_missing_range_by_zero_based_index(monkeypatch):

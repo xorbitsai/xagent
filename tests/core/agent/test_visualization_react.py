@@ -24,7 +24,10 @@ from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
 from xagent.core.tools.adapters.vibe.visualization_tool import ShowVisualizationTool
 
 SHOW_VISUALIZATION = VISUALIZATION_TOOL_NAME
-WEEKLY_PATH = Path(__file__).resolve().parents[2] / "fixtures/visualization/weekly.json"
+WEEKLY_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "frontend/tests/fixtures/visualization/weekly.json"
+)
 WEEKLY = json.loads(WEEKLY_PATH.read_text(encoding="utf-8"))
 
 

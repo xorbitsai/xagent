@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SAYSHAPE_COMPONENTS, SAYSHAPE_OPTIONS } from "@/lib/sayshape-engine";
 import { parseVisualization, type VisualizationV1 } from "@/lib/visualization";
 import { buildSayShapeViews } from "./sayshape-adapter";
-import weeklyFixture from "../../../tests/fixtures/visualization/weekly.json";
+import weeklyFixture from "../../tests/fixtures/visualization/weekly.json";
 
 type SayShapeView = ReturnType<typeof buildSayShapeViews>[number];
 type Row = Record<string, unknown>;

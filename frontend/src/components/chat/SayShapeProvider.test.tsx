@@ -2,7 +2,7 @@ import React from "react"
 import { cleanup, render, screen } from "@testing-library/react"
 import { darkTheme, lightTheme } from "sayshape"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import weeklyFixture from "../../../../tests/fixtures/visualization/weekly.json"
+import weeklyFixture from "../../../tests/fixtures/visualization/weekly.json"
 import { parseVisualization, type VisualizationV1 } from "@/lib/visualization"
 
 type CapturedView = {

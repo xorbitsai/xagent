@@ -1,7 +1,7 @@
 import React from "react"
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, it } from "vitest"
-import weeklyFixture from "../../../../tests/fixtures/visualization/weekly.json"
+import weeklyFixture from "../../../tests/fixtures/visualization/weekly.json"
 import {
   parseVisualization,
   type VisualizationCell,

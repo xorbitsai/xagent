@@ -1349,16 +1349,27 @@ class AutoPattern(AgentPattern):
             if tool_count
             else "No execution tools are available to the downstream execution pattern."
         )
+        dag_planning_sentence = (
+            "When the existing planning rule applies, choose plan_execute "
+            "instead; both react and plan_execute can use "
+            f"{VISUALIZATION_TOOL_NAME}. "
+            if self.dag_pattern is not None
+            else ""
+        )
         visualization_rule = (
-            "If the latest user request asks for an in-chat chart or data table, "
-            "or for a grouped numeric series by period or category (including "
-            "per-day totals) that implies an in-chat bar chart even without the "
-            "word 'chart', choose react so the agent can use "
-            f"{VISUALIZATION_TOOL_NAME}, even if the data is already in the "
-            "conversation. Respect text-only requests and requests for a single "
-            "total: do not choose react for this reason in those cases. Do not "
-            "override the fact-checking or evidence rules above, and never invent "
-            "values for a visualization. "
+            (
+                "For ordinary in-chat visualization requests -- a chart, data "
+                "table, or grouped numeric series by period or category "
+                "(including per-day totals) even without the word 'chart' -- "
+                f"choose react so the agent can use {VISUALIZATION_TOOL_NAME}, "
+                "even if the data is already in the conversation. "
+                f"{dag_planning_sentence}"
+                "Never infer a visualization solely from a single total, but "
+                "honor an explicit chart or table request even for a single "
+                "total. Respect text-only requests. Do not override the "
+                "fact-checking or evidence rules above, and never invent values "
+                "for a visualization. "
+            )
             if VISUALIZATION_TOOL_NAME in tool_names
             else ""
         )

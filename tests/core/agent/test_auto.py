@@ -1192,8 +1192,15 @@ async def test_auto_decision_prompt_exposes_execution_tool_names() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "dag_pattern",
+    [None, DAGPattern(LLMPlanGenerator())],
+    ids=["without_dag", "with_dag"],
+)
 @pytest.mark.asyncio
-async def test_auto_decision_prompt_guides_visualization_when_tool_available() -> None:
+async def test_auto_decision_prompt_guides_visualization_when_tool_available(
+    dag_pattern: DAGPattern | None,
+) -> None:
     llm = FakeLLM(
         [decision_tool_response("final_answer", "Text reply.", answer="done")]
     )
@@ -1201,7 +1208,7 @@ async def test_auto_decision_prompt_guides_visualization_when_tool_available() -
     context.add_user_message("Show shifts filled per day for the last 7 days")
     runtime = PatternRuntime(outbound_message_handler=lambda _payload: None)
 
-    result = await AutoPattern().run(
+    result = await AutoPattern(dag_pattern=dag_pattern).run(
         context=context,
         tools=[ShowVisualizationTool()],
         llm=llm,
@@ -1211,16 +1218,14 @@ async def test_auto_decision_prompt_guides_visualization_when_tool_available() -
     assert result["success"] is True
     prompt = llm.calls[0]["messages"][-1]["content"]
     assert f"Available execution tool names: {VISUALIZATION_TOOL_NAME}." in prompt
+    assert "ordinary in-chat visualization requests" in prompt
     assert f"choose react so the agent can use {VISUALIZATION_TOOL_NAME}" in prompt
-    assert "grouped numeric series" in prompt
-    assert "per-day totals" in prompt
-    assert "in-chat bar chart" in prompt
-    assert "without the word 'chart'" in prompt
-    assert "already in the conversation" in prompt
-    assert "text-only" in prompt
-    assert "single total" in prompt
-    assert "fact-checking" in prompt
-    assert "never invent values" in prompt
+    assert "(including per-day totals)" in prompt
+    assert ("choose plan_execute instead" in prompt) is (dag_pattern is not None)
+    assert "Never infer a visualization solely from a single total" in prompt
+    assert "honor an explicit chart or table request even for a single total" in prompt
+    assert "Respect text-only requests" in prompt
+    assert "never invent values for a visualization" in prompt
 
 
 @pytest.mark.asyncio

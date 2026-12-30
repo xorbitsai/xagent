@@ -385,6 +385,93 @@ describe("ToolsPage team connector the viewer does not own", () => {
     }
   })
 
+  it.each([
+    // A verified private row can still complete after a transient status failure.
+    { membership: true, privateRow: true, result: "unavailable", success: true },
+    { membership: true, privateRow: true, result: "missing", success: true },
+    { membership: true, privateRow: true, result: "newly shared", success: false },
+    { membership: true, privateRow: true, result: "shared during sign-in", success: false },
+    { membership: true, privateRow: true, result: "mixed case", success: true },
+    { membership: true, privateRow: true, result: "wrong server", success: false },
+    { membership: true, privateRow: false, result: "absent route", success: false },
+    { membership: false, privateRow: false, result: "absent route", success: true },
+    { membership: false, privateRow: false, result: "static fallback", success: true },
+    { membership: false, privateRow: false, result: "method denied", success: false },
+    { membership: true, privateRow: false, result: "static fallback", success: false },
+    { membership: false, privateRow: false, result: "unavailable", success: false },
+    { membership: false, privateRow: false, result: "missing", success: false },
+  ])("checks catalog identity on $result (membership=$membership, private=$privateRow)", async ({
+    membership, privateRow, result, success,
+  }) => {
+    authValue.inTeam = membership
+    const popup = { closed: false, close: vi.fn(), opener: {}, location: { href: "" } }
+    const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+    const onSuccess = vi.fn()
+    let becameShared = false
+    let retry = false
+    try {
+      installApiMock([], {}, url => {
+        if (url.includes("/api/mcp/apps?")) return jsonResponse([{
+          ...connectedApp,
+          transport: popup.closed && result === "mixed case" ? "Streamable_HTTP" : "streamable_http",
+          server_id: popup.closed && result === "wrong server" ? 10 : 9,
+        }])
+        if (url.endsWith("/api/connectors/status")) {
+          if (becameShared && !popup.closed) return jsonResponse({ "mcp:9": personal })
+          if (!popup.closed) return jsonResponse(privateRow ? {
+            "mcp:9": { shared: false, is_owner: false, needs_config: false },
+          } : {})
+          if (result === "newly shared" && !retry) return jsonResponse({ "mcp:9": personal })
+          if (result === "static fallback") return new Response(null, { status: 405, headers: { Allow: "GET" } })
+          if (result === "method denied") return jsonResponse({}, 405)
+          return jsonResponse({}, result === "absent route" ? 404 : result === "missing" ? 200 : 503)
+        }
+        if (url.endsWith("/api/mcp/apps/atlassian/oauth/connect")) {
+          return jsonResponse({ authorization_url: "https://example.test/authorize" })
+        }
+      })
+      const props = { open: true, onOpenChange: vi.fn(), onSuccess, onConnectSelected: vi.fn() }
+      const { rerender } = render(<ConnectMcpDialog {...props} />)
+      const card = await screen.findByTestId("connector-card-atlassian")
+      if (privateRow) await within(card).findByText("tools.mcp.sharing.private")
+      const configure = "tools.mcp.dialog.configure"
+      fireEvent.click(within(card).getByRole("button", { name: configure }))
+      const heading = await screen.findByRole("heading", { level: 1, name: "Confluence" })
+      const dialog = within(heading.closest('[role="dialog"]') as HTMLElement)
+      vi.useFakeTimers()
+      await act(async () => { fireEvent.click(dialog.getByRole("button", { name: configure })) })
+      expect(popup.location.href).toBe("https://example.test/authorize")
+      if (result === "shared during sign-in") {
+        authValue.inTeam = false
+        rerender(<ConnectMcpDialog {...props} />)
+        becameShared = true
+        authValue.inTeam = true
+        await act(async () => { rerender(<ConnectMcpDialog {...props} />) })
+        expect(within(card).getByText(TEAM_TOOL)).toBeInTheDocument()
+      }
+      const checks = requested("/api/connectors/status").length
+      popup.closed = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+      if (result !== "wrong server") expect(requested("/api/connectors/status").length).toBeGreaterThan(checks)
+      expect(onSuccess).toHaveBeenCalledTimes(success ? 1 : 0)
+      if (result === "newly shared") {
+        // The first close learned that consent is required. Retrying with
+        // the same settings and a failed status read must not undo that.
+        retry = true
+        popup.closed = false
+        await act(async () => { fireEvent.click(dialog.getByRole("button", { name: configure })) })
+        expect(open).toHaveBeenCalledTimes(2)
+        popup.closed = true
+        await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+        expect(onSuccess).not.toHaveBeenCalled()
+      }
+      expect(heading.isConnected).toBe(!success)
+      expect(screen.getByTestId("connector-card-atlassian")).toHaveAttribute("data-selected", String(success))
+    } finally {
+      open.mockRestore()
+    }
+  })
+
   it("keeps the admin renewal shortcut sign-in only after the library status arrives", async () => {
     let finish!: () => void
     const batch = new Promise<void>(resolve => { finish = resolve })
@@ -419,9 +506,11 @@ describe("ToolsPage team connector the viewer does not own", () => {
     expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeNull()
   })
 
-  it.each(["sse", "websocket"])("opens a %s personal target using the catalog hint", async transport => {
+  it.each([
+    ["sse", "sse"], ["websocket", "websocket"], ["streamable_http", "Streamable_HTTP"], ["SSE", "sse"],
+  ])("opens a %s personal target with catalog transport %s", async (transport, catalogTransport) => {
     installApiMock([server({ name: "atlassian", transport })], { "mcp:9": personal }, url =>
-      url.includes("/api/mcp/apps?") ? jsonResponse([{ ...connectedApp, transport }]) : undefined)
+      url.includes("/api/mcp/apps?") ? jsonResponse([{ ...connectedApp, transport: catalogTransport }]) : undefined)
     await renderPage("atlassian")
     await screen.findByText(TEAM_TOOL)
     fireEvent.click(within(cardOf("atlassian")).getByRole("button", { name: "tools.mcp.dialog.connect" }))
@@ -513,6 +602,33 @@ describe("ToolsPage team connector the viewer does not own", () => {
     await waitFor(() => expect(requested("/api/mcp/servers/9")).toHaveLength(1))
     expect(requested("/api/mcp/servers/9")[0][1].method).toBe("DELETE")
     expect(requested("/unshare")).toHaveLength(0)
+  })
+
+  it("refreshes an admin's personal actions when settings open during a list refresh", async () => {
+    let refresh = false
+    let finish!: () => void
+    const delayed = new Promise<void>(resolve => { finish = resolve })
+    const app = server({ name: "atlassian" })
+    const status = { "mcp:9": { ...adminStatus, personal_app_id: "atlassian" } }
+    installApiMock([app, server({ id: 10 })], { ...status, "mcp:10": adminStatus }, (url, init) => {
+      if (url.endsWith("/api/connectors/mcp/10/unshare") && init?.method === "POST") {
+        refresh = true
+        return new Response(null, { status: 204 })
+      }
+      if (refresh && url.endsWith("/api/mcp/servers")) return jsonResponse([app])
+      if (refresh && url.endsWith("/api/connectors/status")) return delayed.then(() => jsonResponse(status))
+    })
+    await renderPage("atlassian")
+    fireEvent.click(await screen.findByRole("button", { name: "Slack" }))
+    fireEvent.click(await screen.findByRole("button", { name: STOP + "action" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: STOP + "action" }))
+    await waitFor(() => expect(requested("/api/connectors/status")).toHaveLength(2))
+    fireEvent.click(screen.getByRole("button", { name: "atlassian" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.queryByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeNull()
+    await act(async () => { finish() })
+    expect(dialog.getByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeInTheDocument()
+    expect(dialog.getByRole("button", { name: STOP + "action" })).toBeInTheDocument()
   })
 
   it("keeps stopping sharing separate from an admin's personal disconnect", async () => {

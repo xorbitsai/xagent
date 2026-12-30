@@ -217,9 +217,15 @@ function ToolsPageContent() {
   const editingAppStatus = editingAppKey
     ? sanitizeConnectorStatusEntry(shownConnectorStatus[editingAppKey])
     : null
+  // An admin can open Stop sharing while a refreshed list is waiting for
+  // its status. Derive the personal action from the current response too.
+  const editingPersonal = inTeam && isConnectorStatusLoaded && editingOfficialApp && editingAppStatus?.needs_config === false
+    ? personalCatalogTarget(editingOfficialApp.name, editingOfficialApp.server_id, editingOfficialApp.transport, editingAppStatus)
+    : undefined
   const shownEditingApp: AppIntegration | null = editingOfficialApp && editingAppStatus
     ? {
         ...editingOfficialApp,
+        ...(editingPersonal ? { id: editingPersonal.id, auth_type: "mcp_oauth" as const, is_custom: false } : {}),
         shared: editingAppStatus.shared,
         is_owner: editingAppStatus.is_owner,
         needs_config: editingAppStatus.needs_config,

@@ -16,10 +16,10 @@ const RESPONSE_ONLY_MCP_CONFIG_FIELDS: ReadonlySet<string> = new Set([
 ])
 
 // Match HTTP_MCP_TRANSPORTS in xagent.web.services.mcp_runtime.
-const HTTP_MCP_OAUTH_TRANSPORTS = new Set(["streamable_http", "sse", "websocket"])
+export const HTTP_MCP_OAUTH_TRANSPORTS: ReadonlySet<string> = new Set(["streamable_http", "sse", "websocket"])
 
 export function isHttpMcpOAuthTransport(transport: string): boolean {
-  return HTTP_MCP_OAUTH_TRANSPORTS.has(transport)
+  return typeof transport === "string" && HTTP_MCP_OAUTH_TRANSPORTS.has(transport.toLowerCase())
 }
 
 // Transports whose connectors may carry signed-upload settings. Must equal

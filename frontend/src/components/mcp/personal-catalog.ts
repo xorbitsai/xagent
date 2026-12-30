@@ -5,7 +5,7 @@ import type { AppIntegration } from "./types"
 export function catalogServerIdentity(id: string, serverId: number | undefined, transport: string | undefined) {
   if (typeof serverId !== "number" || !Number.isInteger(serverId) || serverId <= 0 ||
       !transport || !isHttpMcpOAuthTransport(transport)) return undefined
-  return { id, server_id: serverId, transport }
+  return { id, server_id: serverId, transport: transport.toLowerCase() }
 }
 
 // A shared server may exist before the viewer has a personal catalog row.
@@ -31,6 +31,6 @@ export function matchesPersonalCatalogApp(
 ) {
   // A connected catalog entry must identify the exact server on the card.
   return !app.is_custom && app.auth_type === "mcp_oauth" &&
-    app.id === target.id && app.transport === target.transport &&
+    app.id === target.id && typeof app.transport === "string" && app.transport.toLowerCase() === target.transport &&
     (app.server_id === target.server_id || (!app.is_connected && app.server_id == null))
 }

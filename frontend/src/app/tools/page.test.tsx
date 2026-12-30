@@ -83,7 +83,7 @@ vi.mock("@/components/ui/dialog", () => ({
 import * as fs from "node:fs"
 import * as path from "node:path"
 
-import { SIGNED_UPLOAD_TRANSPORTS } from "@/lib/mcp-utils"
+import { HTTP_MCP_OAUTH_TRANSPORTS, SIGNED_UPLOAD_TRANSPORTS } from "@/lib/mcp-utils"
 import {
   signedUploadRowsFromValue,
   signedUploadsFromRows,
@@ -873,18 +873,16 @@ describe("ToolsPage signed upload settings", () => {
     return dialog.getByRole("button", { name: /tools\.mcp\.buttons\.save/ })
   }
 
-  it("keeps the frontend transport set equal to the backend one", () => {
-    // A plain regex read of the Python source, not a Python parse.
-    const source = fs.readFileSync(
-      path.resolve(__dirname, "../../../../src/xagent/core/tools/adapters/vibe/signed_upload.py"),
-      "utf-8",
-    )
-    const match = /^SIGNED_UPLOAD_TRANSPORTS = frozenset\(\{([^}]*)\}\)$/m.exec(source)
+  it.each([
+    ["SIGNED_UPLOAD_TRANSPORTS", "core/tools/adapters/vibe/signed_upload.py", SIGNED_UPLOAD_TRANSPORTS],
+    ["HTTP_MCP_TRANSPORTS", "web/services/mcp_runtime.py", HTTP_MCP_OAUTH_TRANSPORTS],
+  ] as const)("matches the backend %s set", (constant, file, transports) => {
+    const source = fs.readFileSync(path.resolve(__dirname, "../../../../src/xagent", file), "utf-8")
+    const match = new RegExp(`^${constant} = frozenset\\(\\{([^}]*)\\}\\)$`, "m").exec(source)
     expect(match).not.toBeNull()
-    const backend = Array.from((match as RegExpExecArray)[1].matchAll(/"(\w+)"/g), (item) => item[1])
-
+    const backend = Array.from(match![1].matchAll(/"(\w+)"/g), item => item[1])
     expect(backend.length).toBeGreaterThan(0)
-    expect([...backend].sort()).toEqual([...SIGNED_UPLOAD_TRANSPORTS].sort())
+    expect(backend.sort()).toEqual([...transports].sort())
   })
 
   it("marks a connector whose upload settings are invalid", async () => {

@@ -215,6 +215,9 @@ export function ConnectMcpDialog({
   const [mcpEditBaseline, setMcpEditBaseline] = useState<McpServerDetail | null>(null)
   const connectorEditRequestRef = React.useRef(0)
   const sharingStatusRequestRef = React.useRef(0)
+  // Once we see sharing in this opening, even on a previous sign-in
+  // attempt, a stale private card cannot stand in for a fresh check.
+  const seenShared = React.useRef(new Set<string>())
   // The team is read after sign-in and again after every access token refresh,
   // so it can become known while a list read that started without it is still
   // in flight. That read checks this, not the team it started with.
@@ -432,6 +435,10 @@ export function ConnectMcpDialog({
         body: JSON.stringify({ refs }),
         signal: AbortSignal.timeout(CATALOG_CONNECT_TIMEOUT_MS),
       }, undefined, { shouldSend: () => isCurrentOpening(opening) })
+      // Standalone has no status route. With the frontend mounted, its
+      // GET-only catch-all answers an unmatched POST with 405 instead.
+      if (response.status === 404 ||
+          (response.status === 405 && response.headers.get("Allow") === "GET")) return null
       // Also the original 401 when the opening no longer wanted a replay.
       if (!response.ok) return
       const status = sanitizeConnectorStatus(await response.json())
@@ -450,6 +457,9 @@ export function ConnectMcpDialog({
     const request = ++sharingStatusRequestRef.current
     const status = await fetchSharingStatus(refs, opening)
     if (!status || request !== sharingStatusRequestRef.current || !isCurrentOpening(opening)) return
+    for (const [key, entry] of Object.entries(status)) {
+      if (entry.shared) seenShared.current.add(key)
+    }
     const withStatus = (app: AppIntegration): AppIntegration => {
       const ref = connectorRef(app)
       const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
@@ -521,6 +531,7 @@ export function ConnectMcpDialog({
     // (#1330), or an app whose OAuth flow was abandoned by a dialog close
     // would keep its claimed slot and never be connectable again.
     loadingAppsRef.current.clear()
+    seenShared.current.clear()
     setLoadingApps((current) => current.size === 0 ? current : new Set())
     // F5 (close case): bump so any handleConnectMcpOAuthApp call that
     // captured the generation before this teardown ran can detect it's
@@ -1120,17 +1131,20 @@ export function ConnectMcpDialog({
           const identity = catalogServerIdentity(app.id, originalId ?? connected?.server_id, app.transport)
           if (!connected || !identity || !matchesPersonalCatalogApp(connected, identity)) return
 
-          // Standalone has no sharing endpoint. An unresolved membership
-          // (including during token refresh) must still verify the exact row.
-          if (wasShared || inTeam || !teamNotFoundRef.current) {
-            const id = identity.server_id
+          const id = identity.server_id
+          const key = `mcp:${id}`
+          if (wasShared || seenShared.current.has(key) || inTeam || !teamNotFoundRef.current) {
             const status = await fetchSharingStatus([{ type: "mcp", id }], openingRef.current)
             if (!isMountedRef.current || pollGeneration !== mcpOauthPollGenerationRef.current) return
-            const current = status?.[`mcp:${id}`]
-            if (!current || current.needs_config) return
-            if (current.shared) {
-              if (!personalCatalogTarget(app.id, id, app.transport, current)) return
-            } else if (wasShared) {
+            const current = status?.[key]
+            if (!current) {
+              if (wasShared || seenShared.current.has(key)) return
+              const noRoute = status === null && !inTeam && !inTeamRef.current
+              if (app.shared !== false && !noRoute) return
+            } else if (current.shared) {
+              seenShared.current.add(key)
+              if (current.needs_config || !personalCatalogTarget(app.id, id, app.transport, current)) return
+            } else if (wasShared || current.needs_config) {
               return
             }
           }

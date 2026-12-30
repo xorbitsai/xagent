@@ -5,8 +5,9 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Coroutine, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, cast
@@ -104,6 +105,7 @@ from .turn_stop import (
 from .visualization import (
     VISUALIZATION_DISPLAY,
     VISUALIZATION_MESSAGE_TYPE,
+    VISUALIZATION_TOOL_NAME,
     VisualizationSpec,
     VisualizationV1,
     visualization_fallback,
@@ -111,6 +113,10 @@ from .visualization import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Parallel tool tasks inherit their ReAct turn's scope. Sibling DAG steps
+# share a runtime and cache session, but must not inherit each other's waits.
+_tool_cache_batch: ContextVar[str | None] = ContextVar("tool_cache_batch", default=None)
 
 _VISUALIZATION_SOURCE_KEYS = (
     "tool_attempt_id",
@@ -142,6 +148,10 @@ def _visualization_event_id(identity: tuple[str, str]) -> str:
     return str(
         uuid5(NAMESPACE_URL, json.dumps(["tool-visualization-event", *identity]))
     )
+
+
+def _is_visualization_tool_call(tool_call: Mapping[str, Any]) -> bool:
+    return tool_call.get("name") == VISUALIZATION_TOOL_NAME
 
 
 # Keys already warned about running compaction without a usable context
@@ -560,6 +570,18 @@ class PatternRuntime:
         Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
     ) = field(default=None, init=False, repr=False)
 
+    @asynccontextmanager
+    async def tool_cache_batch(self) -> AsyncIterator[None]:
+        """Keep a tool wait across gaps between segments of one ReAct turn."""
+        session_id = self._cache_session.id
+        token = _tool_cache_batch.set(session_id)
+        try:
+            yield
+        finally:
+            _tool_cache_batch.reset(token)
+            if _tool_cache_batch.get() != session_id and not self._active_tool_tasks:
+                await self._sync_cache_phase()
+
     async def _sync_cache_phase(
         self,
         expected_wait_ms: int | None = None,
@@ -971,7 +993,16 @@ class PatternRuntime:
                 if sample and not sample.done:
                     sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_tool_tasks.discard(task)
-                await self._sync_cache_phase()
+                # Only bridge untimed gaps in this turn. A duration belongs to
+                # the tool that just finished, even while its batch is open.
+                keep_wait = (
+                    _tool_cache_batch.get() == self._cache_session.id
+                    and expected_wait_ms is None
+                    and not self._active_tool_tasks
+                    and not self._active_llm_tasks
+                )
+                if not keep_wait:
+                    await self._sync_cache_phase()
                 if wait_cancelled:
                     if stamp_tool_call is not None and tool_call is not None:
                         tool_call = stamp_tool_call(tool_call)
@@ -2127,9 +2158,10 @@ class PatternRuntime:
             add_tool_call_usage(1)
         except Exception:
             logger.debug("tool-call metering failed", exc_info=True)
+        is_visualization = _is_visualization_tool_call(tool_call)
         data = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
@@ -2143,9 +2175,10 @@ class PatternRuntime:
         }
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
-        assistant_content = tool_call.get("assistant_content")
-        if isinstance(assistant_content, str) and assistant_content.strip():
-            data["assistant_content"] = assistant_content.strip()
+        if not is_visualization:
+            assistant_content = tool_call.get("assistant_content")
+            if isinstance(assistant_content, str) and assistant_content.strip():
+                data["assistant_content"] = assistant_content.strip()
         turn_id = self._turn_id_from_payload(tool_call)
         if turn_id:
             data["turn_id"] = turn_id
@@ -2161,7 +2194,9 @@ class PatternRuntime:
         payload = {
             "name": f"tool.{tool_call['name']}",
             "execution_id": tool_call.get("id"),
-            "metadata": {"arguments": tool_call.get("args", {})},
+            "metadata": {
+                "arguments": {} if is_visualization else tool_call.get("args", {})
+            },
         }
         self.spans.append(payload)
         start_span = getattr(self.tracer, "start_span", None)
@@ -2170,10 +2205,11 @@ class PatternRuntime:
 
     async def on_tool_end(self, *, tool_call: dict[str, Any], result: Any) -> None:
         turn_id = self._turn_id_from_payload(tool_call)
+        is_visualization = _is_visualization_tool_call(tool_call)
         if tool_result_waits_for_user(result):
             data = {
                 "tool_name": tool_call.get("name"),
-                "tool_params": tool_call.get("args", {}),
+                "tool_params": {} if is_visualization else tool_call.get("args", {}),
                 "tool_call_id": tool_call.get("id"),
                 **{
                     key: tool_call[key]
@@ -2217,7 +2253,7 @@ class PatternRuntime:
 
         data = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]
@@ -2318,9 +2354,10 @@ class PatternRuntime:
         """
 
         cancellation_reason = reason or "Tool execution interrupted"
+        is_visualization = _is_visualization_tool_call(tool_call)
         data: dict[str, Any] = {
             "tool_name": tool_call.get("name"),
-            "tool_params": tool_call.get("args", {}),
+            "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
             **{
                 key: tool_call[key]

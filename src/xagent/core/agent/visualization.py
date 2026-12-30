@@ -3,7 +3,12 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
@@ -17,6 +22,7 @@ from pydantic import (
 
 VISUALIZATION_MESSAGE_TYPE = "visualization"
 VISUALIZATION_DISPLAY = "visualization"
+VISUALIZATION_TOOL_NAME = "show_visualization"
 
 MAX_VISUALIZATION_JSON_BYTES = 32 * 1024
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -311,3 +317,48 @@ def visualization_metadata(data: Any) -> dict[str, Any] | None:
         "display": VISUALIZATION_DISPLAY,
         "visualization": visualization.model_dump(mode="json"),
     }
+
+
+VisualizationSender = Callable[..., Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class VisualizationContext:
+    """Host delivery hook and stable attribution bound to one tool call."""
+
+    send_visualization: VisualizationSender | None
+    message_source: Mapping[str, Any]
+
+
+_current_visualization_context: ContextVar[VisualizationContext | None] = ContextVar(
+    "visualization_context", default=None
+)
+
+
+@contextmanager
+def bind_visualization_context(
+    *,
+    send_visualization: VisualizationSender | None,
+    message_source: Mapping[str, Any],
+) -> Iterator[None]:
+    """Bind the visualization sender and a stable attribution snapshot."""
+
+    source = (
+        MappingProxyType(dict(message_source))
+        if isinstance(message_source, Mapping)
+        else MappingProxyType({})
+    )
+    token = _current_visualization_context.set(
+        VisualizationContext(
+            send_visualization=send_visualization,
+            message_source=source,
+        )
+    )
+    try:
+        yield
+    finally:
+        _current_visualization_context.reset(token)
+
+
+def current_visualization_context() -> VisualizationContext | None:
+    return _current_visualization_context.get()

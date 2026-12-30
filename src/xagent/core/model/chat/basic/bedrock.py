@@ -529,9 +529,14 @@ class BedrockLLM(BaseLLM):
             reasoning_blocks = (
                 _reasoning_blocks_from_message(message) if role == "assistant" else []
             )
+            # OpenAI tool-only assistant turns may set content to null as well
+            # as empty or omitted. Keep the toolUse blocks without requiring a
+            # text block.
             blocks = (
                 []
-                if role == "assistant" and content == "" and message.get("tool_calls")
+                if role == "assistant"
+                and (content is None or content == "")
+                and message.get("tool_calls")
                 else cls._content_blocks(content)
             )
             if role == "assistant":

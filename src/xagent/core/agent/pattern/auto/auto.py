@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -57,6 +58,7 @@ from ..base import (
     truncate_prompt_preview,
 )
 from ..dag import DAGPattern
+from ..delivery_tools import filter_tools_for_runtime
 from ..final_answer_stream import (
     FinalAnswerStreamSession,
     ToolCallStringFieldStreamer,
@@ -238,6 +240,9 @@ class _AutoChildRuntime:
         self, tool_call: dict[str, Any]
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
+
+    def tool_cache_batch(self) -> AbstractAsyncContextManager[None]:
+        return self.parent.tool_cache_batch()
 
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)
@@ -516,6 +521,7 @@ class AutoPattern(AgentPattern):
             runtime = PatternRuntime(
                 execution_id=getattr(context, "execution_id", None)
             )
+        tools = filter_tools_for_runtime(tools, runtime)
 
         await runtime.on_pattern_start(context=context, pattern=self)
         try:

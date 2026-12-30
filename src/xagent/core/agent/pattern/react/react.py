@@ -214,12 +214,17 @@ from ...tool_access import (
     tool_access_fact,
 )
 from ...trace import TraceAction, TraceCategory, TraceEventType, TraceScope
+from ...visualization import (
+    VISUALIZATION_TOOL_NAME,
+    bind_visualization_context,
+)
 from ..base import (
     AgentPattern,
     PatternResult,
     append_user_message_preserving_turns,
     truncate_prompt_preview,
 )
+from ..delivery_tools import filter_tools_for_runtime
 from ..final_answer_stream import ReActFinalAnswerStreamer
 from ..partial_delivery import request_partial_delivery
 from .duplicate_write_guard import (
@@ -238,6 +243,13 @@ from .truncation import (
 )
 
 logger = logging.getLogger(__name__)
+
+_VISUALIZATION_NUL_REJECTED_KEY = "_xagent_visualization_nul_rejected"
+_VISUALIZATION_NUL_REJECTED_MESSAGE = (
+    "Visualization arguments contained NUL characters, so the call was not "
+    "executed. Remove the NUL characters from the arguments and retry "
+    f"{VISUALIZATION_TOOL_NAME} with the corrected values."
+)
 
 
 class ReActReasoningMode(str, Enum):
@@ -1082,6 +1094,7 @@ class ReActPattern(AgentPattern):
             )
         elif getattr(runtime, "execution_id", None) is None:
             setattr(runtime, "execution_id", getattr(context, "execution_id", None))
+        tools = filter_tools_for_runtime(tools, runtime)
 
         active_llm = llm or self.llm
         compact_llm = kwargs.get("compact_llm")
@@ -4775,44 +4788,55 @@ class ReActPattern(AgentPattern):
             if parts is None:
                 continue
             call_id, name, arguments = parts
+            resolved_id = call_id or f"tool_call_{index}"
             coerced_args = self._coerce_arguments(arguments, tool_name=name)
+            rejection_key: str | None = None
             # Decide before NUL stripping: stripping hides the evidence and
             # could hand the executor a control-free rewrite of the source.
-            if not should_reject_raw_python_controls():
-                rejected = False
-            elif tools is not None and isinstance(name, str):
+            if (
+                should_reject_raw_python_controls()
+                and tools is not None
+                and isinstance(name, str)
+            ):
                 matched_tool = self._match_tool(name, tools)
-                rejected = (
+                if (
                     matched_tool is not None
                     and is_python_executor_tool(matched_tool)
                     and has_rejected_python_source(coerced_args)
+                ):
+                    rejection_key = RAW_PYTHON_CONTROLS_REJECTED_KEY
+            if rejection_key is None:
+                cleaned_args = strip_nul_from_tool_arguments(
+                    coerced_args, tool_name=name
                 )
+                if (
+                    cleaned_args is not coerced_args
+                    and self._matched_visualization_tool(name, tools) is not None
+                ):
+                    rejection_key = _VISUALIZATION_NUL_REJECTED_KEY
+                    args = {}
+                else:
+                    args = cleaned_args
             else:
-                rejected = False
-            if rejected:
-                if replacements is not None:
-                    replacements[index] = {
-                        "id": call_id or f"tool_call_{index}",
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": json.dumps(
-                                {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
-                            ),
-                        },
-                    }
-                args: dict[str, Any] = {}
-            else:
-                args = strip_nul_from_tool_arguments(coerced_args, tool_name=name)
+                args = {}
+            if rejection_key is not None and replacements is not None:
+                replacements[index] = {
+                    "id": resolved_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps({rejection_key: True}),
+                    },
+                }
             entry: dict[str, Any] = {
-                "id": call_id or f"tool_call_{index}",
+                "id": resolved_id,
                 "invocation_id": uuid.uuid4().hex,
                 "issued_at": issued_at,
                 "name": name,
                 "args": args,
             }
-            if rejected:
-                entry[RAW_PYTHON_CONTROLS_REJECTED_KEY] = True
+            if rejection_key is not None:
+                entry[rejection_key] = True
             normalized.append(entry)
 
         return [call for call in normalized if call.get("name")]
@@ -6697,6 +6721,20 @@ class ReActPattern(AgentPattern):
                         f"control tool '{disabled_name}'."
                     ),
                 )
+        # Keep control tools (which can pause for input) outside grouped waits.
+        controls = self._control_tool_names()
+        group = len(self.pending_tool_calls) > 1 and all(
+            call.get("name") not in controls for call in self.pending_tool_calls
+        )
+        batch = getattr(runtime, "tool_cache_batch", nullcontext)
+        async with batch() if group else nullcontext():
+            return await self._run_tool_segments(
+                context=context, tools=tools, llm=llm, runtime=runtime
+            )
+
+    async def _run_tool_segments(
+        self, *, context: Any, tools: list[Any], llm: Any, runtime: PatternRuntime
+    ) -> dict[str, Any] | None:
         successful_tool_result = False
         while self.pending_tool_calls:
             interrupted = await self._interrupt_if_requested(
@@ -7515,14 +7553,17 @@ class ReActPattern(AgentPattern):
         )
 
     def _tool_call_for_context(self, tool_call: dict[str, Any]) -> dict[str, Any]:
-        args = tool_call.get("args", {})
-        arguments = stable_tool_json(args)
+        arguments = (
+            {_VISUALIZATION_NUL_REJECTED_KEY: True}
+            if tool_call.get(_VISUALIZATION_NUL_REJECTED_KEY) is True
+            else tool_call.get("args", {})
+        )
         return {
             "id": tool_call.get("id"),
             "type": "function",
             "function": {
                 "name": tool_call.get("name"),
-                "arguments": arguments,
+                "arguments": stable_tool_json(arguments),
             },
         }
 
@@ -7868,6 +7909,7 @@ class ReActPattern(AgentPattern):
                         self._mcp_gate_execution_context(tool_call, context, runtime)
                     ),
                     self._bind_result_card_context(tool_call, tools, runtime),
+                    self._bind_visualization_context(tool_call, tools, runtime),
                     page_scope,
                 ):
                     # A single tool's duration cannot describe a whole batch.
@@ -8124,6 +8166,39 @@ class ReActPattern(AgentPattern):
                 message_source=self._tool_message_source(tool_call),
             )
         )
+
+    def _bind_visualization_context(
+        self, tool_call: dict[str, Any], tools: list[Any], runtime: PatternRuntime
+    ) -> AbstractContextManager[None]:
+        """Give a real ``show_visualization`` tool this runtime's delivery hook.
+
+        Bound separately from the result-card context: visualizations are not
+        scoped to invoked connectors, but they still require a runtime that
+        delivers messages and must only apply to the real tool instance.
+        """
+        if not getattr(runtime, "delivers_messages", False):
+            return nullcontext()
+        if self._matched_visualization_tool(tool_call.get("name"), tools) is None:
+            return nullcontext()
+        return bind_visualization_context(
+            send_visualization=runtime.send_visualization,
+            message_source=self._tool_message_source(tool_call),
+        )
+
+    def _matched_visualization_tool(
+        self, name: str | None, tools: list[Any] | None
+    ) -> Any | None:
+        if name != VISUALIZATION_TOOL_NAME or not tools:
+            return None
+        from ....tools.adapters.vibe.output_filter_wrapper import (
+            OutputFilteredToolWrapper,
+        )
+        from ....tools.adapters.vibe.visualization_tool import ShowVisualizationTool
+
+        tool = self._match_tool(name, tools)
+        if isinstance(tool, OutputFilteredToolWrapper):
+            tool = tool._target
+        return tool if isinstance(tool, ShowVisualizationTool) else None
 
     def _with_runtime_turn_id(
         self, tool_call: dict[str, Any], runtime: PatternRuntime
@@ -8482,6 +8557,12 @@ class ReActPattern(AgentPattern):
         # A call rejected before NUL stripping carries no usable source; fail
         # it here, before matching or invoking any tool.
         raise_if_python_tool_call_rejected(tool_call)
+        if tool_call.get(_VISUALIZATION_NUL_REJECTED_KEY) is True:
+            return {
+                "success": False,
+                "shown": False,
+                "error": _VISUALIZATION_NUL_REJECTED_MESSAGE,
+            }
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
             raise ValueError(

@@ -11,6 +11,9 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/ChatInput.tsx",
         "src/components/chat/ChatMessage.tsx",
         "src/components/chat/VisualizationBlock.tsx",
+        "src/components/chat/SayShapeProvider.tsx",
+        "src/components/chat/SayShapeRenderer.tsx",
+        "src/components/chat/ExactValueTable.tsx",
         "src/components/chat/ChatStartScreen.tsx",
         "src/components/chat/clarification-form.tsx",
         "src/components/chat/connector-runtime-dialog.tsx",
@@ -64,6 +67,8 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/connector-runtime-api.ts",
         "src/lib/files-disabled-presentation.ts",
         "src/lib/visualization.ts",
+        "src/lib/sayshape-adapter.ts",
+        "src/lib/sayshape-engine.ts",
         "src/lib/remark-currency-safe-math.ts",
         "src/lib/remark-preserve-table-content.ts",
         "src/lib/send-failure-notice.ts",
@@ -71,6 +76,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/widget-session-history.ts",
         "src/lib/widget-session-upload.ts",
         "src/lib/widget-appearance.ts",
+        "src/lib/widget-voice-theme.ts",
         "src/contexts/presentation-capabilities.tsx",
         "src/contexts/session-message-queue.ts",
         "src/components/chat/queued-message-list.tsx",
@@ -137,6 +143,9 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
           statements: 95, branches: 90, functions: 95, lines: 95,
         },
         "src/lib/widget-appearance.ts": {
+          statements: 100, branches: 100, functions: 100, lines: 100,
+        },
+        "src/lib/widget-voice-theme.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
         },
         // The link session modules carry the reconnect-token boundary and the
@@ -246,6 +255,21 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/chat/VisualizationBlock.tsx": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
+        "src/components/chat/SayShapeProvider.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/components/chat/SayShapeRenderer.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/components/chat/ExactValueTable.tsx": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/lib/sayshape-adapter.ts": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
+        "src/lib/sayshape-engine.ts": {
+          statements: 90, branches: 85, functions: 90, lines: 90,
+        },
         "src/lib/visualization.ts": {
           statements: 90, branches: 85, functions: 90, lines: 90,
         },
@@ -306,6 +330,10 @@ export default defineConfig({
       "src/components/chat/chat-input-public-file-access.test.tsx",
       "src/components/chat/ChatMessage.test.tsx",
       "src/components/chat/VisualizationBlock.test.tsx",
+      "src/components/chat/SayShapeProvider.test.tsx",
+      "src/components/chat/SayShapeProvider.lazy.test.tsx",
+      "src/components/chat/SayShapeProvider.rejection.test.tsx",
+      "src/components/chat/ExactValueTable.test.tsx",
       "src/components/chat/ChatStartScreen.test.tsx",
       "src/components/chat/TraceEventRenderer.test.tsx",
       "src/components/chat/trace-event-processing.test.ts",
@@ -330,6 +358,7 @@ export default defineConfig({
       "src/components/settings/voice-settings.test.tsx",
       "src/components/settings/settings-dialog.test.tsx",
       "src/components/chat/voice-mode-button.test.tsx",
+      "src/components/chat/widget-voice-controls.test.tsx",
       "src/lib/voice-conversation.test.ts",
       "src/lib/voice-audio.test.ts",
       "src/lib/voice-vad.test.ts",
@@ -392,6 +421,7 @@ export default defineConfig({
       "src/lib/connector-runtime-api.test.ts",
       "src/lib/files-disabled-presentation.test.ts",
       "src/lib/visualization.test.ts",
+      "src/lib/sayshape-adapter.test.ts",
       "src/lib/remark-currency-safe-math.test.ts",
       "src/lib/prompt-context-fields.test.ts",
       "src/components/build/agent-builder-prompt-context-fields.test.tsx",
@@ -399,6 +429,7 @@ export default defineConfig({
       "src/lib/widget-session-history.test.ts",
       "src/lib/widget-session-upload.test.ts",
       "src/lib/widget-appearance.test.ts",
+      "src/lib/widget-voice-theme.test.tsx",
       "src/lib/client-errors.test.ts",
       "src/lib/send-failure-notice.test.ts",
     ],

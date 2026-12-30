@@ -57,14 +57,15 @@ BINDING_AUTHORIZED_CATEGORIES: frozenset[str] = frozenset({ToolCategory.SSH.valu
 # except the names in ``ZERO_TOOLS_ADMITTED_TOOL_NAMES`` below. Legacy
 # allow-list / per-user override paths do a plain name intersection and are not
 # aware of this set, so they can still drop these.
-# Intrinsic tools that exist only while a host has registered the hook behind
-# them (``set_connector_resolver_hook``, ``set_result_card_source_resolver``).
-# They are admitted like the others when present; with no hook the creator
-# builds nothing. (``show_result_card`` is spelled out here because
-# ``core.agent`` cannot be imported this early; a test pins it to
-# ``RESULT_CARD_TOOL_NAME``.)
+# Intrinsic tools that exist only while the host enables them: the connector
+# resolver and result-card source hooks
+# (``set_connector_resolver_hook``, ``set_result_card_source_resolver``) or
+# the per-task visualization opt-in (``get_visualization_enabled``). They are
+# admitted like the others when present; while disabled the creator builds
+# nothing. (The names are spelled out here because ``core.agent`` cannot be
+# imported this early; tests pin them to their tool-name constants.)
 HOST_REGISTERED_INTRINSIC_TOOL_NAMES: frozenset[str] = frozenset(
-    {"find_app_connection", "show_result_card"}
+    {"find_app_connection", "show_result_card", "show_visualization"}
 )
 INTRINSIC_TOOL_NAMES: frozenset[str] = (
     frozenset({"get_current_time", "validate_local_time"})

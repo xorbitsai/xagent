@@ -644,8 +644,10 @@ def load_task_setup_snapshot_sync(
 
         event_watermark = None
         if task_fields.conversation_storage_version == 2:
+            from .conversation_storage_rollout import report_v2_use
             from .task_event_context_service import load_task_event_context
 
+            report_v2_use()
             event_context = load_task_event_context(
                 session,
                 task_id,

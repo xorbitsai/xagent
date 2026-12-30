@@ -177,6 +177,7 @@ describe("ChatInput", () => {
       onVoiceConversation={openVoice} inputValue="" onInputChange={onInputChange}
       readOnlyConfig taskConfig={{ model: "selected-model", executionMode: "flash" }} />)
     await waitFor(() => expect(screen.getByRole("button", { name: "voiceConversation.open" })).toBeEnabled())
+    expect(screen.getByRole("button", { name: "voiceConversation.open" }).closest("form")).not.toHaveAttribute("data-widget-voice")
     // Nothing to send, so the main action is the voice button, not send.
     expect(container.querySelector("button[type='submit']")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "voiceConversation.open" }))
@@ -320,6 +321,7 @@ describe("ChatInput", () => {
     }
     const view = render(<Harness call={null} />)
     const button = screen.getByRole("button", { name: "voiceConversation.open" })
+    expect(button.closest("form")).toHaveAttribute("data-widget-voice")
     expect(button).toBeEnabled()
     fireEvent.click(button)
     expect(openVoice).toHaveBeenCalledOnce()

@@ -132,6 +132,41 @@ async def test_empty_stream_and_failures_are_counted_once(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+async def test_runner_teardown_keeps_run_id_for_finished_cache_hint(
+    monkeypatch, caplog
+):
+    from xagent.core.agent import Agent, AgentRunner
+    from xagent.core.model.chat.cache_lifecycle import CacheUpdate
+
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+
+    async def notify(update):
+        return CacheUpdate(accepted=True, window_sent=False)
+
+    class Pattern:
+        async def run(self, *, runtime):
+            # Leave the first and only publish to the runner's finally block.
+            runtime._cache_session.register(("provider", "model"), notify)
+            return {"success": True, "output": "done"}
+
+    runtime = PatternRuntime()
+    runner = AgentRunner(
+        agent=Agent(name="test", patterns=[Pattern()]), workspace_enabled=False
+    )
+    result = await runner.run(task="work", runtime=runtime)
+    assert result["success"]
+    if (publisher := runtime._cache_session._publisher) is not None:
+        await publisher
+
+    rows = records(caplog)
+    (run,) = [row for row in rows if row["stage"] == "run"]
+    (hint,) = [row for row in rows if row["stage"] == "cache_hint"]
+    assert hint["phase"] == "finished" and hint["status"] == "accepted"
+    assert hint["run_id"] == run["run_id"]
+
+
+@pytest.mark.asyncio
 async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
     monkeypatch, caplog
 ):

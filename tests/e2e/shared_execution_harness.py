@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import fcntl
 import json
@@ -249,7 +248,7 @@ def _install_model_boundary(root: Path, role: str) -> None:
                             }
                         ]
                     }
-                written = ast.literal_eval(
+                written = json.loads(
                     results["e2e-write"].removeprefix("Tool write_file returned: ")
                 )
                 return "Shared E2E answer: " + written["markdown_link"]

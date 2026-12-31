@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from langchain_core.tools import tool as langchain_tool
@@ -1551,6 +1551,81 @@ async def test_react_pattern_streams_only_final_answer_after_tool_call() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("desktop", ["visible", "deferred", ""])
+async def test_recovery_records_the_effective_tool_inventory(desktop: str) -> None:
+    from xagent.core.tools.adapters.vibe.base import ToolCategory
+
+    context = ExecutionContext(execution_id="task-1")
+    context.add_user_message("Calculate 2+2 and 3+3")
+    context.metadata["turn_context"] = "private host note"
+    before_start = context.to_dict()
+    tools = [FakeTool()]
+    if desktop:
+        computer = FakeTool()
+        computer.metadata.name = "computer"
+        computer.metadata.category = ToolCategory.BROWSER
+        tools.append(computer)
+    tracer = TraceEventRecorder()
+    tracer.records_execution_events = True
+    tracer.load_committed_tool_outcome = AsyncMock(return_value=None)
+    result = await ReActPattern(
+        max_iterations=4,
+        finalize_after_tool_result=True,
+        defer_builtin_tool_categories=("browser",) if desktop == "deferred" else (),
+    ).run(
+        context=context,
+        tools=tools,
+        llm=StreamingUnavailableToolRecoveryLLM(),
+        runtime=PatternRuntime(execution_id="task-1", tracer=tracer),
+    )
+    assert result["success"]
+    starts = [
+        event["data"]
+        for event in tracer.events
+        if event["event_type"] == "action_start_tool"
+    ]
+    assert len(starts) == 2
+    for event in starts:
+        if desktop:
+            assert "computer" in event["replay_turn_context"]
+            assert "private host note" not in event["replay_turn_context"]
+        else:
+            assert "replay_turn_context" not in event
+    if desktop:
+        suffix = starts[0]["replay_turn_context"]
+        assert (
+            "replay_turn_context"
+            not in ExecutionContext.from_dict(before_start).messages[0].metadata
+        )
+        restored = ExecutionContext.from_dict(context.to_dict())
+        for history in (context, restored):
+            history.add_user_message("Next question")
+            users = [m for m in history.get_messages_for_llm() if m["role"] == "user"]
+            assert users[0]["content"] == f"Calculate 2+2 and 3+3\n\n{suffix}"
+
+
+def test_mixed_keys_preserve_csv_results_and_tool_arguments() -> None:
+    import csv
+
+    numeric = {"row": {2: "a", 10: "b"}}
+    assert ExecutionContext().add_tool_result("read", numeric).content == (
+        ExecutionContext()
+        .add_tool_result("read", json.loads(json.dumps(numeric)))
+        .content
+    )
+    rows = list(csv.DictReader(["a,b", "1,2,extra"]))
+    result = ExecutionContext().add_tool_result("read_csv_file", rows)
+    assert "extra" in result.content
+    stored = json.loads(json.dumps(rows))
+    assert (
+        result.content
+        == ExecutionContext().add_tool_result("read_csv_file", stored).content
+    )
+    call = ReActPattern()._tool_call_for_context({"args": rows[0]})
+    assert json.loads(call["function"]["arguments"])["null"] == ["extra"]
+
+
+@pytest.mark.asyncio
 async def test_react_recovers_unavailable_forced_final_with_full_tool_set() -> None:
     llm = StreamingUnavailableToolRecoveryLLM()
     pattern = ReActPattern(max_iterations=4, finalize_after_tool_result=True)
@@ -2666,18 +2741,23 @@ async def test_react_keeps_control_only_final_answer_batch(
     pattern = ReActPattern(max_iterations=1)
     context = ExecutionContext(system_prompt="You are helpful.", execution_id="task-1")
     context.add_user_message("Do the thing")
-    runtime = PatternRuntime(execution_id="task-1")
+    tracer = TraceEventRecorder()
+    tracer.records_execution_events = True
+    runtime = PatternRuntime(execution_id="task-1", tracer=tracer)
+    computer = FakeTool()
+    computer.metadata.name = "computer"
 
     with caplog.at_level(
         logging.WARNING, logger="xagent.core.agent.pattern.react.react"
     ):
         result = await pattern.run(
             context=context,
-            tools=[],
+            tools=[computer],
             llm=llm,
             runtime=runtime,
         )
 
+    assert "replay_turn_context" not in context.messages[0].metadata
     assert result["success"] is True
     assert result["response"] == "Done."
     assert caplog.records == []
@@ -4273,7 +4353,7 @@ async def test_react_pattern_supports_plain_function_tools(
     parameters = tool_schema["function"]["parameters"]
     assert parameters["properties"]["value"]["type"] == "integer"
     assert parameters["required"] == ["value"]
-    assert context.messages[2].content == "Tool double_number returned: {'result': 8}"
+    assert context.messages[2].content == 'Tool double_number returned: {"result": 8}'
 
 
 @pytest.mark.asyncio
@@ -12622,7 +12702,7 @@ async def test_react_survives_required_argument_tool_called_with_blank_arguments
     assert len(tool_results) >= 1
     first = tool_results[0]
     assert first.tool_call_id == "call_calc_0"
-    assert "'success': False" in first.content
+    assert '"success": false' in first.content
 
 
 @pytest.mark.asyncio
@@ -15479,7 +15559,10 @@ async def test_react_does_not_wait_on_an_empty_question_after_a_work_tool() -> N
 async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
     """Work meant to follow the user's reply must not run without one."""
 
-    pattern, context, runtime, _outbound, _tracer = _react_empty_final_answer_fixture()
+    pattern, context, runtime, _outbound, tracer = _react_empty_final_answer_fixture()
+    tracer.records_execution_events = True
+    computer = FakeTool()
+    computer.metadata.name = "computer"
     tool = FakeTool()
     llm = FakeLLM(
         [
@@ -15490,10 +15573,13 @@ async def test_react_cancels_work_queued_behind_an_empty_question() -> None:
         ]
     )
 
-    result = await pattern.run(context=context, tools=[tool], llm=llm, runtime=runtime)
+    result = await pattern.run(
+        context=context, tools=[tool, computer], llm=llm, runtime=runtime
+    )
 
     assert result["success"] is True
     assert tool.calls == []
+    assert "replay_turn_context" not in context.messages[0].metadata
     assert pattern._record_for_tool_call_id("call_1_calculator").status == "cancelled"
     assert pattern.pending_tool_calls == []
 

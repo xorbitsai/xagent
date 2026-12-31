@@ -99,6 +99,12 @@ from .skill_tool import (
 logger = logging.getLogger(__name__)
 
 
+def stable_tool_json(value: Any) -> str:
+    """Normalize keys as JSON storage does before sorting, even for numeric keys."""
+    stored = json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    return json.dumps(stored, ensure_ascii=False, sort_keys=True)
+
+
 def snapshot_container(value: Any) -> Any:
     """Return a point-in-time copy of a container held in live state.
 
@@ -1112,6 +1118,14 @@ class ExecutionContext:
                 formatted = visible
         else:
             formatted = result
+        # Event storage canonicalizes JSON keys. Render the same observation
+        # regardless of whether it just arrived or was loaded from a V2 event.
+        if isinstance(formatted, (dict, list)):
+            try:
+                formatted = stable_tool_json(formatted)
+            except (TypeError, ValueError, RecursionError):
+                # Preserve non-JSON observations such as circular containers.
+                formatted = str(formatted)
         parts = [f"Tool {tool_name} returned: {formatted}"]
         notice = render_spill_notice(spill_records, style="observation")
         if notice:
@@ -1285,7 +1299,15 @@ class ExecutionContext:
             if message is turn_anchor:
                 turn_context_index = len(messages)
             message_dict = message.to_dict()
+            # History is model-only. Never change the original request used by
+            # the UI, language detection, or the active turn's clock.
+            previous = message.metadata.get("replay_turn_context")
+            if message.role == "user" and message is not turn_anchor and previous:
+                message_dict["content"] = f"{message.content.rstrip()}\n\n{previous}"
             if message.tool_calls:
+                # Event storage trims preambles. Leave the original UI text intact.
+                if message.role == "assistant":
+                    message_dict["content"] = message.content.strip()
                 message_dict["tool_calls"] = self._tool_calls_for_provider(
                     message.tool_calls
                 )
@@ -1467,6 +1489,18 @@ class ExecutionContext:
             }
             return
         messages.insert(0, {"role": "user", "content": turn_context})
+
+    def record_replay_turn_context(self, suffix: str) -> None:
+        """Keep the first public tool-start suffix, matching event projection."""
+        anchor = self._turn_context_anchor([m for m in self.messages if not m.hidden])
+        if anchor is None or "replay_turn_context" in anchor.metadata:
+            return
+        # Earlier checkpoints share metadata with frozen messages. Replace
+        # this exact turn's anchor, even if two requests have identical text.
+        index = next(i for i, message in enumerate(self.messages) if message is anchor)
+        self.messages[index] = replace(
+            anchor, metadata={**anchor.metadata, "replay_turn_context": suffix}
+        )
 
     @staticmethod
     def _turn_context_anchor(visible_messages: list[Message]) -> Message | None:
@@ -1785,11 +1819,17 @@ class ExecutionContext:
             # Per-call facts of the pattern (the tool names and connector
             # inventory), which vary by sender and must not enter the system.
             turn_parts.append(extra_turn_text)
-        turn_parts.append(self._current_time_context())
         static_text = "\n\n".join(part for part in parts if part.strip())
-        turn_text = "\n\n".join(part.strip() for part in turn_parts if part.strip())
-        turn_text = f"{TURN_CONTEXT_HEADER}\n\n{turn_text}\n\n{TURN_CONTEXT_END}"
-        return static_text, turn_text
+        return static_text, self.render_turn_context(*turn_parts)
+
+    def render_turn_context(self, *facts: str) -> str:
+        """Frame explicit turn facts with the clock captured at turn start."""
+        text = "\n\n".join(
+            part.strip()
+            for part in (*facts, self._current_time_context())
+            if part.strip()
+        )
+        return f"{TURN_CONTEXT_HEADER}\n\n{text}\n\n{TURN_CONTEXT_END}"
 
     def get_recent_messages(self, n: int = 10) -> list[Message]:
         if n <= 0:

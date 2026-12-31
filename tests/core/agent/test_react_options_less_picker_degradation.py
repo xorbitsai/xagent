@@ -164,10 +164,14 @@ async def test_the_tool_result_names_the_degraded_fields() -> None:
     assert tool_result["interactions"][0]["type"] == "text_input"
 
     echoed = _tool_result_text(context)
-    assert "'degraded_fields': ['client_id', 'staff_ids']" in echoed
+    payload = json.loads(echoed.removeprefix("Tool ask_user_question returned: "))
+    assert payload["degraded_fields"] == ["client_id", "staff_ids"]
     assert "shown to the user as free-text inputs" in echoed
     assert "non-empty options" in echoed
-    assert "'type': 'text_input', 'field': 'client_id'" in echoed
+    assert any(
+        item["type"] == "text_input" and item["field"] == "client_id"
+        for item in payload["interactions"]
+    )
     assert "Your response" not in echoed
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -118,7 +117,7 @@ def _tool_observation(messages: list[dict[str, Any]], call_id: str) -> dict[str,
     prefix = f"Tool {SHOW_VISUALIZATION} returned: "
     content = str(message["content"])
     assert content.startswith(prefix)
-    observation = ast.literal_eval(content.removeprefix(prefix))
+    observation = json.loads(content.removeprefix(prefix))
     assert isinstance(observation, dict)
     return observation
 

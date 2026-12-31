@@ -1060,7 +1060,11 @@ async def test_a_dag_run_with_no_outbound_handler_reports_the_card_as_not_shown(
     )
     assert _cards(runtime) == []
     last_present = [text for task, text in llm.seen if task == "present"][-1]
-    assert "'shown': False" in last_present
+    assert any(
+        '"shown": false' in message["content"]
+        for message in json.loads(last_present)
+        if message["role"] == "tool"
+    )
 
 
 def test_runtime_adapters_forward_whether_messages_are_delivered() -> None:

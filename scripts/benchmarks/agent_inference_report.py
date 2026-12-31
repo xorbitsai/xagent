@@ -30,7 +30,7 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
     upstream: dict[tuple[str, str], list[Row]] = defaultdict(list)
     for row in events(lines):
         stage = row["stage"]
-        if stage in ("run", "tool", "llm"):
+        if stage in ("run", "tool", "llm", "cache_hint"):
             if isinstance(row.get("run_id"), str):
                 runs[row["run_id"]].append(row)
         else:
@@ -58,7 +58,16 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
     for run_id, rows in runs.items():
         calls, tools = [], []
         duration = None
+        hints: dict[str, Counter[str]] = defaultdict(Counter)
+        errors: Counter[str] = Counter()
         for row in rows:
+            if row["stage"] == "cache_hint":
+                phase, status = row.get("phase"), row.get("status")
+                if isinstance(phase, str) and isinstance(status, str):
+                    hints[phase][status] += 1
+                    if type(row.get("http_status")) is int:
+                        errors[str(row["http_status"])] += 1
+                continue
             if row["stage"] == "run":
                 duration = row.get("duration_ms")
                 continue
@@ -121,6 +130,8 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
             "run_id": run_id,
             "duration_ms": duration,
             "tools": tools,
+            "cache_hints": dict(hints),
+            "cache_hint_http_errors": dict(errors),
             "llm_calls": len(calls),
             "engine_matches": sum("engine" in call for call in calls),
             "calls_with_cache_usage": measured,

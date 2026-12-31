@@ -46,6 +46,14 @@ Omit unavailable files. Each JSON line describes one run. Match `run_id` to
 `start_ms` to see parallel calls. Their durations can overlap. Cloud admission
 and engine timings are inside the LLM interval.
 
+- `cache_hints` groups background updates by phase and outcome. A native
+  response with `accepted` set to true or false counts as `accepted` or
+  `rejected`. A missing or malformed acknowledgement counts as `unconfirmed`.
+  `via_chat` means a successful native chat replaced a separate active POST.
+  Timeouts and errors count per attempt, including terminal retries.
+  `cache_hint_http_errors` breaks down HTTP errors by status. Include the
+  logs after run completion to capture background updates. An accepted
+  update does not establish a cache hit.
 - `prefix_change` compares messages and tool definitions before tokenization.
   The routing snapshot only covers replicas that reported a prefix. Comparing
   `selected_resident_tokens` with `best_resident_tokens` can suggest a routing

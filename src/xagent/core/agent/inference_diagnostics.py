@@ -47,6 +47,21 @@ def start(stage: str) -> Sample | None:
     return Sample(stage, run) if run else None
 
 
+def cache_hint(phase: str, status: str, http_status: int | None) -> None:
+    current = run_id()
+    if current is None:
+        return
+    try:
+        fields: dict[str, Any] = dict(
+            stage="cache_hint", run_id=current, phase=phase, status=status
+        )
+        if http_status is not None:
+            fields["http_status"] = http_status
+        logger.info("agent_inference %s", json.dumps(fields))
+    except Exception:
+        logger.debug("Skipped cache hint diagnostics")
+
+
 def note_prefix(observation: dict[str, Any]) -> None:
     # Scoped to the current coroutine, including concurrent DAG branches.
     current = run_id()

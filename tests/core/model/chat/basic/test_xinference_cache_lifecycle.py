@@ -236,3 +236,97 @@ async def test_native_chat_replaces_only_its_own_active_post(monkeypatch, stream
         if session._publisher:
             await asyncio.wait_for(session._publisher, 1)
         await asyncio.gather(*(model.close() for model in llms))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "outcome", ["success", "failed", "cancelled", "timeout", "finished"]
+)
+async def test_active_waits_only_for_a_matching_native_chat(
+    monkeypatch, stream, outcome
+):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_ACTIVE_GRACE", 0.01)
+    monkeypatch.setattr(hints, "_CHAT_GRACE", 0.05 if outcome == "timeout" else 30)
+    session = AgentCacheSession()
+    started, release, send_wait = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    updates = asyncio.Queue()
+
+    async def reply():
+        started.set()
+        await release.wait()
+        if outcome == "failed":
+            raise RuntimeError("502")
+        return {"content": "OK"}
+
+    async def chunks():
+        yield {"choices": [{"delta": await reply()}]}
+
+    async def notify(model, update):
+        updates.put_nowait(update["phase"])
+        if update["phase"] == "waiting":
+            await send_wait.wait()
+
+    async def invoke():
+        messages = [{"role": "user", "content": "OK"}]
+        if stream:
+            return [chunk async for chunk in llm.stream_chat(messages)]
+        return await llm.chat(messages)
+
+    llm = XinferenceLLM("model")
+    llm._supports_cache_lifecycle = True
+
+    async def chat(**kwargs):
+        return chunks() if stream else await reply()
+
+    llm._model_handle = SimpleNamespace(chat=chat)
+    llm._client = SimpleNamespace(update_cache_session=notify)
+    tag = session.register(llm._cache_provider, llm._update_cache_session)
+    session.chat_returned(llm._cache_provider, tag)
+    # A different credential still needs an active POST after the short grace.
+    other = XinferenceLLM("model", api_key="other")._cache_provider
+    fallback = asyncio.Queue()
+    session.chat_returned(other, session.register(other, fallback.put))
+    await session.transition("waiting")
+    # Hold the first POST until the second chat has entered the SDK.
+    assert await asyncio.wait_for(updates.get(), 1) == "waiting"
+    assert (await asyncio.wait_for(fallback.get(), 1))["phase"] == "waiting"
+    await session.transition("active")
+    task = session.create_task(invoke())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        session.chat_returned(llm._cache_provider, tag)  # stale revision
+        send_wait.set()
+        assert (await asyncio.wait_for(fallback.get(), 1))["phase"] == "active"
+        if outcome == "timeout":
+            assert await asyncio.wait_for(updates.get(), 1) == "active"
+        else:
+            assert updates.empty()
+        if outcome == "finished":
+            await session.transition("finished")
+            assert await asyncio.wait_for(updates.get(), 1) == "finished"
+        if outcome == "cancelled":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            if outcome == "failed":
+                with pytest.raises(RuntimeError, match="502"):
+                    await task
+            else:
+                await task
+        if outcome in ("failed", "cancelled"):
+            assert await asyncio.wait_for(updates.get(), 1) == "active"
+        if session._publisher:
+            await asyncio.wait_for(session._publisher, 1)
+        assert updates.empty()
+    finally:
+        send_wait.set()
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await session.transition("finished")
+        if session._publisher:
+            await asyncio.wait_for(session._publisher, 1)

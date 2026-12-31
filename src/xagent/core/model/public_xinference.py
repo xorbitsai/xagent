@@ -297,7 +297,8 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
 
     async def update_cache_session(
         self, model_uid: str, session: dict[str, Any]
-    ) -> None:
+    ) -> bool | None:
+        """Keep explicit rejection distinct from a legacy or malformed 2xx."""
         url = (
             self.base_url.rstrip("/")
             + "/v1/models/"
@@ -319,7 +320,13 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
                 raise aiohttp.ClientResponseError(
                     response.request_info, response.history, status=response.status
                 )
-            await response.read()
+            raw = await response.read()
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None
+            accepted = body.get("accepted") if isinstance(body, dict) else None
+            return accepted if isinstance(accepted, bool) else None
 
     async def _guard_model_handle(self, handle: Any) -> Any:
         await handle.session.close()

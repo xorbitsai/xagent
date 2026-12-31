@@ -1119,8 +1119,11 @@ class AgentRunner:
                 model_call_task_id.reset(task_id_token)
             if failure_reporter_token is not None:
                 candidate_failure_reporter.reset(failure_reporter_token)
-            inference_diagnostics.finish_run(diagnostics_token)
-            await runtime.finish_cache_session()
+            try:
+                # Let the background publisher inherit this run's diagnostic ID.
+                await runtime.finish_cache_session()
+            finally:
+                inference_diagnostics.finish_run(diagnostics_token)
 
     async def _finish_budget_stop(
         self,

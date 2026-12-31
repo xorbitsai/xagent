@@ -156,16 +156,30 @@ async def test_chat_discovery_keeps_public_connector_and_auth_headers(monkeypatc
 @pytest.mark.parametrize(
     "model_uid,quoted", [("model-id", "model-id"), ("a/b ?", "a%2Fb%20%3F")]
 )
-@pytest.mark.parametrize("status", [200, 401, 404, 503])
+@pytest.mark.parametrize(
+    "status,body,expected",
+    [
+        (200, b'{"accepted":true}', True),
+        (200, b'{"accepted":false}', False),
+        (200, b'{"accepted":"false"}', None),
+        (200, b'{"accepted":1}', None),
+        (200, b"[]", None),
+        (200, b"invalid", None),
+        (204, b"", None),
+        (401, b"", None),
+        (404, b"", None),
+        (503, b"", None),
+    ],
+)
 async def test_cache_control_uses_guarded_session_and_auth_headers(
-    monkeypatch, api_key, model_uid, quoted, status
+    monkeypatch, api_key, model_uid, quoted, status, body, expected
 ):
     from unittest.mock import MagicMock
 
     client = PublicAsyncXinferenceClient("https://xinference.example", api_key=api_key)
     response = MagicMock(status=status)
-    response.read = AsyncMock(return_value=b'{"accepted": true}')
-    if status != 200:
+    response.read = AsyncMock(return_value=body)
+    if status >= 400:
         response.raise_for_status.side_effect = aiohttp.ClientResponseError(
             request_info=MagicMock(),
             history=(),
@@ -179,8 +193,8 @@ async def test_cache_control_uses_guarded_session_and_auth_headers(
     try:
         assert isinstance(client.session.connector, PublicTCPConnector)
         payload = {"id": "run", "revision": 1, "phase": "waiting"}
-        if status == 200:
-            await client.update_cache_session(model_uid, payload)
+        if status < 300:
+            assert await client.update_cache_session(model_uid, payload) is expected
             response.read.assert_awaited_once()
         else:
             with pytest.raises(aiohttp.ClientResponseError) as exc:

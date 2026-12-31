@@ -13,6 +13,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from scripts.benchmarks import agent_cache_concurrency_benchmark as bench
 from xagent.core.model.chat.cache_lifecycle import (
     AgentCacheSession,
+    CacheUpdate,
     agent_cache_session,
 )
 from xagent.core.model.chat.routing_context import xinference_routing_key
@@ -103,8 +104,9 @@ async def test_admission_orders_waiters_without_interrupting_active_work(policy,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False, None])
 async def test_cancelled_terminal_update_keeps_retry_acknowledgement_reportable(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, accepted
 ):
     monkeypatch.setattr("xagent.core.model.chat.cache_lifecycle._HINT_TIMEOUT", 0.1)
     attempts = []
@@ -119,6 +121,7 @@ async def test_cancelled_terminal_update_keeps_retry_acknowledgement_reportable(
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
+        return CacheUpdate(accepted=accepted, window_sent=False)
 
     monkeypatch.setattr(bench.audit.BenchmarkLLM, "_update_cache_session", update)
     args = argparse.Namespace(
@@ -139,8 +142,8 @@ async def test_cancelled_terminal_update_keeps_retry_acknowledgement_reportable(
         assert len(attempts) == 2
         assert attempts[0] == attempts[1]
         # Use the same acknowledgement scan that builds each agent report.
-        assert any(row["phase"] == "finished" and row["success"] for row in llm.control)
-        assert [row["success"] for row in llm.control] == [False, True]
+        assert all(row["phase"] == "finished" for row in llm.control)
+        assert [row["success"] for row in llm.control] == [False, accepted is True]
     finally:
         await llm.close()
 

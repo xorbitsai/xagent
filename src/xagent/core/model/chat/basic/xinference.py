@@ -15,7 +15,7 @@ from ...public_xinference import (
     native_provider_key,
     stream_event_error,
 )
-from ..cache_lifecycle import agent_cache_session
+from ..cache_lifecycle import CacheUpdate, agent_cache_session
 from ..error import provider_vetoed_retry
 from ..exceptions import LLMRetryableError, LLMTimeoutError
 from ..routing_context import xinference_interactive, xinference_routing_key
@@ -432,18 +432,24 @@ class XinferenceLLM(BaseLLM):
         session = agent_cache_session.get()
         if self._supports_cache_lifecycle and session is not None:
             metadata = session.register(
-                self._cache_provider, self._update_cache_session
+                self._cache_provider, self._update_cache_session, native_chat=True
             )
             if metadata is not None:
                 config["cache_session"] = metadata
 
-    def _chat_returned(self, config: dict[str, Any]) -> None:
+    def _chat_returned(self, config: dict[str, Any], *, success: bool = True) -> None:
         session = agent_cache_session.get()
         tag = config.get("cache_session")
-        if self._supports_cache_lifecycle and session is not None and tag is not None:
-            session.chat_returned(self._cache_provider, tag)
+        if (
+            self._supports_cache_lifecycle
+            and session is not None
+            and isinstance(tag, dict)
+        ):
+            session.chat_returned(self._cache_provider, tag, success=success)
 
-    async def _update_cache_session(self, session: dict[str, Any]) -> bool:
+    async def _update_cache_session(
+        self, session: dict[str, Any]
+    ) -> CacheUpdate | bool:
         if self._client is not None and self._supports_cache_lifecycle:
             # Native endpoints may be registered by a user. Only an approved
             # API root may receive deployment-wide timings. Explicit per-run
@@ -456,8 +462,8 @@ class XinferenceLLM(BaseLLM):
                     for k, v in session.items()
                     if k not in ("expected_wait_ms", "wait_window_ms")
                 }
-            await self._client.update_cache_session(self._model_uid, session)
-            return "wait_window_ms" in session
+            accepted = await self._client.update_cache_session(self._model_uid, session)
+            return CacheUpdate(accepted, "wait_window_ms" in session)
         return False
 
     async def chat(
@@ -523,6 +529,7 @@ class XinferenceLLM(BaseLLM):
                 generate_config=generate_config,
             )
 
+        success = False
         try:
             response = await _await_with_timeout(
                 call_model(),
@@ -531,7 +538,7 @@ class XinferenceLLM(BaseLLM):
             )
 
             result = self._process_chat_response(response)
-            self._chat_returned(generate_config)
+            success = True
             return result
 
         except LLMTimeoutError:
@@ -540,6 +547,8 @@ class XinferenceLLM(BaseLLM):
         except Exception as e:
             logger.error(f"Xinference chat failed: {e}")
             raise _call_error("Xinference chat failed", e) from e
+        finally:
+            self._chat_returned(generate_config, success=success)
 
     def _process_chat_response(self, response: Any) -> Dict[str, Any]:
         """Process the chat response from Xinference.
@@ -749,6 +758,7 @@ class XinferenceLLM(BaseLLM):
         )
 
         iterator: Optional[AsyncIterator[Any]] = None
+        first_payload_seen = False
         try:
             loop = asyncio.get_running_loop()
             first_timeout = self.timeout_config.first_token_timeout
@@ -782,7 +792,6 @@ class XinferenceLLM(BaseLLM):
             accumulated_tool_calls: List[_StreamedToolCall] = []
             last_usage: Optional[Dict[str, Any]] = None
             usage_emitted = False
-            first_payload_seen = False
             next_payload_deadline = first_deadline
 
             def parse_item(item: Any) -> List[StreamChunk]:
@@ -848,6 +857,8 @@ class XinferenceLLM(BaseLLM):
             raise _call_error("Xinference stream chat failed", cause) from cause
 
         finally:
+            if not first_payload_seen:
+                self._chat_returned(generate_config, success=False)
             if iterator is not None:
                 close_stream = getattr(iterator, "aclose", None)
                 if callable(close_stream):

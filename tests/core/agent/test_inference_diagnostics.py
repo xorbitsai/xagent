@@ -129,3 +129,62 @@ async def test_empty_stream_and_failures_are_counted_once(monkeypatch, caplog):
     assert error["status"] == "error" and cancel["status"] == "cancelled"
     assert run["stage"] == "run"
     assert "private error" not in json.dumps(records(caplog))
+
+
+@pytest.mark.asyncio
+async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
+    monkeypatch, caplog
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from scripts.benchmarks.agent_inference_report import reports
+    from xagent.core.model.chat import xinference_compat
+    from xagent.core.model.chat.basic.xinference import XinferenceLLM
+
+    monkeypatch.setattr(xinference_compat, "_hosts", {"https://private.example/v1"})
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+    token = diag.start_run()
+    session = PatternRuntime()._cache_session
+    error = RuntimeError("private body")
+    error.status = 502
+    llm = XinferenceLLM("model", base_url="https://private.example")
+    llm._supports_cache_lifecycle = True
+    post = AsyncMock(side_effect=[False, True, None, error, TimeoutError()])
+    llm._client = SimpleNamespace(base_url=llm.base_url, update_cache_session=post)
+    key, notify = llm._cache_provider, llm._update_cache_session
+    tag = session.register(key, notify)
+    session.chat_returned(key, tag)
+    try:
+        window = dict(
+            id=session.id,
+            phase="waiting",
+            revision=1,
+            expected_wait_ms=100,
+            wait_window_ms=[0, 200],
+        )
+        await session._notify(key, notify, window)
+        # A refused window needs no retraction, retry or cooldown.
+        await session._notify(key, notify, window, retract_window=True)
+        assert post.await_count == 1
+        await session._notify(key, notify, dict(window, revision=2))
+        assert session._window_revisions[key] == 2
+        await session._notify(key, notify, dict(tag, phase="active"))
+        await session._notify(key, notify, dict(window, revision=3))
+        await session.transition("finished")
+        # The publisher retains the run context after the runner returns.
+    finally:
+        diag.finish_run(token)
+    await session._publisher
+    rows = records(caplog)
+    assert all(row["run_id"] == rows[0]["run_id"] for row in rows)
+    assert session.id not in caplog.text and "private" not in caplog.text
+    (report,) = reports(caplog.messages)
+    assert report["llm_calls"] == 0
+    assert report["cache_hints"] == {
+        "waiting": {"rejected": 1, "accepted": 1, "unconfirmed": 1},
+        "active": {"via_chat": 1},
+        "finished": {"error": 1, "timeout": 1},
+    }
+    assert report["cache_hint_http_errors"] == {"502": 1}

@@ -4,12 +4,12 @@ import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from time import monotonic, monotonic_ns
-from typing import Any, Awaitable, Callable, TypedDict
+from typing import Any, Awaitable, Callable, NamedTuple, TypedDict
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -19,9 +19,24 @@ _HINT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 60.0  # Refresh well before Xinference's 300-second expiry.
 _FINISH_RETRY_DELAY = 0.1
 _ACTIVE_GRACE = 0.1
+# Only a matching native chat may defer the fallback by one control timeout.
+_CHAT_GRACE = _HINT_TIMEOUT
 _ProviderKey = tuple[str, str] | tuple[str, str, bytes]
-# Providers that filter automatic windows return False when they omit one.
-_Notify = Callable[[dict[str, Any]], Awaitable[bool | None]]
+
+
+class CacheUpdate(NamedTuple):
+    accepted: bool | None
+    window_sent: bool
+
+    @property
+    def outcome(self) -> str:
+        if self.accepted is None:
+            return "unconfirmed"
+        return "accepted" if self.accepted else "rejected"
+
+
+# Older callbacks return False when they omit an automatic window.
+_Notify = Callable[[dict[str, Any]], Awaitable[CacheUpdate | bool | None]]
 _background_hints: set[asyncio.Task[None]] = set()
 _warned_providers: OrderedDict[_ProviderKey, None] = OrderedDict()
 _tool_waits: ContextVar[dict[str, int] | None] = ContextVar(
@@ -103,28 +118,47 @@ class AgentCacheSession:
         default_factory=dict, init=False, repr=False
     )
 
+    observe: Callable[[str, str, int | None], None] = field(
+        default=lambda *_: None, repr=False, kw_only=True
+    )
+    _pending_chats: dict[_ProviderKey, asyncio.Event] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _chat_revisions: dict[_ProviderKey, int] = field(
         default_factory=dict, init=False, repr=False
     )
 
-    def chat_returned(self, key: _ProviderKey, tag: dict[str, Any]) -> None:
+    def chat_returned(
+        self, key: _ProviderKey, tag: dict[str, Any], *, success: bool = True
+    ) -> None:
         """A successful native chat already carries an implicit active update."""
         if (
             self.phase == "active"
             and key in self._providers
-            and tag["id"] == self.id
-            and tag["revision"] == self.revision + self._retractions.get(key, 0)
+            and tag.get("id") == self.id
+            and tag.get("revision") == self.revision + self._retractions.get(key, 0)
         ):
-            self._chat_revisions[key] = tag["revision"]
+            if success:
+                self._chat_revisions[key] = tag["revision"]
+            pending = self._pending_chats.pop(key, None)
+            if pending is not None:
+                pending.set()
 
-    def register(self, key: _ProviderKey, notify: _Notify) -> dict[str, Any] | None:
+    def register(
+        self, key: _ProviderKey, notify: _Notify, *, native_chat: bool = False
+    ) -> dict[str, Any] | None:
         if self.phase == "finished":
             return None
         self._providers[key] = notify
-        return {
-            "id": self.id,
-            "revision": self.revision + self._retractions.get(key, 0),
-        }
+        revision = self.revision + self._retractions.get(key, 0)
+        if (
+            native_chat
+            and self.phase == "active"
+            and key in self._chat_revisions
+            and self._chat_revisions[key] != revision
+        ):
+            self._pending_chats.setdefault(key, asyncio.Event())
+        return {"id": self.id, "revision": revision}
 
     def create_task(self, call: Awaitable[Any]) -> asyncio.Future[Any]:
         token = agent_cache_session.set(self)
@@ -179,6 +213,10 @@ class AgentCacheSession:
             else:
                 # A malformed automatic hint must never become a manual estimate.
                 self._wait_deadline_ms = None
+        # A new revision supersedes any pending active notification.
+        for pending in self._pending_chats.values():
+            pending.set()
+        self._pending_chats.clear()
         self.phase = phase
         if phase == "finished":
             self._finished_providers = tuple(self._providers.items())
@@ -213,18 +251,27 @@ class AgentCacheSession:
             payload, revision=payload["revision"] + self._retractions.get(key, 0)
         )
         if update["phase"] == "active" and key in self._chat_revisions:
-            # Give the next native chat a short head start on this background
-            # POST. Slow or failed chats still get a standalone update. Any
-            # new phase wakes the publisher immediately, including finished.
+            # Briefly allow a follow-up to start. Only that provider's native
+            # chat can extend the wait, until first payload, failure or timeout.
             if self._chat_revisions[key] != update["revision"]:
-                try:
+                with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), _ACTIVE_GRACE)
-                except asyncio.TimeoutError:
-                    pass
-            if self._wake.is_set() or self._chat_revisions[key] == update["revision"]:
+                pending = self._pending_chats.get(key)
+                if pending is not None and not self._wake.is_set():
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(pending.wait(), _CHAT_GRACE)
+            if self._chat_revisions[key] == update["revision"]:
+                self.observe("active", "via_chat", None)
+                return False
+            if self._wake.is_set():
                 return False
         try:
             delivered = await asyncio.wait_for(callback(update), _HINT_TIMEOUT)
+            if isinstance(delivered, CacheUpdate):
+                self.observe(update["phase"], delivered.outcome, None)
+                # A legacy peer may have applied the window. Preserve its
+                # retraction unless the peer explicitly refused this update.
+                delivered = delivered.window_sent and delivered.accepted is not False
             # Keep the original recipient across heartbeats after the window expires.
             if "wait_window_ms" in update and delivered is not False:
                 self._window_revisions[key] = payload["revision"]
@@ -234,6 +281,11 @@ class AgentCacheSession:
                 getattr(exc, "status_code", None)
                 or getattr(getattr(exc, "response", None), "status_code", None)
                 or getattr(exc, "status", None)
+            )
+            self.observe(
+                update["phase"],
+                "timeout" if isinstance(exc, asyncio.TimeoutError) else "error",
+                status if type(status) is int else None,
             )
             if key not in _warned_providers:
                 _warned_providers[key] = None

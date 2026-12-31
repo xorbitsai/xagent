@@ -463,6 +463,10 @@ def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
     return metadata
 
 
+def _new_cache_session() -> AgentCacheSession:
+    return AgentCacheSession(observe=inference_diagnostics.cache_hint)
+
+
 def _budget_cannot_help(exc: Exception) -> bool:
     """True when asking again with a smaller output budget is pointless.
 
@@ -560,7 +564,7 @@ class PatternRuntime:
         repr=False,
     )
     _cache_session: AgentCacheSession = field(
-        default_factory=AgentCacheSession, init=False, repr=False
+        default_factory=_new_cache_session, init=False, repr=False
     )
     _cache_pattern_count: int = field(default=0, init=False, repr=False)
     # Messages offered while the execution runs wait here for a safe point.
@@ -2046,7 +2050,7 @@ class PatternRuntime:
 
     async def on_pattern_start(self, *, context: Any, pattern: Any) -> None:
         if not self._cache_pattern_count and self._cache_session.phase == "finished":
-            self._cache_session = AgentCacheSession()
+            self._cache_session = _new_cache_session()
         self._cache_pattern_count += 1
         if pattern.__class__.__name__ == "ReActPattern":
             self.active_react_step_id = f"react_{uuid4().hex[:8]}"

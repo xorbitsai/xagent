@@ -24,6 +24,7 @@ from uuid import uuid4
 from scripts.benchmarks import agent_cache_benchmark as audit
 from xagent.core.agent import PatternRuntime, ReActPattern
 from xagent.core.agent.runner import _session_routing_key
+from xagent.core.model.chat.cache_lifecycle import CacheUpdate
 from xagent.core.model.chat.routing_context import xinference_routing_key
 
 ADMISSION_POLICIES = ("foreground-first", "fifo")
@@ -173,7 +174,9 @@ class ConcurrentLLM(audit.BenchmarkLLM):
             super()._apply_cache_lifecycle(config)
         self.protocol["cache_session_sent"] = "cache_session" in config
 
-    async def _update_cache_session(self, session: dict[str, Any]) -> None:
+    async def _update_cache_session(
+        self, session: dict[str, Any]
+    ) -> CacheUpdate | bool:
         row = {
             "phase": session["phase"],
             "revision": session["revision"],
@@ -181,8 +184,9 @@ class ConcurrentLLM(audit.BenchmarkLLM):
             "success": False,
         }
         try:
-            await super()._update_cache_session(session)
-            row["success"] = True
+            update = await super()._update_cache_session(session)
+            row["success"] = isinstance(update, CacheUpdate) and update.accepted is True
+            return update
         finally:
             self.control.append(row)
 

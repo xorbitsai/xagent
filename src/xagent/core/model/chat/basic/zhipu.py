@@ -277,7 +277,13 @@ def _resolve_tool_call_mappings(
     for frag in unresolved:
         if frag.provider_id is None or frag.provider_index is None:
             continue
-        if any(call.provider_id == frag.provider_id for call in calls):
+        existing = next(
+            (call for call in calls if call.provider_id == frag.provider_id), None
+        )
+        if existing is not None:
+            if existing.provider_index is None:
+                existing.provider_index = frag.provider_index
+                mapped = True
             continue
         names = pid_names.get(frag.provider_id, set())
         provisional = next(
@@ -364,6 +370,8 @@ def _resolve_tool_call_mappings(
 def _drain_resolved_tool_calls(
     calls: List[_StreamedToolCall],
     unresolved: List[_PendingFragment],
+    *,
+    final: bool = False,
 ) -> bool:
     if not unresolved:
         return False
@@ -435,6 +443,21 @@ def _drain_resolved_tool_calls(
             if not frag.has_payload:
                 continue
 
+            if (
+                not final
+                and frag.provider_index is not None
+                and not any(
+                    call.provider_index == frag.provider_index for call in calls
+                )
+                and any(
+                    call.provider_index is None
+                    and _call_accepts_name(call, frag.name, pid_names)
+                    for call in calls
+                )
+            ):
+                remaining.append(frag)
+                continue
+
             if any(_could_claim_new_indexed(r, frag) for r in remaining):
                 remaining.append(frag)
                 continue
@@ -462,7 +485,7 @@ def _flush_pending_tool_calls(
     if not unresolved:
         return False
 
-    changed = _drain_resolved_tool_calls(calls, unresolved)
+    changed = _drain_resolved_tool_calls(calls, unresolved, final=True)
     if not unresolved:
         return changed
 

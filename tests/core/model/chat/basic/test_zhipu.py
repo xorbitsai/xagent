@@ -1639,6 +1639,47 @@ async def test_zhipu_ordered_fragments_with_interleaved_clock(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [True, False])
+@pytest.mark.parametrize("clock_at", range(4))
+async def test_zhipu_delayed_provider_index_preserves_fragment_order(finish, clock_at):
+    parts = [
+        (None, "w", "weather", '{"city":"'),
+        (1, None, None, "Par"),
+        (1, "w", None, 'is"}'),
+    ]
+    parts.insert(clock_at, (0, "c", "clock", '{"tz":"UTC"}'))
+    chunks, runtime = await _replay_via_sdk(parts, include_finish=finish)
+
+    expected = {
+        "w": ("weather", '{"city":"Paris"}'),
+        "c": ("clock", '{"tz":"UTC"}'),
+    }
+    tool_chunks = [chunk for chunk in chunks if chunk.type == ChunkType.TOOL_CALL]
+    final_calls = tool_chunks[-1].tool_calls
+    for calls in (final_calls, runtime):
+        assert len(calls) == 2
+        assert {
+            call["id"]: (
+                call["function"]["name"],
+                call["function"]["arguments"],
+            )
+            for call in calls
+        } == expected
+
+    final_args_by_index = {
+        call["index"]: call["function"]["arguments"] for call in final_calls
+    }
+    for chunk in tool_chunks:
+        calls = chunk.tool_calls or []
+        indexes = [call["index"] for call in calls]
+        assert len(set(indexes)) == len(indexes)
+        for call in calls:
+            assert final_args_by_index[call["index"]].startswith(
+                call["function"].get("arguments") or ""
+            )
+
+
+@pytest.mark.asyncio
 async def test_zhipu_two_leading_ids_preserve_unindexed_payload_order():
     chunks, runtime = await _replay_via_sdk(
         [

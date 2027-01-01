@@ -77,6 +77,26 @@ def test_final_deliverable_instruction_scopes_workspace_lookup_by_capability() -
     assert "Do not call final_answer claiming" in FILE_REF_OUTPUT_INSTRUCTIONS
 
 
+@pytest.mark.parametrize("can_lookup", [False, True])
+@pytest.mark.parametrize("include_heading", [False, True])
+def test_shared_file_rules_leave_only_lookup_policy_inline(
+    can_lookup: bool, include_heading: bool
+) -> None:
+    full = file_ref.final_deliverable_file_reference_instructions(
+        can_lookup=can_lookup, include_heading=False
+    )
+    rendering, lookup, scope = full.split("\n\n", 2)
+    assert file_ref.FINAL_DELIVERABLE_SHARED_RULES == f"{rendering}\n\n{scope}"
+
+    inline = file_ref.final_deliverable_file_reference_instructions(
+        can_lookup=can_lookup,
+        include_heading=include_heading,
+        shared_rules_in_prefix=True,
+    )
+    heading = f"{FINAL_DELIVERABLE_INSTRUCTION_MARKER}\n" if include_heading else ""
+    assert inline == f"{heading}{lookup}"
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

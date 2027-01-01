@@ -19,6 +19,7 @@ from tests.core.agent.test_react import (
     FakeLLM,
     FakeReadToolResultTool,
     FakeTool,
+    FakeWorkspaceOutputTool,
     _tool_call_response,
 )
 from tests.core.agent.test_react_deferred_builtin_schemas import (
@@ -34,6 +35,7 @@ from xagent.core.agent.context.execution import (
 from xagent.core.agent.deferred_tools import LOAD_TOOLS_NAME
 from xagent.core.agent.grounding import evidence_facts, grounding_rule
 from xagent.core.agent.pattern.react import ReActPattern
+from xagent.core.file_ref import final_deliverable_file_reference_instructions
 from xagent.core.tools.adapters.vibe.base import ToolCategory
 from xagent.core.tools.tool_result_spill import (
     SPILL_READ_TOOL_NAME,
@@ -96,24 +98,41 @@ def _final() -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_flash_shares_grounding_before_tool_permissions_diverge() -> None:
+@pytest.mark.parametrize("lookup", [False, True])
+async def test_flash_shares_rules_before_tool_permissions_diverge(lookup: bool) -> None:
     context = ExecutionContext(system_prompt="You are helpful.")
     context.metadata[TOOL_EVIDENCE_REMOVED_METADATA_KEY] = False
     context.add_user_message("Calculate 1+1")
     tool = FakeTool()
+    tools = [tool, FakeWorkspaceOutputTool()] if lookup else [tool]
     llm = FakeLLM(responses=[_spill_call(), _final()])
     await ReActPattern(max_iterations=2, finalize_after_tool_result=True).run(
-        context=context, tools=[tool], llm=llm
+        context=context, tools=tools, llm=llm
     )
 
     work, answer = llm.calls
     shared = commonprefix([_system(work), _system(answer)])
+    assert "the exact markdown_link" in shared
+    assert "Preserve every returned file_id exactly" in shared
+    assert "Never include internal FileRefs" in shared
     assert "reported under the wrong entity" in shared
     assert "A citation or search snippet" in shared
     assert "An observed mismatch, age, correlation" in shared
     assert shared.endswith("report the gap instead. ")
     for call, can_work in ((work, True), (answer, False)):
         prompt = _system(call)
+        heading_count = prompt.count("## FINAL DELIVERABLE FILE REFERENCES")
+        assert heading_count == (0 if can_work else 1)
+        can_lookup = can_work and lookup
+        assert ("get_workspace_output_files" in _names(call)) == can_lookup
+        assert ("call get_workspace_output_files once" in prompt) == can_lookup
+        assert ("lookup is unavailable" in prompt) != can_lookup
+        # Moving the shared paragraphs must neither drop nor duplicate a rule.
+        file_rules = final_deliverable_file_reference_instructions(
+            can_lookup=can_lookup, include_heading=False
+        )
+        for paragraph in file_rules.split("\n\n"):
+            assert prompt.count(paragraph) == 1
         assert prompt.count("Do not introduce specific entities") == 1
         assert ("use an appropriate tool to verify" in prompt) == can_work
         assert ("tool-call arguments that assert facts" in prompt) == can_work
@@ -142,6 +161,12 @@ def test_work_prompt_keeps_default_grounding_outside_intact_flash(
     prompt = messages[0]["content"]
     assert grounding_rule() in prompt
     assert grounding_rule(common_first=True) not in prompt
+    assert (
+        final_deliverable_file_reference_instructions(
+            can_lookup=False, include_heading=False
+        )
+        in prompt
+    )
 
 
 @pytest.mark.parametrize("state", ["unknown", "removed"])
@@ -154,6 +179,7 @@ def test_flash_keeps_evidence_warning_before_grounding(state: str) -> None:
         context, has_tools=True, force_final_answer=True, tool_names=["final_answer"]
     )
     prompt = messages[0]["content"]
+    assert final_deliverable_file_reference_instructions(can_lookup=False) in prompt
     assert prompt.index(evidence_facts(state)) < prompt.index(
         grounding_rule(can_call_tools=False)
     )

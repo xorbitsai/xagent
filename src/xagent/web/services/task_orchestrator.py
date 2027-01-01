@@ -1250,7 +1250,13 @@ def reserve_task_start_no_commit(
     task_owner_user_id: int,
     statuses: tuple[TaskStatus, ...],
 ) -> bool:
-    """Lock admission without replacing the run or the owner still draining it."""
+    """Lock admission without replacing the run or the owner still draining it.
+
+    On PostgreSQL the row is locked before the UPDATE looks for a START. An UPDATE
+    that waits for the row itself checks its own columns again, but not the other
+    table: it would miss a START committed by the transaction it waited for. SQLite
+    has no row locks; there the UPDATE takes the write lock.
+    """
     from sqlalchemy import exists, select
 
     from ..models.task_command import TaskExecutionCommand
@@ -1262,14 +1268,24 @@ def reserve_task_start_no_commit(
             TaskExecutionCommand.status.in_(("pending", "processing")),
         )
     )
+    admissible = (
+        Task.id == task_id,
+        Task.user_id == task_owner_user_id,
+        Task.status.in_(statuses),
+        ~pending_start,
+    )
+    # FOR NO KEY UPDATE, the lock the UPDATE takes, and with the same conditions: a
+    # task committed as at work, or with a committed START that has not settled, is
+    # refused without waiting for its row.
+    locked = db.scalar(
+        select(Task.id).where(*admissible).with_for_update(key_share=True)
+    )
+    if locked is None:
+        # The UPDATE could match by now, and would then wait without the lock.
+        return False
     return (
         db.query(Task)
-        .filter(
-            Task.id == task_id,
-            Task.user_id == task_owner_user_id,
-            Task.status.in_(statuses),
-            ~pending_start,
-        )
+        .filter(*admissible)
         .update({Task.updated_at: Task.updated_at}, synchronize_session=False)
         == 1
     )
@@ -1347,8 +1363,7 @@ def _accept_turn_no_commit(
     run_id = str(uuid4())
     queued = enqueues_task_turns()
     # Only an append in shared execution can lose its START to a queued
-    # automatic RESUME; every other turn issues exactly the statements it
-    # always has.
+    # automatic RESUME, so no other turn takes this lock.
     locked = (
         _lock_status_only_append_no_commit(db, task_id)
         if queued and kind == TurnKind.APPEND

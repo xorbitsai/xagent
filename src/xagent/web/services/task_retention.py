@@ -44,10 +44,10 @@ serialization.
 It also fences command insertion for the producers that take the task row
 first, which is why the "no live command" leg is meaningful rather than
 advisory. Verified producers that do: ``reserve_task_start_no_commit``
-(task_orchestrator.py) and ``task_resume_command.py``, whose
-``updated_at = updated_at`` self-writes exist precisely to lock the row and
-decide admission by rowcount -- note that they pin the timestamp rather than
-advance it; ``stage_task_command`` via task_start_protocol.py and
+(task_orchestrator.py) and ``task_resume_command.py``, which lock the row and
+then decide admission by the rowcount of an ``updated_at = updated_at``
+self-write -- note that it pins the timestamp rather than advances it;
+``stage_task_command`` via task_start_protocol.py and
 shared_channel_execution.py, which use ``with_for_update`` explicitly; and
 the A2A cancel path, which conditionally updates the task row.
 

@@ -41,10 +41,11 @@ of events, which SQLAlchemy runs inside the same ``try`` as the statement
 itself: a failing ``SET`` (aborted transaction, dropped connection) is wrapped,
 classified for disconnects and passed to ``handle_error`` exactly as the
 statement's own failure would be. The per-connection record of what this
-module has set lives in ``Connection.info`` and is read and written only
-through :func:`_read_state` / :func:`_write_state`, which never touch an
-invalidated or closed connection: bookkeeping must not change whether the
-operation it observes succeeds.
+module has set lives in ``Connection.info`` and is never read or written on
+an invalidated or closed connection: bookkeeping must not change whether the
+operation it observes succeeds. A statement the transaction itself uses to
+set ``lock_timeout`` or to control a savepoint is recorded after the server
+has accepted it; a refused one left the server's value unchanged.
 
 Record states and who moves them:
 
@@ -52,45 +53,53 @@ Record states and who moves them:
 absent             nothing set by this module in the current transaction
 ``bounded``        ``SET LOCAL lock_timeout = <bound>`` is in effect
 ``owned``          the transaction set ``lock_timeout`` itself; left alone
-``unknown``        a savepoint rollback may have reverted a ``SET LOCAL``
+``unknown``        what is in effect is not known; the next statement sets it
 =================  ============================================================
 
 - statement on a loop thread: absent/unknown -> SET bound -> ``bounded``
 - statement on another thread: bounded/unknown -> SET DEFAULT -> absent
-- statement that sets ``lock_timeout``: any -> ``owned`` (it stays owned even
-  if that ``SET`` is later reverted by rolling back a savepoint it was made
-  in; the transaction then runs with whatever value was in effect before
-  that savepoint)
-- ``ROLLBACK TO SAVEPOINT`` (SQLAlchemy's or text): any but owned -> ``unknown``
-- a transaction ended as text (``COMMIT`` and the like): any -> ``unknown``
+- statement that sets ``lock_timeout``: any but owned -> ``unknown`` while it
+  runs, then -> ``owned``
+- ``ROLLBACK TO SAVEPOINT`` (SQLAlchemy's or text): -> ``owned`` if the
+  transaction already owned the setting at that savepoint, else ``unknown``.
+  A savepoint this module did not see leaves ``owned`` as it is.
+- a transaction ended as text (``COMMIT`` and the like): any -> ``unknown``;
+  the remembered savepoints are forgotten once the server accepts it
 - transaction commit / rollback (Connection events): -> absent
 - pool checkout: -> absent (covers transactions the pool ended at the DBAPI
   level without a Connection event, e.g. a garbage-collected session)
 - connection invalidated: SQLAlchemy clears ``info`` itself on reconnect
 
 ``SET LOCAL`` ends with the transaction and never reaches the next borrower.
+``SET DEFAULT`` returns to the server, role or connection default, not to a
+session-level ``SET``: after a loop-thread statement or a savepoint rollback, a
+worker thread does not get a session-level ``lock_timeout`` from an earlier
+transaction back until the next one.
 
 Recognised statements. Each statement's text is classified by
-:func:`_classify` after leading whitespace and leading SQL comments (``--``
-line comments and ``/* */`` block comments, not nested) are removed; keywords
-match in any letter case, separated by any whitespace:
+:func:`_classify` after SQL comments (``--`` line comments and ``/* */`` block
+comments, not nested) are replaced by a space; keywords match in any letter
+case, separated by any whitespace:
 
 - savepoint rollback: ``ROLLBACK [WORK|TRANSACTION] TO ...``. It reverts every
-  ``SET LOCAL`` made after the savepoint, so the record becomes ``unknown``
-  (unless the transaction owns the setting) and the next statement
-  re-establishes what its thread needs. SQLAlchemy's own savepoints reach the
-  server as this same text.
-- other savepoint control: ``SAVEPOINT``, ``RELEASE``. No ``SET`` is sent for
-  them: they take no lock.
+  ``lock_timeout`` write made after the savepoint, this module's and the
+  transaction's own, so unless the transaction owned the setting before the
+  savepoint, the next statement re-establishes what its thread needs.
+  SQLAlchemy's own savepoints reach the server as this same text.
+- other savepoint control: ``SAVEPOINT``, ``RELEASE``. The open savepoints are
+  remembered by name with whether the transaction owned the setting at each.
+  No ``SET`` is sent for savepoint control: it takes no lock. Plain and quoted
+  names are compared as PostgreSQL does, except ``U&"..."`` escapes, names
+  containing comment markers, the case of non-ASCII letters and names longer
+  than 63 bytes; for those the record may keep saying ``owned`` or drop it.
 - a transaction ended as text: ``COMMIT``, ``END``, ``ABORT``, ``ROLLBACK``
-  (without ``TO``), ``PREPARE TRANSACTION``. The record becomes ``unknown``.
-  The driver does not see such a statement: it keeps no transaction open on
-  the server and opens none either, so until SQLAlchemy ends its own
-  transaction the following statements run outside a transaction block,
-  where ``SET LOCAL`` has no effect. Those statements are not bounded: the
-  next one on a loop thread still sends a ``SET LOCAL`` and the record goes
-  back to ``bounded``, but that value does not take effect until SQLAlchemy
-  ends its own transaction.
+  (without ``TO``), ``PREPARE TRANSACTION``. The record becomes ``unknown``, so
+  the next statement on a loop thread sends the ``SET LOCAL`` again. Whether
+  that takes effect depends on the driver: psycopg 3 opens a new transaction
+  for it, so the bound holds; psycopg2 does not, so until SQLAlchemy ends its
+  own transaction the following statements run outside a transaction block,
+  where ``SET LOCAL`` has no effect, and are not bounded although the record
+  says ``bounded``.
 - writing ``lock_timeout``: ``SET [LOCAL|SESSION] lock_timeout``,
   ``RESET lock_timeout``, ``RESET ALL``, and any statement calling
   ``set_config`` whose text (comments removed) or bound parameters mention
@@ -118,10 +127,20 @@ an identifier that merely contains it (``nowait_at``) does not count.
 
 Scope. ``create_database_engine`` installs this on the engines it builds,
 which never set ``isolation_level="AUTOCOMMIT"`` on the engine itself;
-autocommit is recognised only through execution options. Do not install it
-on the synchronous engine behind an ``AsyncEngine``: its statements run on
-the loop thread and would all be treated as loop-thread statements.
+autocommit is recognised only through execution options. Two-phase
+transactions (``begin_twophase``) are not supported: their end is not observed,
+so a stale record can remain until the connection returns to the pool. Do not
+install it on the synchronous engine behind an ``AsyncEngine``: its statements
+run on the loop thread and would all be treated as loop-thread statements.
 No effect on non-PostgreSQL engines.
+
+Engines built elsewhere are not covered, and a lock wait on them can still
+block a loop thread without a bound: the ad-hoc storage engine
+(``core/storage/manager.py``) and the knowledge-base model hub engine
+(``RAG_tools/utils/model_resolver.py``). Do not install this on them as they
+are: their callers treat a failed read as "not found" (a registered file would
+be reported as unregistered), so those callers have to tell the two apart
+first.
 """
 
 from __future__ import annotations
@@ -160,6 +179,9 @@ class EventLoopLockWaitTimeout(OperationalError):
 
 
 _STATE_KEY = "xagent_event_loop_lock_timeout"
+# Open savepoints, oldest first: (name, whether the transaction owned the
+# setting when the savepoint was made).
+_SAVEPOINTS_KEY = "xagent_event_loop_lock_timeout_savepoints"
 _BOUNDED = "bounded"
 _OWNED = "owned"
 _UNKNOWN = "unknown"
@@ -173,7 +195,6 @@ class _Kind(enum.Enum):
     OTHER = "other"
 
 
-_LEADING_NOISE = re.compile(r"\A(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.S)
 _COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
 _STATEMENT_KINDS = (
     (
@@ -193,6 +214,11 @@ _STATEMENT_KINDS = (
         ),
     ),
 )
+_SAVEPOINT_COMMAND = re.compile(
+    r"\s*(?P<verb>savepoint|release|rollback(?:\s+(?:work|transaction))?\s+to)\b"
+    r"(?:\s+savepoint\b)?\s*(?P<name>\"(?:[^\"]|\"\")+\"|[^\s;\"]+)",
+    re.I,
+)
 _NOWAIT = re.compile(r"\bnowait\b", re.I)
 
 
@@ -202,12 +228,10 @@ def _without_comments(statement: str) -> str:
 
 def _classify(statement: str, parameters: Any) -> _Kind:
     """What ``statement`` does to the transaction or to ``lock_timeout``."""
-    leading = _LEADING_NOISE.match(statement)
-    head = statement[leading.end() :] if leading else statement
+    body = _without_comments(statement).lower().lstrip()
     for kind, pattern in _STATEMENT_KINDS:
-        if pattern.match(head):
+        if pattern.match(body):
             return kind
-    body = _without_comments(statement).lower()
     if "set_config" in body and (
         "lock_timeout" in body or "lock_timeout" in repr(parameters).lower()
     ):
@@ -247,6 +271,35 @@ def _write_state(connection: Connection, value: str | None) -> None:
         connection.info[_STATE_KEY] = value
 
 
+def _follow_savepoint(connection: Connection, kind: _Kind, statement: str) -> None:
+    """Record what an accepted savepoint command did to the setting's owner."""
+    if not _live(connection):
+        return
+    command = _SAVEPOINT_COMMAND.match(_without_comments(statement))
+    # As the server compares names: only unquoted ones ignore case.
+    name = command["name"] if command else ""
+    name = name[1:-1] if name.startswith('"') else name.lower()
+    owned = _read_state(connection) == _OWNED
+    savepoints = connection.info.setdefault(_SAVEPOINTS_KEY, [])
+    if command and command["verb"].lower() == "savepoint":
+        savepoints.append((name, owned))
+        return
+    rolled_back = kind is _Kind.SAVEPOINT_ROLLBACK
+    # Of several with one name the server means the newest.
+    at = max(
+        (i for i, (known, _) in enumerate(savepoints) if known == name), default=-1
+    )
+    if rolled_back:
+        # ``unknown``, not the state recorded then: that is right whatever value
+        # the server went back to, at the price of one SET.
+        if at >= 0:
+            owned = savepoints[at][1]
+        _write_state(connection, _OWNED if owned else _UNKNOWN)
+    if at >= 0:
+        # Later savepoints are gone; ROLLBACK TO keeps the named one.
+        del savepoints[at + rolled_back :]
+
+
 def _set_local(connection: Connection, value: str) -> None:
     # A separate DBAPI cursor: the statement's own cursor may be a named
     # server-side cursor (``yield_per`` / ``stream_results``).
@@ -263,16 +316,6 @@ def _before_execute(statement: str, parameters: Any, context: Any) -> None:
         # where SET LOCAL has no effect.
         return
     kind = _classify(statement, parameters)
-    if kind is _Kind.SAVEPOINT_ROLLBACK:
-        # A SET issued for it would land inside the savepoint and be reverted
-        # by it. It reverts every SET LOCAL this module made after the
-        # savepoint (including a SET DEFAULT); a transaction that set
-        # lock_timeout itself stays its own owner.
-        if _read_state(connection) != _OWNED:
-            _write_state(connection, _UNKNOWN)
-        return
-    if kind is _Kind.SAVEPOINT_OTHER:
-        return
     if kind is _Kind.ENDS_TRANSACTION:
         _write_state(connection, _UNKNOWN)
         return
@@ -280,7 +323,13 @@ def _before_execute(statement: str, parameters: Any, context: Any) -> None:
     if state == _OWNED:
         return
     if kind is _Kind.SETS_LOCK_TIMEOUT:
-        _write_state(connection, _OWNED)
+        # ``owned`` once the server accepts it (_after_execute). Until then the
+        # value in effect may be either one, so a timeout is not claimed.
+        _write_state(connection, _UNKNOWN)
+        return
+    if kind is not _Kind.OTHER:
+        # Savepoint control takes no lock, and a SET sent before a ROLLBACK TO
+        # would be reverted by it. Recorded by _after_execute.
         return
     if connection.get_execution_options().get("isolation_level") == "AUTOCOMMIT":
         return
@@ -303,6 +352,24 @@ def _do_execute_no_params(_cursor: Any, statement: str, context: Any) -> bool:
     return False
 
 
+def _after_execute(
+    connection: Connection,
+    _cursor: Any,
+    statement: str,
+    parameters: Any,
+    _context: Any,
+    _executemany: bool,
+) -> None:
+    # Reached only when the server accepted the statement.
+    kind = _classify(statement, parameters)
+    if kind is _Kind.SETS_LOCK_TIMEOUT:
+        _write_state(connection, _OWNED)
+    elif kind in (_Kind.SAVEPOINT_ROLLBACK, _Kind.SAVEPOINT_OTHER):
+        _follow_savepoint(connection, kind, statement)
+    elif kind is _Kind.ENDS_TRANSACTION and _live(connection):
+        connection.info.pop(_SAVEPOINTS_KEY, None)
+
+
 def _handle_error(context: ExceptionContext) -> OperationalError | None:
     # Runs before SQLAlchemy invalidates a disconnected connection, and a
     # raise from here would replace the statement's error: read only, guarded.
@@ -320,8 +387,14 @@ def _handle_error(context: ExceptionContext) -> OperationalError | None:
     )
 
 
+def _forget_transaction(info: Any) -> None:
+    info.pop(_STATE_KEY, None)
+    info.pop(_SAVEPOINTS_KEY, None)
+
+
 def _transaction_ended(connection: Connection) -> None:
-    _write_state(connection, None)
+    if _live(connection):
+        _forget_transaction(connection.info)
 
 
 def _checked_out(_dbapi_connection: Any, record: Any, _proxy: Any) -> None:
@@ -329,7 +402,7 @@ def _checked_out(_dbapi_connection: Any, record: Any, _proxy: Any) -> None:
     # transaction the pool ended at the DBAPI level (a garbage-collected
     # session is reset without any Connection rollback event) must not
     # survive into this borrower.
-    record.info.pop(_STATE_KEY, None)
+    _forget_transaction(record.info)
 
 
 def bound_event_loop_lock_waits(engine: Engine) -> None:
@@ -342,6 +415,7 @@ def bound_event_loop_lock_waits(engine: Engine) -> None:
     event.listen(engine, "do_execute", _do_execute)
     event.listen(engine, "do_execute_no_params", _do_execute_no_params)
     event.listen(engine, "do_executemany", _do_execute)
+    event.listen(engine, "after_cursor_execute", _after_execute)
     event.listen(engine, "handle_error", _handle_error)
     event.listen(engine, "commit", _transaction_ended)
     event.listen(engine, "rollback", _transaction_ended)

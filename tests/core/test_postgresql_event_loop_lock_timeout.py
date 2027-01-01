@@ -8,10 +8,8 @@ compares.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import gc
-import inspect
 import os
 import threading
 import time
@@ -25,7 +23,7 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import Depends, FastAPI
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from xagent.db import postgresql as pg
@@ -341,13 +339,17 @@ async def test_savepoint_control_sends_no_set(
 # ------------------------------------------------------ the record's lifecycle
 
 
-@pytest.mark.parametrize("end", ["commit", "rollback", "close", "garbage_collected"])
+@pytest.mark.parametrize(
+    "end", ["commit", "rollback", "close", "garbage_collected", "invalidated"]
+)
 async def test_a_finished_transaction_leaves_nothing_behind(db: Db, end: str) -> None:
     if end in ("commit", "rollback"):
         # The same Connection carries on without going back to the pool.
         with db.engine.connect() as connection:
             assert _show(connection) == TEST_BOUND
+            connection.execute(sa.text("SAVEPOINT sp1"))
             getattr(connection, end)()
+            assert not connection.info.get(pg._SAVEPOINTS_KEY)
             # Loop thread first: a stale record would skip the SET here.
             assert _show(connection) == TEST_BOUND
             connection.rollback()
@@ -360,6 +362,9 @@ async def test_a_finished_transaction_leaves_nothing_behind(db: Db, end: str) ->
         session = factory()
         assert _show(session) == TEST_BOUND
         pid = _pid(session)
+        session.execute(sa.text("SAVEPOINT sp1"))
+        if end == "invalidated":
+            session.invalidate()
         if end == "close":
             session.close()
         return pid  # garbage_collected: neither committed nor closed
@@ -369,12 +374,15 @@ async def test_a_finished_transaction_leaves_nothing_behind(db: Db, end: str) ->
 
     def next_borrow() -> tuple[str, int]:
         with factory() as other:
+            assert not other.connection().info.get(pg._SAVEPOINTS_KEY)
             return _show(other), _pid(other)
 
     # Loop thread first: the bound must be applied afresh, not assumed from a
     # record the previous borrower left on the connection.
-    assert next_borrow() == (TEST_BOUND, pid)
-    assert await asyncio.to_thread(next_borrow) == ("0", pid)
+    value, next_pid = next_borrow()
+    assert value == TEST_BOUND
+    assert (next_pid == pid) is (end != "invalidated")
+    assert await asyncio.to_thread(next_borrow) == ("0", next_pid)
 
 
 @pytest.mark.parametrize(
@@ -428,6 +436,168 @@ async def test_savepoint_rollback_reestablishes_what_each_thread_needs(
         assert await asyncio.to_thread(_show, session) == "0"
     finally:
         session.close()
+
+
+_OWN = "SET LOCAL lock_timeout = '200ms'"
+
+
+def _server_value(connection: sa.Connection) -> str:
+    """The value in effect, read without the engine's events seeing it."""
+    cursor = connection.connection.cursor()
+    try:
+        cursor.execute("SHOW lock_timeout")
+        return cursor.fetchone()[0]
+    finally:
+        cursor.close()
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["accepted", "refused"])
+@pytest.mark.parametrize(
+    ("before", "server"),
+    [("absent", "0"), ("bounded", TEST_BOUND), ("owned", "200ms"), ("unknown", "0")],
+)
+async def test_own_value_set_inside_a_savepoint_is_undone_with_it(
+    db: Db, before: str, server: str, refused: bool
+) -> None:
+    with db.engine.connect() as connection:
+        await asyncio.to_thread(_show, connection)
+        if before == "bounded":
+            _show(connection)
+        elif before == "owned":
+            connection.execute(sa.text(_OWN))
+        elif before == "unknown":
+            connection.begin_nested().rollback()
+        assert (pg._read_state(connection) or "absent") == before
+
+        savepoint = connection.begin_nested()
+        if refused:
+            with pytest.raises(DBAPIError):
+                connection.execute(sa.text("SET LOCAL lock_timeout = 'bogus'"))
+        else:
+            connection.execute(sa.text("SET LOCAL lock_timeout = '100ms'"))
+            assert _show(connection) == "100ms"
+        savepoint.rollback()
+
+        assert _server_value(connection) == server
+        # Worker thread first: it must not inherit a bound set earlier.
+        on_worker = await asyncio.to_thread(_show, connection)
+        owned = before == "owned"
+        assert on_worker == ("200ms" if owned else "0")
+        assert _show(connection) == ("200ms" if owned else TEST_BOUND)
+
+
+@pytest.mark.parametrize(
+    ("statements", "expected"),
+    [
+        (["SAVEPOINT a", _OWN, "RELEASE a"], "200ms"),
+        (
+            ["SAVEPOINT a", "SAVEPOINT b", _OWN, "RELEASE b", "ROLLBACK TO a"],
+            TEST_BOUND,
+        ),
+        (["SAVEPOINT a", _OWN, "SAVEPOINT b", "ROLLBACK TO b"], "200ms"),
+        (
+            ["SAVEPOINT a", _OWN, "SAVEPOINT b", "ROLLBACK TO b", "ROLLBACK TO a"],
+            TEST_BOUND,
+        ),
+        (["SAVEPOINT a", _OWN, "ROLLBACK TO a", _OWN, "ROLLBACK TO a"], TEST_BOUND),
+        # Of two savepoints with one name the newest answers ...
+        (["SAVEPOINT a", _OWN, "SAVEPOINT a", "ROLLBACK TO a"], "200ms"),
+        # ... until it is released, or undone with an outer savepoint.
+        (
+            ["SAVEPOINT a", _OWN, "SAVEPOINT a", "RELEASE a", "ROLLBACK TO a"],
+            TEST_BOUND,
+        ),
+        (
+            [
+                *("SAVEPOINT a", "SAVEPOINT b", _OWN, "SAVEPOINT a"),
+                *("ROLLBACK TO b", "ROLLBACK TO a"),
+            ],
+            TEST_BOUND,
+        ),
+        (['SAVEPOINT "A b"', _OWN, 'SAVEPOINT "a b"', 'ROLLBACK TO "A b"'], TEST_BOUND),
+        (['SAVEPOINT "a"', _OWN, "ROLLBACK TO SAVEPOINT A;"], TEST_BOUND),
+        (["SAVEPOINT savepoint", _OWN, "ROLLBACK TO savepoint"], TEST_BOUND),
+        (["SAVEPOINT /* c */ a", _OWN, "ROLLBACK -- c\nWORK TO a"], TEST_BOUND),
+        # The transaction is aborted, so the second SAVEPOINT makes nothing.
+        (
+            ["SAVEPOINT a", _OWN, "!SELECT 1/0", "!SAVEPOINT a", "ROLLBACK TO a"],
+            TEST_BOUND,
+        ),
+        # Not seen: only the first statement of a text is classified.
+        ([_OWN, "SELECT 1; SAVEPOINT a", "ROLLBACK TO a"], "200ms"),
+        # A refused text that would end the transaction leaves the savepoints.
+        (
+            [
+                *("SAVEPOINT a", "!COMMIT PREPARED 'none'", "ROLLBACK TO a"),
+                *(_OWN, "ROLLBACK TO a"),
+            ],
+            TEST_BOUND,
+        ),
+        ([_OWN, "SAVEPOINT a", "!COMMIT PREPARED 'none'", "ROLLBACK TO a"], "200ms"),
+    ],
+    ids=[
+        "release_keeps_the_value",
+        "outer_rollback_after_release",
+        "inner_rollback",
+        "inner_then_outer_rollback",
+        "same_savepoint_twice",
+        "same_name_newest",
+        "same_name_after_release",
+        "same_name_after_outer_rollback",
+        "quoted_names_differ_by_case",
+        "quoted_name_equals_unquoted",
+        "keyword_as_name",
+        "comments_inside",
+        "failed_savepoint",
+        "unseen_savepoint",
+        "refused_end_then_own_value",
+        "refused_end_keeps_the_owner",
+    ],
+)
+async def test_own_value_follows_the_savepoint_the_server_means(
+    db: Db, statements: list[str], expected: str
+) -> None:
+    with db.engine.connect() as connection:
+        for statement in statements:
+            if statement.startswith("!"):
+                with pytest.raises(DBAPIError):
+                    connection.execute(sa.text(statement[1:]))
+            else:
+                connection.execute(sa.text(statement))
+        assert _show(connection) == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    # SAVEPOINT sends no SET, so nothing is in effect before the refused one.
+    [("SAVEPOINT sp1", TEST_BOUND), (_OWN, "200ms")],
+    ids=["nothing_set", "own_value"],
+)
+async def test_a_set_that_never_reached_the_server_changes_nothing(
+    db: Db, before: str, expected: str
+) -> None:
+    with db.engine.connect() as connection:
+        connection.execute(sa.text(before))
+        with pytest.raises(KeyError):  # psycopg2: the parameter is missing
+            connection.exec_driver_sql("SET LOCAL lock_timeout = %(v)s", {"x": 1})
+        assert _show(connection) == expected
+
+
+async def test_a_timeout_in_the_statement_that_sets_it_is_the_transactions_own(
+    db: Db,
+) -> None:
+    lock = "SELECT pg_advisory_xact_lock(4242)"
+    with db.engine.connect() as connection:
+        assert _show(connection) == TEST_BOUND
+        async with _Holder(db.engine, lock):
+            with pytest.raises(OperationalError) as caught:
+                connection.execute(
+                    sa.text(
+                        "SELECT set_config('lock_timeout', '100ms', true),"
+                        " pg_advisory_xact_lock(4242)"
+                    )
+                )
+        assert not isinstance(caught.value, EventLoopLockWaitTimeout)
 
 
 @pytest.mark.parametrize(
@@ -491,48 +661,43 @@ def _variants(text: str) -> list[str]:
     ]
 
 
+def _cases(kind: Any, *texts: str, parameters: Any = None) -> list[Any]:
+    return [(v, parameters, kind) for text in texts for v in _variants(text)]
+
+
 _CLASSIFICATION_CASES = [
-    *[
-        (v, None, _KINDS.SAVEPOINT_ROLLBACK)
-        for v in _variants("ROLLBACK TO SAVEPOINT sp1")
-    ],
-    *[
-        (v, None, _KINDS.SAVEPOINT_ROLLBACK)
-        for v in _variants("ROLLBACK TRANSACTION TO SAVEPOINT sp1")
-    ],
-    *[(v, None, _KINDS.SAVEPOINT_ROLLBACK) for v in _variants("ROLLBACK WORK TO sp1")],
-    *[(v, None, _KINDS.SAVEPOINT_OTHER) for v in _variants("SAVEPOINT sp1")],
-    *[(v, None, _KINDS.SAVEPOINT_OTHER) for v in _variants("RELEASE SAVEPOINT sp1")],
-    *[(v, None, _KINDS.ENDS_TRANSACTION) for v in _variants("COMMIT")],
-    *[(v, None, _KINDS.ENDS_TRANSACTION) for v in _variants("END TRANSACTION")],
-    *[(v, None, _KINDS.ENDS_TRANSACTION) for v in _variants("ROLLBACK")],
-    *[(v, None, _KINDS.ENDS_TRANSACTION) for v in _variants("ABORT")],
-    *[
-        (v, None, _KINDS.ENDS_TRANSACTION)
-        for v in _variants("PREPARE TRANSACTION 'tx1'")
-    ],
-    *[
-        (v, None, _KINDS.SETS_LOCK_TIMEOUT)
-        for v in _variants("SET LOCAL lock_timeout = '1s'")
-    ],
-    *[
-        (v, None, _KINDS.SETS_LOCK_TIMEOUT)
-        for v in _variants("SET SESSION lock_timeout TO 0")
-    ],
-    *[
-        (v, None, _KINDS.SETS_LOCK_TIMEOUT)
-        for v in _variants("SET lock_timeout = '1s'")
-    ],
-    *[(v, None, _KINDS.SETS_LOCK_TIMEOUT) for v in _variants("RESET lock_timeout")],
-    *[(v, None, _KINDS.SETS_LOCK_TIMEOUT) for v in _variants("RESET ALL")],
-    *[
-        (v, None, _KINDS.SETS_LOCK_TIMEOUT)
-        for v in _variants("SELECT set_config('lock_timeout', '1s', true)")
-    ],
-    *[
-        (v, {"name": "lock_timeout"}, _KINDS.SETS_LOCK_TIMEOUT)
-        for v in _variants("SELECT set_config(:name, '1s', true)")
-    ],
+    *_cases(
+        _KINDS.SAVEPOINT_ROLLBACK,
+        "ROLLBACK TO SAVEPOINT sp1",
+        "ROLLBACK TRANSACTION TO SAVEPOINT sp1",
+        "ROLLBACK WORK TO sp1",
+    ),
+    *_cases(_KINDS.SAVEPOINT_OTHER, "SAVEPOINT sp1", "RELEASE SAVEPOINT sp1"),
+    *_cases(
+        _KINDS.ENDS_TRANSACTION,
+        "COMMIT",
+        "END TRANSACTION",
+        "ROLLBACK",
+        "ABORT",
+        "PREPARE TRANSACTION 'tx1'",
+    ),
+    *_cases(
+        _KINDS.SETS_LOCK_TIMEOUT,
+        "SET LOCAL lock_timeout = '1s'",
+        "SET SESSION lock_timeout TO 0",
+        "SET lock_timeout = '1s'",
+        "RESET lock_timeout",
+        "RESET ALL",
+        "SELECT set_config('lock_timeout', '1s', true)",
+    ),
+    *_cases(
+        _KINDS.SETS_LOCK_TIMEOUT,
+        "SELECT set_config(:name, '1s', true)",
+        parameters={"name": "lock_timeout"},
+    ),
+    # A comment between the keywords.
+    ("ROLLBACK /* c */ TO SAVEPOINT sp1", None, _KINDS.SAVEPOINT_ROLLBACK),
+    ("SET -- c\nLOCAL lock_timeout = '1s'", None, _KINDS.SETS_LOCK_TIMEOUT),
     # Mentioned only in a comment: not a write of lock_timeout.
     ("SET LOCAL statement_timeout = '1s' -- lock_timeout", None, _KINDS.OTHER),
     (
@@ -560,7 +725,9 @@ async def test_a_transaction_ended_as_text_leaves_no_bounded_record(db: Db) -> N
     with db.engine.connect() as connection:
         assert _show(connection) == TEST_BOUND
         assert pg._read_state(connection) == pg._BOUNDED
+        connection.execute(sa.text("SAVEPOINT sp1"))
         connection.execute(sa.text("/* done */ COMMIT"))
+        assert not connection.info.get(pg._SAVEPOINTS_KEY)
         # The server dropped the SET LOCAL with that transaction; the record
         # must not keep claiming the bound is in effect.
         assert pg._read_state(connection) == pg._UNKNOWN
@@ -602,6 +769,8 @@ def test_bookkeeping_leaves_a_closed_connection_alone(db: Db) -> None:
     # Reading Connection.info here would raise ResourceClosedError.
     assert pg._read_state(connection) is None
     pg._write_state(connection, pg._BOUNDED)
+    pg._follow_savepoint(connection, pg._Kind.SAVEPOINT_OTHER, "SAVEPOINT sp1")
+    pg._after_execute(connection, None, "COMMIT", None, None, False)
 
 
 # ----------------------------------- the bound never changes an outcome itself
@@ -669,21 +838,6 @@ async def test_failed_transaction_reports_like_a_plain_engine(
     expected = await scenario(db.plain)
     assert expected[1] == "sqlalchemy.InternalError"
     assert await scenario(db.engine) == expected
-
-
-def test_bookkeeping_reads_and_writes_the_record_only_through_guarded_helpers() -> None:
-    tree = ast.parse(inspect.getsource(pg))
-    offenders = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name not in {
-            "_read_state",
-            "_write_state",
-            "_checked_out",  # a pool record, never invalidated in place
-        }:
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Attribute) and inner.attr == "info":
-                    offenders.append(node.name)
-    assert offenders == []
 
 
 def test_sqlite_engines_are_left_alone(tmp_path) -> None:

@@ -1020,3 +1020,38 @@ async def test_deepseek_stream_withholds_split_nested_marker_from_tool_args() ->
     protocol_errors = [chunk for chunk in chunks if chunk.is_protocol_error()]
     assert len(protocol_errors) == 1
     assert protocol_errors[0].protocol_error["code"] == ("nested_serialized_tool_call")
+
+
+@pytest.mark.asyncio
+async def test_duplex_fallback_preserves_deepseek_round_trip_state() -> None:
+    from unittest.mock import AsyncMock
+
+    from xagent.core.model.duplex import SessionConfig
+    from xagent.core.model.duplex.chat import ChatModelAdapter
+    from xagent.core.model.duplex.events import Generate, InputEvent, ResponseCompleted
+
+    response = normalize_deepseek_response(
+        {
+            "tool_calls": [
+                {
+                    "id": "save",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": '{"file_path":"a.md","content":"ok"}',
+                    },
+                }
+            ],
+            "_xagent_provider_state": {"deepseek": {"opaque": "exact"}},
+        },
+        tools=[WRITE_FILE_TOOL],
+    )
+
+    async def inputs() -> AsyncIterator[InputEvent]:
+        yield Generate({"tools": [WRITE_FILE_TOOL]})
+
+    adapter = ChatModelAdapter(AsyncMock(return_value=response))
+    events = [e async for e in adapter.stream(inputs(), SessionConfig(""))]
+    assert len(events) == 1 and isinstance(events[0], ResponseCompleted)
+    assert events[0].response is response
+    assert response["_xagent_provider_state"]["deepseek"]["opaque"] == "exact"

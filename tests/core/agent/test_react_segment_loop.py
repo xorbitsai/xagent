@@ -265,8 +265,9 @@ async def test_flag_off_runs_everything_serially() -> None:
 # --- Inc.6: checkpoint / resume of the concurrency knobs --------------------
 
 
-def test_get_state_load_state_round_trips_concurrency_fields() -> None:
-    pattern = make_react(parallel=True, max_concurrency=5)
+@pytest.mark.parametrize("duplex", [False, True])
+def test_get_state_load_state_round_trips_concurrency_fields(duplex: bool) -> None:
+    pattern = make_react(parallel=True, max_concurrency=5, use_duplex_loop=duplex)
     state = pattern.get_state()
     assert state["tool_parallel_enabled"] is True
     assert state["tool_max_concurrency"] == 5
@@ -275,6 +276,7 @@ def test_get_state_load_state_round_trips_concurrency_fields() -> None:
     restored.load_state(state)
     assert restored.tool_parallel_enabled is True
     assert restored.tool_max_concurrency == 5
+    assert restored.use_duplex_loop is duplex
 
 
 async def test_crash_during_batch_keeps_segment_pending_for_resume() -> None:

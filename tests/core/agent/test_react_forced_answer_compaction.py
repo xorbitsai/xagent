@@ -142,12 +142,17 @@ async def test_forced_turn_keeps_every_observation_and_does_not_compact() -> Non
 
 
 @pytest.mark.asyncio
-async def test_ordinary_turn_still_compacts_and_latches() -> None:
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_ordinary_turn_still_compacts_and_latches(duplex: bool) -> None:
     """The skip is confined to the forced turn."""
     context = build_context(observations=6, threshold=500)
     before = len(context.messages)
 
-    await run_one_turn(context=context, forced=False)
+    await run_one_turn(
+        context=context,
+        forced=False,
+        pattern=ReActPattern(max_iterations=1, use_duplex_loop=duplex),
+    )
 
     assert len(context.messages) < before
     assert context.metadata[KEY] is True

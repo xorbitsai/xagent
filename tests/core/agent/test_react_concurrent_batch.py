@@ -30,7 +30,8 @@ from tests.core.agent.concurrency_harness import (
 from xagent.core.agent import PatternRuntime, ToolCallInterrupted
 
 
-async def test_ordered_backfill_despite_out_of_order_completion() -> None:
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_ordered_backfill_despite_out_of_order_completion(duplex: bool) -> None:
     names = ["s1", "s2", "s3"]
     tracker = ConcurrencyTracker()
     gates = {name: asyncio.Event() for name in names}
@@ -38,7 +39,7 @@ async def test_ordered_backfill_despite_out_of_order_completion() -> None:
         FakeTool(name, concurrency_safe=True, gate=gates[name], tracker=tracker)
         for name in names
     ]
-    pattern = make_react(parallel=True, max_concurrency=3)
+    pattern = make_react(parallel=True, max_concurrency=3, use_duplex_loop=duplex)
     runtime = FakeRuntime()
     context = RecordingContext()
     batch = [

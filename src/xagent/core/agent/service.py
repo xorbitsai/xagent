@@ -12,6 +12,7 @@ from ..memory import MemoryStore
 from ..memory.in_memory import InMemoryMemoryStore
 from ..model.chat.basic.base import BaseLLM
 from ..model.chat.basic.call_boundary import UnavailableVisionModel
+from ..model.duplex import DuplexModel
 from ..task_runtime import (
     EMPTY_TASK_RUNTIME_CONTRIBUTION,
     FILE_OPERATION_ACCESS_VERSION_KEY,
@@ -103,6 +104,7 @@ class AgentService:
         budget_policy_provider: BudgetPolicyProvider | None = None,
         agent_tool_choice: str | None = None,
         agent_reasoning_effort: str | None = None,
+        desktop_duplex_model: DuplexModel | None = None,
         **agent_kwargs: Any,
     ) -> None:
         self.name = name
@@ -112,6 +114,7 @@ class AgentService:
         # build path, distinct from "caller did not build tools yet".
         self.tools = list(tools) if tools is not None else []
         self.llm = llm
+        self.desktop_duplex_model = desktop_duplex_model
         self.fast_llm = fast_llm
         self.vision_llm = vision_llm
         self.compact_llm = compact_llm
@@ -705,6 +708,9 @@ class AgentService:
             self._execution_adapter.config.current_task_id = self._current_task_id
             self._execution_adapter.config.tools = self.tools
             self._execution_adapter.config.llm = self.llm
+            self._execution_adapter.config.desktop_duplex_model = (
+                self.desktop_duplex_model
+            )
             self._execution_adapter.config.compact_llm = self.compact_llm
             self._execution_adapter.config.pattern = self.pattern
             self._execution_adapter.config.react_max_iterations = (
@@ -786,6 +792,7 @@ class AgentService:
         )
         return AgentExecutionAdapter(
             AgentExecutionConfig(
+                desktop_duplex_model=self.desktop_duplex_model,
                 budget_policy_provider=self.budget_policy_provider,
                 name=self.name,
                 tools=self.tools,

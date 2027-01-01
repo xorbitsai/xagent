@@ -196,13 +196,16 @@ def test_tool_without_metadata_is_exempt() -> None:
 
 
 @pytest.mark.asyncio
-async def test_duplicate_write_is_suppressed() -> None:
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_duplicate_write_is_suppressed(duplex: bool) -> None:
     args = {"title": "invoice", "amount": 7}
     llm = _run_twice_llm("create_record", args, dict(args))
     tool = FakeWriteTool()
     context = _turn_context("Create the invoice record")
 
-    result = await _pattern().run(context=context, tools=[tool], llm=llm)
+    result = await _pattern(use_duplex_loop=duplex).run(
+        context=context, tools=[tool], llm=llm
+    )
 
     assert result["success"] is True
     assert tool.calls == [args]

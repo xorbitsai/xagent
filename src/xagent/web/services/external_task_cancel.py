@@ -23,6 +23,9 @@ surface needs.
     real outcome for a call that had already finished. The cancel reaches a
     tool once, and a tool still cleaning up is waited for like the rest of
     the run's cleanup (see ``EXTERNAL_CANCEL_WAIT_SECONDS``).
+  - A command that asks to wait for tools gives the running ones up to
+    ``EXTERNAL_STOP_TOOL_WAIT_SECONDS`` before the cancel reaches them, except
+    those that only read (see ``turn_stop``). Nothing else in the run waits.
   - Every expected failure leaves as ``TaskCommandRejected``. Whether the
     visitor hears about it is the dispatcher's per-reason policy
     (``EXTERNAL_CANCEL_BROADCAST_REJECTION_REASONS``): a stale target
@@ -37,6 +40,7 @@ surface needs.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -54,8 +58,8 @@ from .chat_history_service import (
     mark_user_message_delivery,
     persist_assistant_message_no_commit,
 )
-from .db_runtime import run_db_io_cancellation_safe
-from .task_command_transport import TaskCommandRejected
+from .db_runtime import await_task_settlement, run_db_io_cancellation_safe
+from .task_command_transport import DISPATCHER_CONCURRENCY, TaskCommandRejected
 from .task_execution_controller import TaskControlState, task_control_snapshot
 from .task_lease_service import task_settlement_ownership_values
 
@@ -88,7 +92,24 @@ _TERMINAL_STATUSES = {TaskStatus.COMPLETED, TaskStatus.FAILED}
 # the coroutine that ran the turn. Raising it raises the typical queueing
 # delay for every other command on this process; lowering it makes the
 # overlap window more likely.
+#
+# A stop that waits for tools adds ``EXTERNAL_STOP_TOOL_WAIT_SECONDS`` to it, so
+# it does not run out while a tool is still given its time.
 EXTERNAL_CANCEL_WAIT_SECONDS = 5.0
+
+# How long a stop that waits for tools lets the running ones go on, counted
+# once for the whole turn from the moment the stop is applied. The chat client
+# gives up on a stop after 30 seconds, and what follows the wait - recording
+# the calls, settling the turn - has to fit into the rest.
+EXTERNAL_STOP_TOOL_WAIT_SECONDS = 15.0
+
+# Stops that may wait for tools at the same time in one process. A command the
+# dispatcher claims holds one of its workers until it is applied, and the
+# commands of all tasks share those workers, so waiting stops may take only
+# half of them. A command dispatched promptly holds none but counts as well.
+# A stop past the limit cuts the tools at once.
+MAX_STOPS_WAITING_FOR_TOOLS = DISPATCHER_CONCURRENCY // 2
+_stops_waiting_for_tools = 0
 
 # A cancelled turn and a worker shutting down both cut the response short,
 # so the text every consumer of the interruption sees states the outcome
@@ -529,11 +550,14 @@ async def _broadcast_external_cancel_terminal_event(
 
 
 async def _stop_and_cancel_running_turn(
-    manager: BackgroundTaskManager, task_id: int
+    manager: BackgroundTaskManager, task_id: int, *, wait_for_tools: bool = False
 ) -> None:
     """Mark the running turn as stopped, then hard-cancel it at once.
 
-    The cancel is the usual one and nothing waits in between. Marked, each
+    The cancel is the usual one and nothing waits in between. With
+    ``wait_for_tools`` the mark also carries the time running tools still get;
+    the run keeps the cancel from them for that long, and ``cancel_task``
+    waits for it as for the rest of the run's cleanup. Marked, each
     tool call whose wait the cancel ends writes its end event on its way out:
     an unknown outcome for a call cut while it ran, the real one for a call
     that had already finished. ``cancel_task`` waits for that as it waits for
@@ -547,27 +571,51 @@ async def _stop_and_cancel_running_turn(
     ``PatternRuntime.run_tool_call``, such as the skill load of Auto's
     routing, gets no end event.
 
+    A cancellation of this command that arrives while it waits for the run,
+    as from a stopping dispatcher, does not end that wait and is not raised:
+    the turn is settled after its run and the command completes. How long the
+    run takes is then not limited either, as in ``BackgroundTaskManager.shutdown``.
+
     The log line counts the end events the stop attempted and those whose
     write raised. The default trace store logs a failed write instead of
     raising, so the attempts are not a count of stored events.
     """
+    global _stops_waiting_for_tools
     started = time.monotonic()
     signal = manager.stop_signal(task_id)
-    if signal is not None:
-        signal.request()
+    run = manager.running_tasks.get(task_id)
+    timeout_seconds = EXTERNAL_CANCEL_WAIT_SECONDS
+    waits = False
+    if signal is None:
+        mode = "skipped"
+    elif not wait_for_tools:
+        mode = "record"
+    elif _stops_waiting_for_tools >= MAX_STOPS_WAITING_FOR_TOOLS:
+        mode = "wait_capped"
+    else:
+        mode, waits = "wait", True
+        _stops_waiting_for_tools += 1
+        timeout_seconds += EXTERNAL_STOP_TOOL_WAIT_SECONDS
     try:
-        await manager.cancel_task(
-            task_id,
-            timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
-        )
+        if signal is not None:
+            signal.request(
+                tool_wait_seconds=EXTERNAL_STOP_TOOL_WAIT_SECONDS if waits else None
+            )
+        await manager.cancel_task(task_id, timeout_seconds=timeout_seconds)
+        # ``cancel_task`` can return early when this command is itself
+        # cancelled, as a stopping dispatcher does. The turn is settled next,
+        # and a settled turn refuses the events its run has yet to write.
+        if run is not None and not run.done():
+            await await_task_settlement(asyncio.create_task(asyncio.wait({run})))
     finally:
-        # ``cancel_task`` returns once the run has unwound, so the counts are
-        # final here.
+        if waits:
+            _stops_waiting_for_tools -= 1
+        # The run has unwound, so the counts are final here.
         logger.info(
             "external stop task_id=%s mode=%s end_event_attempts=%s "
             "end_event_failures=%s elapsed_s=%.3f",
             task_id,
-            "record" if signal is not None else "skipped",
+            mode,
             signal.end_event_attempts if signal is not None else 0,
             signal.end_event_failures if signal is not None else 0,
             time.monotonic() - started,
@@ -581,13 +629,16 @@ async def cancel_external_task_unserialized(
     expected_run_id: str | None,
     expected_state_version: int,
     turn_id: str | None = None,
+    wait_for_tools: bool = False,
 ) -> None:
     """Cancel one exact durable-command target while the caller owns its gate.
 
     The turn is marked as stopped before the hard cancel, so each tool call
     of a fresh run that the cancel reaches while it waits on its tool is
     recorded before the turn is settled. A resumed run is cancelled without
-    the records.
+    the records. ``wait_for_tools`` lets running tools finish first, for a
+    bounded time (``EXTERNAL_STOP_TOOL_WAIT_SECONDS``); the caller holds the
+    task's gate for that long.
     """
 
     terminal_event_state: dict[str, Any] = {}
@@ -603,7 +654,9 @@ async def cancel_external_task_unserialized(
     if not already_settled:
         from .task_execution import background_task_manager
 
-        await _stop_and_cancel_running_turn(background_task_manager, task_id)
+        await _stop_and_cancel_running_turn(
+            background_task_manager, task_id, wait_for_tools=wait_for_tools
+        )
         await run_db_io_cancellation_safe(
             lambda: _finalize_external_cancel_sync(
                 task_id=task_id,

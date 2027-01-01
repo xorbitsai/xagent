@@ -3446,6 +3446,11 @@ async def supervise_task_command_dispatcher(
 async def stop_task_command_dispatcher() -> None:
     global _dispatcher_loop, _dispatcher_task, _dispatcher_wakeup
     global _dispatcher_slot_freed
+    from .task_execution import background_task_manager
+
+    # The commands cancelled below are waited for. One that stops a turn would
+    # hold this for as long as it lets the turn's tools finish.
+    background_task_manager.end_stop_tool_waits()
     prompt_tasks = list(_prompt_dispatch_tasks)
     for prompt_task in prompt_tasks:
         prompt_task.cancel()
@@ -3459,6 +3464,10 @@ async def stop_task_command_dispatcher() -> None:
     _dispatcher_slot_freed = None
     _dispatcher_loop = None
     if task is not None and not task.done():
+        # A dispatch worker can start a stop while the commands above drain.
+        # Nothing awaits between this call and the cancel, so no worker begins
+        # another one after it.
+        background_task_manager.end_stop_tool_waits()
         task.cancel()
         try:
             await task

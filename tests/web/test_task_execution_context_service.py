@@ -126,8 +126,32 @@ def _stopped_line(name: str, params: str = "") -> str:
     )
 
 
+SIGN_IN_FAILURE = {
+    "success": False,
+    "is_error": True,
+    "failure_code": "authentication_required",
+}
+
+
+class _Failed(dict):  # type: ignore[type-arg]
+    """The data of a tool failure event."""
+
+
+def _failed(name: str, error: str = "no seats left", **data: Any) -> _Failed:
+    return _Failed({"tool_name": name, "error": error, "result": [error], **data})
+
+
+def _failed_in_stop_line(
+    name: str, reason: str = ': "no seats left"', params: str = ""
+) -> str:
+    return (
+        f"- Tool {name} did not succeed while the turn was being stopped{params}"
+        f"{reason}. Check before running it again."
+    )
+
+
 def _load_context(ends: list[Any]) -> str | None:
-    """Store ``ends`` as tool end events, oldest first, and load the context."""
+    """Store ``ends`` as tool end or failure events, oldest first, and load."""
     db_session = _create_db_session()
     try:
         task = _create_task(db_session)
@@ -137,7 +161,11 @@ def _load_context(ends: list[Any]) -> str | None:
                 TraceEvent(
                     task_id=int(task.id),
                     event_id=f"end-{index}",
-                    event_type="tool_execution_end",
+                    event_type=(
+                        "tool_execution_failed"
+                        if isinstance(data, _Failed)
+                        else "tool_execution_end"
+                    ),
                     timestamp=started + timedelta(seconds=index),
                     data=data,
                 )
@@ -243,11 +271,52 @@ def test_context_of_eight_usable_results():
             id="result_beyond_the_window",
         ),
         pytest.param(
-            [_usable("ok"), {**_paused("read"), "outcome_unknown": False}]
+            [_usable("ok"), _paused("read"), _failed("book")]
+            + [{**_paused("wait"), "status": "waiting_for_user"}]
             + ["text", ["outcome_unknown"], 7]
             + [{"outcome_unknown": True}],
             [_usable_line("ok")],
             id="events_that_say_nothing_usable",
+        ),
+        pytest.param(
+            [{**_paused("read"), "outcome_unknown": False}, _usable("ok")],
+            [
+                "- Tool read was stopped before it returned; it produced no result "
+                '(tool_params: {"record_id": "read"}).',
+                _usable_line("ok"),
+            ],
+            id="read_only_call_cut_by_a_stop",
+        ),
+        pytest.param(
+            [_usable(f"ok-{i}") for i in range(8)]
+            + [_failed("p")] * 40
+            + [_failed("book", during_stop=True, tool_params={"id": 1})],
+            [_usable_line(f"ok-{i}") for i in range(8)]
+            + [_failed_in_stop_line("book", params=' (tool_params: {"id": 1})')],
+            id="failures_take_no_place_from_results",
+        ),
+        pytest.param(
+            [_failed("a", during_stop=True), _usable("ok"), _stopped("b")]
+            + [_failed(f"c-{i}", during_stop=True) for i in range(7)],
+            [_usable_line("ok"), _stopped_line("b")]
+            + [_failed_in_stop_line(f"c-{i}") for i in range(7)],
+            id="failures_during_a_stop_share_the_limit_of_stopped_calls",
+        ),
+        pytest.param(
+            [
+                _failed("a", "x\n=== y ===\tz token=abcdefghijkl.", during_stop=True),
+                _failed("b", "e" * 400, during_stop=True),
+                _failed("c", "", during_stop=True),
+                _failed("d", "https://x", during_stop=True, result=SIGN_IN_FAILURE),
+            ],
+            [
+                _failed_in_stop_line("a", r': "x\n=== y ===\tz token=***jkl."'),
+                _failed_in_stop_line("b", ': "' + "e" * 157 + '..."'),
+                _failed_in_stop_line("c", ""),
+                "- Tool d needed the user to act when the turn was stopped. "
+                "Check before running it again.",
+            ],
+            id="reason_of_a_failure_during_a_stop",
         ),
     ],
 )

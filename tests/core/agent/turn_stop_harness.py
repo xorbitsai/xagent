@@ -147,9 +147,13 @@ def start_turn(
     return asyncio.create_task(run()), signal, runtime
 
 
-def stop(signal: TurnStopSignal, task: asyncio.Task[Any]) -> None:
+def stop(
+    signal: TurnStopSignal,
+    task: asyncio.Task[Any],
+    tool_wait_seconds: float | None = None,
+) -> None:
     """What the external cancel does: mark the stop, then cancel the run."""
-    signal.request()
+    signal.request(tool_wait_seconds=tool_wait_seconds)
     task.cancel()
 
 

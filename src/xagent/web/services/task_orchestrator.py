@@ -2928,6 +2928,9 @@ def _schedule_bg(
                     signal = TurnStopSignal()
                     token = active_turn_stop_signal.set(signal)
                     background_task_manager.attach_stop_signal(task_id, signal)
+                    # A run that lost its lease may be taken over elsewhere, so
+                    # no stop lets its tools go on. The heartbeat ends then.
+                    hb_task.add_done_callback(lambda _: signal.end_tool_wait())
                     try:
                         await execute_owned_run()
                     finally:

@@ -71,34 +71,64 @@ async def test_database_init_does_not_block_the_event_loop(
     assert ran_on[0] != threading.get_ident()
 
 
+def _patch_memory_admission(monkeypatch: pytest.MonkeyPatch, admit) -> None:
+    def no_lancedb() -> None:
+        raise RuntimeError("no LanceDB in this test")
+
+    monkeypatch.setattr(
+        "xagent.web.dynamic_memory_store.admit_memory_storage_at_startup", admit
+    )
+    monkeypatch.setattr(
+        "xagent.providers.vector_store.lancedb.get_connection_from_env", no_lancedb
+    )
+
+
 @pytest.mark.asyncio
-async def test_cancelled_activation_waits_for_database_init_to_finish(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("step", ["database_init", "memory_admission"])
+async def test_cancelled_activation_waits_for_blocking_work_to_finish(
+    monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
-    def init() -> None:
+    def blocking_work() -> None:
         started.set()
         release.wait(_BLOCK_SECONDS)
         finished.set()
 
-    monkeypatch.setattr(app_module, "complete_standby_db_init", init)
-    _patch_rest_of_admission(monkeypatch)
+    if step == "database_init":
+        monkeypatch.setattr(app_module, "complete_standby_db_init", blocking_work)
+        _patch_rest_of_admission(monkeypatch)
+        activation = app_module._admit_database_and_host(FastAPI(), bound=True)
+    else:
+        _patch_memory_admission(monkeypatch, blocking_work)
+        activation = app_module._admit_memory_and_lancedb()
 
-    task = asyncio.ensure_future(
-        app_module._admit_database_and_host(FastAPI(), bound=True)
-    )
+    task = asyncio.ensure_future(activation)
     await _wait_for(started)
     task.cancel()
     await asyncio.sleep(0.05)
-    # The cancel must not abandon a half-done migration/seed.
+    # The cancel must not abandon half-done work.
     assert not task.done() and not finished.is_set()
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, _BLOCK_SECONDS)
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_memory_admission_does_not_run_on_the_event_loop_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran_on: list[int] = []
+
+    def admit() -> None:
+        ran_on.append(threading.get_ident())
+
+    _patch_memory_admission(monkeypatch, admit)
+    await app_module._admit_memory_and_lancedb()
+    assert len(ran_on) == 1 and ran_on[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio

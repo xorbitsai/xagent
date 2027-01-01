@@ -2626,7 +2626,12 @@ async def _admit_memory_and_lancedb() -> None:
     from .dynamic_memory_store import admit_memory_storage_at_startup
 
     with _startup_phase("memory storage admission"):
-        admit_memory_storage_at_startup()
+        # Off the loop thread, where its database reads would give up after the
+        # event-loop lock bound and leave memory unavailable until a restart.
+        # To completion: a cancelled activation must not leave it half done.
+        # On standby activation it is, like database init, under the per-step
+        # timeout, and a step exceeding it fails activation.
+        await run_tracked_to_completion(admit_memory_storage_at_startup)
 
     # Auto-migrate LanceDB tables if needed (for multi-tenancy support)
     # Controlled by LANCEDB_AUTO_MIGRATE environment variable (default: true)

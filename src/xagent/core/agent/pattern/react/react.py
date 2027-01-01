@@ -400,14 +400,21 @@ class _ToolTiming:
     worker thread; ``None`` while the tool was never called."""
 
     duration_ms: int | None = None
+    task: asyncio.Task[Any] | None = None
+    started: float = 0
+
+    def elapsed_ms(self) -> int:
+        return max(0, round((time.perf_counter() - self.started) * 1000))
 
     @contextmanager
     def measure(self) -> Iterator[None]:
-        started = time.perf_counter()
+        self.task = asyncio.current_task()
+        self.started = time.perf_counter()
         try:
             yield
         finally:
-            self.duration_ms = max(0, round((time.perf_counter() - started) * 1000))
+            self.task = None
+            self.duration_ms = self.elapsed_ms()
 
     def stamp(self, tool_call: dict[str, Any]) -> dict[str, Any]:
         """``tool_call`` for its finishing trace event, with the duration if any."""
@@ -6515,14 +6522,39 @@ class ReActPattern(AgentPattern):
         ]
         semaphore = asyncio.Semaphore(self.tool_max_concurrency)
 
-        async def _guarded(tool_call: dict[str, Any]) -> Any:
+        # Count unstarted calls too. A single running task during startup or
+        # before another segment does not predict the next model request.
+        refine = getattr(runtime, "refine_tool_wait", None)
+        remaining = (
+            {i: _ToolTiming() for i in range(len(batch))}
+            if refine is not None and len(batch) == len(self.pending_tool_calls)
+            else {}
+        )
+
+        async def _guarded(index: int, tool_call: dict[str, Any]) -> Any:
             async with semaphore:
-                return await self._execute_tool_safely(
-                    tool_call, tools, runtime, context=context
+                result = await self._execute_tool_safely(
+                    tool_call,
+                    tools,
+                    runtime,
+                    context=context,
+                    timing=remaining.get(index),
                 )
+                if not remaining or tool_result_waits_for_user(result):
+                    return result
+                del remaining[index]
+                if len(remaining) == 1 and refine is not None:
+                    last, timing = next(iter(remaining.items()))
+                    # A tool still preparing or recording its result has no
+                    # live invocation to time.
+                    if timing.task is not None:
+                        await refine(
+                            timing.task, batch[last]["name"], timing.elapsed_ms()
+                        )
+                return result
 
         raw_results = await asyncio.gather(
-            *(_guarded(tool_call) for tool_call in batch),
+            *(_guarded(i, tool_call) for i, tool_call in enumerate(batch)),
             return_exceptions=True,
         )
 
@@ -7778,6 +7810,7 @@ class ReActPattern(AgentPattern):
         *,
         context: Any = None,
         llm: Any = None,
+        timing: _ToolTiming | None = None,
     ) -> Any:
         """Share invocation preparation and lifecycle cleanup across tool kinds.
 
@@ -7850,7 +7883,7 @@ class ReActPattern(AgentPattern):
                 recorded_terminal = True
                 return result
             await runtime.on_tool_start(tool_call=tool_call)
-            timing = _ToolTiming()
+            timing = timing or _ToolTiming()
             try:
                 # A call made without an execution context is outside any
                 # run, so there is no page limit for it to bind.

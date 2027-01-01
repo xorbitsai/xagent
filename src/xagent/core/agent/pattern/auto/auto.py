@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Mapping
@@ -243,6 +244,11 @@ class _AutoChildRuntime:
 
     def tool_cache_batch(self) -> AbstractAsyncContextManager[None]:
         return self.parent.tool_cache_batch()
+
+    async def refine_tool_wait(
+        self, task: asyncio.Task[Any], name: str, elapsed_ms: int
+    ) -> None:
+        await self.parent.refine_tool_wait(task, name, elapsed_ms)
 
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)

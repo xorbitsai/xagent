@@ -95,6 +95,17 @@ def tool_wait_hint(name: str) -> ToolWaitHint:
     return {}
 
 
+def _valid_window(start: int, expected: int, end: int) -> bool:
+    return (
+        type(start) is int
+        and type(expected) is int
+        and type(end) is int
+        and start < end
+        and 0 <= start <= expected <= end <= 300_000
+        and expected <= _MAX_WAIT_MS
+    )
+
+
 @dataclass
 class AgentCacheSession:
     id: str = field(default_factory=lambda: uuid4().hex)
@@ -167,6 +178,38 @@ class AgentCacheSession:
         finally:
             agent_cache_session.reset(token)
 
+    @property
+    def has_wait_estimate(self) -> bool:
+        return self._wait_deadline_ms is not None
+
+    async def refine_tool_wait(self, name: str, elapsed_ms: int) -> None:
+        """Add a remaining automatic window to an untimed parallel wait."""
+        if self.phase != "waiting" or self.has_wait_estimate or not self._providers:
+            return
+        hint = tool_wait_hint(name)
+        window = hint.get("wait_window_ms")
+        if window is None:
+            return
+        start, end = window
+        expected = hint["expected_wait_ms"]
+        if not _valid_window(start, expected, end) or elapsed_ms >= end:
+            return
+
+        # Adding a window advances the shared revision. Keep even the extra
+        # notification out of sessions with unapproved or non-native peers.
+        from .xinference_compat import cache_lifecycle_host_allowed
+
+        if all(
+            key in self._chat_revisions
+            and cache_lifecycle_host_allowed(key[0].rstrip("/") + "/v1")
+            for key in self._providers
+        ):
+            await self.transition(
+                "waiting",
+                expected_wait_ms=max(0, expected - elapsed_ms),
+                wait_window_ms=(max(0, start - elapsed_ms), end - elapsed_ms),
+            )
+
     async def transition(
         self,
         phase: str,
@@ -178,7 +221,7 @@ class AgentCacheSession:
         # A second tool makes a previously published single-tool wait unreliable.
         # Retract it with a new revision, even though the phase stays waiting.
         retract_wait = self._wait_deadline_ms is not None and expected_wait_ms is None
-        # The last serial tool can supply a duration for an untimed batch wait.
+        # The last tool can supply a duration for an untimed batch wait.
         add_wait = (
             phase == "waiting"
             and self._wait_deadline_ms is None
@@ -203,12 +246,7 @@ class AgentCacheSession:
         self._wait_window = None
         if self._wait_deadline_ms is not None and wait_window_ms is not None:
             start, end = wait_window_ms
-            if (
-                type(start) is int
-                and type(end) is int
-                and start < end
-                and 0 <= start <= self._wait_deadline_ms - now <= end <= 300_000
-            ):
+            if _valid_window(start, self._wait_deadline_ms - now, end):
                 self._wait_window = (now + start, now + end)
             else:
                 # A malformed automatic hint must never become a manual estimate.

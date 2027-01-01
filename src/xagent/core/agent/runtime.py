@@ -590,6 +590,21 @@ class PatternRuntime:
             if _tool_cache_batch.get() != session_id and not self._active_tool_tasks:
                 await self._sync_cache_phase()
 
+    async def refine_tool_wait(
+        self, task: asyncio.Task[Any], name: str, elapsed_ms: int
+    ) -> None:
+        """Only the final live tool of this ReAct turn can refine its wait."""
+        if (
+            _tool_cache_batch.get() == self._cache_session.id
+            and self._active_tool_tasks == {task}
+            and not self._active_llm_tasks
+            and not self._interrupt_requested
+            and not stop_requested()
+            and not self._caller_cancelled()
+            and not task.cancelling()
+        ):
+            await self._cache_session.refine_tool_wait(name, elapsed_ms)
+
     async def _sync_cache_phase(
         self,
         expected_wait_ms: int | None = None,
@@ -1059,6 +1074,7 @@ class PatternRuntime:
                 keep_wait = (
                     _tool_cache_batch.get() == self._cache_session.id
                     and expected_wait_ms is None
+                    and not self._cache_session.has_wait_estimate
                     and not self._active_tool_tasks
                     and not self._active_llm_tasks
                 )

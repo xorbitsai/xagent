@@ -39,7 +39,7 @@ from .task_channel_delivery import TaskChannelDelivery
 from .task_cleanup_obligation import TaskCleanupObligation
 from .task_command import TaskExecutionCommand
 from .task_command_terminal_event import TaskCommandTerminalEvent
-from .task_execution_event import TaskExecutionEvent
+from .task_execution_event import TaskExecutionBlob, TaskExecutionEvent
 from .task_input_receipt import TaskInputReceipt
 from .task_interaction import TaskInteractionRequest
 from .task_runtime_secret import TaskRuntimeSecret
@@ -104,6 +104,7 @@ __all__ = [
     "TaskAutoRecovery",
     "TaskRecoveryEvent",
     "TaskCommandTerminalEvent",
+    "TaskExecutionBlob",
     "TaskExecutionEvent",
     "TaskInteractionRequest",
     "TaskRuntimeSecret",

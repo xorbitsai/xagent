@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool, QueuePool
 
 from ...config import get_database_url, get_db_pool_kwargs, validate_encryption_config
+from ...db.postgresql import bound_event_loop_lock_waits
 from ...db.sqlite import (
     apply_sqlite_concurrency_pragmas,
     ensure_sqlite_parent_directory,
@@ -261,6 +262,9 @@ def create_database_engine(
             database_url,
             **engine_kwargs,
         )
+        # A statement issued from an event-loop thread waits at most a few
+        # seconds for a lock instead of freezing the whole process.
+        bound_event_loop_lock_waits(engine)
     return engine
 
 

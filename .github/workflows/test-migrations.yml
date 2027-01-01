@@ -237,6 +237,7 @@ on:
       - 'tests/web/services/interaction_rollout_policy_shared.py'
       - 'tests/web/services/test_finalizer_publication.py'
       - 'src/xagent/web/services/task_clarification_publication.py'
+      - 'tests/core/test_postgresql_event_loop_lock_timeout.py'
   pull_request:
     branches: [main]
   # An approval starts the migration tests of a pull request that has only had
@@ -629,6 +630,7 @@ jobs:
             tests/web/services/interaction_rollout_policy_shared.py
             tests/web/services/test_finalizer_publication.py
             src/xagent/web/services/task_clarification_publication.py
+            tests/core/test_postgresql_event_loop_lock_timeout.py
           )
 
           if [[ "$EVENT_NAME" == push && "$QUEUE_TESTED" == true ]]; then
@@ -1028,6 +1030,16 @@ jobs:
           tests/web/api/test_mcp_server_edit_lock_postgresql.py
           tests/web/api/test_v1_mcp_servers_lock_postgresql.py
           tests/web/services/test_connector_hook_session_boundary.py
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      # No -m postgresql: the file's server-free cases also run in the regular
+      # test jobs, so its server cases carry no marker.
+      - name: Test bounded lock waits on event-loop threads
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        run: >-
+          python -m pytest -p tests.shared.ci_postgresql -q
+          tests/core/test_postgresql_event_loop_lock_timeout.py
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

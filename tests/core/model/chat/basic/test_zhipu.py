@@ -951,6 +951,7 @@ async def test_stream_chat_separates_distinct_index_when_first_call_has_no_index
         {
             "id": "call_1",
             "type": "function",
+            "index": 0,
             "function": {"name": "weather", "arguments": "{}"},
         },
         {
@@ -974,10 +975,25 @@ async def test_stream_chat_separates_distinct_index_when_first_call_has_no_index
         ),
         (
             [
+                (None, "call_1", "weather", '{"city":'),
+                (0, None, "weather", '"Paris"}'),
+            ],
+            "call_1",
+        ),
+        (
+            [
                 (0, None, "weather", '{"city":'),
                 (0, "call_real", None, '"Paris"}'),
             ],
             "call_real",
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":'),
+                (None, "call_1", None, '"Paris"'),
+                (0, "call_1", None, "}"),
+            ],
+            "call_1",
         ),
     ],
 )
@@ -1241,3 +1257,158 @@ async def test_stream_chat_sdk_decodes_bool_index_false_to_zero():
             "function": {"name": "clock", "arguments": "{}"},
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_conflicting_name_at_same_unindexed_slot_separate():
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    llm._request_identity = ChatRequestIdentity("zhipu", "glm-5", "test", "zhipu")
+    client = MagicMock()
+    llm._client = client
+
+    def make_events():
+        return [
+            *[
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=None,
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id=call_id,
+                                        index=index,
+                                        function=SimpleNamespace(
+                                            name=name, arguments=arguments
+                                        ),
+                                    )
+                                ],
+                            ),
+                            finish_reason=None,
+                        )
+                    ],
+                    usage=None,
+                )
+                for index, call_id, name, arguments in [
+                    (None, "call_1", "weather", "{}"),
+                    (0, None, "clock", "{}"),
+                ]
+            ],
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=None, tool_calls=None),
+                        finish_reason="tool_calls",
+                    )
+                ],
+                usage=None,
+            ),
+        ]
+
+    client.chat.completions.create.return_value = make_events()
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    client.chat.completions.create.return_value = make_events()
+    streamed = await PatternRuntime().run_streaming_llm_call(
+        llm, messages=[{"role": "user", "content": "hi"}]
+    )
+
+    for tool_calls in (chunks[-1].tool_calls, streamed["tool_calls"]):
+        assert len(tool_calls) == 2
+        assert [tc["index"] for tc in tool_calls] == [0, 1]
+        assert [tc["function"]["name"] for tc in tool_calls] == ["weather", "clock"]
+        assert tool_calls[0]["id"] == "call_1"
+        assert tool_calls[1]["id"] == "tool_call_0"
+
+
+@pytest.mark.parametrize(
+    "fragments",
+    [
+        [
+            (1, None, "clock", '{"tz":"UTC"}'),
+            (None, "call_1", "weather", '{"city":"Paris"}'),
+        ],
+        [
+            (1, None, "clock", '{"tz":"UTC"}'),
+            (None, "call_1", "weather", '{"city":"'),
+            (0, "call_1", None, 'Paris"}'),
+        ],
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_output_index_unique_and_stable(fragments):
+    llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+    llm._request_identity = ChatRequestIdentity("zhipu", "glm-5", "test", "zhipu")
+    client = MagicMock()
+    llm._client = client
+
+    def make_events():
+        return [
+            *[
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=None,
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id=call_id,
+                                        index=index,
+                                        function=SimpleNamespace(
+                                            name=name, arguments=arguments
+                                        ),
+                                    )
+                                ],
+                            ),
+                            finish_reason=None,
+                        )
+                    ],
+                    usage=None,
+                )
+                for index, call_id, name, arguments in fragments
+            ],
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=None, tool_calls=None),
+                        finish_reason="tool_calls",
+                    )
+                ],
+                usage=None,
+            ),
+        ]
+
+    client.chat.completions.create.return_value = make_events()
+    chunks = [
+        chunk async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+    tool_chunks = [chunk for chunk in chunks if chunk.type == ChunkType.TOOL_CALL]
+    seen_index_by_id = {}
+    for chunk in tool_chunks:
+        effective = [
+            tc.get("index", pos) for pos, tc in enumerate(chunk.tool_calls or [])
+        ]
+        assert len(effective) == len(set(effective))
+        for tc in chunk.tool_calls or []:
+            assert tc["id"] not in seen_index_by_id or (
+                seen_index_by_id[tc["id"]] == tc["index"]
+            )
+            seen_index_by_id[tc["id"]] = tc["index"]
+
+    client.chat.completions.create.return_value = make_events()
+    streamed = await PatternRuntime().run_streaming_llm_call(
+        llm, messages=[{"role": "user", "content": "hi"}]
+    )
+    by_id = {tc["id"]: tc for tc in streamed["tool_calls"]}
+    assert set(by_id) == {"call_1", "tool_call_1"}
+    assert by_id["call_1"]["index"] == 0
+    assert by_id["call_1"]["function"] == {
+        "name": "weather",
+        "arguments": '{"city":"Paris"}',
+    }
+    assert by_id["tool_call_1"]["index"] == 1
+    assert by_id["tool_call_1"]["function"] == {
+        "name": "clock",
+        "arguments": '{"tz":"UTC"}',
+    }

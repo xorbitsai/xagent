@@ -89,6 +89,22 @@ def _release_provisional_tool_call_id(
             )
 
 
+def _names_compatible(existing_name: str, incoming_name: Any) -> bool:
+    return not incoming_name or not existing_name or incoming_name == existing_name
+
+
+def _reserve_output_index(
+    preferred: Optional[int], calls: List[_StreamedToolCall]
+) -> int:
+    used = {call.payload["index"] for call in calls}
+    if preferred is not None and preferred >= 0 and preferred not in used:
+        return preferred
+    candidate = 0
+    while candidate in used:
+        candidate += 1
+    return candidate
+
+
 def _zhipu_stream_tool_call_entry(
     tool_call: Dict[str, Any], calls: List[_StreamedToolCall]
 ) -> Optional[Dict[str, Any]]:
@@ -109,35 +125,30 @@ def _zhipu_stream_tool_call_entry(
             None,
         )
         if indexed_match is not None and (
-            provider_id is None
-            or (
-                indexed_match.provider_id is None
-                and (
-                    not name
-                    or not indexed_match.payload["name"]
-                    or name == indexed_match.payload["name"]
-                )
-            )
+            (provider_id is None or indexed_match.provider_id is None)
+            and _names_compatible(indexed_match.payload["name"], name)
         ):
             target = indexed_match
 
-    if (
-        target is None
-        and provider_id is None
-        and provider_index is not None
-        and not name
-        and 0 <= provider_index < len(calls)
-        and calls[provider_index].provider_index is None
-    ):
-        target = calls[provider_index]
+    if target is None and provider_id is None and provider_index is not None:
+        target = next(
+            (
+                call
+                for call in calls
+                if call.provider_index is None
+                and call.payload["index"] == provider_index
+                and _names_compatible(call.payload["name"], name)
+            ),
+            None,
+        )
 
-    if (
-        target is None
-        and provider_id is None
-        and provider_index is None
-        and len(calls) == 1
-    ):
-        target = calls[0]
+    if target is None and provider_index is None:
+        if provider_id is None and len(calls) == 1:
+            target = calls[0]
+        elif provider_id is not None and not name:
+            provisional = [call for call in calls if call.provider_id is None]
+            if len(provisional) == 1:
+                target = provisional[0]
 
     if target is not None:
         if provider_id is not None and target.provider_id is None:
@@ -146,7 +157,6 @@ def _zhipu_stream_tool_call_entry(
             target.payload["id"] = provider_id
         if provider_index is not None and target.provider_index is None:
             target.provider_index = provider_index
-            target.payload["index"] = provider_index
         return target.payload
 
     if provider_id is None:
@@ -162,7 +172,7 @@ def _zhipu_stream_tool_call_entry(
         provider_id=provider_id,
         payload={
             "id": call_id,
-            "index": provider_index,
+            "index": _reserve_output_index(provider_index, calls),
             "name": "",
             "arguments": "",
         },

@@ -594,6 +594,43 @@ async def test_sequential_move_keeps_a_full_budget_client_if_the_limited_one_fai
     assert [model.calls for model in models.values()] == [1, 1, 0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cooling_first", [False, True])
+async def test_sequential_selection_keeps_the_full_budget_client_if_limiting_fails(
+    monkeypatch, cooling_first
+):
+    models = {
+        PRIMARY: _FakeLLM("saved-primary"),
+        FALLBACK: _FakeLLM("saved-next"),
+        THIRD: _FakeLLM("saved-last"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+    selected = FALLBACK if cooling_first else PRIMARY
+    if cooling_first:
+        router_module._CANDIDATE_COOLDOWNS.start("saved-primary", 60)
+    builds: dict[str, int] = {}
+
+    def resolve(profile: str, *, limit_attempts: bool = False) -> BaseLLM:
+        builds[profile] = builds.get(profile, 0) + 1
+        # The selected candidate builds once, then fails when it is rebuilt
+        # with limited attempts.
+        if profile == selected and builds[profile] == 2:
+            raise RuntimeError("limited client does not build")
+        return models[profile]
+
+    router._downstream_resolver = resolve
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert builds[selected] == 2
+    assert prepared.model_name == selected
+    assert await prepared.chat(MESSAGES) == models[selected].model_name
+    assert models[selected].calls == 1
+    assert sum(model.calls for model in models.values()) == 1
+    # A later candidate still fits, so the call deadline still applies.
+    assert prepared._failover_available is True
+
+
 def _mixed_chain(monkeypatch, *, primary_error, last_error=None):
     """DeepSeek (image) -> GLM (text only) -> DeepSeek again (image)."""
     models = {

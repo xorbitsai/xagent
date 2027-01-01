@@ -744,9 +744,17 @@ class RouterLLM(BaseLLM):
         # ``_ResolvedRouterLLM._move_to_fallback`` applies when it moves.
         failover_available = await self._any_fallback_fits(context_window, remaining)
         if failover_available:
-            downstream = self._resolve_downstream(
-                selected_model, failover_available=True
-            )
+            # If the limited client does not build, the one built above serves
+            # the call with its full retry budget; the deadline still applies.
+            try:
+                downstream = self._resolve_downstream(
+                    selected_model, failover_available=True
+                )
+            except Exception:  # noqa: BLE001 - keep the full-budget client
+                logger.exception(
+                    "Could not build Auto candidate %s with limited attempts",
+                    selected_model,
+                )
         input_modalities = (
             await asyncio.to_thread(self._input_modalities, selected_model)
             if route_input_modalities

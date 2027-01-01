@@ -1607,7 +1607,11 @@ def _assistant_contents(task_id: int) -> list[str]:
         return [
             str(content)
             for (content,) in db.query(TaskChatMessage.content)
-            .filter(TaskChatMessage.task_id == task_id)
+            .filter(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.role == "assistant",
+            )
+            .order_by(TaskChatMessage.id)
             .all()
         ]
     finally:
@@ -1652,7 +1656,7 @@ def test_finalizer_keeps_nul_out_of_the_persisted_output(channel: str) -> None:
         assert task.output == "Signal created for the carer�."
     finally:
         db.close()
-    assert not any("\x00" in content for content in _assistant_contents(task_id))
+    assert _assistant_contents(task_id) == ["Signal created for the carer\ufffd."]
 
 
 def test_resumed_finalizer_keeps_nul_out_of_the_persisted_output() -> None:
@@ -1685,4 +1689,4 @@ def test_resumed_finalizer_keeps_nul_out_of_the_persisted_output() -> None:
         assert db.get(Task, task_id).output == "Signal created for the carer�."
     finally:
         db.close()
-    assert not any("\x00" in content for content in _assistant_contents(task_id))
+    assert _assistant_contents(task_id) == ["Signal created for the carer\ufffd."]

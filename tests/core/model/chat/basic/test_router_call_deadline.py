@@ -835,25 +835,6 @@ async def test_stalled_cache_discovery_never_costs_the_primary_its_deadline(
             await asyncio.gather(*compat._probes)
 
 
-class _FailsAfter(_SlowLLM):
-    """A model that fails with a failover failure after ``delay``."""
-
-    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
-        del messages, kwargs
-        self.calls += 1
-        await asyncio.sleep(self.delay)
-        raise ConnectionError("connection reset")
-
-    async def stream_chat(
-        self, messages: list[dict[str, Any]], **kwargs: Any
-    ) -> AsyncIterator[StreamChunk]:
-        del messages, kwargs
-        self.calls += 1
-        await asyncio.sleep(self.delay)
-        raise ConnectionError("connection reset")
-        yield  # pragma: no cover - makes this an async generator
-
-
 FOURTH = "qwen/qwen4-max"
 
 
@@ -862,12 +843,14 @@ FOURTH = "qwen/qwen4-max"
 async def test_a_candidate_the_call_total_cuts_before_its_share_does_not_cool_down(
     monkeypatch, method
 ):
-    # The probe from #4279: c1 hangs and is cut at its 0.15s share, c2 fails
-    # at about 0.27s, so c3 starts with what is left and is cut by the total.
-    monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "0.15")
-    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    # The probe from #4279: c1 hangs and is cut at its 0.2s share, c2 fails
+    # at once, so c3 starts with about 0.09s of the 0.29s total, under half
+    # its 0.2s share, and is cut by the total. The 0.09s leaves room for a
+    # slow event loop before c3 starts; a late start only leaves it less.
+    monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "0.20")
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.29")
     first = _SlowLLM("first", delay=HANG)
-    second = _FailsAfter("second", delay=0.12)
+    second = _FailsFast("second")
     third = _SlowLLM("third", delay=HANG)
     fourth = _SlowLLM("fourth")
     router = _router(
@@ -939,8 +922,10 @@ async def test_a_late_model_cut_at_its_own_share_is_not_cut_short():
 
 @pytest.mark.asyncio
 async def test_a_late_model_cut_by_the_call_total_is_cut_short():
-    # Left about 0.02s of a 0.2s share: well under half.
-    deadline = AutoCallDeadline(total_seconds=0.1, primary_seconds=0.2)
+    # Left about 0.07s of a 0.2s share: under half, and a slow event loop
+    # only leaves it less. The first model has 0.07s to spare before the
+    # total would cut it too.
+    deadline = AutoCallDeadline(total_seconds=0.15, primary_seconds=0.2)
     async with deadline.bound(PRIMARY, failover_available=True):
         await asyncio.sleep(0.08)
 
@@ -953,10 +938,10 @@ async def test_a_late_model_cut_by_the_call_total_is_cut_short():
 
 @pytest.mark.asyncio
 async def test_a_late_model_left_over_half_its_share_is_not_cut_short():
-    # Left about 0.13s of a 0.2s share: short of it, but over half.
+    # Left about 0.18s of a 0.2s share: short of it, but 0.08s over half.
     deadline = AutoCallDeadline(total_seconds=0.2, primary_seconds=0.2)
     async with deadline.bound(PRIMARY, failover_available=True):
-        await asyncio.sleep(0.07)
+        await asyncio.sleep(0.02)
 
     with pytest.raises(AutoCallDeadlineExceeded) as raised:
         async with deadline.bound(FALLBACK, failover_available=True):
@@ -968,8 +953,9 @@ async def test_a_late_model_left_over_half_its_share_is_not_cut_short():
 @pytest.mark.asyncio
 async def test_a_late_model_that_cannot_move_is_measured_against_the_primary_limit():
     # A model with fallbacks queued but none that takes the call runs to the
-    # call's end. Given well under half the primary limit, it is cut short.
-    deadline = AutoCallDeadline(total_seconds=0.1, primary_seconds=0.2)
+    # call's end. Given under half the primary limit (about 0.07s of 0.2s),
+    # it is cut short.
+    deadline = AutoCallDeadline(total_seconds=0.15, primary_seconds=0.2)
     async with deadline.bound(PRIMARY, failover_available=True):
         await asyncio.sleep(0.08)
 

@@ -22,9 +22,12 @@ fallback for a cooldown (``XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS``, per
 process). A stream fails over
 only before its first chunk. Every configured Auto call has a total deadline
 (``auto_deadline``) unless disabled. A slow model is cut early only if the
-call can move on. A failure the request itself caused (context
-length, an invalid request, a tool-protocol violation, a refusal that names
-the output budget) never fails over.
+call can move on. If a later candidate starts with less than half the primary
+limit remaining and the call's total deadline cuts it off, the call still
+reports a timeout, but the candidate stays eligible for the next call; a
+timeout raised by the provider still starts the cooldown. A failure the
+request itself caused (context length, an invalid request, a tool-protocol
+violation, a refusal that names the output budget) never fails over.
 
 A configured fallback is held in reserve: while the Auto model has other
 candidates, routing chooses only between those, and the fallback serves a call

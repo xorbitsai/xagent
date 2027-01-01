@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import json
 import logging
 import os
 import threading
@@ -55,6 +56,29 @@ def _zhipu_tool_call_has_payload(func: Any) -> bool:
     return bool(func.get("name") or func.get("arguments"))
 
 
+def _is_complete_json(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    try:
+        json.loads(stripped)
+    except ValueError:
+        return False
+    return True
+
+
+def _apply_zhipu_tool_call_fragment(
+    entry_payload: Dict[str, Any], tool_call: Dict[str, Any]
+) -> None:
+    func = tool_call.get("function")
+    if not isinstance(func, dict):
+        return
+    if func.get("name"):
+        entry_payload["name"] = func["name"]
+    if func.get("arguments"):
+        entry_payload["arguments"] += func["arguments"]
+
+
 @dataclass
 class _StreamedToolCall:
     provider_index: Optional[int]
@@ -106,7 +130,9 @@ def _reserve_output_index(
 
 
 def _zhipu_stream_tool_call_entry(
-    tool_call: Dict[str, Any], calls: List[_StreamedToolCall]
+    tool_call: Dict[str, Any],
+    calls: List[_StreamedToolCall],
+    pending: Dict[str, List[Dict[str, Any]]],
 ) -> Optional[Dict[str, Any]]:
     raw_id = tool_call.get("id")
     provider_id = raw_id if isinstance(raw_id, str) and raw_id else None
@@ -114,6 +140,7 @@ def _zhipu_stream_tool_call_entry(
     provider_index = raw_index if _is_stream_index(raw_index) else None
     func = tool_call.get("function")
     name = func.get("name") if isinstance(func, dict) else None
+    has_args = bool(isinstance(func, dict) and func.get("arguments"))
 
     target: Optional[_StreamedToolCall] = None
     if provider_id is not None:
@@ -145,10 +172,13 @@ def _zhipu_stream_tool_call_entry(
     if target is None and provider_index is None:
         if provider_id is None and len(calls) == 1:
             target = calls[0]
-        elif provider_id is not None and not name:
-            provisional = [call for call in calls if call.provider_id is None]
-            if len(provisional) == 1:
-                target = provisional[0]
+        elif (
+            provider_id is not None
+            and not name
+            and (not has_args or any(call.provider_id is None for call in calls))
+        ):
+            pending.setdefault(provider_id, []).append(tool_call)
+            return None
 
     if target is not None:
         if provider_id is not None and target.provider_id is None:
@@ -157,6 +187,9 @@ def _zhipu_stream_tool_call_entry(
             target.payload["id"] = provider_id
         if provider_index is not None and target.provider_index is None:
             target.provider_index = provider_index
+        if provider_id is not None:
+            for buffered in pending.pop(provider_id, ()):
+                _apply_zhipu_tool_call_fragment(target.payload, buffered)
         return target.payload
 
     if provider_id is None:
@@ -178,7 +211,78 @@ def _zhipu_stream_tool_call_entry(
         },
     )
     calls.append(entry)
+    if provider_id is not None:
+        for buffered in pending.pop(provider_id, ()):
+            _apply_zhipu_tool_call_fragment(entry.payload, buffered)
     return entry.payload
+
+
+def _flush_pending_tool_calls(
+    calls: List[_StreamedToolCall],
+    pending: Dict[str, List[Dict[str, Any]]],
+) -> bool:
+    if not pending:
+        return False
+    provisional = [call for call in calls if call.provider_id is None]
+    allow_provisional_upgrade = len(pending) == 1 and len(provisional) == 1
+    changed = False
+    for provider_id, fragments in list(pending.items()):
+        pending.pop(provider_id, None)
+        if not fragments:
+            continue
+        existing = next(
+            (call for call in calls if call.provider_id == provider_id), None
+        )
+        if existing is not None:
+            for buffered in fragments:
+                _apply_zhipu_tool_call_fragment(existing.payload, buffered)
+            changed = True
+            continue
+
+        buffered_args = "".join(
+            (frag.get("function") or {}).get("arguments") or ""
+            for frag in fragments
+            if isinstance(frag.get("function"), dict)
+        )
+        has_name = any(
+            bool((frag.get("function") or {}).get("name"))
+            for frag in fragments
+            if isinstance(frag.get("function"), dict)
+        )
+        if allow_provisional_upgrade:
+            target = provisional[0]
+            if not (
+                buffered_args
+                and _is_complete_json(target.payload["arguments"])
+                and _is_complete_json(buffered_args)
+            ):
+                _release_provisional_tool_call_id(provider_id, calls, exclude=target)
+                target.provider_id = provider_id
+                target.payload["id"] = provider_id
+                for buffered in fragments:
+                    _apply_zhipu_tool_call_fragment(target.payload, buffered)
+                changed = True
+                continue
+
+        if not buffered_args and not has_name:
+            continue
+
+        _release_provisional_tool_call_id(provider_id, calls)
+        entry = _StreamedToolCall(
+            provider_index=None,
+            provider_id=provider_id,
+            payload={
+                "id": provider_id,
+                "index": _reserve_output_index(None, calls),
+                "name": "",
+                "arguments": "",
+            },
+        )
+        for buffered in fragments:
+            _apply_zhipu_tool_call_fragment(entry.payload, buffered)
+        calls.append(entry)
+        changed = True
+    return changed
 
 
 def _zhipu_stream_tool_calls(
@@ -592,6 +696,8 @@ class ZhipuLLM(BaseLLM):
         # Accumulated content and tool calls
         current_content = ""
         accumulated_tool_calls: List[_StreamedToolCall] = []
+        pending_tool_calls: Dict[str, List[Dict[str, Any]]] = {}
+        last_chunk_dict: Optional[Dict[str, Any]] = None
 
         # This model has no use for the agent's reasoning effort; never send it on.
         pop_agent_reasoning_effort(kwargs)
@@ -821,6 +927,7 @@ class ZhipuLLM(BaseLLM):
                 if isinstance(chunk_dict, Exception):
                     raise chunk_dict
                 first_chunk = False
+                last_chunk_dict = chunk_dict
 
                 # Process the chunk data
                 if chunk_dict.get("choices"):
@@ -844,17 +951,16 @@ class ZhipuLLM(BaseLLM):
                             saw_tool_call_delta = False
                             for tool_call in delta["tool_calls"]:
                                 entry_payload = _zhipu_stream_tool_call_entry(
-                                    tool_call, accumulated_tool_calls
+                                    tool_call,
+                                    accumulated_tool_calls,
+                                    pending_tool_calls,
                                 )
                                 if entry_payload is None:
                                     continue
                                 saw_tool_call_delta = True
-                                func = tool_call.get("function")
-                                if func:
-                                    if func.get("name"):
-                                        entry_payload["name"] = func["name"]
-                                    if func.get("arguments"):
-                                        entry_payload["arguments"] += func["arguments"]
+                                _apply_zhipu_tool_call_fragment(
+                                    entry_payload, tool_call
+                                )
 
                             if saw_tool_call_delta:
                                 yield StreamChunk(
@@ -868,6 +974,9 @@ class ZhipuLLM(BaseLLM):
                     # Check for finish reason
                     finish_reason = choice.get("finish_reason")
                     if finish_reason:
+                        _flush_pending_tool_calls(
+                            accumulated_tool_calls, pending_tool_calls
+                        )
                         # Yield tool calls if accumulated
                         if accumulated_tool_calls:
                             yield StreamChunk(
@@ -916,6 +1025,13 @@ class ZhipuLLM(BaseLLM):
                         usage=usage_dict,
                         raw=chunk_dict,
                     )
+
+            if _flush_pending_tool_calls(accumulated_tool_calls, pending_tool_calls):
+                yield StreamChunk(
+                    type=ChunkType.TOOL_CALL,
+                    tool_calls=_zhipu_stream_tool_calls(accumulated_tool_calls),
+                    raw=last_chunk_dict or {},
+                )
 
             await producer_task
 

@@ -1259,6 +1259,278 @@ async def test_stream_chat_sdk_decodes_bool_index_false_to_zero():
     ]
 
 
+def _make_zhipu_sse(fragments, *, include_finish=True):
+    events = [
+        "data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "id": call_id,
+                                    "index": index,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": arguments,
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        )
+        for index, call_id, name, arguments in fragments
+    ]
+    if include_finish:
+        events.append(
+            "data: "
+            + json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+        )
+    events.append("data: [DONE]")
+    return "\n\n".join(events) + "\n\n"
+
+
+async def _replay_via_sdk(fragments, *, include_finish=True):
+    sse = _make_zhipu_sse(fragments, include_finish=include_finish)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=sse,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+        llm._request_identity = ChatRequestIdentity("zhipu", "glm-5", "test", "zhipu")
+        llm._client = ZhipuAiClient(
+            api_key="test-key", http_client=http_client, max_retries=0
+        )
+        chunks = [
+            chunk
+            async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+        ]
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
+        llm._request_identity = ChatRequestIdentity("zhipu", "glm-5", "test", "zhipu")
+        llm._client = ZhipuAiClient(
+            api_key="test-key", http_client=http_client, max_retries=0
+        )
+        runtime_result = await PatternRuntime().run_streaming_llm_call(
+            llm, messages=[{"role": "user", "content": "hi"}]
+        )
+
+    return chunks, runtime_result["tool_calls"]
+
+
+@pytest.mark.parametrize(
+    ("fragments", "second_args"),
+    [
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_clock", None, None),
+                (1, "call_clock", "clock", '{"tz":"UTC"}'),
+            ],
+            '{"tz":"UTC"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_clock", None, '{"tz":'),
+                (1, "call_clock", "clock", '"UTC"}'),
+            ],
+            '{"tz":"UTC"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "tool_call_0", None, None),
+                (1, "tool_call_0", "clock", '{"tz":"UTC"}'),
+            ],
+            '{"tz":"UTC"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_clock", None, None),
+                (None, "call_clock", "clock", '{"tz":"UTC"}'),
+            ],
+            '{"tz":"UTC"}',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_chat_defers_ambiguous_id_fragment_until_disambiguated(
+    fragments, second_args
+):
+    chunks, runtime_calls = await _replay_via_sdk(fragments)
+    expected_second_id = fragments[1][1]
+    for tool_calls in (chunks[-1].tool_calls, runtime_calls):
+        assert len(tool_calls) == 2
+        assert tool_calls[0]["index"] == 0
+        assert tool_calls[0]["id"] != expected_second_id
+        assert tool_calls[0]["function"] == {
+            "name": "weather",
+            "arguments": '{"city":"Paris"}',
+        }
+        assert tool_calls[1]["index"] == 1
+        assert tool_calls[1]["id"] == expected_second_id
+        assert tool_calls[1]["function"] == {
+            "name": "clock",
+            "arguments": second_args,
+        }
+
+
+@pytest.mark.parametrize(
+    ("fragments", "include_finish", "expected_args"),
+    [
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_1", None, None),
+                (0, "call_1", None, ""),
+            ],
+            True,
+            '{"city":"Paris"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":'),
+                (None, "call_1", None, '"Paris"}'),
+            ],
+            True,
+            '{"city":"Paris"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_1", None, None),
+            ],
+            True,
+            '{"city":"Paris"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_1", None, None),
+            ],
+            False,
+            '{"city":"Paris"}',
+        ),
+        (
+            [
+                (0, None, "weather", '{"city":"Paris"}'),
+                (None, "call_1", None, None),
+                (None, "call_2", None, None),
+                (1, "call_2", "clock", '{"tz":"UTC"}'),
+            ],
+            True,
+            '{"city":"Paris"}',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_chat_upgrades_sole_provisional_call_when_confirmed_or_ended(
+    fragments, include_finish, expected_args
+):
+    chunks, runtime_calls = await _replay_via_sdk(
+        fragments, include_finish=include_finish
+    )
+    has_clock = any(f[2] == "clock" for f in fragments)
+    for tool_calls in (chunks[-1].tool_calls, runtime_calls):
+        assert len(tool_calls) == (2 if has_clock else 1)
+        assert tool_calls[0] == {
+            "id": "call_1",
+            "type": "function",
+            "index": 0,
+            "function": {"name": "weather", "arguments": expected_args},
+        }
+        if has_clock:
+            assert tool_calls[1] == {
+                "id": "call_2",
+                "type": "function",
+                "index": 1,
+                "function": {"name": "clock", "arguments": '{"tz":"UTC"}'},
+            }
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_does_not_merge_complete_json_on_deferred_flush():
+    chunks, runtime_calls = await _replay_via_sdk(
+        [
+            (0, None, "weather", '{"city":"Paris"}'),
+            (None, "call_1", None, '{"tz":"UTC"}'),
+        ]
+    )
+    for tool_calls in (chunks[-1].tool_calls, runtime_calls):
+        assert len(tool_calls) == 2
+        assert tool_calls[0]["index"] == 0
+        assert tool_calls[0]["id"] != "call_1"
+        assert tool_calls[0]["function"] == {
+            "name": "weather",
+            "arguments": '{"city":"Paris"}',
+        }
+        expected_func = (
+            {"name": "", "arguments": '{"tz":"UTC"}'}
+            if tool_calls is chunks[-1].tool_calls
+            else {"arguments": '{"tz":"UTC"}'}
+        )
+        assert tool_calls[1] == {
+            "id": "call_1",
+            "type": "function",
+            "index": 1,
+            "function": expected_func,
+        }
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_keeps_provisional_call_when_multiple_ids_remain_ambiguous():
+    chunks, runtime_calls = await _replay_via_sdk(
+        [
+            (0, None, "weather", '{"city":'),
+            (None, "call_1", None, '"Paris"}'),
+            (None, "call_2", None, '{"tz":"UTC"}'),
+        ]
+    )
+    for tool_calls in (chunks[-1].tool_calls, runtime_calls):
+        assert len(tool_calls) == 3
+        assert tool_calls[0]["index"] == 0
+        assert tool_calls[0]["id"] not in {"call_1", "call_2"}
+        assert tool_calls[0]["function"] == {
+            "name": "weather",
+            "arguments": '{"city":',
+        }
+        expected_fn1 = (
+            {"name": "", "arguments": '"Paris"}'}
+            if tool_calls is chunks[-1].tool_calls
+            else {"arguments": '"Paris"}'}
+        )
+        expected_fn2 = (
+            {"name": "", "arguments": '{"tz":"UTC"}'}
+            if tool_calls is chunks[-1].tool_calls
+            else {"arguments": '{"tz":"UTC"}'}
+        )
+        assert tool_calls[1] == {
+            "id": "call_1",
+            "type": "function",
+            "index": 1,
+            "function": expected_fn1,
+        }
+        assert tool_calls[2] == {
+            "id": "call_2",
+            "type": "function",
+            "index": 2,
+            "function": expected_fn2,
+        }
+
+
 @pytest.mark.asyncio
 async def test_stream_chat_keeps_conflicting_name_at_same_unindexed_slot_separate():
     llm = ZhipuLLM(model_name="glm-5", api_key="test-key")

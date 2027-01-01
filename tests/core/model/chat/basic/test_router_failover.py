@@ -471,6 +471,166 @@ async def test_sequential_failover_skips_incompatible_and_smaller_candidates(
     assert [model.calls for model in models.values()] == [1, 0, 0, 1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("later_window", "limited"),
+    [(100_000, False), (200_000, True), (None, True)],
+)
+async def test_sequential_limits_attempts_only_when_a_later_candidate_fits(
+    monkeypatch, later_window, limited
+):
+    error = openai.APIConnectionError(request=_REQUEST)
+    models = {
+        PRIMARY: _FakeLLM("saved-large", error=error, context_window=200_000),
+        FALLBACK: _FakeLLM("saved-later", context_window=later_window),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    # A later candidate with a smaller known window cannot take the call, so
+    # the first one keeps its saved retry budget.
+    assert ((PRIMARY, True) in router.resolutions) is limited
+    if limited:
+        assert await prepared.chat(MESSAGES) == "saved-later"
+    else:
+        with pytest.raises(openai.APIConnectionError):
+            await prepared.chat(MESSAGES)
+    assert [model.calls for model in models.values()] == [1, int(limited)]
+
+
+@pytest.mark.asyncio
+async def test_sequential_keeps_full_attempts_when_no_later_candidate_builds(
+    monkeypatch,
+):
+    primary = _FakeLLM("saved-primary")
+    router = _router(
+        monkeypatch,
+        {PRIMARY: primary, FALLBACK: primary},
+        mode="sequential_failover",
+    )
+    resolutions: list[tuple[str, bool]] = []
+
+    def resolve(profile: str, *, limit_attempts: bool = False) -> BaseLLM:
+        resolutions.append((profile, limit_attempts))
+        if profile == FALLBACK:
+            raise RuntimeError("later endpoint is misconfigured")
+        return primary
+
+    router._downstream_resolver = resolve
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await prepared.chat(MESSAGES) == "saved-primary"
+    assert (PRIMARY, True) not in resolutions
+
+
+@pytest.mark.asyncio
+async def test_sequential_cooldown_skip_keeps_full_attempts_when_no_later_fits(
+    monkeypatch,
+):
+    models = {
+        PRIMARY: _FakeLLM("saved-cooling", context_window=128_000),
+        FALLBACK: _FakeLLM("saved-large", context_window=200_000),
+        THIRD: _FakeLLM("saved-small", context_window=100_000),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+    router_module._CANDIDATE_COOLDOWNS.start("saved-cooling", 60)
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert prepared.model_name == FALLBACK
+    assert (FALLBACK, True) not in router.resolutions
+    assert await prepared.chat(MESSAGES) == "saved-large"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_window", "limited"),
+    [(100_000, False), (200_000, True)],
+)
+async def test_sequential_move_limits_attempts_only_when_a_later_candidate_fits(
+    monkeypatch, last_window, limited
+):
+    error = openai.APIConnectionError(request=_REQUEST)
+    models = {
+        PRIMARY: _FakeLLM("saved-primary", error=error, context_window=128_000),
+        FALLBACK: _FakeLLM("saved-large", context_window=200_000),
+        THIRD: _FakeLLM("saved-last", context_window=last_window),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await prepared.chat(MESSAGES) == "saved-large"
+    assert (PRIMARY, True) in router.resolutions
+    # The call is now sized for the 200k window, so a 100k last candidate
+    # cannot take it and the candidate it moved to keeps its full budget.
+    assert ((FALLBACK, True) in router.resolutions) is limited
+
+
+@pytest.mark.asyncio
+async def test_sequential_move_keeps_a_full_budget_client_if_the_limited_one_fails(
+    monkeypatch,
+):
+    error = openai.APIConnectionError(request=_REQUEST)
+    models = {
+        PRIMARY: _FakeLLM("saved-primary", error=error),
+        FALLBACK: _FakeLLM("saved-next"),
+        THIRD: _FakeLLM("saved-last"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+
+    def resolve(profile: str, *, limit_attempts: bool = False) -> BaseLLM:
+        if profile == FALLBACK and limit_attempts:
+            raise RuntimeError("limited client does not build")
+        return models[profile]
+
+    router._downstream_resolver = resolve
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert await prepared.chat(MESSAGES) == "saved-next"
+    assert [model.calls for model in models.values()] == [1, 1, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cooling_first", [False, True])
+async def test_sequential_selection_keeps_the_full_budget_client_if_limiting_fails(
+    monkeypatch, cooling_first
+):
+    models = {
+        PRIMARY: _FakeLLM("saved-primary"),
+        FALLBACK: _FakeLLM("saved-next"),
+        THIRD: _FakeLLM("saved-last"),
+    }
+    router = _router(monkeypatch, models, mode="sequential_failover")
+    selected = FALLBACK if cooling_first else PRIMARY
+    if cooling_first:
+        router_module._CANDIDATE_COOLDOWNS.start("saved-primary", 60)
+    builds: dict[str, int] = {}
+
+    def resolve(profile: str, *, limit_attempts: bool = False) -> BaseLLM:
+        builds[profile] = builds.get(profile, 0) + 1
+        # The selected candidate builds once, then fails when it is rebuilt
+        # with limited attempts.
+        if profile == selected and builds[profile] == 2:
+            raise RuntimeError("limited client does not build")
+        return models[profile]
+
+    router._downstream_resolver = resolve
+
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    assert builds[selected] == 2
+    assert prepared.model_name == selected
+    assert await prepared.chat(MESSAGES) == models[selected].model_name
+    assert models[selected].calls == 1
+    assert sum(model.calls for model in models.values()) == 1
+    # A later candidate still fits, so the call deadline still applies.
+    assert prepared._failover_available is True
+
+
 def _mixed_chain(monkeypatch, *, primary_error, last_error=None):
     """DeepSeek (image) -> GLM (text only) -> DeepSeek again (image)."""
     models = {

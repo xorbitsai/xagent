@@ -1680,6 +1680,37 @@ async def test_zhipu_delayed_provider_index_preserves_fragment_order(finish, clo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [True, False])
+@pytest.mark.parametrize("placeholder", [False, True])
+async def test_zhipu_unconfirmed_output_slot_does_not_claim_provider_index(
+    finish, placeholder
+):
+    parts = [
+        (None, "a", "weather", '{"city":"'),
+        (None, "b", "weather", '{"city":"'),
+        (0, None, None, "New "),
+        (0, "b", None, 'York"}'),
+        (1, "a", None, 'Paris"}'),
+    ]
+    if placeholder:
+        parts.insert(2, (0, None, None, ""))
+    chunks, runtime = await _replay_via_sdk(parts, include_finish=finish)
+
+    expected = {
+        "a": '{"city":"Paris"}',
+        "b": '{"city":"New York"}',
+    }
+    for calls in (chunks[-1].tool_calls, runtime):
+        assert len(calls) == 2
+        assert {call["id"]: call["function"]["arguments"] for call in calls} == expected
+    for chunk in chunks:
+        for call in chunk.tool_calls or []:
+            assert expected[call["id"]].startswith(
+                call["function"].get("arguments") or ""
+            )
+
+
+@pytest.mark.asyncio
 async def test_zhipu_two_leading_ids_preserve_unindexed_payload_order():
     chunks, runtime = await _replay_via_sdk(
         [

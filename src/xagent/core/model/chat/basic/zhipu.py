@@ -410,6 +410,27 @@ def _drain_resolved_tool_calls(
                 pass_changed = True
                 continue
 
+            # An empty ID-less placeholder cannot establish a provider index.
+            if not frag.has_payload:
+                continue
+
+            # Defer before matching on an output slot. An explicit pair can
+            # still associate this provider index with a different call.
+            if (
+                not final
+                and frag.provider_index is not None
+                and not any(
+                    call.provider_index == frag.provider_index for call in calls
+                )
+                and any(
+                    call.provider_index is None
+                    and _call_accepts_name(call, frag.name, pid_names)
+                    for call in calls
+                )
+            ):
+                remaining.append(frag)
+                continue
+
             target = _find_idless_target(frag, calls, pid_names)
             if target is not None:
                 if target.provider_id is None:
@@ -439,23 +460,6 @@ def _drain_resolved_tool_calls(
                     r.provider_id is not None for r in remaining
                 ):
                     remaining.append(frag)
-                continue
-            if not frag.has_payload:
-                continue
-
-            if (
-                not final
-                and frag.provider_index is not None
-                and not any(
-                    call.provider_index == frag.provider_index for call in calls
-                )
-                and any(
-                    call.provider_index is None
-                    and _call_accepts_name(call, frag.name, pid_names)
-                    for call in calls
-                )
-            ):
-                remaining.append(frag)
                 continue
 
             if any(_could_claim_new_indexed(r, frag) for r in remaining):

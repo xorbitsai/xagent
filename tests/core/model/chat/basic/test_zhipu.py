@@ -1532,6 +1532,150 @@ async def test_stream_chat_keeps_provisional_call_when_multiple_ids_remain_ambig
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [True, False])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [
+            (0, None, "weather", '{"city":"'),
+            (None, "w", None, "Par"),
+            (0, None, None, "is"),
+            (0, "w", None, '"}'),
+        ],
+        [
+            (0, None, "weather", '{"city":"'),
+            (None, "w", None, "Par"),
+            (0, None, None, 'is"}'),
+        ],
+        [
+            (None, "w", None, None),
+            (None, None, "weather", '{"city":'),
+            (None, "w", None, '"Paris"}'),
+        ],
+        [
+            (0, None, "weather", '{"city":'),
+            (None, "w", "weather", '"Paris"'),
+            (0, "w", None, "}"),
+        ],
+    ],
+)
+async def test_zhipu_ordered_fragments(parts, finish):
+    chunks, runtime = await _replay_via_sdk(parts, include_finish=finish)
+    args = '{"city":"Paris"}'
+    for calls in (chunks[-1].tool_calls, runtime):
+        assert len(calls) == 1
+        assert calls[0]["id"] == "w"
+        assert calls[0]["function"] == {"name": "weather", "arguments": args}
+    for chunk in chunks:
+        for call in chunk.tool_calls or []:
+            assert args.startswith(call["function"].get("arguments") or "")
+
+
+@pytest.mark.asyncio
+async def test_zhipu_leading_id_does_not_create_ghost_call_for_indexed_other():
+    chunks, runtime = await _replay_via_sdk(
+        [
+            (None, "w", None, None),
+            (1, "clock_id", "clock", '{"tz":"UTC"}'),
+        ]
+    )
+    for calls in (chunks[-1].tool_calls, runtime):
+        assert calls == [
+            {
+                "id": "clock_id",
+                "type": "function",
+                "index": 1,
+                "function": {"name": "clock", "arguments": '{"tz":"UTC"}'},
+            }
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock_fragment", "expected_clock_id"),
+    [
+        ((1, "clock_id", "clock", '{"tz":"UTC"}'), "clock_id"),
+        ((1, None, "clock", '{"tz":"UTC"}'), None),
+    ],
+)
+@pytest.mark.parametrize("insert_at", [0, 1, 2, 3, 4])
+async def test_zhipu_ordered_fragments_with_interleaved_clock(
+    clock_fragment, expected_clock_id, insert_at
+):
+    parts = [
+        (0, None, "weather", '{"city":"'),
+        (None, "w", None, "Par"),
+        (0, None, None, "is"),
+        (0, "w", None, '"}'),
+    ]
+    parts.insert(insert_at, clock_fragment)
+    chunks, runtime = await _replay_via_sdk(parts)
+    tool_chunks = [chunk for chunk in chunks if chunk.type == ChunkType.TOOL_CALL]
+    final_calls = tool_chunks[-1].tool_calls
+    for calls in (final_calls, runtime):
+        assert len(calls) == 2
+        by_name = {call["function"].get("name", ""): call for call in calls}
+        assert by_name["weather"]["id"] == "w"
+        assert by_name["weather"]["function"]["arguments"] == '{"city":"Paris"}'
+        assert by_name["clock"]["function"]["arguments"] == '{"tz":"UTC"}'
+        if expected_clock_id is not None:
+            assert by_name["clock"]["id"] == expected_clock_id
+    final_args_by_idx = {
+        call.get("index", pos): call["function"]["arguments"]
+        for pos, call in enumerate(final_calls)
+    }
+    for chunk in tool_chunks:
+        tcs = chunk.tool_calls or []
+        effective_indexes = [call.get("index", pos) for pos, call in enumerate(tcs)]
+        ids = [call["id"] for call in tcs]
+        assert len(set(effective_indexes)) == len(effective_indexes)
+        assert len(set(ids)) == len(ids)
+        for pos, call in enumerate(tcs):
+            idx = call.get("index", pos)
+            if idx in final_args_by_idx:
+                assert final_args_by_idx[idx].startswith(
+                    call["function"].get("arguments") or ""
+                )
+
+
+@pytest.mark.asyncio
+async def test_zhipu_two_leading_ids_preserve_unindexed_payload_order():
+    chunks, runtime = await _replay_via_sdk(
+        [
+            (None, "w", None, None),
+            (None, "c", None, None),
+            (None, None, "weather", '{"city":'),
+            (0, "w", None, '"Paris"}'),
+        ]
+    )
+    for calls in (chunks[-1].tool_calls, runtime):
+        assert calls == [
+            {
+                "id": "w",
+                "type": "function",
+                "index": 0,
+                "function": {"name": "weather", "arguments": '{"city":"Paris"}'},
+            }
+        ]
+
+    # When the competing ID carries its own payload, keep IDs and indexes unique
+    # instead of duplicating `w` on flush.
+    chunks, runtime = await _replay_via_sdk(
+        [
+            (None, "c1", None, '{"tz":"UTC"}'),
+            (None, "c2", None, None),
+            (None, None, "weather", '{"city":'),
+            (0, "w", None, '"Paris"}'),
+        ]
+    )
+    for calls in (chunks[-1].tool_calls, runtime):
+        effective_indexes = [call.get("index", pos) for pos, call in enumerate(calls)]
+        ids = [call["id"] for call in calls]
+        assert len(set(effective_indexes)) == len(effective_indexes)
+        assert len(set(ids)) == len(ids)
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_keeps_conflicting_name_at_same_unindexed_slot_separate():
     llm = ZhipuLLM(model_name="glm-5", api_key="test-key")
     llm._request_identity = ChatRequestIdentity("zhipu", "glm-5", "test", "zhipu")

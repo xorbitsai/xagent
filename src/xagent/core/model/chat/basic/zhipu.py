@@ -50,12 +50,6 @@ def _is_stream_index(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _zhipu_tool_call_has_payload(func: Any) -> bool:
-    if not isinstance(func, dict):
-        return False
-    return bool(func.get("name") or func.get("arguments"))
-
-
 def _is_complete_json(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
@@ -67,23 +61,55 @@ def _is_complete_json(text: str) -> bool:
     return True
 
 
-def _apply_zhipu_tool_call_fragment(
-    entry_payload: Dict[str, Any], tool_call: Dict[str, Any]
-) -> None:
-    func = tool_call.get("function")
-    if not isinstance(func, dict):
-        return
-    if func.get("name"):
-        entry_payload["name"] = func["name"]
-    if func.get("arguments"):
-        entry_payload["arguments"] += func["arguments"]
-
-
 @dataclass
 class _StreamedToolCall:
     provider_index: Optional[int]
     provider_id: Optional[str]
     payload: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _PendingFragment:
+    provider_id: Optional[str]
+    provider_index: Optional[int]
+    name: Optional[str]
+    arguments: str
+
+    @property
+    def has_payload(self) -> bool:
+        return bool(self.name or self.arguments)
+
+
+def _parse_pending_fragment(tool_call: Dict[str, Any]) -> _PendingFragment:
+    raw_id = tool_call.get("id")
+    provider_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    raw_index = tool_call.get("index")
+    provider_index = raw_index if _is_stream_index(raw_index) else None
+    func = tool_call.get("function")
+    name: Optional[str] = None
+    arguments = ""
+    if isinstance(func, dict):
+        raw_name = func.get("name")
+        if isinstance(raw_name, str) and raw_name:
+            name = raw_name
+        raw_args = func.get("arguments")
+        if isinstance(raw_args, str) and raw_args:
+            arguments = raw_args
+    return _PendingFragment(
+        provider_id=provider_id,
+        provider_index=provider_index,
+        name=name,
+        arguments=arguments,
+    )
+
+
+def _apply_pending_fragment(
+    entry_payload: Dict[str, Any], fragment: _PendingFragment
+) -> None:
+    if fragment.name:
+        entry_payload["name"] = fragment.name
+    if fragment.arguments:
+        entry_payload["arguments"] += fragment.arguments
 
 
 def _unused_stream_tool_call_id(preferred: str, calls: List[_StreamedToolCall]) -> str:
@@ -129,77 +155,103 @@ def _reserve_output_index(
     return candidate
 
 
-def _zhipu_stream_tool_call_entry(
-    tool_call: Dict[str, Any],
+def _collect_unresolved_pid_names(
+    unresolved: List[_PendingFragment],
+) -> Dict[str, set[str]]:
+    pid_names: Dict[str, set[str]] = {}
+    for frag in unresolved:
+        if frag.provider_id is not None and frag.name:
+            pid_names.setdefault(frag.provider_id, set()).add(frag.name)
+    return pid_names
+
+
+def _call_accepts_name(
+    call: _StreamedToolCall,
+    name: Optional[str],
+    pid_names: Dict[str, set[str]],
+) -> bool:
+    if not _names_compatible(call.payload["name"], name):
+        return False
+    if call.provider_id is not None:
+        return all(
+            _names_compatible(pending_name, name)
+            for pending_name in pid_names.get(call.provider_id, ())
+        )
+    return True
+
+
+def _find_idless_target(
+    frag: _PendingFragment,
     calls: List[_StreamedToolCall],
-    pending: Dict[str, List[Dict[str, Any]]],
-) -> Optional[Dict[str, Any]]:
-    raw_id = tool_call.get("id")
-    provider_id = raw_id if isinstance(raw_id, str) and raw_id else None
-    raw_index = tool_call.get("index")
-    provider_index = raw_index if _is_stream_index(raw_index) else None
-    func = tool_call.get("function")
-    name = func.get("name") if isinstance(func, dict) else None
-    has_args = bool(isinstance(func, dict) and func.get("arguments"))
-
-    target: Optional[_StreamedToolCall] = None
-    if provider_id is not None:
-        target = next((call for call in calls if call.provider_id == provider_id), None)
-
-    if target is None and provider_index is not None:
+    pid_names: Dict[str, set[str]],
+) -> Optional[_StreamedToolCall]:
+    if frag.provider_index is not None:
         indexed_match = next(
-            (call for call in calls if call.provider_index == provider_index),
+            (
+                call
+                for call in calls
+                if call.provider_index == frag.provider_index
+                and _call_accepts_name(call, frag.name, pid_names)
+            ),
             None,
         )
-        if indexed_match is not None and (
-            (provider_id is None or indexed_match.provider_id is None)
-            and _names_compatible(indexed_match.payload["name"], name)
-        ):
-            target = indexed_match
-
-    if target is None and provider_id is None and provider_index is not None:
-        target = next(
+        if indexed_match is not None:
+            return indexed_match
+        return next(
             (
                 call
                 for call in calls
                 if call.provider_index is None
-                and call.payload["index"] == provider_index
-                and _names_compatible(call.payload["name"], name)
+                and call.payload["index"] == frag.provider_index
+                and _call_accepts_name(call, frag.name, pid_names)
+                and not (
+                    call.payload["arguments"]
+                    and frag.arguments
+                    and _is_complete_json(call.payload["arguments"])
+                    and _is_complete_json(frag.arguments)
+                )
             ),
             None,
         )
+    if len(calls) == 1:
+        return calls[0]
+    return None
 
-    if target is None and provider_index is None:
-        if provider_id is None and len(calls) == 1:
-            target = calls[0]
-        elif (
-            provider_id is not None
-            and not name
-            and (not has_args or any(call.provider_id is None for call in calls))
+
+def _could_match_provisional(
+    earlier: _PendingFragment, target: _StreamedToolCall
+) -> bool:
+    if earlier.provider_index is not None and (
+        earlier.provider_index != target.provider_index
+    ):
+        return False
+    return _names_compatible(target.payload["name"], earlier.name)
+
+
+def _could_claim_new_indexed(earlier: _PendingFragment, frag: _PendingFragment) -> bool:
+    if earlier.provider_id is not None:
+        if (
+            earlier.provider_index is not None
+            and earlier.provider_index != frag.provider_index
         ):
-            pending.setdefault(provider_id, []).append(tool_call)
-            return None
+            return False
+        return _names_compatible(frag.name or "", earlier.name)
+    return (
+        earlier.provider_index is None or earlier.provider_index == frag.provider_index
+    )
 
-    if target is not None:
-        if provider_id is not None and target.provider_id is None:
-            _release_provisional_tool_call_id(provider_id, calls, exclude=target)
-            target.provider_id = provider_id
-            target.payload["id"] = provider_id
-        if provider_index is not None and target.provider_index is None:
-            target.provider_index = provider_index
-        if provider_id is not None:
-            for buffered in pending.pop(provider_id, ()):
-                _apply_zhipu_tool_call_fragment(target.payload, buffered)
-        return target.payload
 
+def _create_stream_tool_call(
+    *,
+    provider_id: Optional[str],
+    provider_index: Optional[int],
+    calls: List[_StreamedToolCall],
+) -> _StreamedToolCall:
     if provider_id is None:
-        if provider_index is None or not _zhipu_tool_call_has_payload(func):
-            return None
         call_id = _unused_stream_tool_call_id(f"tool_call_{provider_index}", calls)
     else:
         _release_provisional_tool_call_id(provider_id, calls)
         call_id = provider_id
-
     entry = _StreamedToolCall(
         provider_index=provider_index,
         provider_id=provider_id,
@@ -211,77 +263,324 @@ def _zhipu_stream_tool_call_entry(
         },
     )
     calls.append(entry)
-    if provider_id is not None:
-        for buffered in pending.pop(provider_id, ()):
-            _apply_zhipu_tool_call_fragment(entry.payload, buffered)
-    return entry.payload
+    return entry
+
+
+def _resolve_tool_call_mappings(
+    calls: List[_StreamedToolCall],
+    unresolved: List[_PendingFragment],
+) -> bool:
+    mapped = False
+    pid_names = _collect_unresolved_pid_names(unresolved)
+
+    # 1. Explicit (provider_id, provider_index) pairs establish or upgrade calls.
+    for frag in unresolved:
+        if frag.provider_id is None or frag.provider_index is None:
+            continue
+        if any(call.provider_id == frag.provider_id for call in calls):
+            continue
+        names = pid_names.get(frag.provider_id, set())
+        provisional = next(
+            (
+                call
+                for call in calls
+                if call.provider_id is None
+                and call.provider_index == frag.provider_index
+                and all(_names_compatible(call.payload["name"], n) for n in names)
+            ),
+            None,
+        )
+        if provisional is not None:
+            _release_provisional_tool_call_id(
+                frag.provider_id, calls, exclude=provisional
+            )
+            provisional.provider_id = frag.provider_id
+            provisional.payload["id"] = frag.provider_id
+        else:
+            _create_stream_tool_call(
+                provider_id=frag.provider_id,
+                provider_index=frag.provider_index,
+                calls=calls,
+            )
+        mapped = True
+
+    # 2. Unindexed IDs whose name conflicts with every provisional call and
+    #    every unresolved indexed ID-less fragment start a separate call.
+    indexed_idless_names = {
+        frag.name
+        for frag in unresolved
+        if frag.provider_id is None and frag.provider_index is not None and frag.name
+    }
+    provisional_calls = [call for call in calls if call.provider_id is None]
+    for frag in unresolved:
+        if frag.provider_id is None or frag.provider_index is not None or not frag.name:
+            continue
+        if any(call.provider_id == frag.provider_id for call in calls):
+            continue
+        if all(
+            not _names_compatible(call.payload["name"], frag.name)
+            for call in provisional_calls
+        ) and all(
+            not _names_compatible(name, frag.name) for name in indexed_idless_names
+        ):
+            _create_stream_tool_call(
+                provider_id=frag.provider_id,
+                provider_index=None,
+                calls=calls,
+            )
+            mapped = True
+
+    # 3. In an empty stream with no indexed fragments yet, a sole leading ID
+    #    can anchor its own payload or the next unindexed payload.
+    if not calls and not any(frag.provider_index is not None for frag in unresolved):
+        distinct_ids = list(
+            dict.fromkeys(
+                frag.provider_id for frag in unresolved if frag.provider_id is not None
+            )
+        )
+        if len(distinct_ids) == 1:
+            pid = distinct_ids[0]
+            first_pid_idx = next(
+                idx for idx, frag in enumerate(unresolved) if frag.provider_id == pid
+            )
+            pid_has_payload = any(
+                frag.provider_id == pid and frag.has_payload for frag in unresolved
+            )
+            trailing_unindexed_payload = any(
+                frag.provider_id is None and frag.has_payload
+                for frag in unresolved[first_pid_idx + 1 :]
+            )
+            if pid_has_payload or trailing_unindexed_payload:
+                _create_stream_tool_call(
+                    provider_id=pid,
+                    provider_index=None,
+                    calls=calls,
+                )
+                mapped = True
+
+    return mapped
+
+
+def _drain_resolved_tool_calls(
+    calls: List[_StreamedToolCall],
+    unresolved: List[_PendingFragment],
+) -> bool:
+    if not unresolved:
+        return False
+
+    any_changed = False
+    while unresolved:
+        mapped = _resolve_tool_call_mappings(calls, unresolved)
+        pid_names = _collect_unresolved_pid_names(unresolved)
+        remaining: List[_PendingFragment] = []
+        pass_changed = False
+
+        for frag in unresolved:
+            if frag.provider_id is not None:
+                target = next(
+                    (call for call in calls if call.provider_id == frag.provider_id),
+                    None,
+                )
+                if target is None:
+                    remaining.append(frag)
+                    continue
+                if any(
+                    r.provider_id is None
+                    and (
+                        r.provider_index is None
+                        or target.provider_index is None
+                        or r.provider_index == target.provider_index
+                    )
+                    and _names_compatible(target.payload["name"], r.name)
+                    for r in remaining
+                ):
+                    remaining.append(frag)
+                    continue
+                if frag.provider_index is not None and target.provider_index is None:
+                    target.provider_index = frag.provider_index
+                _apply_pending_fragment(target.payload, frag)
+                pass_changed = True
+                continue
+
+            target = _find_idless_target(frag, calls, pid_names)
+            if target is not None:
+                if target.provider_id is None:
+                    if any(_could_match_provisional(r, target) for r in remaining):
+                        remaining.append(frag)
+                        continue
+                elif frag.provider_index is not None:
+                    if any(
+                        r.provider_id is None
+                        and r.provider_index in (None, frag.provider_index)
+                        for r in remaining
+                    ):
+                        remaining.append(frag)
+                        continue
+                elif any(r.provider_id is not None for r in remaining):
+                    remaining.append(frag)
+                    continue
+
+                if frag.provider_index is not None and target.provider_index is None:
+                    target.provider_index = frag.provider_index
+                _apply_pending_fragment(target.payload, frag)
+                pass_changed = True
+                continue
+
+            if frag.provider_index is None:
+                if frag.has_payload and any(
+                    r.provider_id is not None for r in remaining
+                ):
+                    remaining.append(frag)
+                continue
+            if not frag.has_payload:
+                continue
+
+            if any(_could_claim_new_indexed(r, frag) for r in remaining):
+                remaining.append(frag)
+                continue
+
+            entry = _create_stream_tool_call(
+                provider_id=None,
+                provider_index=frag.provider_index,
+                calls=calls,
+            )
+            _apply_pending_fragment(entry.payload, frag)
+            pass_changed = True
+
+        unresolved[:] = remaining
+        any_changed = any_changed or mapped or pass_changed
+        if not mapped and not pass_changed:
+            break
+
+    return any_changed
 
 
 def _flush_pending_tool_calls(
     calls: List[_StreamedToolCall],
-    pending: Dict[str, List[Dict[str, Any]]],
+    unresolved: List[_PendingFragment],
 ) -> bool:
-    if not pending:
+    if not unresolved:
         return False
+
+    changed = _drain_resolved_tool_calls(calls, unresolved)
+    if not unresolved:
+        return changed
+
+    pending_ids = list(
+        dict.fromkeys(
+            frag.provider_id for frag in unresolved if frag.provider_id is not None
+        )
+    )
     provisional = [call for call in calls if call.provider_id is None]
-    allow_provisional_upgrade = len(pending) == 1 and len(provisional) == 1
-    changed = False
-    for provider_id, fragments in list(pending.items()):
-        pending.pop(provider_id, None)
-        if not fragments:
-            continue
-        existing = next(
-            (call for call in calls if call.provider_id == provider_id), None
-        )
-        if existing is not None:
-            for buffered in fragments:
-                _apply_zhipu_tool_call_fragment(existing.payload, buffered)
-            changed = True
-            continue
+    idless_indexes = {
+        frag.provider_index
+        for frag in unresolved
+        if frag.provider_id is None and frag.provider_index is not None
+    }
 
-        buffered_args = "".join(
-            (frag.get("function") or {}).get("arguments") or ""
-            for frag in fragments
-            if isinstance(frag.get("function"), dict)
-        )
-        has_name = any(
-            bool((frag.get("function") or {}).get("name"))
-            for frag in fragments
-            if isinstance(frag.get("function"), dict)
-        )
-        if allow_provisional_upgrade:
+    if len(pending_ids) == 1:
+        pid = pending_ids[0]
+        pid_frags = [frag for frag in unresolved if frag.provider_id == pid]
+        pid_args = "".join(frag.arguments for frag in pid_frags)
+        pid_names = {frag.name for frag in pid_frags if frag.name}
+        if len(provisional) == 1 and idless_indexes <= {provisional[0].provider_index}:
             target = provisional[0]
-            if not (
-                buffered_args
+            names_ok = all(
+                _names_compatible(target.payload["name"], name) for name in pid_names
+            )
+            not_both_complete = not (
+                pid_args
                 and _is_complete_json(target.payload["arguments"])
-                and _is_complete_json(buffered_args)
-            ):
-                _release_provisional_tool_call_id(provider_id, calls, exclude=target)
-                target.provider_id = provider_id
-                target.payload["id"] = provider_id
-                for buffered in fragments:
-                    _apply_zhipu_tool_call_fragment(target.payload, buffered)
+                and _is_complete_json(pid_args)
+            )
+            if names_ok and not_both_complete:
+                _release_provisional_tool_call_id(pid, calls, exclude=target)
+                target.provider_id = pid
+                target.payload["id"] = pid
+                _drain_resolved_tool_calls(calls, unresolved)
                 changed = True
-                continue
+                if not unresolved:
+                    return changed
+        elif not provisional and len(idless_indexes) == 1:
+            only_index = next(iter(idless_indexes))
+            idless_frags = [
+                frag
+                for frag in unresolved
+                if frag.provider_id is None and frag.provider_index == only_index
+            ]
+            idless_names = {frag.name for frag in idless_frags if frag.name}
+            idless_args = "".join(frag.arguments for frag in idless_frags)
+            names_ok = all(
+                _names_compatible(existing, incoming)
+                for existing in idless_names
+                for incoming in pid_names
+            )
+            not_both_complete = not (
+                pid_args
+                and idless_args
+                and _is_complete_json(idless_args)
+                and _is_complete_json(pid_args)
+            )
+            if names_ok and not_both_complete:
+                _create_stream_tool_call(
+                    provider_id=pid,
+                    provider_index=only_index,
+                    calls=calls,
+                )
+                _drain_resolved_tool_calls(calls, unresolved)
+                changed = True
+                if not unresolved:
+                    return changed
 
-        if not buffered_args and not has_name:
+    pid_frags_by_id: Dict[str, List[_PendingFragment]] = {}
+    for frag in unresolved:
+        if frag.provider_id is not None:
+            pid_frags_by_id.setdefault(frag.provider_id, []).append(frag)
+    empty_pids = {
+        pid
+        for pid, frags in pid_frags_by_id.items()
+        if not any(frag.has_payload for frag in frags)
+    }
+    if empty_pids and not provisional:
+        without_empty = [
+            frag for frag in unresolved if frag.provider_id not in empty_pids
+        ]
+        if without_empty:
+            changed = _drain_resolved_tool_calls(calls, without_empty) or changed
+            unresolved[:] = without_empty
+            if not unresolved:
+                return changed
+            pid_frags_by_id = {}
+            for frag in unresolved:
+                if frag.provider_id is not None:
+                    pid_frags_by_id.setdefault(frag.provider_id, []).append(frag)
+
+    idless_indexed: List[_PendingFragment] = [
+        frag
+        for frag in unresolved
+        if frag.provider_id is None
+        and frag.provider_index is not None
+        and frag.has_payload
+    ]
+    unresolved.clear()
+
+    if idless_indexed:
+        changed = _drain_resolved_tool_calls(calls, idless_indexed) or changed
+
+    for pid, fragments in pid_frags_by_id.items():
+        if not any(frag.has_payload for frag in fragments):
             continue
-
-        _release_provisional_tool_call_id(provider_id, calls)
-        entry = _StreamedToolCall(
-            provider_index=None,
-            provider_id=provider_id,
-            payload={
-                "id": provider_id,
-                "index": _reserve_output_index(None, calls),
-                "name": "",
-                "arguments": "",
-            },
-        )
-        for buffered in fragments:
-            _apply_zhipu_tool_call_fragment(entry.payload, buffered)
-        calls.append(entry)
+        entry = next((call for call in calls if call.provider_id == pid), None)
+        if entry is None:
+            entry = _create_stream_tool_call(
+                provider_id=pid,
+                provider_index=None,
+                calls=calls,
+            )
+        for frag in fragments:
+            _apply_pending_fragment(entry.payload, frag)
         changed = True
+
     return changed
 
 
@@ -696,7 +995,7 @@ class ZhipuLLM(BaseLLM):
         # Accumulated content and tool calls
         current_content = ""
         accumulated_tool_calls: List[_StreamedToolCall] = []
-        pending_tool_calls: Dict[str, List[Dict[str, Any]]] = {}
+        pending_tool_calls: List[_PendingFragment] = []
         last_chunk_dict: Optional[Dict[str, Any]] = None
 
         # This model has no use for the agent's reasoning effort; never send it on.
@@ -948,21 +1247,13 @@ class ZhipuLLM(BaseLLM):
 
                         # Check for tool calls
                         if delta.get("tool_calls"):
-                            saw_tool_call_delta = False
                             for tool_call in delta["tool_calls"]:
-                                entry_payload = _zhipu_stream_tool_call_entry(
-                                    tool_call,
-                                    accumulated_tool_calls,
-                                    pending_tool_calls,
+                                pending_tool_calls.append(
+                                    _parse_pending_fragment(tool_call)
                                 )
-                                if entry_payload is None:
-                                    continue
-                                saw_tool_call_delta = True
-                                _apply_zhipu_tool_call_fragment(
-                                    entry_payload, tool_call
-                                )
-
-                            if saw_tool_call_delta:
+                            if _drain_resolved_tool_calls(
+                                accumulated_tool_calls, pending_tool_calls
+                            ):
                                 yield StreamChunk(
                                     type=ChunkType.TOOL_CALL,
                                     tool_calls=_zhipu_stream_tool_calls(

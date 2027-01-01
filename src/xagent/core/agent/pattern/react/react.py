@@ -82,6 +82,7 @@ from uuid import uuid4
 from .....config import get_form_answer_continuation_enabled
 from ....context_ref import CONTEXT_REFS_KEY, SUPERSEDES_SCOPE_KEY
 from ....file_ref import (
+    FINAL_DELIVERABLE_SHARED_RULES,
     WORKSPACE_OUTPUT_FILES_TOOL_NAME,
     final_deliverable_file_reference_instructions,
 )
@@ -2376,11 +2377,17 @@ class ReActPattern(AgentPattern):
         # rules ahead of that boundary, without moving evidence-loss warnings
         # behind the grounding rule on compacted or legacy contexts.
         state = tool_evidence_state(context)
-        grounding_first = self.finalize_after_tool_result and state == "intact"
+        share_prefix = self.finalize_after_tool_result and state == "intact"
         grounding = grounding_rule(
-            can_call_tools=not force_final_answer, common_first=grounding_first
+            can_call_tools=not force_final_answer, common_first=share_prefix
         )
-        inline_grounding = "" if grounding_first else grounding
+        inline_grounding = "" if share_prefix else grounding
+        file_instructions = final_deliverable_file_reference_instructions(
+            can_lookup=not force_final_answer
+            and WORKSPACE_OUTPUT_FILES_TOOL_NAME in (tool_names or []),
+            include_heading=force_final_answer,
+            shared_rules_in_prefix=share_prefix,
+        )
         if force_final_answer:
             # One body with switched phrases: hand-written duplicates would
             # drift, and the weaker copy lands on the turn that invents a
@@ -2464,18 +2471,14 @@ class ReActPattern(AgentPattern):
                 "that subset — leave out anything outside it even if an earlier "
                 "tool call already returned data about it. "
                 f"{inline_grounding}\n\n"
-                f"{final_deliverable_file_reference_instructions(can_lookup=False)}\n\n"
+                f"{file_instructions}\n\n"
                 f"{final_answer_language_rule()}"
             )
         else:
-            active_tool_names = tool_names or []
             # Everything that varies by sender or by call (the date, the tool
             # names, the connector inventory) is in the turn context, see
             # ``_tool_turn_facts``: the system message is the same for every
             # run of a workspace, so a provider caches it across senders.
-            can_lookup_output_files = (
-                WORKSPACE_OUTPUT_FILES_TOOL_NAME in active_tool_names
-            )
             missing_information_instruction = (
                 "If a tool needs missing information from the user, including a "
                 "fact-carrying argument value (one that asserts a real-world "
@@ -2553,7 +2556,7 @@ class ReActPattern(AgentPattern):
                 f"{inline_grounding}\n\n"
                 "When writing any final user-facing response, including plain "
                 "assistant text: "
-                f"{final_deliverable_file_reference_instructions(can_lookup=can_lookup_output_files, include_heading=False)}\n\n"
+                f"{file_instructions}\n\n"
                 "For recent, latest, current, or time-sensitive requests, use the "
                 "turn-start date in the turn context when forming search queries "
                 "and judging source relevance. If the "
@@ -2582,8 +2585,10 @@ class ReActPattern(AgentPattern):
                 instruction = f"{instruction}\n\n{DEFERRED_RULE}"
                 if self._deferred_builtin_categories:
                     instruction = f"{instruction} {BUILTIN_DEFERRED_RULE}"
-        if grounding_first:
-            instruction = f"{grounding}\n\n{instruction}"
+        if share_prefix:
+            instruction = (
+                f"{FINAL_DELIVERABLE_SHARED_RULES}\n\n{grounding}\n\n{instruction}"
+            )
         completion_instruction = self._completion_evidence_instruction(context)
         if completion_instruction:
             instruction = f"{instruction}\n\n{completion_instruction}"

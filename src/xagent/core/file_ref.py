@@ -22,25 +22,42 @@ context, call {WORKSPACE_OUTPUT_FILES_TOOL_NAME} once before finalizing. Match t
 deliverable path and filename, then use only a returned non-null file_id and render [filename](file:file_id)
 with the exact returned filename; this matches the markdown_link form.
 If the lookup has no registered file_id, do not repeat the lookup, invent a link,
-or claim delivery.
-
-"""
+or claim delivery."""
 
 _FINAL_DELIVERABLE_NO_LOOKUP_INSTRUCTIONS = """If no trusted link or prescribed rendering remains in context and lookup is unavailable,
-do not reconstruct one or claim delivery; state that the deliverable link is unavailable.
+do not reconstruct one or claim delivery; state that the deliverable link is unavailable."""
 
-"""
+_FINAL_DELIVERABLE_RENDERING = """If a successful tool result produced a file (or a trusted non-internal FileRef references one)
+that satisfies the user's requested final deliverable, the final answer MUST include
+the exact markdown_link returned for that file, unless the successful tool result
+prescribes a different exact user-facing rendering, such as inline_markdown for screenshots,
+or the FileRef rules require inline image Markdown for an image intended for inline display."""
+
+_FINAL_DELIVERABLE_SCOPE = """Copy the selected rendering verbatim and preserve its original filename and extension.
+Preserve every returned file_id exactly.
+
+Include only user-requested final deliverables. Do not include intermediate,
+supporting, or temporary files unless the user explicitly requested them as
+deliverables. Never include internal FileRefs in user-facing output."""
+
+FINAL_DELIVERABLE_SHARED_RULES = (
+    f"{_FINAL_DELIVERABLE_RENDERING}\n\n{_FINAL_DELIVERABLE_SCOPE}"
+)
 
 
 def final_deliverable_file_reference_instructions(
-    *, can_lookup: bool, include_heading: bool = True
+    *,
+    can_lookup: bool,
+    include_heading: bool = True,
+    shared_rules_in_prefix: bool = False,
 ) -> str:
     """Build final-deliverable rules for the current prompt location.
 
     Final-only protocol turns cannot call workspace tools. Omitting lookup advice
     there prevents the prompt from requiring a tool call that the active schema
     rejects. Schema descriptions also omit the Markdown heading because they
-    embed these rules inline after existing prose.
+    embed these rules inline after existing prose. When the prompt already
+    includes FINAL_DELIVERABLE_SHARED_RULES, keep only the lookup policy here.
     """
     lookup_instructions = (
         _FINAL_DELIVERABLE_FILE_LOOKUP_INSTRUCTIONS
@@ -48,18 +65,12 @@ def final_deliverable_file_reference_instructions(
         else _FINAL_DELIVERABLE_NO_LOOKUP_INSTRUCTIONS
     )
     heading = "## FINAL DELIVERABLE FILE REFERENCES\n" if include_heading else ""
-    return f"""{heading}If a successful tool result produced a file (or a trusted non-internal FileRef references one)
-that satisfies the user's requested final deliverable, the final answer MUST include
-the exact markdown_link returned for that file, unless the successful tool result
-prescribes a different exact user-facing rendering, such as inline_markdown for screenshots,
-or the FileRef rules require inline image Markdown for an image intended for inline display.
-
-{lookup_instructions}Copy the selected rendering verbatim and preserve its original filename and extension.
-Preserve every returned file_id exactly.
-
-Include only user-requested final deliverables. Do not include intermediate,
-supporting, or temporary files unless the user explicitly requested them as
-deliverables. Never include internal FileRefs in user-facing output."""
+    if shared_rules_in_prefix:
+        return f"{heading}{lookup_instructions}"
+    return (
+        f"{heading}{_FINAL_DELIVERABLE_RENDERING}\n\n"
+        f"{lookup_instructions}\n\n{_FINAL_DELIVERABLE_SCOPE}"
+    )
 
 
 FILE_REF_OUTPUT_INSTRUCTIONS = """## FILE REFERENCE OUTPUTS

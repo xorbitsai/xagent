@@ -121,6 +121,8 @@ async def test_flash_shares_rules_before_tool_permissions_diverge(lookup: bool) 
     assert shared.endswith("report the gap instead. ")
     for call, can_work in ((work, True), (answer, False)):
         prompt = _system(call)
+        heading_count = prompt.count("## FINAL DELIVERABLE FILE REFERENCES")
+        assert heading_count == (0 if can_work else 1)
         can_lookup = can_work and lookup
         assert ("get_workspace_output_files" in _names(call)) == can_lookup
         assert ("call get_workspace_output_files once" in prompt) == can_lookup

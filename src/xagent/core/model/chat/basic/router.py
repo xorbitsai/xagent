@@ -1323,7 +1323,10 @@ class _ResolvedRouterLLM(BaseLLM):
                     failure.error,
                 )
         failure_code = _failover_code(error) if self._fallback_models else None
-        if failure_code is not None:
+        # A model the call's total cut well before its own share ran out
+        # started too late to say anything about it: move, no cooldown.
+        cut_short = isinstance(error, AutoCallDeadlineExceeded) and error.cut_short
+        if failure_code is not None and not cut_short:
             self._router._start_cooldown(self._downstream, failure_code)
         # Last: other calls must not wait for the report to see the cooldown.
         if failure is not None:

@@ -727,9 +727,7 @@ class RouterLLM(BaseLLM):
             )
 
         selected_model = candidates[0]
-        downstream = self._resolve_downstream(
-            selected_model, failover_available=len(candidates) > 1
-        )
+        downstream = self._resolve_downstream(selected_model)
         remaining = candidates[1:]
         while remaining and self._cooling_down(downstream):
             logger.warning(
@@ -738,11 +736,17 @@ class RouterLLM(BaseLLM):
             )
             selected_model = remaining[0]
             remaining = remaining[1:]
-            downstream = self._resolve_downstream(
-                selected_model, failover_available=bool(remaining)
-            )
+            downstream = self._resolve_downstream(selected_model)
 
         context_window = await self._context_window_for(selected_model, downstream)
+        # Only a call that can move lets its candidate give up early: a later
+        # candidate must build and not have a smaller known window, the checks
+        # ``_ResolvedRouterLLM._move_to_fallback`` applies when it moves.
+        failover_available = await self._any_fallback_fits(context_window, remaining)
+        if failover_available:
+            downstream = self._resolve_downstream(
+                selected_model, failover_available=True
+            )
         input_modalities = (
             await asyncio.to_thread(self._input_modalities, selected_model)
             if route_input_modalities
@@ -755,7 +759,7 @@ class RouterLLM(BaseLLM):
             context_window=context_window,
             input_modalities=input_modalities,
             fallback_models=remaining,
-            failover_available=await self._any_fallback_fits(context_window, remaining),
+            failover_available=failover_available,
         )
 
     async def _context_window_for(
@@ -1420,10 +1424,7 @@ class _ResolvedRouterLLM(BaseLLM):
             fallback_model = self._fallback_models[0]
             rest = self._fallback_models[1:]
             try:
-                fallback = self._router._resolve_downstream(
-                    fallback_model,
-                    failover_available=bool(rest),
-                )
+                fallback = self._router._resolve_downstream(fallback_model)
             except Exception:  # noqa: BLE001 - report the provider failure
                 logger.exception(
                     "Could not build Auto fallback %s after %s failed",
@@ -1455,6 +1456,19 @@ class _ResolvedRouterLLM(BaseLLM):
             failover_available = await self._router._any_fallback_fits(
                 fallback_window, rest
             )
+            if failover_available:
+                # A later candidate takes the call, so this one may give up
+                # early. If the limited client does not build, the one built
+                # above serves the call with its full retry budget.
+                try:
+                    fallback = self._router._resolve_downstream(
+                        fallback_model, failover_available=True
+                    )
+                except Exception:  # noqa: BLE001 - keep the full-budget client
+                    logger.exception(
+                        "Could not build Auto fallback %s with limited attempts",
+                        fallback_model,
+                    )
             logger.warning(
                 "Auto candidate %s failed (%s); sending the call to fallback %s "
                 "(task_id=%s)",

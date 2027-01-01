@@ -1507,10 +1507,7 @@ async def test_repeat_write_after_live_input_is_not_suppressed(inserted: bool) -
     rig = make_rig(
         [tool_calls("w1"), tool_calls("w1"), final_answer()],
         ("w1",),
-        pattern=ReActPattern(
-            repeated_tool_decision_after_consecutive_tool_calls=None,
-            repeated_tool_decision_after_consecutive_work_tool_calls=None,
-        ),
+        pattern=ReActPattern(),
     )
     holder.append(rig)
     rig.tools["w1"].metadata.mcp_non_idempotent_write = True
@@ -1569,8 +1566,6 @@ def rig_with_offered_messages(
 def tool_only_pattern(max_iterations: int) -> ReActPattern:
     return ReActPattern(
         max_iterations=max_iterations,
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
     )
 
 

@@ -471,8 +471,6 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         return ReActPattern(
             max_iterations=args.rounds * 3 + 8,
             user_interaction_enabled=False,
-            repeated_tool_decision_after_consecutive_tool_calls=None,
-            repeated_tool_decision_after_consecutive_work_tool_calls=None,
         )
 
     runtime = BenchmarkRuntime(

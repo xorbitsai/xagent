@@ -140,9 +140,7 @@ async def test_exception_isolation_within_batch() -> None:
 
 async def test_infra_callback_failure_marks_ledger_terminal() -> None:
     # If an infra callback (on_tool_start) raises after the "running" record is
-    # written, the ledger must reach a terminal state. The consecutive-count
-    # walks only count {completed, failed}, so a record stuck at "running" would
-    # be silently skipped and undercount the repeated-tool-decision triggers.
+    # written, the ledger must reach a terminal state for checkpoint replay.
     class _BoomOnStart(FakeRuntime):
         async def on_tool_start(self, *, tool_call: dict) -> None:
             raise RuntimeError("trace backend down")
@@ -452,8 +450,6 @@ def test_reorder_moves_ids_reused_from_an_earlier_step_to_the_tail() -> None:
     assert [record.invocation_id for record in projected[1:]] == [
         tool_call["invocation_id"] for tool_call in batch
     ]
-    group = pattern._tool_decision_group_for_name("web_search")
-    assert len(pattern._consecutive_successful_tool_group_records(group)) == 2
 
 
 async def test_concurrent_batch_keeps_ledger_in_input_order() -> None:
@@ -483,54 +479,20 @@ async def test_concurrent_batch_keeps_ledger_in_input_order() -> None:
     assert [tc["invocation_id"] for tc in batch] == list(pattern.tool_ledger.keys())
 
 
-async def test_concurrent_batch_updates_consecutive_group_count() -> None:
-    group = "search"
-    names = ["s1", "s2", "s3"]
-    tools = [
-        FakeTool(name, concurrency_safe=True, decision_group=group) for name in names
-    ]
-    pattern = make_react(parallel=True, max_concurrency=3)
-    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
-        tools
-    )
-    context = RecordingContext()
-    batch = [make_tool_call(name) for name in names]
-
-    await pattern._run_concurrent_batch(batch, tools, FakeRuntime(), context)
-
-    assert len(pattern._consecutive_successful_tool_group_records(group)) == 3
-
-
-async def test_mcp_error_result_stops_consecutive_successful_group_count() -> None:
-    group = "search"
-    tool = FakeTool("s1", concurrency_safe=True, decision_group=group)
-    pattern = make_react(parallel=True)
-    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
-        [tool]
-    )
-    pattern._record_tool_call(
-        make_tool_call("s1"),
-        status="completed",
-        result={"content": [{"text": "failed"}], "is_error": True},
-    )
-
-    assert len(pattern._consecutive_successful_tool_group_records(group)) == 0
-
-
-async def test_concurrent_batch_with_failure_counts_work_calls() -> None:
+async def test_concurrent_batch_records_each_outcome_in_order() -> None:
     tools = [
         FakeTool("s1", concurrency_safe=True),
         FakeTool("boom", concurrency_safe=True, raises=RuntimeError("x")),
         FakeTool("s3", concurrency_safe=True),
     ]
     pattern = make_react(parallel=True, max_concurrency=3)
-    pattern._tool_decision_groups_by_name = pattern._tool_decision_groups_for_tools(
-        tools
-    )
     context = RecordingContext()
     batch = [make_tool_call(name) for name in ["s1", "boom", "s3"]]
 
     await pattern._run_concurrent_batch(batch, tools, FakeRuntime(), context)
 
-    # completed + failed both count as work calls.
-    assert pattern._consecutive_work_tool_call_count() == 3
+    assert [record.status for record in pattern.tool_ledger.values()] == [
+        "completed",
+        "failed",
+        "completed",
+    ]

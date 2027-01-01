@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -20,40 +19,7 @@ from .test_dag import (
     has_tool,
     plan_tool_response,
 )
-from .test_react import FakeLLM, FakeSearchTool, FakeTool, final_answer_response
-
-
-def _call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    function = {"name": name, "arguments": json.dumps(arguments)}
-    return {"content": "", "tool_calls": [{"id": call_id, "function": function}]}
-
-
-@pytest.mark.asyncio
-async def test_repeated_tool_decision_stays_forced() -> None:
-    llm = FakeLLM(
-        [
-            _call("s1", "zhipu_web_search", {"query": "AI news", "count": 10}),
-            _call("s2", "zhipu_web_search", {"query": "AI news", "count": 5}),
-            _call("d1", "react_decision", {"action": "final_answer", "reason": "ok"}),
-            final_answer_response("Answer."),
-        ]
-    )
-    context = ExecutionContext()
-    context.add_user_message("AI news")
-    pattern = ReActPattern(
-        max_iterations=3,
-        repeated_tool_decision_after_consecutive_tool_calls=2,
-        agent_tool_choice="auto",
-    )
-
-    result = await pattern.run(context=context, tools=[FakeSearchTool()], llm=llm)
-
-    assert result["success"] is True
-    assert [call["tool_choice"] for call in llm.calls[:3]] == [
-        "auto",
-        "auto",
-        "required",
-    ]
+from .test_react import FakeLLM, FakeTool, final_answer_response
 
 
 @pytest.mark.asyncio

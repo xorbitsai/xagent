@@ -11,7 +11,6 @@ behavior:
   back-filled in input order.
 - batch checkpoints: before_tool_batch / after_tool_batch are emitted for a
   concurrent segment; before_tool / after_tool for a serial one.
-- repeated-tool-decision is evaluated once per segment.
 - forced-answer reads: on a forced turn that offers read_tool_result, each
   read in the batch is admitted or refused on its own before anything runs,
   and results still reach the context in call order.
@@ -41,12 +40,8 @@ def _checkpoint_statuses(runtime: FakeRuntime) -> list[str]:
 
 
 def _make_pattern(**kwargs):
-    # Disable repeated-tool-decision thresholds so it never fires unless a test
-    # opts in; set task_text so final_answer's memory step is a no-op.
     pattern = make_react(
         parallel=True,
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
         **kwargs,
     )
     pattern.task_text = "t"
@@ -243,8 +238,6 @@ async def test_flag_off_runs_everything_serially() -> None:
     tools = [FakeTool("s1", read_only=True), FakeTool("s2", read_only=True)]
     pattern = make_react(
         parallel=False,
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
     )
     pattern.task_text = "t"
     pattern.pending_tool_calls = [make_tool_call("s1"), make_tool_call("s2")]
@@ -344,8 +337,6 @@ def _forced_read_pattern(*, parallel: bool, read_open: bool = True, counts=(0, 0
     pattern = make_react(
         parallel=parallel,
         max_concurrency=3,
-        repeated_tool_decision_after_consecutive_tool_calls=None,
-        repeated_tool_decision_after_consecutive_work_tool_calls=None,
     )
     pattern.task_text = "t"
     pattern.force_final_answer_next = True

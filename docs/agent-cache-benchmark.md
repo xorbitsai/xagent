@@ -13,9 +13,8 @@ or reconfigure models, load a production database, or provide shell/network tool
 to the agent. It consumes inference capacity on the endpoint you select. Run
 cases sequentially when testing one model replica.
 
-The pattern runs tools serially and disables the optional repeated-tool decision
-calls to isolate the growing-context loop. This is a controlled core-runtime
-benchmark, not a full web-service or production workload benchmark.
+The pattern runs tools serially to isolate the growing-context loop. This
+benchmark exercises the core runtime independently of the web service.
 
 ## Run
 

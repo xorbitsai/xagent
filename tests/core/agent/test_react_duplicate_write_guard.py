@@ -109,8 +109,6 @@ def _tool_call_response(name: str, args: dict[str, Any], call_id: str) -> dict:
 def _pattern(**overrides: Any) -> ReActPattern:
     kwargs: dict[str, Any] = {
         "max_iterations": 8,
-        "repeated_tool_decision_after_consecutive_tool_calls": None,
-        "repeated_tool_decision_after_consecutive_work_tool_calls": None,
     }
     kwargs.update(overrides)
     return ReActPattern(**kwargs)

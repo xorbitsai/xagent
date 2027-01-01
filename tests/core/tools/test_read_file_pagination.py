@@ -24,9 +24,7 @@ from xagent.core.agent import (
     ExecutionContext,
     PatternRuntime,
     ReActPattern,
-    ToolCallRecord,
 )
-from xagent.core.agent.pattern.react.react import _records_advance_pagination
 from xagent.core.tools.adapters.vibe.config import ToolConfig
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.output_filter import DEFAULT_TRUNCATION_MESSAGE
@@ -1186,28 +1184,21 @@ class TestPageLimits:
         tool = await read_file_tool(
             tmp_path, "task-mixed", max_output_length=default_max_output_length
         )
-        pattern = ReActPattern()
         pages: list[str] = []
 
         async def read(args: dict[str, Any]) -> None:
             page = await tool.run_json_async(args)
             assert isinstance(page, str)
-            record = completed_call(len(pages), "read_file", args, result=page)
-            pattern.tool_ledger[record.invocation_id] = record
-            pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
             pages.append(page)
 
         with bind_document_page_limit(DOCUMENT_PAGE_MAX_CHARS):
             await read({"file_path": "report.md"})
-        assert pattern._read_on_in_a_document() is False
 
         with bind_document_page_limit(24_000):
             await read({"file_path": "report.md", "offset": next_offset(pages[0])})
-        assert pattern._read_on_in_a_document() is True
 
         while (offset := next_offset(pages[-1])) is not None:
             await read({"file_path": "report.md", "offset": offset})
-            assert pattern._read_on_in_a_document() is True
 
         assert "".join(page_body(page) for page in pages) == text
         assert "End of the available extracted text" in pages[-1].split("\n", 1)[0]
@@ -1419,63 +1410,6 @@ class TestTextShapes:
         assert "next_offset=null" in header
         assert "(100%)" not in header
         assert page_body(page) == text[-100:]
-
-
-class TestPaginationRecognition:
-    """What the ReAct loop makes of a run that pages through one document."""
-
-    @pytest.mark.asyncio
-    async def test_reading_pages_in_order_advances_pagination(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        text = long_document()
-        install_recognition(monkeypatch, text)
-        write_document(tmp_path, "task-records", "report.md", text)
-        tool = await read_file_tool(tmp_path, "task-records")
-
-        pages = await read_pages(tool, "report.md")
-        calls: list[dict[str, Any]] = [{"file_path": "report.md"}]
-        for page in pages[:-1]:
-            calls.append({"file_path": "report.md", "offset": next_offset(page)})
-        records = [
-            completed_call(index, "read_file", args) for index, args in enumerate(calls)
-        ]
-
-        assert _records_advance_pagination(records) is True
-
-    @pytest.mark.asyncio
-    async def test_the_decision_prompt_explains_that_the_run_was_paging(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        text = long_document()
-        install_recognition(monkeypatch, text)
-        write_document(tmp_path, "task-decision", "report.md", text)
-        tool = await read_file_tool(tmp_path, "task-decision")
-        first = await tool.run_json_async({"file_path": "report.md"})
-        offset = next_offset(first)
-        second = await tool.run_json_async({"file_path": "report.md", "offset": offset})
-        assert isinstance(second, str)
-        pattern = ReActPattern(
-            repeated_tool_decision_after_consecutive_work_tool_calls=2
-        )
-        for index, (args, result) in enumerate(
-            (
-                ({"file_path": "report.md"}, first),
-                ({"file_path": "report.md", "offset": offset}, second),
-            )
-        ):
-            record = completed_call(index, "read_file", args, result=result)
-            pattern.tool_ledger[record.invocation_id] = record
-            pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
-
-        metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
-
-        assert metadata is not None
-        assert metadata["paginated"] is True
-        prompt = pattern._messages_for_repeated_tool_decision(
-            ExecutionContext(), metadata
-        )[-1]["content"]
-        assert "paging through a list" in prompt
 
 
 class TestResolvingAReadPath:
@@ -1725,30 +1659,6 @@ class TestTextLayerFallback:
         assert recognition.calls == 1
 
 
-def completed_call(
-    index: int,
-    tool_name: str,
-    args: dict[str, Any],
-    result: Any = None,
-) -> ToolCallRecord:
-    """One completed tool call, as the ReAct loop records it.
-
-    ``result`` is what the tool returned; without one the call carries a
-    successful envelope, for a test that only reads the arguments back.
-    """
-    return ToolCallRecord(
-        tool_call_id=f"call_{index}",
-        invocation_id=f"inv_{index}",
-        tool_name=tool_name,
-        args=args,
-        args_hash=f"hash_{index}",
-        status="completed",
-        result={"content": [{"text": "ok"}], "is_error": False}
-        if result is None
-        else result,
-    )
-
-
 # --- a run that compacts its history while it pages a document ----------------
 
 _SCRIPTED_PREFIX = "Tool read_file returned: "
@@ -1799,15 +1709,6 @@ class ScriptedModel:
                     + self._facts_in(contents)
                 )
             }
-        if names == ["react_decision"]:
-            return self._reply(
-                "react_decision",
-                {
-                    "reason": "the document is not read yet",
-                    "missing_verification": "the rest of the document",
-                    "action": "tool_call",
-                },
-            )
         known = self._known(contents)
         gap = self._first_gap(known)
         if gap >= len(self.text) or "read_file" not in names:

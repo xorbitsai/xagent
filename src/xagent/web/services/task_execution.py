@@ -75,7 +75,7 @@ from ...core.agent.checkpoint import (
     CheckpointAccessRefusedError,
     CheckpointUnavailableError,
 )
-from ...core.agent.interruption import InterruptionReason
+from ...core.agent.interruption import InterruptionReason, is_database_unavailable
 from ...core.agent.result_card import (
     RESULT_CARD_MESSAGE_TYPE,
     result_card_metadata,
@@ -3690,6 +3690,9 @@ def _restore_resumed_task_lease_to_prior_status(
     lease: TaskLease,
     *,
     status: TaskStatus,
+    auto_resume_command_id: str | None = None,
+    auto_resume_payload: dict[str, Any] | None = None,
+    retry_transient_setup_failure: bool = False,
 ) -> bool:
     """Release the exact resume lease back to its pre-acquisition status.
 
@@ -3723,6 +3726,30 @@ def _restore_resumed_task_lease_to_prior_status(
             clear_interaction_marker_if_unpaired(
                 db, task_id=lease.task_id, run_id=lease.run_id
             )
+            if retry_transient_setup_failure and auto_resume_command_id:
+                from ..models.task_auto_recovery import TaskAutoRecovery
+                from .task_auto_recovery import is_auto_resume_command_id
+                from .task_auto_resume import (
+                    _refence_rolled_back_claim_no_commit,
+                    _rolled_back_by_this_claim,
+                )
+
+                task = db.get(Task, lease.task_id)
+                row = db.get(TaskAutoRecovery, lease.task_id)
+                if (
+                    task is not None
+                    and row is not None
+                    and row.last_command_id == auto_resume_command_id
+                    and is_auto_resume_command_id(auto_resume_command_id)
+                    and isinstance(auto_resume_payload, dict)
+                    and auto_resume_payload.get("expected_run_id") == row.run_id
+                    and auto_resume_payload.get("expected_state_version")
+                    == row.paused_state_version
+                    and _rolled_back_by_this_claim(
+                        db, task, row, auto_resume_command_id
+                    )
+                ):
+                    _refence_rolled_back_claim_no_commit(db, task, row)
         db.commit()
         return restored
 
@@ -4198,6 +4225,16 @@ class ActorResumeSetupFailed(RuntimeError):
     """
 
 
+def _retryable_actor_resume_setup_failure(error: BaseException) -> bool:
+    cause = error.__cause__
+    return (
+        isinstance(error, ActorResumeSetupFailed)
+        and cause is not None
+        and is_database_unavailable(cause)
+        and not is_database_pool_timeout(cause)
+    )
+
+
 def _load_actor_resume_turn_id(task_id: int) -> str | None:
     """The turn the interrupted actor run belongs to: the latest user turn."""
 
@@ -4342,6 +4379,8 @@ async def execute_resume_background(
     # Entered before identity binding on the resume task.
     # Exits in the same task before resource cleanup.
     actor_resume_attempt_scope: "LeasedAttemptScopeFactory | None" = None,
+    auto_resume_command_id: str | None = None,
+    auto_resume_payload: dict[str, Any] | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4380,6 +4419,7 @@ async def execute_resume_background(
     resume_resource_stack = AsyncExitStack()
     resume_stop_requested: "Callable[[], bool] | None" = None
     resume_caught_error: BaseException | None = None
+    retry_transient_setup_failure = False
     resume_committed_success = False
     host_stopped = False
     settlement_interruption: InterruptionReason | None = None
@@ -5574,6 +5614,7 @@ async def execute_resume_background(
             and not lease_released
             and resume_prior_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}
         ):
+            retry_transient_setup_failure = _retryable_actor_resume_setup_failure(e)
             # Not pool exhaustion (handled above) but still a read that
             # could not be completed, or a partition this reader was not
             # authoritative for -- retryable, not a policy decision this
@@ -5755,6 +5796,11 @@ async def execute_resume_background(
                             lambda: _restore_resumed_task_lease_to_prior_status(
                                 lease,
                                 status=restore_lease_to_prior_status,
+                                auto_resume_command_id=auto_resume_command_id,
+                                auto_resume_payload=auto_resume_payload,
+                                retry_transient_setup_failure=(
+                                    retry_transient_setup_failure
+                                ),
                             )
                         )
                         if restored:

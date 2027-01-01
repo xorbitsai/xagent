@@ -4707,6 +4707,8 @@ async def resume_task(
                         expected_run_id=resume_snapshot.run_id,
                         trusted_task_source=task_fields.source,
                         previous_task=previous_task,
+                        auto_resume_command_id=message_data.get("_durable_command_id"),
+                        auto_resume_payload=message_data.get("auto_resume"),
                         # Not `resolved_execution_scope`: that value is the
                         # off-turn downgrade used above to obtain
                         # `agent_service` (which, on an agent-cache miss, may

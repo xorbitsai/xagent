@@ -126,7 +126,12 @@ class _Harness:
         self.replies: list[dict[str, Any]] = []
         self.create_tools = AsyncMock(return_value=([], None))
 
-    async def run(self, capture: dict[str, Any] | None = None) -> Any:
+    async def run(
+        self,
+        capture: dict[str, Any] | None = None,
+        *,
+        message_extras: dict[str, Any] | None = None,
+    ) -> Any:
         manager = self.manager
         manager._default_llm = MagicMock()
         background_manager = MagicMock()
@@ -196,7 +201,10 @@ class _Harness:
             result = await command_execution_service.resume_task(
                 _reply,
                 TASK_ID,
-                {"user": SimpleNamespace(id=OWNER_ID, is_admin=False)},
+                {
+                    "user": SimpleNamespace(id=OWNER_ID, is_admin=False),
+                    **(message_extras or {}),
+                },
             )
             if result.outcome is ResumeCommandOutcome.SCHEDULED:
                 await asyncio.wait_for(self.scheduled.wait(), timeout=1)
@@ -211,6 +219,49 @@ def _policy(identity: str = IDENTITY, stdio: bool = False) -> Any:
 
 def _grant(policy: Any = None, **hooks: Any) -> ActorResumeGrant:
     return ActorResumeGrant(policy=policy or _policy(), **hooks)
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_forwards_auto_resume_carrier() -> None:
+    from xagent.web.services import task_auto_resume
+
+    command_id = task_auto_resume.auto_resume_command_id(1, 1, "run-1")
+    auto_resume = {
+        "expected_run_id": "run-1",
+        "expected_state_version": 1,
+        "reason": "lease_expired",
+        "attempt": 1,
+    }
+    register_actor_resume_resolver(lambda request: _grant())
+    capture: dict[str, Any] = {}
+    harness = _Harness(_snapshot())
+    with patch.object(
+        task_auto_resume,
+        "check_auto_resume_claim_sync",
+        return_value=SimpleNamespace(proceed=True),
+    ) as check_claim:
+        result = await harness.run(
+            capture,
+            message_extras={
+                "auto_resume": auto_resume,
+                "_durable_attempt_count": 1,
+                "_durable_command_id": command_id,
+            },
+        )
+
+    assert result.outcome == ResumeCommandOutcome.SCHEDULED
+    check_claim.assert_called_once()
+    check_args = check_claim.call_args.kwargs
+    assert check_args["task_id"] == TASK_ID
+    assert check_args["command_id"] == command_id
+    assert check_args["auto_resume"] == auto_resume
+    assert check_args["status"] == TaskStatus.PAUSED
+    assert "control_state" in check_args
+    assert check_args["run_id"] == "run-1"
+    assert check_args["state_version"] == 1
+    assert check_args["attempt_count"] == 1
+    assert capture["auto_resume_command_id"] == command_id
+    assert capture["auto_resume_payload"] == auto_resume
 
 
 @pytest.mark.asyncio
@@ -2015,6 +2066,176 @@ async def test_failing_configurator_is_not_announced_or_run(
     assert "task_resumed" not in outcome["published"]
     # Restored to the resting status it had, not failed.
     assert "restoring prior status paused" in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "operational",
+        "runtime",
+        "timeout",
+        "unknown",
+        "stale_command",
+        "manual_intervention",
+        "mismatch",
+    ],
+)
+@pytest.mark.asyncio
+async def test_transient_actor_resume_setup_failure_refences_valid_claim(
+    tmp_path: Any, case: str
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import TimeoutError as SATimeoutError
+
+    from xagent.web.models.database import get_session_local
+    from xagent.web.models.task import Task
+    from xagent.web.models.task_auto_recovery import (
+        TaskAutoRecovery,
+        TaskAutoRecoveryState,
+    )
+    from xagent.web.models.task_command import TaskExecutionCommand
+    from xagent.web.services import task_auto_resume
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+    run_id = "run-9"
+    auto_command_id = task_auto_resume.auto_resume_command_id(1, 1, run_id)
+    forwarded_command_id = auto_command_id
+    row_command_id = auto_command_id
+    payload: dict[str, Any] = {
+        "expected_run_id": run_id,
+        "expected_state_version": 1,
+        "reason": "lease_expired",
+        "attempt": 1,
+    }
+    if case == "unknown":
+        forwarded_command_id = "unknown-command-id"
+        row_command_id = forwarded_command_id
+    elif case == "stale_command":
+        forwarded_command_id = f"{auto_command_id}-stale"
+    elif case == "mismatch":
+        payload["expected_state_version"] = 2
+
+    now = datetime.now(UTC)
+    with get_session_local()() as db:
+        task = db.get(Task, TASK_ID)
+        assert task is not None
+        task.run_id = run_id
+        task.status = TaskStatus.RUNNING
+        task.control_state = "running"
+        task.state_version = 2
+        task.runner_id = "r"
+        task.lease_attempt_id = "attempt-3"
+        db.add(
+            TaskExecutionCommand(
+                task_id=TASK_ID,
+                actor_user_id=task.user_id,
+                command_id=auto_command_id,
+                kind="resume",
+                payload={"type": "resume_task", "auto_resume": payload},
+                status="completed",
+                result={"resume_outcome": "scheduled"},
+            )
+        )
+        if case == "manual_intervention":
+            db.add(
+                TaskExecutionCommand(
+                    task_id=TASK_ID,
+                    actor_user_id=task.user_id,
+                    command_id="manual-intervention",
+                    kind="resume",
+                    payload={"type": "resume_task"},
+                    status="completed",
+                )
+            )
+        db.add(
+            TaskAutoRecovery(
+                task_id=TASK_ID,
+                run_id=run_id,
+                reason="lease_expired",
+                state=TaskAutoRecoveryState.DISPATCHED.value,
+                paused_state_version=1,
+                interrupted_at=now - timedelta(seconds=5),
+                episode_started_at=now - timedelta(seconds=5),
+                no_progress_resumes=0,
+                total_resumes=1,
+                next_attempt_at=now - timedelta(seconds=1),
+                last_command_id=row_command_id,
+            )
+        )
+        db.commit()
+
+    async def configure(agent: Any, task_id: int, mode: Any) -> None:
+        if case == "runtime":
+            raise RuntimeError("unknown configure failure")
+        if case == "timeout":
+            raise SATimeoutError("pool timeout")
+        cause = ConnectionRefusedError("connection refused")
+        raise OperationalError("SELECT 1", {}, cause) from cause
+
+    manager = AgentServiceManager()
+    agent_service = MagicMock()
+    agent_service.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent_service.resume_execution_by_id = AsyncMock()
+    original_execute = task_execution_service.execute_resume_background
+
+    async def execute_with_carrier(**kwargs: Any) -> Any:
+        return await original_execute(
+            auto_resume_command_id=forwarded_command_id,
+            auto_resume_payload=payload,
+            **kwargs,
+        )
+
+    with (
+        patch.object(agent_runtime_service, "get_agent_manager", lambda: manager),
+        patch.object(
+            task_auto_resume, "get_task_auto_resume_enabled", return_value=True
+        ),
+        patch.object(
+            task_execution_service,
+            "execute_resume_background",
+            new=execute_with_carrier,
+        ),
+    ):
+        await _run_unpreacquired_actor_resume(agent_service, configure)
+
+    with get_session_local()() as db:
+        task = db.get(Task, TASK_ID)
+        row = db.get(TaskAutoRecovery, TASK_ID)
+        command = (
+            db.query(TaskExecutionCommand).filter_by(command_id=auto_command_id).one()
+        )
+        assert task is not None and row is not None
+        assert command.result == {"resume_outcome": "scheduled"}
+        assert command.status == "completed"
+        if case == "operational":
+            assert row.state == TaskAutoRecoveryState.SCHEDULED.value
+            assert row.paused_state_version == 3
+            assert row.next_attempt_at is not None
+            assert row.total_resumes == 1
+            assert task.status == TaskStatus.PAUSED
+            assert task.control_state == "paused"
+            assert task.state_version == 3
+            assert task.runner_id is None
+            assert task.lease_attempt_id is None
+        else:
+            assert row.state == TaskAutoRecoveryState.DISPATCHED.value
+            assert row.paused_state_version == 1
+            assert row.total_resumes == 1
+            assert row.next_attempt_at is not None
+            if case == "timeout":
+                assert task.status == TaskStatus.RUNNING
+                assert task.control_state == "running"
+                assert task.state_version == 2
+                assert task.runner_id == "r"
+                assert task.lease_attempt_id == "attempt-3"
+            else:
+                assert task.status == TaskStatus.PAUSED
+                assert task.control_state == "paused"
+                assert task.state_version == 3
+                assert task.runner_id is None
+                assert task.lease_attempt_id is None
 
 
 @pytest.mark.asyncio

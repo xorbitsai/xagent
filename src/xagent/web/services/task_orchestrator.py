@@ -1252,9 +1252,10 @@ def reserve_task_start_no_commit(
 ) -> bool:
     """Lock admission without replacing the run or the owner still draining it.
 
-    The row is locked before the UPDATE looks for a START. An UPDATE that waits for
-    the row itself checks its own columns again on PostgreSQL, but not the other
-    table: it would miss a START committed by the transaction it waited for.
+    On PostgreSQL the row is locked before the UPDATE looks for a START. An UPDATE
+    that waits for the row itself checks its own columns again, but not the other
+    table: it would miss a START committed by the transaction it waited for. SQLite
+    has no row locks; there the UPDATE takes the write lock.
     """
     from sqlalchemy import exists, select
 
@@ -1273,8 +1274,9 @@ def reserve_task_start_no_commit(
         Task.status.in_(statuses),
         ~pending_start,
     )
-    # As strong as the lock the UPDATE takes, and with the same conditions: a task
-    # that is at work, or has a START, is refused without waiting for its row.
+    # FOR NO KEY UPDATE, the lock the UPDATE takes, and with the same conditions: a
+    # task committed as at work, or with a committed START that has not settled, is
+    # refused without waiting for its row.
     locked = db.scalar(
         select(Task.id).where(*admissible).with_for_update(key_share=True)
     )

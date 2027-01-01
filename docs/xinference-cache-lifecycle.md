@@ -41,6 +41,17 @@ lower edge of the P10 bin and the upper edge of the P95 bin form the optional
 `wait_window_ms` range. The range guides soft retention and timed LMCache
 warmup. The model still receives the tool result as soon as it is ready.
 
+When parallel tools are enabled (`XAGENT_TOOL_PARALLEL_ENABLED=true`), a
+concurrent ReAct or Flash batch starts with an untimed `waiting` update.
+When only one tool is still executing and no calls are queued, Xagent
+can send one more update with that tool's remaining window. It subtracts the
+time spent executing the tool from all three values, with a floor of zero.
+For example, a 100–500 ms window with a 300 ms estimate becomes 0–300 ms
+with a 100 ms estimate after 200 ms. Once the upper bound passes, the wait
+stays untimed. This update requires a fresh automatic window and a session
+using only approved native Xinference endpoints. Per-run overrides still
+apply only to a single pending call.
+
 On its first refresh the reader loads the latest closed five-minute interval first.
 It also backfills up to six hours of older records per pass. At steady state
 each refresh reads only the newly closed five-minute interval using the

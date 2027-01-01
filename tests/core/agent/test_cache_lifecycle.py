@@ -91,8 +91,11 @@ async def test_react_keeps_one_wait_across_tool_segments(parallel, timed, monkey
 
     monkeypatch.setattr(hints, "monotonic_ns", lambda: 0)
     monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    # A valid estimate for the first wave must not time the whole turn.
+    windows = {hints.tool_key("a"): (100, 250, 400)}
     if timed:
-        hints.install_tool_waits({hints.tool_key("c"): (100, 250, 400)}, 60)
+        windows[hints.tool_key("c")] = (100, 250, 400)
+    hints.install_tool_waits(windows, 60)
     runtime = PatternRuntime()
     session = runtime._cache_session
     first, last = asyncio.Event(), asyncio.Event()
@@ -105,7 +108,7 @@ async def test_react_keeps_one_wait_across_tool_segments(parallel, timed, monkey
             if "wait_window_ms" in update:
                 last.set()
 
-    session.register(("server", "model"), notify)
+    _register_native_chat(session, notify, monkeypatch)
     pattern = make_react(parallel=parallel, max_concurrency=2)
     tools = [
         FakeTool("a", concurrency_safe=True, gate=first),
@@ -139,6 +142,259 @@ async def test_react_keeps_one_wait_across_tool_segments(parallel, timed, monkey
         await runtime.finish_cache_session()
         if session._publisher:
             await session._publisher
+
+
+def _register_native_chat(session, notify, monkeypatch):
+    from xagent.core.model.chat import xinference_compat as compat
+
+    monkeypatch.setattr(compat, "_hosts", frozenset({"https://managed.test/v1"}))
+    key = ("https://managed.test", "model")
+    session.chat_returned(key, session.register(key, notify, native_chat=True))
+
+
+@pytest.fixture
+async def timed_runtime(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("slow"): (100, 300, 500)}, 60)
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+    _register_native_chat(session, AsyncMock(), monkeypatch)
+    try:
+        yield runtime
+    finally:
+        await runtime.finish_cache_session()
+        if session._publisher:
+            await session._publisher
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "eligible",
+        "other_batch",
+        "extra_tool",
+        "active_llm",
+        "interrupt",
+        "stop",
+        "cancel_caller",
+        "cancel_tool",
+    ],
+)
+async def test_runtime_refines_only_an_uninterrupted_last_tool(timed_runtime, guard):
+    from xagent.core.agent.turn_stop import TurnStopSignal, active_turn_stop_signal
+
+    runtime = timed_runtime
+    session = runtime._cache_session
+    tool = asyncio.create_task(asyncio.Event().wait())
+    runtime._active_tool_tasks.add(tool)
+
+    async def refine():
+        # Keep stop and pending caller cancellation local to this task.
+        if guard == "stop":
+            active_turn_stop_signal.set(TurnStopSignal(requested=True))
+        elif guard == "cancel_caller":
+            asyncio.current_task().cancel()
+        elif guard == "cancel_tool":
+            tool.cancel()
+            assert not tool.done()
+        await runtime.refine_tool_wait(tool, "slow", 100)
+
+    try:
+        batch = PatternRuntime() if guard == "other_batch" else runtime
+        async with batch.tool_cache_batch():
+            # Isolate each guard. A real interrupt would also cancel the tool,
+            # and starting an LLM would independently change the phase.
+            await session.transition("waiting")
+            if guard == "extra_tool":
+                runtime._active_tool_tasks.add(asyncio.current_task())
+            elif guard == "active_llm":
+                runtime._active_llm_tasks.add(asyncio.current_task())
+            elif guard == "interrupt":
+                runtime._interrupt_requested = True
+
+            caller = asyncio.create_task(refine())
+            if guard == "cancel_caller":
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+            else:
+                await caller
+            eligible = guard == "eligible"
+            assert session.phase == "waiting"
+            assert session.revision == (2 if eligible else 1)
+            assert session.has_wait_estimate is eligible
+    finally:
+        tool.cancel()
+        await asyncio.gather(tool, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_parallel_user_pause_keeps_the_last_tool_wait_untimed(
+    timed_runtime,
+):
+    from tests.core.agent.concurrency_harness import (
+        FakeTool,
+        make_react,
+        make_tool_call,
+    )
+    from xagent.core.agent import ExecutionContext
+
+    runtime = timed_runtime
+    session = runtime._cache_session
+    runtime.refine_tool_wait = AsyncMock(wraps=runtime.refine_tool_wait)
+    paused, fast_done = asyncio.Event(), asyncio.Event()
+
+    async def on_end(tool_call, **kwargs):
+        if tool_call["name"] == "ask":
+            paused.set()
+        elif tool_call["name"] == "fast":
+            fast_done.set()
+
+    runtime.on_tool_end = on_end
+    tools = [
+        FakeTool("slow", concurrency_safe=True, gate=fast_done),
+        FakeTool("fast", concurrency_safe=True, gate=paused),
+        FakeTool("ask", concurrency_safe=True, result={"status": "waiting_for_user"}),
+    ]
+    pattern = make_react(parallel=True)
+    pattern.pending_tool_calls = [make_tool_call(tool.name) for tool in tools]
+    async with asyncio.timeout(3), runtime.tool_cache_batch():
+        await pattern._run_concurrent_batch(
+            pattern.pending_tool_calls, tools, runtime, ExecutionContext()
+        )
+        assert all(tool.calls == [{}] for tool in tools)
+        # After fast finishes, the next chat still needs user input.
+        # After slow finishes, the paused call has no live invocation.
+        runtime.refine_tool_wait.assert_not_awaited()
+        assert (session.phase, session.revision) == ("waiting", 1)
+        assert not session.has_wait_estimate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["react", "flash", "auto"])
+@pytest.mark.parametrize(
+    "elapsed, expected",
+    [(50, (250, [50, 450])), (200, (100, [0, 300])), (400, (0, [0, 100])), (500, None)],
+)
+async def test_final_parallel_tool_uses_only_its_remaining_window(
+    monkeypatch, mode, elapsed, expected
+):
+    from tests.core.agent.concurrency_harness import (
+        FakeTool,
+        make_react,
+        make_tool_call,
+    )
+    from xagent.core.agent import ExecutionContext
+    from xagent.core.agent.pattern.auto.auto import AutoPattern, _AutoChildRuntime
+    from xagent.core.agent.pattern.react import react
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    now = 0
+    monkeypatch.setattr(react, "time", SimpleNamespace(perf_counter=lambda: now / 1000))
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: now * 1_000_000)
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    hints.install_tool_waits({hints.tool_key("slow"): (100, 300, 500)}, 60)
+    runtime = PatternRuntime()
+    session = runtime._cache_session
+    updates, ended = asyncio.Queue(), asyncio.Queue()
+    _register_native_chat(session, updates.put, monkeypatch)
+
+    async def on_end(tool_call, **kwargs):
+        if tool_call["name"] == "slow" and expected is not None:
+            # Do not leave a timed wait open during trace persistence.
+            assert session.phase == "active"
+        ended.put_nowait(tool_call["name"])
+
+    runtime.on_tool_end = on_end
+    pattern = make_react(parallel=True, finalize_after_tool_result=mode == "flash")
+    context = ExecutionContext()
+    if mode == "auto":
+        runtime = _AutoChildRuntime(runtime, AutoPattern(), context)
+    gates = {name: asyncio.Event() for name in ("first", "slow", "third")}
+    tools = [
+        FakeTool(name, concurrency_safe=True, gate=gate) for name, gate in gates.items()
+    ]
+    pattern.pending_tool_calls = [make_tool_call(tool.name) for tool in tools]
+    run = asyncio.create_task(
+        pattern._execute_pending_tool_calls(
+            context=context, tools=tools, llm=None, runtime=runtime
+        )
+    )
+    try:
+        async with asyncio.timeout(3):
+            assert await updates.get() == {
+                "id": session.id,
+                "revision": 1,
+                "phase": "waiting",
+            }
+            assert all(tool.calls == [{}] for tool in tools)
+            gates["third"].set()
+            assert await ended.get() == "third"
+            assert session.revision == 1
+            now = elapsed
+            gates["first"].set()
+            assert await ended.get() == "first"
+            if expected is not None:
+                assert session.revision == 2
+                assert await updates.get() == {
+                    "id": session.id,
+                    "revision": 2,
+                    "phase": "waiting",
+                    "expected_wait_ms": expected[0],
+                    "wait_window_ms": expected[1],
+                }
+            else:
+                assert session.revision == 1
+            gates["slow"].set()
+            await run
+            assert session.phase == "active"
+            assert session.revision == (3 if expected else 2)
+            assert all(tool.calls == [{}] for tool in tools)
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await runtime.finish_cache_session()
+        if session._publisher:
+            await session._publisher
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["missing", "stale", "invalid", "override", "private", "mixed"]
+)
+async def test_parallel_wait_keeps_ordinary_revision_without_a_trusted_window(
+    monkeypatch, case
+):
+    from xagent.core.model.chat import cache_lifecycle as hints
+    from xagent.core.model.chat import xinference_compat as compat
+
+    monkeypatch.setattr(hints, "_snapshot", (0, {}))
+    window = (-50, 300, 500) if case == "invalid" else (100, 300, 500)
+    if case != "missing":
+        hints.install_tool_waits(
+            {hints.tool_key("slow"): window}, -1 if case == "stale" else 60
+        )
+    session = hints.AgentCacheSession()
+    _register_native_chat(session, AsyncMock(), monkeypatch)
+    if case == "private":
+        monkeypatch.setattr(compat, "_hosts", frozenset())
+    if case == "mixed":
+        session.register(("https://managed.test", "other"), AsyncMock())
+    try:
+        await session.transition("waiting")
+        with (
+            hints.xinference_tool_waits({"slow": 400})
+            if case == "override"
+            else nullcontext()
+        ):
+            await session.refine_tool_wait("slow", 200)
+        assert (session.phase, session.revision) == ("waiting", 1)
+        assert not session.has_wait_estimate
+    finally:
+        await session.transition("finished")
+        await session._publisher
 
 
 @pytest.mark.asyncio

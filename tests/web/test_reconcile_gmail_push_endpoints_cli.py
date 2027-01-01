@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.exc import OperationalError
 
 from xagent.web import reconcile_gmail_push_endpoints as cli
@@ -162,7 +162,7 @@ def test_configure_db_enforces_read_only_postgresql_transactions(
     monkeypatch,
 ) -> None:
     created: dict[str, object] = {}
-    engine = object()
+    engine = create_engine("postgresql://")
 
     def fake_create_engine(url: str, **kwargs):
         created["url"] = url

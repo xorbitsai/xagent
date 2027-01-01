@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import uuid
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, TypeGuard, Union
 
 import httpx
@@ -54,11 +55,128 @@ def _zhipu_tool_call_has_payload(func: Any) -> bool:
     return bool(func.get("name") or func.get("arguments"))
 
 
+@dataclass
+class _StreamedToolCall:
+    provider_index: Optional[int]
+    provider_id: Optional[str]
+    payload: Dict[str, Any]
+
+
+def _unused_stream_tool_call_id(preferred: str, calls: List[_StreamedToolCall]) -> str:
+    used_ids = {call.payload["id"] for call in calls}
+    if preferred not in used_ids:
+        return preferred
+    while True:
+        candidate = f"call_{uuid.uuid4().hex}"
+        if candidate not in used_ids:
+            return candidate
+
+
+def _release_provisional_tool_call_id(
+    claimed_id: str,
+    calls: List[_StreamedToolCall],
+    *,
+    exclude: Optional[_StreamedToolCall] = None,
+) -> None:
+    for call in calls:
+        if (
+            call is not exclude
+            and call.provider_id is None
+            and call.payload["id"] == claimed_id
+        ):
+            call.payload["id"] = _unused_stream_tool_call_id(
+                f"call_{uuid.uuid4().hex}", calls
+            )
+
+
+def _zhipu_stream_tool_call_entry(
+    tool_call: Dict[str, Any], calls: List[_StreamedToolCall]
+) -> Optional[Dict[str, Any]]:
+    raw_id = tool_call.get("id")
+    provider_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    raw_index = tool_call.get("index")
+    provider_index = raw_index if _is_stream_index(raw_index) else None
+    func = tool_call.get("function")
+    name = func.get("name") if isinstance(func, dict) else None
+
+    target: Optional[_StreamedToolCall] = None
+    if provider_id is not None:
+        target = next((call for call in calls if call.provider_id == provider_id), None)
+
+    if target is None and provider_index is not None:
+        indexed_match = next(
+            (call for call in calls if call.provider_index == provider_index),
+            None,
+        )
+        if indexed_match is not None and (
+            provider_id is None
+            or (
+                indexed_match.provider_id is None
+                and (
+                    not name
+                    or not indexed_match.payload["name"]
+                    or name == indexed_match.payload["name"]
+                )
+            )
+        ):
+            target = indexed_match
+
+    if (
+        target is None
+        and provider_id is None
+        and provider_index is not None
+        and not name
+        and 0 <= provider_index < len(calls)
+        and calls[provider_index].provider_index is None
+    ):
+        target = calls[provider_index]
+
+    if (
+        target is None
+        and provider_id is None
+        and provider_index is None
+        and len(calls) == 1
+    ):
+        target = calls[0]
+
+    if target is not None:
+        if provider_id is not None and target.provider_id is None:
+            _release_provisional_tool_call_id(provider_id, calls, exclude=target)
+            target.provider_id = provider_id
+            target.payload["id"] = provider_id
+        if provider_index is not None and target.provider_index is None:
+            target.provider_index = provider_index
+            target.payload["index"] = provider_index
+        return target.payload
+
+    if provider_id is None:
+        if provider_index is None or not _zhipu_tool_call_has_payload(func):
+            return None
+        call_id = _unused_stream_tool_call_id(f"tool_call_{provider_index}", calls)
+    else:
+        _release_provisional_tool_call_id(provider_id, calls)
+        call_id = provider_id
+
+    entry = _StreamedToolCall(
+        provider_index=provider_index,
+        provider_id=provider_id,
+        payload={
+            "id": call_id,
+            "index": provider_index,
+            "name": "",
+            "arguments": "",
+        },
+    )
+    calls.append(entry)
+    return entry.payload
+
+
 def _zhipu_stream_tool_calls(
-    accumulated_tool_calls: Dict[str, Dict],
+    accumulated_tool_calls: List[_StreamedToolCall],
 ) -> List[Dict[str, Any]]:
     tool_calls_list: List[Dict[str, Any]] = []
-    for tool_call in accumulated_tool_calls.values():
+    for entry in accumulated_tool_calls:
+        tool_call = entry.payload
         function_payload: Dict[str, Any] = {
             "name": tool_call.get("name", ""),
             "arguments": tool_call.get("arguments", ""),
@@ -463,7 +581,7 @@ class ZhipuLLM(BaseLLM):
 
         # Accumulated content and tool calls
         current_content = ""
-        accumulated_tool_calls: Dict[str, Dict] = {}
+        accumulated_tool_calls: List[_StreamedToolCall] = []
 
         # This model has no use for the agent's reasoning effort; never send it on.
         pop_agent_reasoning_effort(kwargs)
@@ -715,56 +833,18 @@ class ZhipuLLM(BaseLLM):
                         if delta.get("tool_calls"):
                             saw_tool_call_delta = False
                             for tool_call in delta["tool_calls"]:
-                                tool_id = tool_call.get("id")
-                                index = tool_call.get("index")
+                                entry_payload = _zhipu_stream_tool_call_entry(
+                                    tool_call, accumulated_tool_calls
+                                )
+                                if entry_payload is None:
+                                    continue
+                                saw_tool_call_delta = True
                                 func = tool_call.get("function")
-
-                                # Initialize tool call if not exists
-                                if not tool_id and _is_stream_index(index):
-                                    for (
-                                        existing_id,
-                                        existing_tool_call,
-                                    ) in accumulated_tool_calls.items():
-                                        if existing_tool_call.get("index") == index:
-                                            tool_id = existing_id
-                                            break
-                                if (
-                                    not tool_id
-                                    and not _is_stream_index(index)
-                                    and len(accumulated_tool_calls) == 1
-                                ):
-                                    tool_id = next(iter(accumulated_tool_calls.keys()))
-                                if not tool_id and _is_stream_index(index):
-                                    if not _zhipu_tool_call_has_payload(func):
-                                        continue
-                                    synthetic_id = f"tool_call_{index}"
-                                    if synthetic_id in accumulated_tool_calls:
-                                        synthetic_id = f"call_{uuid.uuid4().hex}"
-                                    tool_id = synthetic_id
-                                if tool_id and tool_id not in accumulated_tool_calls:
-                                    accumulated_tool_calls[tool_id] = {
-                                        "id": tool_id,
-                                        "index": index
-                                        if _is_stream_index(index)
-                                        else None,
-                                        "name": "",
-                                        "arguments": "",
-                                    }
-
-                                # Update tool call info
-                                if tool_id:
-                                    saw_tool_call_delta = True
-                                    if func:
-                                        if func.get("name"):
-                                            accumulated_tool_calls[tool_id]["name"] = (
-                                                func["name"]
-                                            )
-                                        if func.get("arguments"):
-                                            accumulated_tool_calls[tool_id][
-                                                "arguments"
-                                            ] += func["arguments"]
-                                    if _is_stream_index(index):
-                                        accumulated_tool_calls[tool_id]["index"] = index
+                                if func:
+                                    if func.get("name"):
+                                        entry_payload["name"] = func["name"]
+                                    if func.get("arguments"):
+                                        entry_payload["arguments"] += func["arguments"]
 
                             if saw_tool_call_delta:
                                 yield StreamChunk(

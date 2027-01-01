@@ -70,6 +70,7 @@ from ..tools.user_interaction import (
     WAITING_FOR_USER_STATUS,
     tool_result_waits_for_user,
 )
+from ..tools.write_class import WRITE_CLASS_VERSION, WriteClass
 from . import inference_diagnostics
 from .budget import (
     ExecutionBudget,
@@ -2255,6 +2256,8 @@ class PatternRuntime:
             "tool_name": tool_call.get("name"),
             "tool_params": {} if is_visualization else tool_call.get("args", {}),
             "tool_call_id": tool_call.get("id"),
+            "write_class": tool_call.get("write_class") or WriteClass.UNKNOWN.value,
+            "write_class_version": WRITE_CLASS_VERSION,
             **{
                 key: tool_call[key]
                 for key in ("assistant_message_id", "tool_attempt_id")

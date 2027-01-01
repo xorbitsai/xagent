@@ -127,6 +127,7 @@ from ....tools.user_interaction import (
     tool_result_waits_for_user,
     user_interaction_resume_callable,
 )
+from ....tools.write_class import classify_tool_call
 from ....utils.timezones import weekday_name
 from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceError
 from ...clarification import _marker_clean, draft_from_waiting_request
@@ -7792,6 +7793,9 @@ class ReActPattern(AgentPattern):
         is_control = tool_call["name"] in CONTROL_TOOL_NAMES
         connector = None if is_control else self._tool_connector(tool_call, tools)
         if not is_control:
+            # Before the arguments are made trace-safe: the class depends on
+            # the real ones.
+            tool_call = self._with_write_class(tool_call, tools)
             tool_call = self._with_trace_safe_tool_args(tool_call, tools)
             committed = await runtime.load_committed_tool_outcome(tool_call)
             if committed is not None:
@@ -7993,6 +7997,14 @@ class ReActPattern(AgentPattern):
                     status="failed",
                     error="tool execution aborted before completion",
                 )
+
+    def _with_write_class(
+        self, tool_call: dict[str, Any], tools: list[Any]
+    ) -> dict[str, Any]:
+        """Stamp the call's write class for ``on_tool_start`` to record."""
+        tool = self._match_tool(tool_call["name"], tools)
+        write_class = classify_tool_call(tool, tool_call.get("args"))
+        return {**tool_call, "write_class": write_class.value}
 
     def _with_trace_safe_tool_args(
         self, tool_call: dict[str, Any], tools: list[Any]

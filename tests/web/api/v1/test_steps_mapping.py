@@ -502,6 +502,27 @@ def test_v2_tool_start_preserves_assistant_content():
     )
 
 
+@pytest.mark.parametrize("tool_name", ["web_search", "agent_7"])
+def test_the_write_class_of_a_tool_call_is_not_public(tool_name: str):
+    events = [
+        _ev(
+            "tool_execution_start",
+            step_id="s",
+            data={
+                "tool_name": tool_name,
+                "tool_params": {},
+                "tool_call_id": "call",
+                "write_class": "read",
+                "write_class_version": 1,
+            },
+        ),
+    ]
+
+    [step] = map_trace_events_to_public_steps(events)
+
+    assert not {"write_class", "write_class_version"} & set(step["data"])
+
+
 def test_v2_tool_call_id_does_not_collide_within_same_step():
     """Two v2 tool calls under the same ``step_id`` must each get their
     own pending entry — pair key has to be the per-invocation

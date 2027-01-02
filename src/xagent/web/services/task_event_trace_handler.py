@@ -22,7 +22,6 @@ from ...core.runtime_performance import (
 )
 from .client_error_messages import CLIENT_SAFE_TASK_FAILURE
 from .public_trace_events import is_audit_only_trace_data, normalize_public_trace_event
-from .result_turn import RESULT_MESSAGE_METADATA, RESULT_TURN_PREFIX
 from .task_events import publish_task_event, task_has_audience
 from .task_execution import create_stream_event
 from .trace_event_types import (
@@ -376,52 +375,6 @@ def _convert_timestamp_to_utc_timestamp(timestamp: Any) -> float:
         return datetime.now(timezone.utc).timestamp()
 
 
-def result_turn_needs_metadata(event_type: str, data: Any) -> bool:
-    """True for a result turn's ``user_message`` event without ``metadata``.
-
-    Reads nothing. An event that already has metadata keeps its own.
-    """
-    if event_type != "user_message" or not isinstance(data, dict):
-        return False
-    if "metadata" in data:
-        return False
-    turn_id = data.get("turn_id")
-    return isinstance(turn_id, str) and turn_id.startswith(RESULT_TURN_PREFIX)
-
-
-def result_turn_user_message_metadata(
-    db: Any, task_id: int, event_type: str, data: Any
-) -> dict[str, Any] | None:
-    """Server metadata that a result turn's ``user_message`` event is missing.
-
-    The turn's transcript row carries the metadata, but a run that starts for
-    the turn emits the event without it. This returns the row's ``display`` and
-    ``kind`` so that every reader of the event can tell the message is not
-    displayed. ``None`` means there is nothing to add. Only events accepted by
-    :func:`result_turn_needs_metadata` cost a query.
-    """
-    if not result_turn_needs_metadata(event_type, data):
-        return None
-    from ..models.chat_message import TaskChatMessage
-
-    row_metadata = (
-        db.query(TaskChatMessage.message_metadata)
-        .filter(
-            TaskChatMessage.task_id == int(task_id),
-            TaskChatMessage.role == "user",
-            TaskChatMessage.turn_id == data["turn_id"],
-        )
-        .order_by(TaskChatMessage.id.desc())
-        .limit(1)
-        .scalar()
-    )
-    if not isinstance(row_metadata, dict):
-        return None
-    return {
-        key: row_metadata[key] for key in RESULT_MESSAGE_METADATA if key in row_metadata
-    } or None
-
-
 class TaskEventTraceHandler(TraceHandler):
     """Trace handler that publishes events through the host event delivery adapter."""
 
@@ -530,18 +483,6 @@ class TaskEventTraceHandler(TraceHandler):
                     str(event.id),
                 ):
                     stream_event = None
-            if stream_event and result_turn_needs_metadata(
-                str(stream_event.get("event_type") or ""), stream_event.get("data")
-            ):
-                stream_data = stream_event["data"]
-                metadata = await run_in_thread_with_telemetry(
-                    "websocket_result_turn_metadata",
-                    self._result_turn_metadata,
-                    str(stream_event.get("event_type") or ""),
-                    stream_data,
-                )
-                if metadata is not None:
-                    stream_data["metadata"] = metadata
 
             # Publish through the host event delivery adapter for this task
             if stream_event:
@@ -701,19 +642,6 @@ class TaskEventTraceHandler(TraceHandler):
             stream_event["parent_id"] = event.parent_id
 
         return stream_event
-
-    def _result_turn_metadata(
-        self, event_type: str, data: Any
-    ) -> dict[str, Any] | None:
-        """See :func:`result_turn_user_message_metadata`.
-
-        A failed read propagates, and ``_handle_event`` then drops the frame: a
-        message must not be shown because its metadata could not be read.
-        """
-        from ..models.database import get_session_local
-
-        with get_session_local()() as db:
-            return result_turn_user_message_metadata(db, self.task_id, event_type, data)
 
     def _has_prior_user_message_turn(
         self,

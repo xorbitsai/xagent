@@ -4533,6 +4533,7 @@ class AgentServiceManager:
         turn_usage_sink: Callable[[TurnUsage], None] | None = None,
         structured_output_format: StructuredOutputFormat | None = None,
         resume_reply: ResumeReply | None = None,
+        message_metadata: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """
         Execute task with automatic token tracking.
@@ -4575,15 +4576,18 @@ class AgentServiceManager:
             structured_output_format: The result shape to extract from the
                 final answer. It is handed to ``agent_service.execute_task``
                 only when it is not None.
+            message_metadata: Server-set metadata for the run's first user
+                message. It is never taken from ``context``, which can carry
+                client input. Handed on only when it is not empty.
             resume_reply: Resumes the task's paused run instead of starting
                 one, through the same path as every user-reply resume (lease,
                 terminal-status refusal, interaction close, delivery marks,
                 settlement). That path owns the lease, tracker and settlement,
                 so ``task``, ``context``, the lease and tracker arguments,
-                ``turn_usage_sink`` and ``structured_output_format`` are
-                unused (no usage is reported through the sink); the run-start
-                quota gates above still apply. Cancelling the caller does not
-                cancel the resume.
+                ``turn_usage_sink``, ``structured_output_format`` and
+                ``message_metadata`` are unused (no usage is reported through
+                the sink); the run-start quota gates above still apply.
+                Cancelling the caller does not cancel the resume.
 
         Returns:
             Execution result dictionary
@@ -4915,6 +4919,8 @@ class AgentServiceManager:
                 if structured_output_format is None
                 else {"structured_output_format": structured_output_format}
             )
+            if message_metadata:
+                format_kwargs["message_metadata"] = message_metadata
 
             async def execute_agent_task() -> Dict[str, Any]:
                 if execution_lease is None:

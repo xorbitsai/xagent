@@ -198,10 +198,9 @@ ALLOWED: dict[str, tuple[int, str]] = {
         "cache removals that follow the commit: " + HTTP,
     ),
     "web/services/task_event_trace_handler.py": (
-        4,
-        "Reads one stream event's display data, the prior-message check, the "
-        "task description and a result turn's message metadata for a "
-        "websocket trace; read-only.",
+        3,
+        "Reads one stream event's display data, the prior-message check and "
+        "the task description for a websocket trace; read-only.",
     ),
     "web/services/task_execution.py": (7, EXEC),
     "web/services/task_execution_controller.py": (2, EXEC),

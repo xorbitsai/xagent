@@ -1114,11 +1114,7 @@ class DatabaseTraceHandler(BaseTraceHandler):
         commit_state: CommitState | None = None,
     ) -> None:
         """Save trace event in unified format to database."""
-        from .task_event_trace_handler import (
-            get_event_type_mapping,
-            result_turn_user_message_metadata,
-        )
-        from .trace_event_staging import prepare_trace_payload
+        from .task_event_trace_handler import get_event_type_mapping
 
         try:
             # Map the trace event to the unified event type
@@ -1320,21 +1316,6 @@ class DatabaseTraceHandler(BaseTraceHandler):
                 if self.authoritative:
                     db.commit()
                 return
-            if not self.authoritative:
-                metadata = result_turn_user_message_metadata(
-                    db, self.task_id, event_type_str, data
-                )
-                if metadata is not None:
-                    data = {**data, "metadata": metadata}
-                    if prepared is not None:
-                        # The prepared bind was encoded before the lookup.
-                        prepared = prepare_trace_payload(
-                            task_id=self.task_id,
-                            event_type=event_type_str,
-                            data=data,
-                            checkpoint_lease=None,
-                        )
-                        data = prepared.data
             if (
                 event_type_str == "system_update_general"
                 and isinstance(data, dict)

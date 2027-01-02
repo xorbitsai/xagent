@@ -249,3 +249,74 @@ def test_live_activation_reports_decisions_and_missing_telemetry(db, monkeypatch
         (metric, {"site": "sdk", "storage": "v1"}),
         (metric, {"site": "sdk", "storage": "v2"}),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metrics,traces",
+    [("ok", ""), ("", "ok"), ("ok", "ok"), ("bad", "ok"), ("ok", "bad"), ("", "bad")],
+)
+async def test_only_live_metrics_clear_execution_event_warning(
+    monkeypatch, caplog, metrics, traces
+):
+    from io import StringIO
+
+    from opentelemetry.exporter.otlp.proto.http import metric_exporter, trace_exporter
+    from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from xagent.core import runtime_performance as telemetry
+    from xagent.web import runtime_telemetry
+
+    monkeypatch.setenv(ENTRIES, "sdk")
+    monkeypatch.delenv("XAGENT_RUNTIME_TELEMETRY_ENABLED", raising=False)
+    monkeypatch.delenv("XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    for signal, setting in (("metrics", metrics), ("traces", traces)):
+        url = f"http://collector/v1/{signal}" if setting == "ok" else setting
+        monkeypatch.setenv(f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT", url)
+    monkeypatch.setattr(
+        metric_exporter,
+        "OTLPMetricExporter",
+        lambda **kw: ConsoleMetricExporter(out=StringIO()),
+    )
+    spans = InMemorySpanExporter()
+    monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", lambda **kw: spans)
+    monkeypatch.setattr(
+        telemetry, "runtime_performance", telemetry.RuntimePerformanceTelemetry()
+    )
+    monkeypatch.setattr(telemetry, "_trace_provider", None)
+    monkeypatch.setattr(telemetry, "_meter_provider", None)
+    caplog.set_level(logging.INFO, logger=telemetry.__name__)
+    task = runtime_telemetry.start_process_runtime_telemetry()
+    try:
+        csr.report_unobserved_execution_events(telemetry_started=task is not None)
+        assert (
+            (task is not None)
+            == telemetry.runtime_performance.enabled
+            == (metrics == "ok")
+        )
+        assert (EXECUTION_EVENTS_UNOBSERVED in ops_signals.active_degradations()) == (
+            metrics != "ok"
+        )
+        assert ("runtime metrics export is not running" in caplog.text) == (
+            metrics != "ok"
+        )
+        assert ("Invalid OTLP metrics endpoint" in caplog.text) == (metrics == "bad")
+        assert ("Invalid OTLP traces endpoint" in caplog.text) == (traces == "bad")
+        assert ("Agent trace OTLP export is enabled" in caplog.text) == (traces == "ok")
+        provider = telemetry._trace_provider
+        assert telemetry.initialize_runtime_performance_telemetry() == (metrics == "ok")
+        assert telemetry._trace_provider is provider
+        tracer = telemetry.agent_tracer()
+        assert (tracer is not None) == (traces == "ok")
+        if tracer:
+            tracer.start_span("test").end()
+    finally:
+        await runtime_telemetry.stop_process_runtime_telemetry(task)
+    assert (
+        telemetry.agent_tracer() is None and not telemetry.runtime_performance.enabled
+    )
+    assert len(spans.get_finished_spans()) == (1 if traces == "ok" else 0)

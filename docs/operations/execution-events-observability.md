@@ -47,8 +47,8 @@ current policy and reconcile before retrying. Successful writes log
 
 Check `xagent.execution_event.rollout.decisions` by `site` and `storage`
 (`v1` or `v2`). These are pre-insert selections, including any rolled-back
-attempts. Use persisted task versions for committed counts. Verify telemetry
-on every host before the first live change.
+attempts. Use persisted task versions for committed counts. Verify runtime
+metrics export on every host before the first live change.
 
 ## 1. Turning signals on
 
@@ -58,7 +58,8 @@ Metrics are exported only when export is enabled and an endpoint is resolved.
 
 | Variable | Meaning |
 | --- | --- |
-| `XAGENT_RUNTIME_TELEMETRY_ENABLED` | Explicit on/off. When unset, export is enabled automatically if any OTLP metrics endpoint below is configured. `false` is a kill switch. |
+| `XAGENT_RUNTIME_TELEMETRY_ENABLED` | When unset, each configured signal starts automatically. `false` disables both metrics and traces. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full OTLP/HTTP trace URL. Defaults to the shared `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` appended. |
 | `XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full OTLP/HTTP metrics URL, including `/v1/metrics`. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Standard fallbacks, in that order. The base endpoint gets `/v1/metrics` appended. |
 | `XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS` (fallback `OTEL_METRIC_EXPORT_INTERVAL`) | Export interval, default 10000. |
@@ -72,8 +73,9 @@ Both the web application and the worker entrypoint (`xagent.web.worker`)
 start the exporter. In a split deployment the workers record the
 execution-side counters (trace writes, write retries), so configure export on
 them, not only on web processes. Check the startup log of each process for
-`Runtime performance telemetry OTLP export is enabled`; a process that does
-not print it is not exporting.
+`Runtime performance telemetry OTLP export is enabled` to confirm metrics
+startup. `Agent trace OTLP export is enabled` confirms trace startup only.
+A traces-only process still reports missing execution event metrics.
 
 ### Per-minute `runtime diagnostics` log line
 
@@ -101,16 +103,18 @@ at the end of its per-minute `runtime diagnostics` line (`degradations=`, `-`
 when none).
 
 `execution_events_unobserved` is set at startup, in the web process and in each
-worker, when runtime telemetry export is off and either the environment variable
+worker, when runtime metrics export is off and either the environment variable
 `XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES` enables an entry or a registered
 extension sets `prefer_execution_events=True`. The owner allowlist does not
 suppress this warning. The log names each enabled entry once and marks
 `web_chat (extension only)` when only an extension enables it.
 
-A process that started without either default or telemetry also flags its
-first V2 selection or V2 context setup after a live rollout. The signal is
-sticky. To clear it, enable telemetry export and restart the process. Existing V2 tasks may still resume after rollout is
-disabled, so keep telemetry enabled while those tasks can be resumed.
+A process that starts with no V2 entries enabled and no runtime metrics
+export flags its first V2 selection or V2 context setup after a live rollout.
+Trace export alone does not clear `execution_events_unobserved` or enable
+V2 read metrics. To clear the signal, enable runtime metrics export and
+restart the process. Keep metrics enabled while existing V2 tasks can resume,
+even after disabling the rollout.
 
 ## 2. Existing signals by problem class
 

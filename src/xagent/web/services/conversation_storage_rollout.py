@@ -14,9 +14,9 @@ Operating rules
       tasks keep reading and writing V2 and may still be continued, so the
       version is never rewritten and no process may be rolled back below the
       minimum compatible release.
-    * Runtime telemetry must stay enabled on every process once V2 tasks
-      exist; ``report_unobserved_execution_events`` flags processes that
-      enable V2 entries while telemetry export is not running.
+    * Keep runtime metrics export enabled on every process while V2 tasks
+      can resume. ``report_unobserved_execution_events`` flags processes that
+      enable V2 entries without metrics, including traces-only deployments.
 
 Before the first admin PUT, entry selection uses environment and extension
 defaults. Once present, the database policy replaces both. The environment
@@ -237,12 +237,12 @@ def report_v2_use() -> None:
     global _warn_on_v2_use
     if _warn_on_v2_use:
         _warn_on_v2_use = False
-        logger.warning("V2 task observed without runtime telemetry export")
+        logger.warning("V2 task observed without runtime metrics export")
         register_degradation(EXECUTION_EVENTS_UNOBSERVED, "V2 task observed")
 
 
 def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
-    """Flag V2 entries enabled while runtime telemetry export is not running.
+    """Flag V2 entries enabled while runtime metrics export is not running.
 
     Independent of the user allowlist: any enabled entry may produce V2 tasks.
     The log carries entry names only, never endpoints, secrets or payloads.
@@ -264,7 +264,7 @@ def report_unobserved_execution_events(*, telemetry_started: bool) -> None:
         return
     logger.warning(
         "Execution event storage V2 is enabled for new tasks (entries=%s) "
-        "but runtime telemetry export is not running",
+        "but runtime metrics export is not running",
         entries,
     )
     register_degradation(EXECUTION_EVENTS_UNOBSERVED, f"entries={entries}")

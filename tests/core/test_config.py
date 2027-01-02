@@ -4067,6 +4067,7 @@ def test_inline_file_delivery_budget(monkeypatch, caplog):
 
 
 _OTEL_ENV_VARS = (
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "XAGENT_RUNTIME_TELEMETRY_ENABLED",
     "XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
     "XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS",
@@ -4113,8 +4114,27 @@ def test_xagent_otel_endpoint_enables_export_and_explicit_false_disables_it(
     )
 
     assert config.get_otel_metrics_endpoint() == "http://collector:4318/v1/metrics"
+    assert config.get_otel_traces_endpoint() is None
     assert config.get_runtime_telemetry_enabled() is True
 
+    monkeypatch.setenv("XAGENT_RUNTIME_TELEMETRY_ENABLED", "false")
+    assert config.get_runtime_telemetry_enabled() is False
+
+
+def test_otel_traces_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_otel_env(monkeypatch)
+    monkeypatch.setenv(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://trace.example/path"
+    )
+    assert config.get_otel_traces_endpoint() == "https://trace.example/path"
+    assert config.get_otel_metrics_endpoint() is None
+    assert config.get_runtime_telemetry_enabled() is True
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://base.example")
+    assert config.get_otel_traces_endpoint() == "https://trace.example/path"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "invalid")
+    with pytest.raises(ValueError):
+        config.get_otel_traces_endpoint()
+    assert config.get_otel_metrics_endpoint() == "https://base.example/v1/metrics"
     monkeypatch.setenv("XAGENT_RUNTIME_TELEMETRY_ENABLED", "false")
     assert config.get_runtime_telemetry_enabled() is False
 
@@ -4128,6 +4148,7 @@ def test_standard_otel_fallbacks_and_xagent_precedence(
     monkeypatch.setenv("OTEL_SERVICE_NAME", "standard-xagent")
 
     assert config.get_otel_metrics_endpoint() == "http://standard:4318/v1/metrics"
+    assert config.get_otel_traces_endpoint() == "http://standard:4318/v1/traces"
     assert config.get_otel_export_interval_milliseconds() == 30_000
     assert config.get_otel_service_name() == "standard-xagent"
 

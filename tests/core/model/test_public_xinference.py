@@ -523,3 +523,61 @@ async def test_cancelled_discovery_releases_waiter_and_failures_are_not_cached(
     finally:
         await first.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_traceparent_is_limited_to_each_approved_post(monkeypatch):
+    from types import SimpleNamespace
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from xagent.core import runtime_performance as telemetry
+    from xagent.core.model.chat import xinference_compat
+
+    received = []
+
+    async def capture(request):
+        received.append(request.headers.get("traceparent"))
+        if request.method == "POST" and request.path.endswith("/completions"):
+            raise web.HTTPTemporaryRedirect("/other")
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", capture)
+    async with TestServer(app) as server:
+        base = str(server.make_url("/")).rstrip("/")
+        monkeypatch.setenv("XAGENT_MODEL_PRIVATE_ENDPOINTS", base)
+        monkeypatch.setenv("XAGENT_MODEL_PRIVATE_CIDRS", "127.0.0.1/32")
+        monkeypatch.setattr(xinference_compat, "_hosts", {base + "/v1"})
+        client = PublicAsyncXinferenceClient(base)
+        handle = SimpleNamespace(
+            session=aiohttp.ClientSession(), timeout=client.timeout
+        )
+        provider = TracerProvider(shutdown_on_exit=False)
+        try:
+            await client._guard_model_handle(handle)
+            url = base + "/v1/chat/completions"
+            tracer = provider.get_tracer("test")
+            monkeypatch.setattr(telemetry, "_trace_provider", provider)
+            async with handle.session.post(url):
+                pass
+            with tracer.start_as_current_span("model") as span:
+                async with handle.session.get(url):
+                    pass
+                async with handle.session.post(url):
+                    pass
+                monkeypatch.setattr(telemetry, "_trace_provider", None)
+                async with handle.session.post(url):
+                    pass
+            assert received[:3] == [None, None, None]
+            assert (
+                received[3].split("-")[2] == f"{span.get_span_context().span_id:016x}"
+            )
+            assert received[4:] == [None, None, None]
+            assert "traceparent" not in handle.session.headers
+        finally:
+            await handle.session.close()
+            await client.close()
+            provider.shutdown()

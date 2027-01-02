@@ -124,7 +124,6 @@ API = _tool("api_call", ToolCategory.WEB_TOOLS)
         (_tool("computer", ToolCategory.BROWSER), {"action": "observe"}, "write"),
         (_tool("browser_navigate", ToolCategory.BROWSER), {}, "read"),
         (_tool("execute_command", ToolCategory.CODE_EXECUTION), {}, "read"),
-        (_tool("not_listed", ToolCategory.BASIC), {}, "write"),
         (DelegationTool(), {"task": "x"}, "read"),
         (
             OutputFilteredToolWrapper(DelegationTool(), 1000, 100, 10),
@@ -146,8 +145,9 @@ def test_class_of_one_call(tool: Any, args: Any, expected: str) -> None:
     assert classify_tool_call(tool, args) == expected
 
 
-def test_a_new_tool_category_needs_a_decision() -> None:
-    assert len(ToolCategory) == 17
+@pytest.mark.parametrize("category", ToolCategory)
+def test_an_unlisted_name_is_a_write_in_every_category(category: ToolCategory) -> None:
+    assert classify_tool_call(_tool("not_listed", category), {}) == "write"
 
 
 def test_a_tool_without_metadata_is_classified_by_its_own_name() -> None:

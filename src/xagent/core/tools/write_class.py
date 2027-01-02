@@ -215,10 +215,7 @@ def _classify(tool: Any, args: Any) -> WriteClass:
     # Connector tools choose their own names, so they are decided before any
     # name is looked up.
     if mcp_write_hint is not None or category == ToolCategory.MCP:
-        # Lazy: the MCP adapter is heavy, and only MCP tools need it.
-        from .adapters.vibe.mcp_adapter import MCPWriteHint
-
-        if mcp_write_hint == MCPWriteHint.READ_ONLY.value:
+        if mcp_write_hint == "read_only":
             return WriteClass.READ
         return WriteClass.WRITE
     if category == ToolCategory.OTHER:

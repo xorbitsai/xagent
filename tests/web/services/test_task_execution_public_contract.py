@@ -66,9 +66,6 @@ DOWNSTREAM_RESUME_KWARGS: dict[str, Any] = {
     "preacquired_heartbeat_stop": None,
     "preacquired_heartbeat_task": None,
     "preacquired_prior_status": None,
-    "auto_resume_command_id": None,
-    "auto_resume_payload": None,
-    "auto_resume_transition_version": None,
 }
 
 # Keywords #2318 removed. Listed so the removal stays a documented decision

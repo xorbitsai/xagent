@@ -4709,6 +4709,11 @@ async def resume_task(
                         previous_task=previous_task,
                         auto_resume_command_id=message_data.get("_durable_command_id"),
                         auto_resume_payload=message_data.get("auto_resume"),
+                        auto_resume_transition_version=(
+                            resume_snapshot.state_version
+                            if auto_resume is not None
+                            else None
+                        ),
                         # Not `resolved_execution_scope`: that value is the
                         # off-turn downgrade used above to obtain
                         # `agent_service` (which, on an agent-cache miss, may

@@ -3356,6 +3356,7 @@ class AgentServiceManager:
                 task_compact_llm = None
             llm_info = "database LLM configuration"
 
+            created_agent = None
             try:
                 # Runtime creation depends on the OWNER identity, not the
                 # acting principal -- guard on the resolved runtime user.
@@ -3573,7 +3574,7 @@ class AgentServiceManager:
                     )
 
                     # Reuse the workspace prepared off the event-loop thread.
-                    self._agents[task_id] = AgentService(
+                    created_agent = AgentService(
                         budget_policy_provider=budget_policy_provider(
                             user_id=int(runtime_user.id),
                             task_id=str(task_id),
@@ -3622,6 +3623,7 @@ class AgentServiceManager:
                             else None
                         ),
                     )
+                    self._agents[task_id] = created_agent
                     try:
                         self._sweep_idle_runtimes(
                             reason="insert", just_inserted=task_id
@@ -3678,18 +3680,49 @@ class AgentServiceManager:
                     self._load_persisted_conversation_history(task_id, db)
                     await self._load_persisted_execution_context(task_id, db)
 
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 # ``exc_info`` because this arm absorbs any wrapped fault --
                 # a durable-storage one from attachment restore included --
                 # whose provider cause lives only in ``__cause__`` (#1467).
-                # It re-raises, so nothing but the log line changes.
-                logger.error(
-                    f"Failed to create AgentService for task {task_id}: {e}",
-                    exc_info=True,
-                )
+                # The original exception or cancellation is re-raised unchanged.
+                if not isinstance(e, asyncio.CancelledError):
+                    logger.error(
+                        f"Failed to create AgentService for task {task_id}: {e}",
+                        exc_info=True,
+                    )
+                if (
+                    created_agent is not None
+                    and self._agents.get(task_id) is created_agent
+                ):
+                    if task_mode is ChannelTaskMode.ACTOR_INTERACTION:
+                        cleanup_owner_id = self._agent_cleanup_owner_ids.get(task_id)
+                        if cleanup_owner_id is None:
+                            cleanup_owner_id = workspace_owner_id
+                        cleanup_succeeded = False
+                        try:
+                            created_agent.cleanup_workspace()
+                            cleanup_succeeded = True
+                        except (Exception, asyncio.CancelledError) as cleanup_error:
+                            if not isinstance(cleanup_error, asyncio.CancelledError):
+                                logger.error(
+                                    "Failed to clean up workspace for newly created "
+                                    "AgentService for task %s",
+                                    task_id,
+                                    exc_info=True,
+                                )
+                        finally:
+                            if self._agents.get(task_id) is created_agent:
+                                if cleanup_succeeded:
+                                    self._agent_cleanup_owner_ids.pop(task_id, None)
+                                else:
+                                    self._agent_cleanup_owner_ids[task_id] = (
+                                        cleanup_owner_id
+                                    )
+                                self._forget_runtime(task_id)
+                    else:
+                        self._forget_runtime(task_id)
                 # Re-raise the exception - no fallback logic allowed
                 raise
-
         if not rebuilt_this_call:
             policy_task: Any | None
             policy_lookup_failure_reason: str | None = None

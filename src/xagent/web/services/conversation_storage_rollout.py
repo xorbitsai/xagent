@@ -14,9 +14,9 @@ Operating rules
       tasks keep reading and writing V2 and may still be continued, so the
       version is never rewritten and no process may be rolled back below the
       minimum compatible release.
-    * Runtime telemetry must stay enabled on every process once V2 tasks
-      exist; ``report_unobserved_execution_events`` flags processes that
-      enable V2 entries while telemetry export is not running.
+    * Keep runtime metrics export enabled on every process while V2 tasks
+      can resume. ``report_unobserved_execution_events`` flags processes that
+      enable V2 entries without metrics, including traces-only deployments.
 
 Before the first admin PUT, entry selection uses environment and extension
 defaults. Once present, the database policy replaces both. The environment

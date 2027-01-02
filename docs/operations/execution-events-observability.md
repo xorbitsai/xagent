@@ -47,8 +47,8 @@ current policy and reconcile before retrying. Successful writes log
 
 Check `xagent.execution_event.rollout.decisions` by `site` and `storage`
 (`v1` or `v2`). These are pre-insert selections, including any rolled-back
-attempts. Use persisted task versions for committed counts. Verify telemetry
-on every host before the first live change.
+attempts. Use persisted task versions for committed counts. Verify runtime
+metrics export on every host before the first live change.
 
 ## 1. Turning signals on
 
@@ -109,10 +109,12 @@ extension sets `prefer_execution_events=True`. The owner allowlist does not
 suppress this warning. The log names each enabled entry once and marks
 `web_chat (extension only)` when only an extension enables it.
 
-A process that started without either default or telemetry also flags its
-first V2 selection or V2 context setup after a live rollout. The signal is
-sticky. To clear it, enable telemetry export and restart the process. Existing V2 tasks may still resume after rollout is
-disabled, so keep telemetry enabled while those tasks can be resumed.
+A process that starts with no V2 entries enabled and no runtime metrics
+export flags its first V2 selection or V2 context setup after a live rollout.
+Trace export alone does not clear `execution_events_unobserved` or enable
+V2 read metrics. To clear the signal, enable runtime metrics export and
+restart the process. Keep metrics enabled while existing V2 tasks can resume,
+even after disabling the rollout.
 
 ## 2. Existing signals by problem class
 

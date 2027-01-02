@@ -76,6 +76,11 @@ roots the operator approves to receive aggregate timings. For a native
 Xinference server configured as `https://models.example.org`, include its
 `/v1` API path in the allowlist.
 
+With trace export enabled and an active span, Xagent forwards only the W3C
+`traceparent` header as trace context on native `POST /v1/chat/completions`
+requests to approved roots. Unlisted roots receive no trace context from
+Xagent. The header contains no prompt, tool or task content.
+
 ```python
 from xagent.core.model.chat.xinference_compat import set_cache_lifecycle_hosts
 

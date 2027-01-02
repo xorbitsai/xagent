@@ -3789,7 +3789,10 @@ def _restore_resumed_task_lease_to_prior_status(
                             and task.control_state == TaskControlState.PAUSED.value
                             and task.run_id == row.run_id
                             and not _user_command_since_dispatch(
-                                db, int(task.id), auto_resume_command_id
+                                db,
+                                int(task.id),
+                                auto_resume_command_id,
+                                allow_restored_noop_resume=True,
                             )
                         ):
                             result = _refence_rolled_back_claim_no_commit(db, task, row)

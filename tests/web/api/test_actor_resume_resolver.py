@@ -2092,6 +2092,11 @@ async def test_failing_configurator_is_not_announced_or_run(
         "unknown",
         "stale_command",
         "manual_intervention",
+        "manual_processing",
+        "manual_noop",
+        "manual_failed_noop",
+        "manual_completed_other",
+        "noop_then_cancel",
         "mismatch",
         "own_retry",
         "refence_failed",
@@ -2162,17 +2167,6 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
                 result={"resume_outcome": "scheduled"},
             )
         )
-        if case == "manual_intervention":
-            db.add(
-                TaskExecutionCommand(
-                    task_id=TASK_ID,
-                    actor_user_id=task.user_id,
-                    command_id="manual-intervention",
-                    kind="resume",
-                    payload={"type": "resume_task"},
-                    status="completed",
-                )
-            )
         db.add(
             TaskAutoRecovery(
                 task_id=TASK_ID,
@@ -2258,6 +2252,89 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
                 task.runner_id,
                 task.lease_attempt_id,
             )
+            if case == "manual_intervention":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-intervention",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="pending",
+                    )
+                )
+            elif case == "manual_processing":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-processing",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="processing",
+                    )
+                )
+            elif case == "manual_noop":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-noop",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "already_in_progress"},
+                    )
+                )
+            elif case == "manual_failed_noop":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-failed-noop",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="failed",
+                        result=None,
+                    )
+                )
+            elif case == "manual_completed_other":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-completed-other",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "scheduled"},
+                    )
+                )
+            elif case == "noop_then_cancel":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-noop-before-cancel",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "already_in_progress"},
+                    )
+                )
+                db.flush()
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-cancel-after-noop",
+                        kind="cancel",
+                        payload={"type": "cancel_task"},
+                        status="pending",
+                    )
+                )
+            if case.startswith("manual_") or case == "noop_then_cancel":
+                db.commit()
         if case == "runtime":
             raise RuntimeError("unknown configure failure")
         if case == "checkpoint_db":
@@ -2344,7 +2421,14 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
     if case == "refence_failed":
         refence_mock.assert_called_once()
 
-    if case in {"operational", "own_retry", "checkpoint_db"}:
+    expected_reschedule_cases = {
+        "operational",
+        "own_retry",
+        "checkpoint_db",
+        "manual_noop",
+        "manual_failed_noop",
+    }
+    if case in expected_reschedule_cases:
         tick_report = task_auto_resume.AutoResumeTickReport()
         task_auto_resume.housekeep_dispatched(now, tick_report, limit=10)
         assert tick_report.confirmed == 0
@@ -2362,7 +2446,7 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
         assert actual_runner_id is not None and actual_lease_attempt_id is not None, (
             evidence
         )
-        if case in {"operational", "own_retry", "checkpoint_db"}:
+        if case in expected_reschedule_cases:
             expected_version = 5 if case == "own_retry" else 4
             assert row.state == TaskAutoRecoveryState.SCHEDULED.value, evidence
             assert row.paused_state_version == expected_version, evidence
@@ -2420,13 +2504,7 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
 
     notices = [event for event in events if event.get("type") == "task_recovery_update"]
     paused_events = [event for event in events if event.get("type") == "task_paused"]
-    if case in {
-        "operational",
-        "own_retry",
-        "checkpoint_db",
-        "switch_disabled",
-        "exhausted",
-    }:
+    if case in (expected_reschedule_cases | {"switch_disabled", "exhausted"}):
         assert paused_events and len(notices) == 1, events
         pause = paused_events[-1]
         notice = notices[0]
@@ -2438,7 +2516,7 @@ async def test_transient_actor_resume_setup_failure_refences_valid_claim(
         assert notice["run_id"] == run_id, notice
         assert notice["state_version"] == expected_version, notice
         auto_resume = notice["auto_resume"]
-        if case in {"operational", "own_retry", "checkpoint_db"}:
+        if case in expected_reschedule_cases:
             assert auto_resume["status"] == "scheduled", notice
             assert auto_resume["stop_reason"] is None, notice
         elif case == "switch_disabled":

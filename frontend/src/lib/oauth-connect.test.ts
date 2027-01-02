@@ -11,7 +11,7 @@ vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
 }));
 
-import { openBuiltinOAuthPopup, openMcpOAuthPopup } from "./oauth-connect";
+import { openBuiltinOAuthPopup, openMcpOAuthPopup, openMcpServerOAuthPopup } from "./oauth-connect";
 import { MCP_OAUTH_POPUP_WINDOW_NAME } from "@/lib/mcp-utils";
 
 function fakePopup(overrides: Partial<Window> = {}): Window {
@@ -381,5 +381,130 @@ describe("openMcpOAuthPopup", () => {
     await vi.advanceTimersByTimeAsync(500);
 
     await expect(pending).resolves.toEqual({ connected: false });
+  });
+});
+
+describe("openMcpServerOAuthPopup", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    apiRequestMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("resolves popupBlocked without preparing anything when window.open returns null", async () => {
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const prepare = vi.fn();
+
+    await expect(openMcpServerOAuthPopup({ prepare })).resolves.toEqual({ started: false, popupBlocked: true });
+
+    expect(prepare).not.toHaveBeenCalled();
+    expect(apiRequestMock).not.toHaveBeenCalled();
+  });
+
+  it("opens the popup before preparing, then connects the prepared server and waits for the popup to close", async () => {
+    const popup = fakeMcpPopup();
+    const windowOpenSpy = vi.spyOn(window, "open").mockReturnValue(popup);
+    apiRequestMock.mockResolvedValueOnce(jsonResponse({ authorization_url: "https://mcp.acme.test/authorize?x=1" }));
+    const order: string[] = [];
+    windowOpenSpy.mockImplementation(() => {
+      order.push("open");
+      return popup;
+    });
+    const prepare = vi.fn(async () => {
+      order.push("prepare");
+      return { serverId: 7 };
+    });
+
+    const pending = openMcpServerOAuthPopup({ prepare });
+    await vi.waitFor(() => {
+      expect((popup as unknown as { location: { href: string } }).location.href).toBe(
+        "https://mcp.acme.test/authorize?x=1"
+      );
+    });
+
+    expect(order).toEqual(["open", "prepare"]);
+    expect(apiRequestMock).toHaveBeenCalledWith(
+      "http://api.local/api/mcp/7/oauth/connect",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Accept: "application/json", "X-XAgent-OAuth-Launch-Version": "2" }),
+        body: JSON.stringify({ redirect_after: "/tools?tab=mcp" }),
+      })
+    );
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settled).toBe(false);
+
+    (popup as unknown as { closed: boolean }).closed = true;
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pending).resolves.toEqual({ started: true, serverId: 7 });
+  });
+
+  it("closes the popup and starts nothing when there is no server to connect", async () => {
+    const popup = fakeMcpPopup();
+    vi.spyOn(window, "open").mockReturnValue(popup);
+
+    await expect(openMcpServerOAuthPopup({ prepare: async () => ({ rejected: "unsupported" }) })).resolves.toEqual({
+      started: false,
+      rejected: "unsupported",
+    });
+
+    expect(popup.close).toHaveBeenCalledTimes(1);
+    expect(apiRequestMock).not.toHaveBeenCalled();
+  });
+
+  it("closes the popup and starts nothing when preparing throws", async () => {
+    const popup = fakeMcpPopup();
+    vi.spyOn(window, "open").mockReturnValue(popup);
+
+    await expect(
+      openMcpServerOAuthPopup({ prepare: async () => { throw new Error("boom"); } })
+    ).resolves.toEqual({ started: false });
+
+    expect(popup.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers the backend's own reason, with the popup closed, when the connect POST fails", async () => {
+    const popup = fakeMcpPopup();
+    vi.spyOn(window, "open").mockReturnValue(popup);
+    apiRequestMock.mockResolvedValueOnce(
+      jsonResponse({ detail: { code: "rate_limited", message: "Slow down" } }, { status: 429 })
+    );
+
+    const result = await openMcpServerOAuthPopup({ prepare: async () => ({ serverId: 7 }) });
+
+    expect(result.started).toBe(false);
+    expect(result.message).toBe("Slow down");
+    expect(popup.close).toHaveBeenCalledTimes(1);
+    expect((popup as unknown as { location: { href: string } }).location.href).toBe("");
+  });
+
+  it("closes the popup on timeout when the user never closes it", async () => {
+    const popup = fakeMcpPopup();
+    vi.spyOn(window, "open").mockReturnValue(popup);
+    apiRequestMock.mockResolvedValueOnce(jsonResponse({ authorization_url: "https://mcp.acme.test/authorize" }));
+
+    const pending = openMcpServerOAuthPopup({ prepare: async () => ({ serverId: 7 }) });
+    await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+
+    await expect(pending).resolves.toEqual({ started: true, serverId: 7 });
+    expect(popup.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the popup and sends no connect POST when the caller has moved on while preparing", async () => {
+    const popup = fakeMcpPopup();
+    vi.spyOn(window, "open").mockReturnValue(popup);
+
+    const result = await openMcpServerOAuthPopup({ prepare: async () => ({ serverId: 7 }), isCurrent: () => false });
+
+    expect(result.started).toBe(false);
+    expect(popup.close).toHaveBeenCalledTimes(1);
+    expect(apiRequestMock).not.toHaveBeenCalled();
   });
 });

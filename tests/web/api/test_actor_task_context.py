@@ -1020,11 +1020,15 @@ def test_remove_agent_evicts_runtime_and_retains_failed_cleanup_owner(
         "replacement_before_raise",
         "default_mode_no_cleanup",
         "success",
+        "actor_resume_reconstruct_materialize_exception",
+        "actor_resume_reconstruct_materialize_cancelled",
     ],
 )
 async def test_actor_interaction_cleanup_matrix(
     actor_policy: MCPBuiltinOAuthActorPolicy, case: str
 ) -> None:
+    from contextlib import ExitStack
+
     from xagent.web import sandbox_manager as sm
     from xagent.web.services import agent_service_manager as asm
 
@@ -1040,6 +1044,15 @@ async def test_actor_interaction_cleanup_matrix(
     cleanup_error: BaseException | None = None
     expected_error: BaseException | None = None
     task_mode = ChannelTaskMode.ACTOR_INTERACTION
+    snapshot_status = TaskStatus.RUNNING
+    has_reconstructable_history = False
+    reconstruct_awaited = False
+    materialize_saw_agent = False
+    preserved_cleanup_owner = 77
+    resume_cases = {
+        "actor_resume_reconstruct_materialize_exception",
+        "actor_resume_reconstruct_materialize_cancelled",
+    }
 
     if case == "materialize_exception":
         expected_error = materialize_error = RuntimeError("materialize failed")
@@ -1058,6 +1071,23 @@ async def test_actor_interaction_cleanup_matrix(
     elif case == "default_mode_no_cleanup":
         expected_error = materialize_error = RuntimeError("materialize failed")
         task_mode = ChannelTaskMode.DEFAULT
+        manager._agent_cleanup_owner_ids[42] = preserved_cleanup_owner
+    elif case == "actor_resume_reconstruct_materialize_exception":
+        task_mode = ChannelTaskMode.ACTOR_RESUME
+        snapshot_status = TaskStatus.PAUSED
+        has_reconstructable_history = True
+        expected_error = materialize_error = RuntimeError(
+            "materialize failed after reconstruction fallback"
+        )
+        manager._agent_cleanup_owner_ids[42] = preserved_cleanup_owner
+    elif case == "actor_resume_reconstruct_materialize_cancelled":
+        task_mode = ChannelTaskMode.ACTOR_RESUME
+        snapshot_status = TaskStatus.PAUSED
+        has_reconstructable_history = True
+        expected_error = materialize_error = asyncio.CancelledError(
+            "cancelled after reconstruction fallback"
+        )
+        manager._agent_cleanup_owner_ids[42] = preserved_cleanup_owner
 
     cleanup_calls = 0
     register_calls = 0
@@ -1072,6 +1102,8 @@ async def test_actor_interaction_cleanup_matrix(
             manager._agent_run_ids[42] = "replacement-run"
 
     async def materialize_impl(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal materialize_saw_agent
+        materialize_saw_agent = manager._agents.get(42) is agent
         if case == "replacement_before_raise":
             manager._agents[42] = replacement
             manager._agent_run_ids[42] = "replacement-run"
@@ -1088,34 +1120,58 @@ async def test_actor_interaction_cleanup_matrix(
     async def create_tools(*_args: Any, **_kwargs: Any) -> tuple[list[Any], Any]:
         return [], tool_config
 
-    with (
-        patch.object(asm, "create_default_tools", new=create_tools),
-        patch.object(asm, "create_task_tracer", new=lambda *a, **k: tracer),
-        patch.object(sm, "get_sandbox_manager", new=lambda *a, **k: None),
-        patch.object(asm, "AgentService", new=lambda *a, **k: agent),
-        patch.object(
-            asm,
-            "materialize_task_execution_recovery_state",
-            new=materialize_impl,
-        ),
-        patch.object(
-            asm,
-            "_selected_file_ids_from_agent_config",
-            new=lambda *a, **k: selected_ids,
-        ),
-        patch.object(
-            asm,
-            "_register_selected_task_files_isolated",
-            new=register_impl,
-        ),
-        patch.object(agent, "workspace", new=object()),
-        patch.object(agent, "cleanup_workspace", new=cleanup_impl),
-    ):
+    async def reconstruct_impl(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal reconstruct_awaited
+        reconstruct_awaited = True
+        raise RuntimeError("simulated reconstruction failure")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(asm, "create_default_tools", new=create_tools))
+        stack.enter_context(
+            patch.object(asm, "create_task_tracer", new=lambda *a, **k: tracer)
+        )
+        stack.enter_context(
+            patch.object(sm, "get_sandbox_manager", new=lambda *a, **k: None)
+        )
+        stack.enter_context(
+            patch.object(asm, "AgentService", new=lambda *a, **k: agent)
+        )
+        stack.enter_context(
+            patch.object(
+                asm,
+                "materialize_task_execution_recovery_state",
+                new=materialize_impl,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                asm,
+                "_selected_file_ids_from_agent_config",
+                new=lambda *a, **k: selected_ids,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                asm,
+                "_register_selected_task_files_isolated",
+                new=register_impl,
+            )
+        )
+        stack.enter_context(patch.object(agent, "workspace", new=object()))
+        stack.enter_context(patch.object(agent, "cleanup_workspace", new=cleanup_impl))
+        if case in resume_cases:
+            stack.enter_context(
+                patch.object(
+                    manager,
+                    "_reconstruct_agent_from_history",
+                    new=reconstruct_impl,
+                )
+            )
         call = manager.get_agent_for_task(
             42,
             task_setup_snapshot=_snapshot(
-                status=TaskStatus.RUNNING,
-                has_reconstructable_history=False,
+                status=snapshot_status,
+                has_reconstructable_history=has_reconstructable_history,
                 agent_config={
                     "knowledge_bases": [],
                     "skills": [],
@@ -1146,6 +1202,7 @@ async def test_actor_interaction_cleanup_matrix(
         assert 42 not in manager._agent_last_active_at
         assert not manager._agent_build_locks[42].locked()
         assert 42 not in manager._agent_run_generations
+        assert manager._mcp_actor_policies[42] is actor_policy
         if case == "cleanup_failure":
             assert manager._agent_cleanup_owner_ids[42] == 1
         else:
@@ -1158,14 +1215,30 @@ async def test_actor_interaction_cleanup_matrix(
         assert manager._agent_run_ids[42] == "replacement-run"
         assert not manager._agent_build_locks[42].locked()
         assert 42 not in manager._agent_run_generations
+        assert manager._mcp_actor_policies[42] is actor_policy
     elif case == "replacement_before_raise":
         assert cleanup_calls == 0
         assert manager._agents[42] is replacement
         assert manager._agent_run_ids[42] == "replacement-run"
         assert not manager._agent_build_locks[42].locked()
+        assert manager._mcp_actor_policies[42] is actor_policy
     elif case == "default_mode_no_cleanup":
         assert cleanup_calls == 0
+        assert materialize_saw_agent is True
+        assert all(42 not in mapping for mapping in manager._runtime_bookkeeping_maps())
+        assert 42 not in manager._agent_last_active_at
         assert not manager._agent_build_locks[42].locked()
+        assert manager._mcp_actor_policies[42] is actor_policy
+        assert manager._agent_cleanup_owner_ids[42] == preserved_cleanup_owner
+    elif case in resume_cases:
+        assert reconstruct_awaited is True
+        assert materialize_saw_agent is True
+        assert cleanup_calls == 0
+        assert all(42 not in mapping for mapping in manager._runtime_bookkeeping_maps())
+        assert 42 not in manager._agent_last_active_at
+        assert not manager._agent_build_locks[42].locked()
+        assert manager._mcp_actor_policies[42] is actor_policy
+        assert manager._agent_cleanup_owner_ids[42] == preserved_cleanup_owner
     else:
         assert case == "success"
         assert built is agent
@@ -1173,3 +1246,4 @@ async def test_actor_interaction_cleanup_matrix(
         assert manager._agents[42] is agent
         assert not manager._agent_build_locks[42].locked()
         assert 42 in manager._agent_run_generations
+        assert manager._mcp_actor_policies[42] is actor_policy

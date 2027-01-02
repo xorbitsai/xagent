@@ -192,20 +192,18 @@ def test_a_committed_close_lets_the_blocked_publication_find_nothing_to_retire(
             interaction_id=first_id,
         )
         worker.start()
-        with sessions() as probe:
-            for _ in range(100):
-                waiting = probe.execute(
-                    sa.text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE wait_event_type = 'Lock' "
-                        "AND datname = current_database()"
-                    )
-                ).scalar_one()
-                if waiting >= 1:
-                    break
-                worker.join(0.1)
-            else:
-                pytest.fail("the publication never waited on the task row lock")
+        # A pg_stat_activity snapshot can predate the publisher's connection.
+        # Check live lock waits blocked by this transaction in the isolated DB.
+        blocked_by_holder = sa.text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        for _ in range(100):
+            if holder.scalar(blocked_by_holder):
+                break
+            worker.join(0.1)
+        else:
+            pytest.fail("the publication never waited on the task row lock")
         holder.commit()
     finally:
         holder.close()

@@ -14,6 +14,7 @@ from json_repair import loads as repair_json_loads
 from ....file_ref import final_deliverable_file_reference_instructions
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....tools.tool_result_spill import SPILL_READ_TOOL_NAME
+from ....tools.write_class import classify_tool_call
 from ...context.enrichment import (
     IMAGE_EDIT_UNAVAILABLE_METADATA_KEY,
     MEMORY_CONTEXT_METADATA_KEY,
@@ -1212,6 +1213,9 @@ class AutoPattern(AgentPattern):
             "id": tool_call_id,
             "name": LOAD_SKILL_TOOL_NAME,
             "args": {"skill_name": skill_name},
+            "write_class": classify_tool_call(
+                load_skill_tool, {"skill_name": skill_name}
+            ).value,
         }
         context.add_assistant_message(
             "",

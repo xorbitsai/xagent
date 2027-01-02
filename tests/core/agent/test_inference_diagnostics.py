@@ -223,3 +223,48 @@ async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
         "finished": {"error": 1, "timeout": 1},
     }
     assert report["cache_hint_http_errors"] == {"502": 1}
+    assert report["cache_hint_timed_attempts"] == post.await_count == 5
+    assert report["cache_hint_total_ms"] >= 0
+    assert report["tool_within_window_percent"] is None
+
+
+@pytest.mark.asyncio
+async def test_tool_observations_score_only_completed_live_windows(monkeypatch, caplog):
+    from scripts.benchmarks.agent_inference_report import reports
+    from xagent.core.model.chat import cache_lifecycle
+
+    now = 0
+    monkeypatch.setattr(cache_lifecycle, "monotonic_ns", lambda: now * 1_000_000)
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+    rt = PatternRuntime()
+
+    async def tool(delay, result=None):
+        nonlocal now
+        now += delay
+        return result
+
+    token = diag.start_run()
+    try:
+        opts = dict(expected_wait_ms=300, wait_window_ms=(100, 500))
+        for delay in (99, 100, 500, 501):
+            await rt.run_tool_call(lambda d=delay: tool(d), **opts)
+        for status in ("error", "waiting_for_user"):
+            await rt.run_tool_call(lambda s=status: tool(150, {"status": s}), **opts)
+        await rt.run_tool_call(lambda: tool(20), expected_wait_ms=100)
+
+        async def overlap():
+            await rt.run_tool_call(lambda: tool(20))
+
+        await rt.run_tool_call(overlap, **opts)
+    finally:
+        diag.finish_run(token)
+    (report,) = reports(caplog.messages)
+    assert report["tool_wait_windows"] == {"early": 1, "within": 2, "late": 1}
+    assert report["tool_within_window_percent"] == 50
+    assert [t["wait_error_ms"] for t in report["tools"] if "wait_error_ms" in t] == [
+        -201,
+        -200,
+        200,
+        201,
+    ]

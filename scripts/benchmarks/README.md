@@ -31,7 +31,7 @@ short window of logs for analysis.
 | --- | --- | --- |
 | Xagent runner | `XAGENT_INFERENCE_DIAGNOSTICS=1` | Run, LLM and tool durations, first text or tool delta, prompt changes and provider usage |
 | Cloud backend (optional) | `HOSTED_AGENT_DIAGNOSTICS=1` | Hosted chat preflight and reservation time for admitted requests with a hold |
-| Xinference API, supervisor and workers | `XINFERENCE_AGENT_DIAGNOSTICS=1` | Replica probes, chat timings and available engine usage |
+| Xinference API, supervisor and workers | `XINFERENCE_AGENT_DIAGNOSTICS=1` | Replica probes, chat timings, cache resumes, LMCache warmups and available engine usage |
 
 Collect lines containing `agent_inference ` from each process once. These records
 contain random run IDs and hashed request identifiers. Keep the original service
@@ -54,6 +54,23 @@ and engine timings are inside the LLM interval.
   `cache_hint_http_errors` breaks down HTTP errors by status. Include the
   logs after run completion to capture background updates. An accepted
   update does not establish a cache hit.
+  `cache_hint_timed_attempts` and `cache_hint_total_ms` measure background
+  callback attempts and their cumulative elapsed time, excluding `via_chat`,
+  cooldown and backoff. Attempts can overlap the run.
+- `tool_wait_windows` and `tool_within_window_percent` score successful
+  tool returns against the final local window, even if no update was
+  acknowledged. `tools[].wait_error_ms` is signed relative to the expected
+  return. Positive values mean later than expected. Withdrawn windows,
+  point estimates without a window and user pauses are excluded.
+- `cache_resumes` counts chats linked by Xinference to an adjacent waiting
+  revision. The server compares chat arrival with its retention window
+  (early, within, late or untimed). Separate active updates, missing
+  revisions and ambiguous IDs cannot establish this link. A tool can
+  finish on time and the next chat can still arrive late.
+  `resumes_with_cache_usage`, `resume_input_tokens`, `resume_cached_tokens`
+  and `resume_cache_hit_percent` use the same token accounting as the
+  overall hit rate. This includes ordinary prefix reuse. Estimating the
+  incremental benefit of retention requires a matched control.
 - `prefix_change` compares messages and tool definitions before tokenization.
   The routing snapshot only covers replicas that reported a prefix. Comparing
   `selected_resident_tokens` with `best_resident_tokens` can suggest a routing
@@ -78,3 +95,21 @@ and engine timings are inside the LLM interval.
   counts toward the hit rate because decode may count transferred KV.
 - A missing match can mean a provider rewrote a response ID or a process did
   not emit a record. The report works on a bounded set of logs in memory.
+
+Shared LMCache warmups span runs. Use a separate report for those counters.
+
+```bash
+python scripts/benchmarks/agent_inference_report.py --warmups inference.log
+```
+
+The report takes the latest cumulative snapshot per actor lifetime, even
+across duplicated or reordered logs. It includes activity before the
+capture began. Check `actors` for coverage. `attempts` excludes `skipped`
+batches and includes `errors`. `read_us` sums background read time and
+`read_bytes` measures logical page bytes returned across all tiers.
+`reread_percent` measures the share of successful warmup reads followed
+by a demand read of the same publication within 300 seconds. Each actor
+tracks up to 4096 pages and credits only the last warmup once per page.
+Pending reads and tracking evictions can lower this share. Other sessions
+can use a shared page. A later read may still require disk access, so use
+engine token counts to measure actual prompt reuse.

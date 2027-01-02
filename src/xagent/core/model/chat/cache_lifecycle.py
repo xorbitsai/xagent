@@ -132,6 +132,9 @@ class AgentCacheSession:
     observe: Callable[[str, str, int | None], None] = field(
         default=lambda *_: None, repr=False, kw_only=True
     )
+    observe_request: Callable[[str, str, int | None, float], None] | None = field(
+        default=None, repr=False, kw_only=True
+    )
     _pending_chats: dict[_ProviderKey, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -181,6 +184,21 @@ class AgentCacheSession:
     @property
     def has_wait_estimate(self) -> bool:
         return self._wait_deadline_ms is not None
+
+    def wait_observation(self) -> dict[str, str | int]:
+        """Score only the live window, including a refined parallel wait."""
+        if self._wait_window is None or self._wait_deadline_ms is None:
+            return {}
+        start, end = self._wait_window
+        now = monotonic_ns() // 1_000_000
+        return {
+            "wait_window": "early"
+            if now < start
+            else "late"
+            if now > end
+            else "within",
+            "wait_error_ms": now - self._wait_deadline_ms,
+        }
 
     async def refine_tool_wait(self, name: str, elapsed_ms: int) -> None:
         """Add a remaining automatic window to an untimed parallel wait."""
@@ -303,10 +321,19 @@ class AgentCacheSession:
                 return False
             if self._wake.is_set():
                 return False
+
+        def observe(status: str, code: int | None = None) -> None:
+            if self.observe_request is None:
+                self.observe(update["phase"], status, code)
+            else:
+                elapsed = (monotonic_ns() - started) / 1_000_000
+                self.observe_request(update["phase"], status, code, elapsed)
+
+        started = monotonic_ns()
         try:
             delivered = await asyncio.wait_for(callback(update), _HINT_TIMEOUT)
             if isinstance(delivered, CacheUpdate):
-                self.observe(update["phase"], delivered.outcome, None)
+                observe(delivered.outcome)
                 # A legacy peer may have applied the window. Preserve its
                 # retraction unless the peer explicitly refused this update.
                 delivered = delivered.window_sent and delivered.accepted is not False
@@ -320,8 +347,7 @@ class AgentCacheSession:
                 or getattr(getattr(exc, "response", None), "status_code", None)
                 or getattr(exc, "status", None)
             )
-            self.observe(
-                update["phase"],
+            observe(
                 "timeout" if isinstance(exc, asyncio.TimeoutError) else "error",
                 status if type(status) is int else None,
             )

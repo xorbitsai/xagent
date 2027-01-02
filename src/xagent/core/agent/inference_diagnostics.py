@@ -47,7 +47,9 @@ def start(stage: str) -> Sample | None:
     return Sample(stage, run) if run else None
 
 
-def cache_hint(phase: str, status: str, http_status: int | None) -> None:
+def cache_hint(
+    phase: str, status: str, http_status: int | None, duration_ms: float | None = None
+) -> None:
     current = run_id()
     if current is None:
         return
@@ -57,6 +59,8 @@ def cache_hint(phase: str, status: str, http_status: int | None) -> None:
         )
         if http_status is not None:
             fields["http_status"] = http_status
+        if duration_ms is not None:
+            fields["duration_ms"] = round(duration_ms, 3)
         logger.info("agent_inference %s", json.dumps(fields))
     except Exception:
         logger.debug("Skipped cache hint diagnostics")

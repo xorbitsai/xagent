@@ -68,6 +68,21 @@ def validate_server_message_metadata(raw: Any) -> dict[str, Any] | None:
     return result or None
 
 
+def new_run_message_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The part of a turn's metadata that the run it starts puts on its message.
+
+    ``interaction_id`` is left out: it says that the message settles an
+    interaction the run is waiting for, and a new run is not waiting for one.
+    The agent does not take a message that names an interaction as the request
+    to work on.
+    """
+    return {
+        key: value
+        for key, value in (metadata or {}).items()
+        if key in ("display", "kind")
+    } or None
+
+
 def is_display_none_metadata(metadata: Any) -> bool:
     """True only for an explicit ``display: "none"``; ``"result_card"`` is not."""
     return isinstance(metadata, dict) and metadata.get("display") == DISPLAY_NONE

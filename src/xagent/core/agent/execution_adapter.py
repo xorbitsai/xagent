@@ -107,6 +107,7 @@ class AgentExecutionAdapter:
         task: str,
         context: dict[str, Any] | None = None,
         task_id: str | None = None,
+        message_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.config.llm is None:
             error_msg = (
@@ -142,6 +143,7 @@ class AgentExecutionAdapter:
             initial_messages=self._initial_messages(),
             task_context_refs=self._request_context_refs(context),
             interrupt_checker=self.config.interrupt_checker,
+            message_metadata=message_metadata,
         )
         if handle.task is None:
             raise RuntimeError("Execution registry did not create a task.")

@@ -114,7 +114,7 @@ from .mcp_runtime import (
     MCPBuiltinOAuthActorPolicy,
     MCPBuiltinOAuthActorPolicyRequiredError,
 )
-from .message_metadata import is_display_none_metadata
+from .message_metadata import is_display_none_metadata, new_run_message_metadata
 from .release_hold import release_hold
 from .sdk_task_cancel import sdk_cancel_result_fact, sdk_cancel_settlement_text
 from .task_auto_recovery import (
@@ -239,8 +239,9 @@ class TaskTurnPayload:
     turn_id: str = field(default_factory=lambda: str(uuid4()))
     # Server-set metadata for the user message (``display``, ``kind``,
     # ``interaction_id``): persisted with the transcript row and echoed on the
-    # user-message event. ``display: "none"`` is a display flag; the model still sees
-    # the message.
+    # user-message event. The message of a new run carries only the part that
+    # ``new_run_message_metadata`` keeps. ``display: "none"`` is a display
+    # flag; the model still sees the message.
     message_metadata: Optional[Dict[str, Any]] = None
 
     @property
@@ -2935,6 +2936,9 @@ def _schedule_bg(
                                     mcp_runtime_authorization_policy
                                 ),
                                 turn_facts=facts,
+                                message_metadata=new_run_message_metadata(
+                                    payload.message_metadata
+                                ),
                             )
 
                 async def execute_stoppable_run() -> None:

@@ -123,6 +123,22 @@ async def test_start_handoff_keeps_claimed_inference_priority(
     assert not xinference_interactive.get()
 
 
+@pytest.mark.asyncio
+async def test_start_hands_the_message_metadata_to_the_run(accepted, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    metadata = {"display": "none", "kind": "background_note"}
+    schedule = AsyncMock()
+    monkeypatch.setattr(consumer, "_schedule_committed_turn", schedule)
+    command = replace(
+        accepted, payload={**accepted.payload, "message_metadata": metadata}
+    )
+    await execute_durable_task_command(command)
+    schedule.assert_awaited_once()
+    assert schedule.await_args.kwargs["payload"].message_metadata == metadata
+
+
 def test_handoff_commits_lease_and_completion_together(accepted):
     handoff = commit_handoff(accepted)
     with get_session_local()() as db:

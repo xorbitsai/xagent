@@ -222,8 +222,8 @@ RESERVED_ENGINE_METADATA_KEYS = frozenset(
         _TRACED_TURN_IDS_METADATA_KEY,
         MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
         # Server-set message metadata (``display``, ``kind``, ``interaction_id``)
-        # reaches a message only through ``post_user_message``'s dedicated
-        # argument, never through caller-supplied context.
+        # reaches a message only through the dedicated argument of ``run`` and
+        # ``post_user_message``, never through caller-supplied context.
         "message_metadata",
     }
 )
@@ -482,6 +482,7 @@ class AgentRunner:
         metadata: dict[str, Any] | None = None,
         initial_messages: list[dict[str, Any]] | None = None,
         task_context_refs: tuple[ContextReference, ...] = (),
+        message_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         execution_id = execution_id or str(uuid4())
         checkpoint = checkpoint or (
@@ -647,9 +648,12 @@ class AgentRunner:
                             tool_call_id=message.get("tool_call_id"),
                         )
                 if task:
+                    initial_metadata = self._initial_user_message_metadata(context)
+                    if message_metadata:
+                        initial_metadata[SERVER_METADATA_KEY] = dict(message_metadata)
                     initial = context.add_user_message(
                         task,
-                        metadata=self._initial_user_message_metadata(context),
+                        metadata=initial_metadata,
                         context_refs=task_context_refs,
                     )
                     self._record_accepted_turn(context, initial)

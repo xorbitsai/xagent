@@ -3020,6 +3020,7 @@ async def execute_task_background(
     ] = EXECUTION_SCOPE_NOT_PROVIDED,
     mcp_runtime_authorization_policy: MCPBuiltinOAuthActorPolicy | None = None,
     turn_facts: TurnFacts | None = None,
+    message_metadata: dict[str, Any] | None = None,
 ) -> None:
     """Execute one task without checking out a DB connection on the event loop.
 
@@ -3250,6 +3251,7 @@ async def execute_task_background(
                     turn_facts.record_usage if turn_facts is not None else None
                 ),
                 **_format_kwargs(output_format),
+                **({"message_metadata": message_metadata} if message_metadata else {}),
             )
 
         finalize_run_id = (

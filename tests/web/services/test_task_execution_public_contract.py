@@ -147,6 +147,9 @@ EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [
     # Appended: the facts bag the scheduler reports the run's settlement
     # from. Defaulted, so existing callers bind unchanged.
     ("turn_facts", None),
+    # Appended: server metadata for the run's first user message. Defaulted,
+    # so existing callers bind unchanged.
+    ("message_metadata", None),
 ]
 
 # ``BackgroundTaskManager`` methods the downstream calls, as

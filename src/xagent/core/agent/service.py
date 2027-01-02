@@ -317,6 +317,7 @@ class AgentService:
         task_id: str | None = None,
         *,
         structured_output_format: StructuredOutputFormat | None = None,
+        message_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         has_files = bool(
             context and (context.get("uploaded_files") or context.get("file_info"))
@@ -325,7 +326,9 @@ class AgentService:
             if not has_files:
                 raise ValueError("Task cannot be empty or whitespace-only")
         await self._ensure_tools_initialized()
-        result = await self._execute_agent_task(task, context, task_id)
+        result = await self._execute_agent_task(
+            task, context, task_id, message_metadata=message_metadata
+        )
         # Hosts control publication of these workspace files separately from
         # text output review.
         file_outputs = self.get_output_files()
@@ -693,6 +696,8 @@ class AgentService:
         task: str,
         context: dict[str, Any] | None = None,
         task_id: str | None = None,
+        *,
+        message_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if task_id:
             self._current_task_id = str(task_id)
@@ -765,6 +770,7 @@ class AgentService:
                 task=task,
                 context=context,
                 task_id=task_id,
+                message_metadata=message_metadata,
             ),
         )
 

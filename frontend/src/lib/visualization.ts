@@ -145,7 +145,10 @@ function isWellFormedString(value: unknown): value is string {
 
   for (let index = 0; index < value.length; index += 1) {
     const codeUnit = value.charCodeAt(index);
-    if (codeUnit <= 0x1f && codeUnit !== 0x09 && codeUnit !== 0x0a && codeUnit !== 0x0d) {
+    if (
+      codeUnit === 0x7f ||
+      (codeUnit <= 0x1f && codeUnit !== 0x09 && codeUnit !== 0x0a && codeUnit !== 0x0d)
+    ) {
       return false;
     }
     if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {

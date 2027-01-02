@@ -343,7 +343,7 @@ describe("parseVisualization", () => {
     expect(parseVisualization({ ...valid, views: [{ type: "bar", x: "day" }] })).toBeUndefined();
   });
 
-  it("rejects forbidden C0 controls and unpaired surrogates across strings", () => {
+  it("rejects forbidden controls and unpaired surrogates across strings", () => {
     const valid = createWeeklyVisualization();
 
     expect(parseVisualization({ ...valid, id: "bad\u0000id" })).toBeUndefined();
@@ -351,6 +351,16 @@ describe("parseVisualization", () => {
     expect(parseVisualization(createStringVisualization("bad\u0008cell"))).toBeUndefined();
     expect(parseVisualization({ ...valid, columns: [{ key: "bad\u0007key", label: "Day", type: "date" }] })).toBeUndefined();
     expect(parseVisualization({ ...valid, columns: [{ key: "day", label: "bad\u000b", type: "date" }] })).toBeUndefined();
+    expect(parseVisualization({ ...valid, id: "bad\u007fid" })).toBeUndefined();
+    expect(parseVisualization({ ...valid, title: "bad\u007ftitle" })).toBeUndefined();
+    for (const field of ["key", "label"] as const) {
+      const table = createStringVisualization("alpha");
+      expect(parseVisualization(table)).toBeDefined();
+      table.columns[0][field] = "bad\u007ftext";
+
+      expect(parseVisualization(table)).toBeUndefined();
+    }
+    expect(parseVisualization(createStringVisualization("bad\u007fcell"))).toBeUndefined();
 
     expect(parseVisualization({ ...valid, id: "bad\ud800id" })).toBeUndefined();
     expect(parseVisualization({ ...valid, title: "bad\udffftitle" })).toBeUndefined();

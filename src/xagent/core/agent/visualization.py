@@ -48,7 +48,10 @@ def _validate_safe_text(
 ) -> None:
     if "\x00" in value:
         raise ValueError("text must not contain NUL characters")
-    if any(ord(char) < 0x20 and char not in "\t\n\r" for char in value):
+    if any(
+        (ord(char) < 0x20 and char not in "\t\n\r") or ord(char) == 0x7F
+        for char in value
+    ):
         raise ValueError("text must not contain control characters")
     try:
         value.encode("utf-8")

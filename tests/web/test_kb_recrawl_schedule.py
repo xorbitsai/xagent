@@ -919,15 +919,22 @@ async def test_claim_when_the_opener_was_deleted_after_the_read_creates_nothing(
 
 
 async def test_a_hanging_row_is_postponed_within_the_budget(env, monkeypatch, caplog):
-    # The hanging row is given up on at budget - reserve (0.5s); the reserve
-    # is what the real postpone (a session and a SQLite write on the scan
-    # pool) gets. Keep it generous: on a loaded CI runner 0.1s was not enough
-    # and the write landed only after the assertions read the row.
-    monkeypatch.setattr(kb_recrawl, "SCAN_BUDGET_SECONDS", 1.5)
-    monkeypatch.setattr(kb_recrawl, "RECOVERY_RESERVE_SECONDS", 1.0)
     add_row(env.factory)
 
+    # Keep the normal budget for SQLite. Expire the row's timeout only once
+    # the listing hangs, so a slow precheck cannot stand in for the listing.
+    deadline: asyncio.Timeout | None = None
+
+    async def wait_for(awaitable, timeout):
+        nonlocal deadline
+        async with asyncio.timeout(timeout) as deadline:
+            return await awaitable
+
+    monkeypatch.setattr(kb_recrawl, "asyncio", SimpleNamespace(wait_for=wait_for))
+
     async def hang(user_id, is_admin):
+        assert deadline is not None
+        deadline.reschedule(asyncio.get_running_loop().time())
         await asyncio.Event().wait()
 
     env.listing.side_effect = hang
@@ -938,6 +945,7 @@ async def test_a_hanging_row_is_postponed_within_the_budget(env, monkeypatch, ca
     # wait for it so the read below does not race the write.
     assert await drain_workers(5.0)
 
+    env.listing.assert_awaited_once()
     assert created == 0
     row = get_row(env.factory)
     assert row.frequency == "daily" and row.disabled_reason is None

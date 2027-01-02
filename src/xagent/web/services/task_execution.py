@@ -75,7 +75,7 @@ from ...core.agent.checkpoint import (
     CheckpointAccessRefusedError,
     CheckpointUnavailableError,
 )
-from ...core.agent.interruption import InterruptionReason
+from ...core.agent.interruption import InterruptionReason, is_database_unavailable
 from ...core.agent.result_card import (
     RESULT_CARD_MESSAGE_TYPE,
     result_card_metadata,
@@ -161,6 +161,7 @@ from .turn_settlement import (
 
 if TYPE_CHECKING:
     from .task_actor_resume import AgentServiceConfigurator, LeasedAttemptScopeFactory
+    from .task_auto_resume import RecoveryNotice
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -3693,6 +3694,11 @@ def _restore_resumed_task_lease_to_prior_status(
     lease: TaskLease,
     *,
     status: TaskStatus,
+    auto_resume_command_id: str | None = None,
+    auto_resume_payload: dict[str, Any] | None = None,
+    retry_transient_setup_failure: bool = False,
+    auto_resume_transition_version: int | None = None,
+    notifications_out: list["RecoveryNotice"] | None = None,
 ) -> bool:
     """Release the exact resume lease back to its pre-acquisition status.
 
@@ -3707,9 +3713,23 @@ def _restore_resumed_task_lease_to_prior_status(
     protocol-marker clear below, which is conditioned on ``restored``: a
     fence miss means this call lost the race for the row and must not touch
     a marker some other winner now owns.
+
+    ``auto_resume_command_id`` and ``auto_resume_payload`` are optional auto
+    identity and matching payload inputs. When present they must match the
+    current dispatched command, its payload, the exact same paused run, and
+    the absence of any user intervention. The non-pool transient actor setup
+    or checkpoint predicate may set ``retry_transient_setup_failure`` true.
+    The first or same-command retry transition version is accepted, and the
+    acquired plus released version is ``transition_version + 2``. Extra
+    recovery conditionally re-fences or stops ``TaskAutoRecovery`` inside a
+    savepoint after the exact lease restore. Omitting auto data disables only
+    this extra recovery. Optional ``notifications_out`` receives a notice
+    after commit only, and omitting a notification sink does not prevent
+    rearm.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:
+        pending_notice = None
         restored = release_task_lease_no_commit(db, lease, status=status)
         if restored:
             # This is a resume abandonment, not a completion: no injection
@@ -3726,7 +3746,72 @@ def _restore_resumed_task_lease_to_prior_status(
             clear_interaction_marker_if_unpaired(
                 db, task_id=lease.task_id, run_id=lease.run_id
             )
+            # The pre-lease +2 predicate cannot be reused after release advances
+            # the version past the retry transition. This conditional re-fence
+            # and stop stay isolated in the savepoint.
+            if (
+                retry_transient_setup_failure
+                and auto_resume_command_id
+                and auto_resume_transition_version is not None
+            ):
+                secondary_notice = None
+                try:
+                    with db.begin_nested():
+                        from ..models.task_auto_recovery import (
+                            TaskAutoRecovery,
+                            TaskAutoRecoveryState,
+                        )
+                        from .task_auto_recovery import (
+                            _user_command_since_dispatch,
+                            is_auto_resume_command_id,
+                        )
+                        from .task_auto_resume import (
+                            _refence_rolled_back_claim_no_commit,
+                        )
+
+                        task = db.get(Task, lease.task_id)
+                        row = db.get(TaskAutoRecovery, lease.task_id)
+                        if (
+                            task is not None
+                            and row is not None
+                            and row.state == TaskAutoRecoveryState.DISPATCHED.value
+                            and row.last_command_id == auto_resume_command_id
+                            and is_auto_resume_command_id(auto_resume_command_id)
+                            and isinstance(auto_resume_payload, dict)
+                            and auto_resume_payload.get("expected_run_id") == row.run_id
+                            and auto_resume_payload.get("expected_state_version")
+                            == row.paused_state_version
+                            and auto_resume_transition_version
+                            in {
+                                int(row.paused_state_version) + 1,
+                                int(row.paused_state_version) + 2,
+                            }
+                            and int(task.state_version or 0)
+                            == auto_resume_transition_version + 2
+                            and task.status == TaskStatus.PAUSED
+                            and task.control_state == TaskControlState.PAUSED.value
+                            and task.run_id == row.run_id
+                            and not _user_command_since_dispatch(
+                                db,
+                                int(task.id),
+                                auto_resume_command_id,
+                                allow_restored_noop_resume=True,
+                            )
+                        ):
+                            result = _refence_rolled_back_claim_no_commit(db, task, row)
+                            if result.writes:
+                                secondary_notice = result.notice
+                    pending_notice = secondary_notice
+                except Exception:
+                    pending_notice = None
+                    logger.error(
+                        "auto-resume recovery re-fence failed for task %s; preserving restored PAUSED transaction",
+                        lease.task_id,
+                        exc_info=True,
+                    )
         db.commit()
+        if pending_notice is not None and notifications_out is not None:
+            notifications_out.append(pending_notice)
         return restored
 
 
@@ -4203,6 +4288,14 @@ class ActorResumeSetupFailed(RuntimeError):
     """
 
 
+def _retryable_actor_resume_setup_failure(error: BaseException) -> bool:
+    return (
+        isinstance(error, (ActorResumeSetupFailed, CheckpointUnavailableError))
+        and is_database_unavailable(error)
+        and not is_database_pool_timeout(error)
+    )
+
+
 def _load_actor_resume_turn_id(task_id: int) -> str | None:
     """The turn the interrupted actor run belongs to: the latest user turn."""
 
@@ -4347,6 +4440,11 @@ async def execute_resume_background(
     # Entered before identity binding on the resume task.
     # Exits in the same task before resource cleanup.
     actor_resume_attempt_scope: "LeasedAttemptScopeFactory | None" = None,
+    # These three optional parameters are append-only and remain at the end
+    # for pinned callers.
+    auto_resume_command_id: str | None = None,
+    auto_resume_payload: dict[str, Any] | None = None,
+    auto_resume_transition_version: int | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4385,6 +4483,7 @@ async def execute_resume_background(
     resume_resource_stack = AsyncExitStack()
     resume_stop_requested: "Callable[[], bool] | None" = None
     resume_caught_error: BaseException | None = None
+    retry_transient_setup_failure = False
     resume_committed_success = False
     host_stopped = False
     settlement_interruption: InterruptionReason | None = None
@@ -5579,6 +5678,7 @@ async def execute_resume_background(
             and not lease_released
             and resume_prior_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}
         ):
+            retry_transient_setup_failure = _retryable_actor_resume_setup_failure(e)
             # Not pool exhaustion (handled above) but still a read that
             # could not be completed, or a partition this reader was not
             # authoritative for -- retryable, not a policy decision this
@@ -5756,10 +5856,20 @@ async def execute_resume_background(
                     and restore_lease_to_prior_status is not None
                 ):
                     try:
+                        recovery_notices: list["RecoveryNotice"] = []
                         restored = await run_db_io_cancellation_safe(
                             lambda: _restore_resumed_task_lease_to_prior_status(
                                 lease,
                                 status=restore_lease_to_prior_status,
+                                auto_resume_command_id=auto_resume_command_id,
+                                auto_resume_payload=auto_resume_payload,
+                                retry_transient_setup_failure=(
+                                    retry_transient_setup_failure
+                                ),
+                                auto_resume_transition_version=(
+                                    auto_resume_transition_version
+                                ),
+                                notifications_out=recovery_notices,
                             )
                         )
                         if restored:
@@ -5812,6 +5922,19 @@ async def execute_resume_background(
                                     task_id,
                                     exc_info=True,
                                 )
+                            if recovery_notices:
+                                try:
+                                    from .task_auto_resume import (
+                                        publish_recovery_notices,
+                                    )
+
+                                    await publish_recovery_notices(recovery_notices)
+                                except Exception:
+                                    logger.warning(
+                                        "recovery notice publish failed for task %s",
+                                        task_id,
+                                        exc_info=True,
+                                    )
                         else:
                             logger.warning(
                                 "task_id=%s component=resume restore to prior "

@@ -126,7 +126,12 @@ class _Harness:
         self.replies: list[dict[str, Any]] = []
         self.create_tools = AsyncMock(return_value=([], None))
 
-    async def run(self, capture: dict[str, Any] | None = None) -> Any:
+    async def run(
+        self,
+        capture: dict[str, Any] | None = None,
+        *,
+        message_extras: dict[str, Any] | None = None,
+    ) -> Any:
         manager = self.manager
         manager._default_llm = MagicMock()
         background_manager = MagicMock()
@@ -137,7 +142,7 @@ class _Harness:
         )
         transition = AsyncMock(
             return_value=SimpleNamespace(
-                run_id="run-1", status=TaskStatus.PAUSED, state_version=1
+                run_id="run-1", status=TaskStatus.PAUSED, state_version=2
             )
         )
 
@@ -196,7 +201,10 @@ class _Harness:
             result = await command_execution_service.resume_task(
                 _reply,
                 TASK_ID,
-                {"user": SimpleNamespace(id=OWNER_ID, is_admin=False)},
+                {
+                    "user": SimpleNamespace(id=OWNER_ID, is_admin=False),
+                    **(message_extras or {}),
+                },
             )
             if result.outcome is ResumeCommandOutcome.SCHEDULED:
                 await asyncio.wait_for(self.scheduled.wait(), timeout=1)
@@ -211,6 +219,50 @@ def _policy(identity: str = IDENTITY, stdio: bool = False) -> Any:
 
 def _grant(policy: Any = None, **hooks: Any) -> ActorResumeGrant:
     return ActorResumeGrant(policy=policy or _policy(), **hooks)
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_forwards_auto_resume_carrier() -> None:
+    from xagent.web.services import task_auto_resume
+
+    command_id = task_auto_resume.auto_resume_command_id(1, 1, "run-1")
+    auto_resume = {
+        "expected_run_id": "run-1",
+        "expected_state_version": 1,
+        "reason": "lease_expired",
+        "attempt": 1,
+    }
+    register_actor_resume_resolver(lambda request: _grant())
+    capture: dict[str, Any] = {}
+    harness = _Harness(_snapshot())
+    with patch.object(
+        task_auto_resume,
+        "check_auto_resume_claim_sync",
+        return_value=SimpleNamespace(proceed=True),
+    ) as check_claim:
+        result = await harness.run(
+            capture,
+            message_extras={
+                "auto_resume": auto_resume,
+                "_durable_attempt_count": 1,
+                "_durable_command_id": command_id,
+            },
+        )
+
+    assert result.outcome == ResumeCommandOutcome.SCHEDULED
+    check_claim.assert_called_once()
+    check_args = check_claim.call_args.kwargs
+    assert check_args["task_id"] == TASK_ID
+    assert check_args["command_id"] == command_id
+    assert check_args["auto_resume"] == auto_resume
+    assert check_args["status"] == TaskStatus.PAUSED
+    assert "control_state" in check_args
+    assert check_args["run_id"] == "run-1"
+    assert check_args["state_version"] == 1
+    assert check_args["attempt_count"] == 1
+    assert capture["auto_resume_command_id"] == command_id
+    assert capture["auto_resume_payload"] == auto_resume
+    assert capture["auto_resume_transition_version"] == 2
 
 
 @pytest.mark.asyncio
@@ -769,6 +821,8 @@ async def _run_unpreacquired_actor_resume(
     prior_status: TaskStatus = TaskStatus.PAUSED,
     lease_run_id: str | None = "run-9",
     lease_attempt_id: str | None = "attempt-3",
+    use_real_acquire: bool = False,
+    event_sink: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The real ``execute_resume_background`` on the path ``resume_task`` takes:
     no preacquired lease and no delivery turn, with the real turn lookup."""
@@ -779,9 +833,13 @@ async def _run_unpreacquired_actor_resume(
     )
 
     published: list[str] = []
+    if event_sink is not None:
+        event_sink.clear()
 
     async def _publish(event: dict[str, Any], task_id: int) -> None:
         published.append(str(event["type"]))
+        if event_sink is not None:
+            event_sink.append(dict(event))
 
     async def _heartbeat(lease: Any, stop_event: Any) -> None:
         return None
@@ -801,59 +859,66 @@ async def _run_unpreacquired_actor_resume(
         kwargs["history_turn_id_out"].append(None)
         return lease
 
-    with _Patches(
-        [
-            patch(
-                "xagent.web.models.database.get_db",
-                side_effect=lambda: iter([db]),
-            ),
+    patches = [
+        patch(
+            "xagent.web.models.database.get_db",
+            side_effect=lambda: iter([db]),
+        ),
+        patch(
+            "xagent.web.services.task_execution.run_task_lease_heartbeat",
+            side_effect=_heartbeat,
+        ),
+        patch(
+            "xagent.web.services.task_execution.stop_task_lease_heartbeat",
+            new=AsyncMock(),
+        ),
+        patch(
+            "xagent.web.services.task_execution.publish_task_event",
+            side_effect=_publish,
+        ),
+        patch(
+            "xagent.web.services.task_events.publish_task_event",
+            side_effect=_publish,
+        ),
+        patch(
+            "xagent.web.services.task_execution._finalize_resumed_task",
+            return_value={
+                "task_title": "t",
+                "task_description": "x",
+                "task_execution_mode": "flash",
+                "task_agent_id": None,
+                "agent_name": None,
+                "agent_logo_url": None,
+                "final_status": final_status,
+                "lease_released": True,
+                "report": task_execution_service.SettlementReport(),
+                "normalized_outputs": [],
+                "output": "ok",
+                "late_result": late_result,
+            },
+        ),
+        patch(
+            "xagent.web.services.task_event_display.publish_task_result",
+            side_effect=_publish,
+        ),
+        patch(
+            "xagent.web.api.websocket.manager",
+            MagicMock(broadcast_to_task=AsyncMock()),
+        ),
+        patch(
+            "xagent.web.services.task_execution.background_task_manager."
+            "promote_resume_task"
+        ),
+    ]
+    if not use_real_acquire:
+        patches.insert(
+            1,
             patch(
                 "xagent.web.services.task_execution._acquire_resume_task_lease",
                 side_effect=_acquire,
             ),
-            patch(
-                "xagent.web.services.task_execution.run_task_lease_heartbeat",
-                side_effect=_heartbeat,
-            ),
-            patch(
-                "xagent.web.services.task_execution.stop_task_lease_heartbeat",
-                new=AsyncMock(),
-            ),
-            patch(
-                "xagent.web.services.task_execution.publish_task_event",
-                side_effect=_publish,
-            ),
-            patch(
-                "xagent.web.services.task_execution._finalize_resumed_task",
-                return_value={
-                    "task_title": "t",
-                    "task_description": "x",
-                    "task_execution_mode": "flash",
-                    "task_agent_id": None,
-                    "agent_name": None,
-                    "agent_logo_url": None,
-                    "final_status": final_status,
-                    "lease_released": True,
-                    "report": task_execution_service.SettlementReport(),
-                    "normalized_outputs": [],
-                    "output": "ok",
-                    "late_result": late_result,
-                },
-            ),
-            patch(
-                "xagent.web.services.task_event_display.publish_task_result",
-                side_effect=_publish,
-            ),
-            patch(
-                "xagent.web.api.websocket.manager",
-                MagicMock(broadcast_to_task=AsyncMock()),
-            ),
-            patch(
-                "xagent.web.services.task_execution.background_task_manager."
-                "promote_resume_task"
-            ),
-        ]
-    ):
+        )
+    with _Patches(patches):
         try:
             await task_execution_service.execute_resume_background(
                 task_id=TASK_ID,
@@ -2015,6 +2080,453 @@ async def test_failing_configurator_is_not_announced_or_run(
     assert "task_resumed" not in outcome["published"]
     # Restored to the resting status it had, not failed.
     assert "restoring prior status paused" in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "operational",
+        "checkpoint_db",
+        "runtime",
+        "timeout",
+        "unknown",
+        "stale_command",
+        "manual_intervention",
+        "manual_processing",
+        "manual_noop",
+        "manual_failed_noop",
+        "manual_completed_other",
+        "noop_then_cancel",
+        "mismatch",
+        "own_retry",
+        "refence_failed",
+        "switch_disabled",
+        "exhausted",
+    ],
+)
+@pytest.mark.asyncio
+async def test_transient_actor_resume_setup_failure_refences_valid_claim(
+    tmp_path: Any, case: str
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import TimeoutError as SATimeoutError
+
+    from xagent.core.agent.checkpoint import CheckpointUnavailableError
+    from xagent.web.models.database import get_session_local
+    from xagent.web.models.task import Task
+    from xagent.web.models.task_auto_recovery import (
+        TaskAutoRecovery,
+        TaskAutoRecoveryState,
+    )
+    from xagent.web.models.task_command import TaskExecutionCommand
+    from xagent.web.services import task_auto_resume
+    from xagent.web.services.task_execution_controller import (
+        TaskControlState,
+        task_execution_controller,
+    )
+
+    _seed_external_task(tmp_path, with_user_turn=True)
+    run_id = "run-9"
+    auto_command_id = task_auto_resume.auto_resume_command_id(1, 1, run_id)
+    forwarded_command_id = auto_command_id
+    row_command_id = auto_command_id
+    payload: dict[str, Any] = {
+        "expected_run_id": run_id,
+        "expected_state_version": 1,
+        "reason": "lease_expired",
+        "attempt": 1,
+    }
+    if case == "unknown":
+        forwarded_command_id = "unknown-command-id"
+        row_command_id = forwarded_command_id
+    elif case == "stale_command":
+        forwarded_command_id = f"{auto_command_id}-stale"
+    elif case == "mismatch":
+        payload["expected_state_version"] = 2
+
+    now = datetime.now(UTC)
+    with get_session_local()() as db:
+        task = db.get(Task, TASK_ID)
+        assert task is not None
+        task.run_id = run_id
+        task.status = TaskStatus.PAUSED
+        task.control_state = "paused"
+        task.state_version = 1
+        task.runner_id = None
+        task.lease_attempt_id = None
+        db.add(
+            TaskExecutionCommand(
+                task_id=TASK_ID,
+                actor_user_id=task.user_id,
+                command_id=auto_command_id,
+                kind="resume",
+                payload={"type": "resume_task", "auto_resume": payload},
+                status="completed",
+                result={"resume_outcome": "scheduled"},
+            )
+        )
+        db.add(
+            TaskAutoRecovery(
+                task_id=TASK_ID,
+                run_id=run_id,
+                reason="lease_expired",
+                state=TaskAutoRecoveryState.DISPATCHED.value,
+                paused_state_version=1,
+                interrupted_at=now - timedelta(seconds=5),
+                episode_started_at=now - timedelta(seconds=5),
+                no_progress_resumes=0,
+                total_resumes=1,
+                next_attempt_at=now - timedelta(seconds=1),
+                last_command_id=row_command_id,
+            )
+        )
+        db.commit()
+
+    with get_session_local()() as db:
+        seeded_row = db.get(TaskAutoRecovery, TASK_ID)
+        assert seeded_row is not None
+        seeded_next_attempt_at = seeded_row.next_attempt_at
+
+    evidence: dict[str, Any] = {}
+    if case == "own_retry":
+        earlier_snapshot = await task_execution_controller.transition(
+            TASK_ID,
+            TaskControlState.RESUME_REQUESTED,
+            expected_run_id=run_id,
+            expected_state_version=1,
+        )
+        assert earlier_snapshot.state_version == 2
+        resume_snapshot = await task_execution_controller.transition(
+            TASK_ID,
+            TaskControlState.RESUME_REQUESTED,
+            expected_run_id=run_id,
+            expected_state_version=earlier_snapshot.state_version,
+        )
+    else:
+        resume_snapshot = await task_execution_controller.transition(
+            TASK_ID,
+            TaskControlState.RESUME_REQUESTED,
+            expected_run_id=run_id,
+            expected_state_version=1,
+        )
+    claim_version = 3 if case == "own_retry" else 2
+    with get_session_local()() as db:
+        task = db.get(Task, TASK_ID)
+        assert task is not None
+        assert task.status == TaskStatus.PAUSED
+        assert task.control_state == TaskControlState.RESUME_REQUESTED.value
+        assert task.state_version == claim_version
+        assert task.runner_id is None
+        assert task.lease_attempt_id is None
+        evidence["after_transition"] = (
+            task.status.value,
+            task.control_state,
+            task.state_version,
+            task.runner_id,
+            task.lease_attempt_id,
+        )
+
+    actual_runner_id: str | None = None
+    actual_lease_attempt_id: str | None = None
+    auto_resume_enabled = True
+
+    async def configure(agent: Any, task_id: int, mode: Any) -> None:
+        nonlocal actual_runner_id, actual_lease_attempt_id, auto_resume_enabled
+        with get_session_local()() as db:
+            task = db.get(Task, TASK_ID)
+            assert task is not None
+            assert task.run_id == run_id
+            assert task.status == TaskStatus.RUNNING
+            assert task.control_state == "running"
+            assert task.state_version == resume_snapshot.state_version + 1
+            assert task.runner_id is not None
+            assert task.lease_attempt_id is not None
+            actual_runner_id = task.runner_id
+            actual_lease_attempt_id = task.lease_attempt_id
+            evidence["during_configure"] = (
+                task.status.value,
+                task.control_state,
+                task.state_version,
+                task.runner_id,
+                task.lease_attempt_id,
+            )
+            if case == "manual_intervention":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-intervention",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="pending",
+                    )
+                )
+            elif case == "manual_processing":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-processing",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="processing",
+                    )
+                )
+            elif case == "manual_noop":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-noop",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "already_in_progress"},
+                    )
+                )
+            elif case == "manual_failed_noop":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-failed-noop",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="failed",
+                        result=None,
+                    )
+                )
+            elif case == "manual_completed_other":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-completed-other",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "scheduled"},
+                    )
+                )
+            elif case == "noop_then_cancel":
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-noop-before-cancel",
+                        kind="resume",
+                        payload={"type": "resume_task"},
+                        status="completed",
+                        result={"resume_outcome": "already_in_progress"},
+                    )
+                )
+                db.flush()
+                db.add(
+                    TaskExecutionCommand(
+                        task_id=TASK_ID,
+                        actor_user_id=task.user_id,
+                        command_id="manual-cancel-after-noop",
+                        kind="cancel",
+                        payload={"type": "cancel_task"},
+                        status="pending",
+                    )
+                )
+            if case.startswith("manual_") or case == "noop_then_cancel":
+                db.commit()
+        if case == "runtime":
+            raise RuntimeError("unknown configure failure")
+        if case == "checkpoint_db":
+            return
+        if case == "timeout":
+            raise SATimeoutError("pool timeout")
+        if case == "switch_disabled":
+            auto_resume_enabled = False
+        cause = ConnectionRefusedError("connection refused")
+        raise OperationalError("SELECT 1", {}, cause) from cause
+
+    manager = AgentServiceManager()
+    agent_service = MagicMock()
+    agent_service.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent_service.resume_execution_by_id = AsyncMock()
+    if case == "checkpoint_db":
+
+        async def _raise_checkpoint_unavailable(*args: Any, **kwargs: Any) -> Any:
+            try:
+                raise OperationalError(
+                    "SELECT 1", {}, ConnectionRefusedError("connection refused")
+                )
+            except OperationalError as cause:
+                raise CheckpointUnavailableError("checkpoint unavailable") from cause
+
+        agent_service.resume_execution_by_id.side_effect = _raise_checkpoint_unavailable
+    events: list[dict[str, Any]] = []
+    original_execute = task_execution_service.execute_resume_background
+
+    async def execute_with_carrier(**kwargs: Any) -> Any:
+        return await original_execute(
+            auto_resume_command_id=forwarded_command_id,
+            auto_resume_payload=payload,
+            auto_resume_transition_version=resume_snapshot.state_version,
+            expected_run_id=resume_snapshot.run_id,
+            **kwargs,
+        )
+
+    async def run_case() -> None:
+        await _run_unpreacquired_actor_resume(
+            agent_service, configure, use_real_acquire=True, event_sink=events
+        )
+        if case == "checkpoint_db":
+            agent_service.resume_execution_by_id.assert_awaited_once()
+        else:
+            agent_service.resume_execution_by_id.assert_not_awaited()
+
+    original_refence = task_auto_resume._refence_rolled_back_claim_no_commit
+
+    def refence_with_failure(*args: Any, **kwargs: Any) -> Any:
+        result = original_refence(*args, **kwargs)
+        if case == "refence_failed":
+            raise RuntimeError("secondary write failed")
+        return result
+
+    with (
+        patch.object(agent_runtime_service, "get_agent_manager", lambda: manager),
+        patch.object(
+            task_auto_resume,
+            "get_task_auto_resume_enabled",
+            side_effect=lambda: auto_resume_enabled,
+        ),
+        patch.object(
+            task_execution_service,
+            "execute_resume_background",
+            new=execute_with_carrier,
+        ),
+        patch.object(
+            task_auto_resume,
+            "_refence_rolled_back_claim_no_commit",
+            side_effect=refence_with_failure,
+        ) as refence_mock,
+    ):
+        if case == "exhausted":
+            with patch(
+                "xagent.web.services.task_auto_recovery_policy."
+                "get_task_auto_resume_max_total_per_run",
+                return_value=1,
+            ):
+                await run_case()
+        else:
+            await run_case()
+
+    if case == "refence_failed":
+        refence_mock.assert_called_once()
+
+    expected_reschedule_cases = {
+        "operational",
+        "own_retry",
+        "checkpoint_db",
+        "manual_noop",
+        "manual_failed_noop",
+    }
+    if case in expected_reschedule_cases:
+        tick_report = task_auto_resume.AutoResumeTickReport()
+        task_auto_resume.housekeep_dispatched(now, tick_report, limit=10)
+        assert tick_report.confirmed == 0
+
+    with get_session_local()() as db:
+        task = db.get(Task, TASK_ID)
+        row = db.get(TaskAutoRecovery, TASK_ID)
+        command = (
+            db.query(TaskExecutionCommand).filter_by(command_id=auto_command_id).one()
+        )
+        assert task is not None and row is not None, evidence
+        assert task.run_id == run_id, evidence
+        assert command.result == {"resume_outcome": "scheduled"}, evidence
+        assert command.status == "completed", evidence
+        assert actual_runner_id is not None and actual_lease_attempt_id is not None, (
+            evidence
+        )
+        if case in expected_reschedule_cases:
+            expected_version = 5 if case == "own_retry" else 4
+            assert row.state == TaskAutoRecoveryState.SCHEDULED.value, evidence
+            assert row.paused_state_version == expected_version, evidence
+            assert row.next_attempt_at is not None, evidence
+            assert row.next_attempt_at > seeded_next_attempt_at, evidence
+            deadline = row.next_attempt_at
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=UTC)
+            assert deadline > now, evidence
+            assert row.total_resumes == 1, evidence
+            assert task.status == TaskStatus.PAUSED, evidence
+            assert task.control_state == "paused", evidence
+            assert task.state_version == expected_version, evidence
+            assert row.paused_state_version == task.state_version, evidence
+            assert task.runner_id is None, evidence
+            assert task.lease_attempt_id is None, evidence
+        elif case in {"switch_disabled", "exhausted"}:
+            expected_state = (
+                TaskAutoRecoveryState.MANUAL.value
+                if case == "switch_disabled"
+                else TaskAutoRecoveryState.EXHAUSTED.value
+            )
+            assert row.state == expected_state, evidence
+            if case == "switch_disabled":
+                assert (
+                    row.state_detail == task_auto_resume.AUTO_RESUME_DISABLED_DETAIL
+                ), evidence
+            assert row.paused_state_version == 4, evidence
+            assert row.next_attempt_at is None, evidence
+            assert row.total_resumes == 1, evidence
+            assert row.no_progress_resumes == 0, evidence
+            assert task.status == TaskStatus.PAUSED, evidence
+            assert task.control_state == "paused", evidence
+            assert task.state_version == 4, evidence
+            assert task.runner_id is None, evidence
+            assert task.lease_attempt_id is None, evidence
+        else:
+            assert row.state == TaskAutoRecoveryState.DISPATCHED.value, evidence
+            assert row.paused_state_version == 1, evidence
+            assert row.total_resumes == 1, evidence
+            assert row.next_attempt_at is not None, evidence
+            assert row.next_attempt_at == seeded_next_attempt_at, evidence
+            if case == "timeout":
+                assert task.status == TaskStatus.RUNNING, evidence
+                assert task.control_state == "running", evidence
+                assert task.state_version == 3, evidence
+                assert task.runner_id == actual_runner_id, evidence
+                assert task.lease_attempt_id == actual_lease_attempt_id, evidence
+            else:
+                assert task.status == TaskStatus.PAUSED, evidence
+                assert task.control_state == "paused", evidence
+                assert task.state_version == 4, evidence
+                assert task.runner_id is None, evidence
+                assert task.lease_attempt_id is None, evidence
+
+    notices = [event for event in events if event.get("type") == "task_recovery_update"]
+    paused_events = [event for event in events if event.get("type") == "task_paused"]
+    if case in (expected_reschedule_cases | {"switch_disabled", "exhausted"}):
+        assert paused_events and len(notices) == 1, events
+        pause = paused_events[-1]
+        notice = notices[0]
+        assert events.index(pause) < events.index(notice), events
+        expected_version = 5 if case == "own_retry" else 4
+        assert pause["run_id"] == run_id, pause
+        assert pause["state_version"] == expected_version, pause
+        assert notice["task_id"] == TASK_ID, notice
+        assert notice["run_id"] == run_id, notice
+        assert notice["state_version"] == expected_version, notice
+        auto_resume = notice["auto_resume"]
+        if case in expected_reschedule_cases:
+            assert auto_resume["status"] == "scheduled", notice
+            assert auto_resume["stop_reason"] is None, notice
+        elif case == "switch_disabled":
+            assert auto_resume["status"] == "stopped", notice
+            assert auto_resume["stop_reason"] == "disabled", notice
+        else:
+            assert auto_resume["status"] == "stopped", notice
+            assert auto_resume["stop_reason"] == "limit_reached", notice
+    else:
+        assert notices == [], events
 
 
 @pytest.mark.asyncio

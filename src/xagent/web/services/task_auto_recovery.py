@@ -794,13 +794,23 @@ def auto_resume_schedulable(kind: str | None) -> bool:
 
 
 def _user_command_since_dispatch(
-    db: Session, task_id: int, last_command_id: str | None
+    db: Session,
+    task_id: int,
+    last_command_id: str | None,
+    *,
+    allow_restored_noop_resume: bool = False,
 ) -> bool:
     """Whether a command other than the sweeper's reached the task after it.
 
     Commands are ordered by id per task. A dispatch command that is gone
     (deleted with nothing after it, or never staged) leaves the comparison
     NULL, which reads as no intervention.
+
+    ``allow_restored_noop_resume`` is only for the post-release actor rollback
+    re-fence, where the caller has already proved the exact restored state.
+    It ignores only later manual RESUME commands that are completed as
+    ``already_in_progress`` or terminally failed without a transition/success
+    signal. All other later commands still veto.
     """
 
     if last_command_id is None:
@@ -817,35 +827,57 @@ def _user_command_since_dispatch(
         )
         .scalar_subquery()
     )
-    later = db.execute(
-        select(TaskExecutionCommand.id)
-        .where(
-            TaskExecutionCommand.task_id == task_id,
-            TaskExecutionCommand.id > dispatched_id,
-            ~and_(
-                TaskExecutionCommand.kind == "resume",
-                # Exact, case-sensitive prefix, as ``_normalize_command_id``
-                # checks it: ``startswith`` compiles to LIKE, which ignores
-                # ASCII case on SQLite, so a person's ``AUTO-RESUME:...``
-                # RESUME would pass for the sweeper's.
-                func.substr(
-                    TaskExecutionCommand.command_id,
-                    1,
-                    len(AUTO_RESUME_COMMAND_PREFIX),
-                )
-                == AUTO_RESUME_COMMAND_PREFIX,
+    filters = (
+        TaskExecutionCommand.task_id == task_id,
+        TaskExecutionCommand.id > dispatched_id,
+        ~and_(
+            TaskExecutionCommand.kind == "resume",
+            # Exact, case-sensitive prefix, as ``_normalize_command_id``
+            # checks it: ``startswith`` compiles to LIKE, which ignores
+            # ASCII case on SQLite, so a person's ``AUTO-RESUME:...``
+            # RESUME would pass for the sweeper's.
+            func.substr(
+                TaskExecutionCommand.command_id,
+                1,
+                len(AUTO_RESUME_COMMAND_PREFIX),
+            )
+            == AUTO_RESUME_COMMAND_PREFIX,
+        ),
+        # A release hand-over's pause is the platform's, not a person's.
+        ~and_(
+            TaskExecutionCommand.kind == "pause",
+            command_id_has_prefix(
+                TaskExecutionCommand.command_id, HANDOVER_COMMAND_PREFIX
             ),
-            # A release hand-over's pause is the platform's, not a person's.
-            ~and_(
-                TaskExecutionCommand.kind == "pause",
-                command_id_has_prefix(
-                    TaskExecutionCommand.command_id, HANDOVER_COMMAND_PREFIX
-                ),
-            ),
-        )
-        .limit(1)
-    ).first()
-    return later is not None
+        ),
+    )
+
+    if not allow_restored_noop_resume:
+        later = db.execute(
+            select(TaskExecutionCommand.id).where(*filters).limit(1)
+        ).first()
+        return later is not None
+
+    for kind, status, result in db.execute(
+        select(
+            TaskExecutionCommand.kind,
+            TaskExecutionCommand.status,
+            TaskExecutionCommand.result,
+        ).where(*filters)
+    ):
+        if kind == "resume" and status == "completed":
+            if (
+                isinstance(result, dict)
+                and result.get("resume_outcome") == "already_in_progress"
+            ):
+                continue
+            return True
+        if kind == "resume" and status == "failed":
+            if result is None or result == {}:
+                continue
+            return True
+        return True
+    return False
 
 
 def current_auto_recovery_view(db: Session, task: Task) -> dict[str, Any] | None:

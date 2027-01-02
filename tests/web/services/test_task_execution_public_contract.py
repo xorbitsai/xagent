@@ -126,6 +126,9 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # writes nothing and reports it, for the reply-resume caller.
     ("run_mismatch_out", None),
     ("actor_resume_attempt_scope", None),
+    ("auto_resume_command_id", None),
+    ("auto_resume_payload", None),
+    ("auto_resume_transition_version", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

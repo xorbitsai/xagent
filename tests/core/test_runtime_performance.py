@@ -35,10 +35,11 @@ from xagent.core.runtime_performance import (
     ],
 )
 def test_invalid_endpoint_disables_telemetry(monkeypatch, caplog, endpoint):
+    monkeypatch.setattr(runtime_metrics, "get_otel_traces_endpoint", lambda: None)
     monkeypatch.setenv("XAGENT_RUNTIME_TELEMETRY_ENABLED", "true")
     monkeypatch.setenv("XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", endpoint)
     assert runtime_metrics.initialize_runtime_performance_telemetry() is False
-    assert "runtime telemetry is disabled" in caplog.text
+    assert "Invalid OTLP metrics endpoint" in caplog.text
     assert endpoint not in caplog.text
 
 
@@ -222,6 +223,7 @@ def test_otlp_http_exporter_posts_metrics_to_configured_collector(
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     endpoint = f"http://127.0.0.1:{server.server_port}/v1/metrics"
+    monkeypatch.setattr(runtime_metrics, "get_otel_traces_endpoint", lambda: None)
     monkeypatch.setattr(
         runtime_metrics,
         "get_runtime_telemetry_enabled",
@@ -446,6 +448,7 @@ async def test_agent_cache_metrics_and_trace_survive_log_opt_out(
             expected_wait_ms=100,
             wait_window_ms=(0, 30000),
         )
+        await rt.run_tool_call(lambda: asyncio.sleep(0))
         await rt.run_llm_call(Model())
         diag.cache_hint("active", "via_chat", None)
         diag.cache_hint("waiting", "error", 502, 25)
@@ -457,7 +460,9 @@ async def test_agent_cache_metrics_and_trace_survive_log_opt_out(
     assert trace.get_current_span() is original
     spans = {s.name: s for s in exporter.get_finished_spans()}
     run = spans["xagent.run"]
-    assert run.attributes.get("xagent.run_id") == run_id
+    assert ("xagent.run_id" in run.attributes) is log
+    if log:
+        assert run_id and run.attributes["xagent.run_id"] == run_id
     llm = spans["xagent.llm"]
     assert spans["xagent.tool"].parent == llm.parent == run.context
     assert parents == [
@@ -466,11 +471,47 @@ async def test_agent_cache_metrics_and_trace_survive_log_opt_out(
     assert "private" not in str([s.attributes for s in spans.values()])
     metrics = _metrics(reader)
     returns = metrics["xagent.cache.tool.returns"].data.data_points
-    assert [(p.attributes["outcome"], p.value) for p in returns] == [("within", 1)]
+    assert len(returns) == 2
+    for outcome in ("within", "unscored"):
+        assert [p.value for p in returns if p.attributes == {"outcome": outcome}] == [1]
     attempts = metrics["xagent.cache.hint.attempts"].data.data_points
-    assert {p.attributes["outcome"]: p.value for p in attempts} == {
-        "accepted": 1,
-        "error": 1,
-    }
     durations = metrics["xagent.cache.hint.duration"].data.data_points
-    assert sum(p.sum for p in durations) == 35
+    assert len(attempts) == len(durations) == 2
+    for state, outcome, elapsed in (
+        ("waiting", "error", 25),
+        ("finished", "accepted", 10),
+    ):
+        labels = {"state": state, "outcome": outcome}
+        assert [p.value for p in attempts if p.attributes == labels] == [1]
+        assert [(p.count, p.sum) for p in durations if p.attributes == labels] == [
+            (1, elapsed)
+        ]
+    assert "private" not in str(metrics)
+
+
+def test_trace_shutdown_is_bounded_and_warns(monkeypatch, caplog):
+    provider = MagicMock()
+    monkeypatch.setattr(runtime_metrics, "_trace_provider", provider)
+    monkeypatch.setattr(runtime_metrics, "_SHUTDOWN_TIMEOUT_MILLISECONDS", 10)
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_shutdown():
+        release.wait(2)
+        finished.set()
+
+    provider.shutdown.side_effect = slow_shutdown
+    try:
+        runtime_metrics.shutdown_runtime_performance_telemetry()
+        assert "Timed out shutting down agent trace export" in caplog.text
+        assert not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(2)
+
+    monkeypatch.setattr(runtime_metrics, "_trace_provider", provider)
+    provider.shutdown.side_effect = RuntimeError("secret")
+    monkeypatch.setattr(runtime_metrics, "_SHUTDOWN_TIMEOUT_MILLISECONDS", 1000)
+    runtime_metrics.shutdown_runtime_performance_telemetry()
+    assert "Could not shut down agent trace export" in caplog.text
+    assert "secret" not in caplog.text

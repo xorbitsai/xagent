@@ -174,7 +174,7 @@ async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
     from unittest.mock import AsyncMock
 
     from scripts.benchmarks.agent_inference_report import reports
-    from xagent.core.model.chat import xinference_compat
+    from xagent.core.model.chat import cache_lifecycle, xinference_compat
     from xagent.core.model.chat.basic.xinference import XinferenceLLM
 
     monkeypatch.setattr(xinference_compat, "_hosts", {"https://private.example/v1"})
@@ -182,11 +182,23 @@ async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
     caplog.set_level(logging.INFO, logger=diag.__name__)
     token = diag.start_run()
     session = PatternRuntime()._cache_session
+    now = 0
+    monkeypatch.setattr(cache_lifecycle, "monotonic_ns", lambda: now * 1_000_000)
     error = RuntimeError("private body")
     error.status = 502
     llm = XinferenceLLM("model", base_url="https://private.example")
     llm._supports_cache_lifecycle = True
-    post = AsyncMock(side_effect=[False, True, None, error, TimeoutError()])
+    responses = iter([False, True, None, error, TimeoutError()])
+
+    async def reply(*args, **kwargs):
+        nonlocal now
+        now += 7
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    post = AsyncMock(side_effect=reply)
     llm._client = SimpleNamespace(base_url=llm.base_url, update_cache_session=post)
     key, notify = llm._cache_provider, llm._update_cache_session
     tag = session.register(key, notify)
@@ -224,7 +236,7 @@ async def test_cache_hint_report_separates_rejected_windows_from_http_failures(
     }
     assert report["cache_hint_http_errors"] == {"502": 1}
     assert report["cache_hint_timed_attempts"] == post.await_count == 5
-    assert report["cache_hint_total_ms"] >= 0
+    assert report["cache_hint_total_ms"] == 35
     assert report["tool_within_window_percent"] is None
 
 
@@ -261,6 +273,9 @@ async def test_tool_observations_score_only_completed_live_windows(monkeypatch, 
         diag.finish_run(token)
     (report,) = reports(caplog.messages)
     assert report["tool_wait_windows"] == {"early": 1, "within": 2, "late": 1}
+    assert (
+        report["tool_wait_unscored"] == 3
+    )  # Point estimate and both overlapping calls.
     assert report["tool_within_window_percent"] == 50
     assert [t["wait_error_ms"] for t in report["tools"] if "wait_error_ms" in t] == [
         -201,
@@ -268,3 +283,36 @@ async def test_tool_observations_score_only_completed_live_windows(monkeypatch, 
         200,
         201,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["interrupt", "stop", "caller", "tool"])
+async def test_stopped_tool_return_is_not_scored(monkeypatch, caplog, guard):
+    from xagent.core.agent import runtime
+
+    rt = PatternRuntime()
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+
+    async def tool():
+        if guard == "interrupt":
+            rt._interrupt_requested = True
+        elif guard == "stop":
+            monkeypatch.setattr(runtime, "stop_requested", lambda: True)
+        elif guard == "caller":
+            monkeypatch.setattr(rt, "_caller_cancelled", lambda: True)
+        else:
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+        return {"success": True}
+
+    token = diag.start_run()
+    try:
+        await rt.run_tool_call(tool, expected_wait_ms=100, wait_window_ms=(0, 200))
+    finally:
+        diag.finish_run(token)
+    (row,) = [x for x in records(caplog) if x["stage"] == "tool"]
+    assert "wait_window" not in row and "wait_error_ms" not in row

@@ -119,7 +119,7 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
                 duration = row.get("duration_ms")
                 continue
             if row["stage"] == "tool":
-                if row.get("wait_window") in ("early", "within", "late"):
+                if row.get("wait_window") in ("early", "within", "late", "unscored"):
                     windows[row["wait_window"]] += 1
                 tools.append(
                     {
@@ -195,6 +195,7 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
                     resume_measured += 1
                     resume_known += prompt
                     resume_hits += cached
+        unscored = windows.pop("unscored", 0)
         yield {
             "run_id": run_id,
             "duration_ms": duration,
@@ -204,6 +205,7 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
             "cache_hint_timed_attempts": len(hint_times),
             "cache_hint_total_ms": round(sum(hint_times), 3) if hint_times else None,
             "tool_wait_windows": dict(windows),
+            "tool_wait_unscored": unscored,
             "tool_within_window_percent": percent(
                 windows["within"], sum(windows.values())
             ),

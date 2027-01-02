@@ -31,9 +31,8 @@ def start_process_runtime_telemetry(
     ``websocket_connections`` is given only by a process that serves task
     WebSockets; a worker serves none and registers no connection gauge.
 
-    Returns the lag sampler, or ``None`` when telemetry is disabled or could
-    not start. Never raises: telemetry is observational and must not block a
-    process from starting.
+    The lag sampler indicates metrics readiness. With traces alone this
+    returns ``None`` and the caller still shuts down tracing on exit.
     """
 
     try:
@@ -69,7 +68,7 @@ def start_process_runtime_telemetry(
 
 
 async def stop_process_runtime_telemetry(task: asyncio.Task[None] | None) -> None:
-    """Stop the lag sampler, then flush and shut down metric export."""
+    """Stop the lag sampler, then flush and shut down both signals."""
 
     await stop_event_loop_lag_monitor(task)
     await asyncio.to_thread(shutdown_runtime_performance_telemetry)

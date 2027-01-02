@@ -107,11 +107,12 @@ after a task is set aside counts again. Both are 0 when
 task commands. The line is not logged when `XAGENT_LOG_LEVEL` is
 above `INFO`.
 
-Runtime metrics (OpenTelemetry, OTLP/HTTP) are separate from this line and off
-unless configured (`XAGENT_RUNTIME_TELEMETRY_ENABLED` or an OTLP metrics
-endpoint; see `example.env`). Configure them on worker processes as well as web
-processes: in a split deployment, execution-side metrics such as trace writes
-and event write retries are recorded by the workers, where tasks run.
+Runtime metrics and agent traces start independently when their OTLP/HTTP
+endpoints are configured. `OTEL_EXPORTER_OTLP_ENDPOINT` enables both.
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` alone leaves metrics off.
+`XAGENT_RUNTIME_TELEMETRY_ENABLED=false` disables both (see `example.env`).
+Configure web and worker processes. Workers record execution-side metrics
+such as trace writes and event write retries.
 
 `XAGENT_DISPATCHER_FAIR_SHARE` is off by default, and with it off the dispatcher
 selects commands exactly as before. With it on, a process that has room for a new

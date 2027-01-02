@@ -56,12 +56,20 @@ and engine timings are inside the LLM interval.
   update does not establish a cache hit.
   `cache_hint_timed_attempts` and `cache_hint_total_ms` measure background
   callback attempts and their cumulative elapsed time, excluding `via_chat`,
-  cooldown and backoff. Attempts can overlap the run.
+  cooldown and backoff. Attempts can overlap the run. Native callbacks
+  report success and failure. Legacy OpenAI-compatible callbacks return
+  no acknowledgement on success, so only their exceptions are timed.
+  Compute error rates only for traffic with complete reporting.
 - `tool_wait_windows` and `tool_within_window_percent` score successful
-  tool returns against the final local window, even if no update was
-  acknowledged. `tools[].wait_error_ms` is signed relative to the expected
-  return. Positive values mean later than expected. Withdrawn windows,
-  point estimates without a window and user pauses are excluded.
+  asynchronous tool returns with a live local window, even if no update
+  was acknowledged. `tools[].wait_error_ms` measures actual minus expected
+  return time, including time elapsed before refinement.
+  `tool_wait_unscored` counts successful returns without a usable window.
+  These include point-only or withdrawn estimates and overlapping calls.
+  Only the last parallel tool can qualify, and it may finish before
+  refinement, outlast the window before refinement or lack a trusted
+  provider. Check coverage before comparing percentages. Errors, pauses
+  for user input and cancelled or interrupted calls are excluded.
 - `cache_resumes` counts chats linked by Xinference to an adjacent waiting
   revision. The server compares chat arrival with its retention window
   (early, within, late or untimed). Separate active updates, missing
@@ -120,20 +128,25 @@ For the Xagent web or execution worker, set `OTEL_EXPORTER_OTLP_ENDPOINT`
 to the OTLP/HTTP collector base URL. The standard signal-specific
 `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
 can also be set independently. A metrics-only URL enables only metrics.
-`XAGENT_RUNTIME_TELEMETRY_ENABLED=false` disables both exports.
+`XAGENT_RUNTIME_TELEMETRY_ENABLED=false` disables both exports. A traces-only
+worker logs `Agent trace OTLP export is enabled` and retains the warning
+for unobserved V2 execution events when applicable.
+Xagent sets `service.instance.id` to `hostname:pid`. Use
+`XAGENT_OTEL_SERVICE_NAME` or `OTEL_SERVICE_NAME` for the service name.
+Use collector-side configuration to override the instance ID.
 
 Use Xinference's existing OTel setup (`xinference[otel]`,
-`XINFERENCE_ENABLE_OTEL=true`, `XINFERENCE_OTLP_BASE_ENDPOINT`). For multiple
-processes, configure distinct service instances in the collector or OTEL
-resource attributes. The local diagnostics flags only affect log output.
+`XINFERENCE_ENABLE_OTEL=true`, `XINFERENCE_OTLP_BASE_ENDPOINT`). Cache metrics
+can export with diagnostics off. Disabling Xagent diagnostics also omits
+the `xagent.run_id` and `inference_run_id` correlation fields.
 
 Use rates of counter increments over the same interval. Sum across processes
 before dividing. Leave results undefined when there is no denominator.
 
 | Measurement | OTLP instruments |
 | --- | --- |
-| Tool return inside the predicted window | `xagent.cache.tool.returns` with `outcome=within` divided by all outcomes |
-| Notification latency and errors | `xagent.cache.hint.duration` histogram in ms and `xagent.cache.hint.attempts` by `state` and `outcome`. Count `error` and `timeout` separately from a rejected hint. |
+| Tool return inside the predicted window | `xagent.cache.tool.returns` with `outcome=within` divided by the sum of `early`, `within` and `late`. Track `unscored` separately for coverage. |
+| Notification latency and errors | `xagent.cache.hint.duration` histogram in ms and `xagent.cache.hint.attempts` by `state` and `outcome`. Legacy OpenAI-compatible successes are missing. Count `error` and `timeout` separately from a rejected hint. |
 | Observed post-wait reuse | `xinference.agent.cache.cached_tokens` divided by `xinference.agent.cache.input_tokens`. Check `measured_resumes` against `resumes` under the same prefix by `window`. Only a confirmed transition with valid response usage contributes tokens. |
 | Later demand for warmed pages | `xinference.agent.cache.warmup.reread_pages` divided by `read_pages` under the same prefix. Short intervals may include demand for earlier warmups. |
 | Background work | `xinference.agent.cache.warmup.*` also exposes `attempts`, `skipped`, `errors`, `requested_pages`, `read_us` and `read_bytes`. |

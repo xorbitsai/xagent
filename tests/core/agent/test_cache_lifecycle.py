@@ -279,14 +279,18 @@ async def test_parallel_user_pause_keeps_the_last_tool_wait_untimed(
     [(50, (250, [50, 450])), (200, (100, [0, 300])), (400, (0, [0, 100])), (500, None)],
 )
 async def test_final_parallel_tool_uses_only_its_remaining_window(
-    monkeypatch, mode, elapsed, expected
+    monkeypatch, mode, elapsed, expected, caplog
 ):
+    import logging
+
+    from scripts.benchmarks.agent_inference_report import reports
     from tests.core.agent.concurrency_harness import (
         FakeTool,
         make_react,
         make_tool_call,
     )
     from xagent.core.agent import ExecutionContext
+    from xagent.core.agent import inference_diagnostics as diag
     from xagent.core.agent.pattern.auto.auto import AutoPattern, _AutoChildRuntime
     from xagent.core.agent.pattern.react import react
     from xagent.core.model.chat import cache_lifecycle as hints
@@ -317,6 +321,9 @@ async def test_final_parallel_tool_uses_only_its_remaining_window(
         FakeTool(name, concurrency_safe=True, gate=gate) for name, gate in gates.items()
     ]
     pattern.pending_tool_calls = [make_tool_call(tool.name) for tool in tools]
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+    token = diag.start_run()
     run = asyncio.create_task(
         pattern._execute_pending_tool_calls(
             context=context, tools=tools, llm=None, runtime=runtime
@@ -347,12 +354,19 @@ async def test_final_parallel_tool_uses_only_its_remaining_window(
                 }
             else:
                 assert session.revision == 1
+            now += 50
             gates["slow"].set()
             await run
+            (report,) = reports(caplog.messages)
+            assert report["tool_wait_unscored"] == (2 if expected else 3)
+            assert report["tool_wait_windows"] == ({"within": 1} if expected else {})
+            if expected:
+                assert report["tools"][-1]["wait_error_ms"] == now - 300
             assert session.phase == "active"
             assert session.revision == (3 if expected else 2)
             assert all(tool.calls == [{}] for tool in tools)
     finally:
+        diag.finish_run(token)
         run.cancel()
         await asyncio.gather(run, return_exceptions=True)
         await runtime.finish_cache_session()

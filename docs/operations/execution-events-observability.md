@@ -58,7 +58,8 @@ Metrics are exported only when export is enabled and an endpoint is resolved.
 
 | Variable | Meaning |
 | --- | --- |
-| `XAGENT_RUNTIME_TELEMETRY_ENABLED` | Explicit on/off. When unset, export is enabled automatically if any OTLP metrics endpoint below is configured. `false` is a kill switch. |
+| `XAGENT_RUNTIME_TELEMETRY_ENABLED` | When unset, each configured signal starts automatically. `false` disables both metrics and traces. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full OTLP/HTTP trace URL. Defaults to the shared `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` appended. |
 | `XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full OTLP/HTTP metrics URL, including `/v1/metrics`. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Standard fallbacks, in that order. The base endpoint gets `/v1/metrics` appended. |
 | `XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS` (fallback `OTEL_METRIC_EXPORT_INTERVAL`) | Export interval, default 10000. |
@@ -72,8 +73,9 @@ Both the web application and the worker entrypoint (`xagent.web.worker`)
 start the exporter. In a split deployment the workers record the
 execution-side counters (trace writes, write retries), so configure export on
 them, not only on web processes. Check the startup log of each process for
-`Runtime performance telemetry OTLP export is enabled`; a process that does
-not print it is not exporting.
+`Runtime performance telemetry OTLP export is enabled` to confirm metrics
+startup. `Agent trace OTLP export is enabled` confirms trace startup only.
+A traces-only process still reports missing execution event metrics.
 
 ### Per-minute `runtime diagnostics` log line
 
@@ -101,7 +103,7 @@ at the end of its per-minute `runtime diagnostics` line (`degradations=`, `-`
 when none).
 
 `execution_events_unobserved` is set at startup, in the web process and in each
-worker, when runtime telemetry export is off and either the environment variable
+worker, when runtime metrics export is off and either the environment variable
 `XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES` enables an entry or a registered
 extension sets `prefer_execution_events=True`. The owner allowlist does not
 suppress this warning. The log names each enabled entry once and marks

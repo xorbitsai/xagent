@@ -129,11 +129,8 @@ class AgentCacheSession:
         default_factory=dict, init=False, repr=False
     )
 
-    observe: Callable[[str, str, int | None], None] = field(
+    observe: Callable[[str, str, int | None, float | None], None] = field(
         default=lambda *_: None, repr=False, kw_only=True
-    )
-    observe_request: Callable[[str, str, int | None, float], None] | None = field(
-        default=None, repr=False, kw_only=True
     )
     _pending_chats: dict[_ProviderKey, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
@@ -227,6 +224,10 @@ class AgentCacheSession:
                 expected_wait_ms=max(0, expected - elapsed_ms),
                 wait_window_ms=(max(0, start - elapsed_ms), end - elapsed_ms),
             )
+            # Score against the original instant even when it has passed.
+            # _publish still clamps the remaining time to zero on the wire.
+            if self._wait_deadline_ms is not None and elapsed_ms > expected:
+                self._wait_deadline_ms -= elapsed_ms - expected
 
     async def transition(
         self,
@@ -317,17 +318,14 @@ class AgentCacheSession:
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(pending.wait(), _CHAT_GRACE)
             if self._chat_revisions[key] == update["revision"]:
-                self.observe("active", "via_chat", None)
+                self.observe("active", "via_chat", None, None)
                 return False
             if self._wake.is_set():
                 return False
 
         def observe(status: str, code: int | None = None) -> None:
-            if self.observe_request is None:
-                self.observe(update["phase"], status, code)
-            else:
-                elapsed = (monotonic_ns() - started) / 1_000_000
-                self.observe_request(update["phase"], status, code, elapsed)
+            elapsed = (monotonic_ns() - started) / 1_000_000
+            self.observe(update["phase"], status, code, elapsed)
 
         started = monotonic_ns()
         try:

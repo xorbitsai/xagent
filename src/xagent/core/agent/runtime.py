@@ -467,10 +467,7 @@ def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
 
 
 def _new_cache_session() -> AgentCacheSession:
-    return AgentCacheSession(
-        observe=inference_diagnostics.cache_hint,
-        observe_request=inference_diagnostics.cache_hint,
-    )
+    return AgentCacheSession(observe=inference_diagnostics.cache_hint)
 
 
 def _budget_cannot_help(exc: Exception) -> bool:
@@ -593,22 +590,25 @@ class PatternRuntime:
             if _tool_cache_batch.get() != session_id and not self._active_tool_tasks:
                 await self._sync_cache_phase()
 
-    def _sole_live_wait(self, task: asyncio.Future[Any]) -> bool:
+    def _tool_wait_is_live(self, task: asyncio.Future[Any]) -> bool:
         return (
-            self._active_tool_tasks == {task}
-            and not self._active_llm_tasks
-            and not self._interrupt_requested
+            not self._interrupt_requested
             and not stop_requested()
             and not self._caller_cancelled()
             and not (isinstance(task, asyncio.Task) and task.cancelling())
         )
 
+    def _sole_wait(self, task: asyncio.Future[Any]) -> bool:
+        return self._active_tool_tasks == {task} and not self._active_llm_tasks
+
     async def refine_tool_wait(
         self, task: asyncio.Task[Any], name: str, elapsed_ms: int
     ) -> None:
         """Only the final live tool of this ReAct turn can refine its wait."""
-        if _tool_cache_batch.get() == self._cache_session.id and self._sole_live_wait(
-            task
+        if (
+            _tool_cache_batch.get() == self._cache_session.id
+            and self._sole_wait(task)
+            and self._tool_wait_is_live(task)
         ):
             await self._cache_session.refine_tool_wait(name, elapsed_ms)
 
@@ -1051,12 +1051,15 @@ class PatternRuntime:
                 # A malformed tool result must never fail the call for diagnostics.
                 with suppress(Exception):
                     if (
-                        self._cache_session.has_wait_estimate
-                        and self._sole_live_wait(task)
+                        self._tool_wait_is_live(task)
                         and tool_result_succeeded(result)
                         and not tool_result_waits_for_user(result)
                     ):
-                        sample.fields.update(self._cache_session.wait_observation())
+                        # Keep returns without an eligible window visible, even
+                        # when parallel refinement was skipped or too late.
+                        sample.fields["wait_window"] = "unscored"
+                        if self._sole_wait(task):
+                            sample.fields.update(self._cache_session.wait_observation())
                 sample.finish(result)
             return result
         except asyncio.CancelledError as exc:

@@ -4129,6 +4129,12 @@ def test_otel_traces_only(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.get_otel_traces_endpoint() == "https://trace.example/path"
     assert config.get_otel_metrics_endpoint() is None
     assert config.get_runtime_telemetry_enabled() is True
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://base.example")
+    assert config.get_otel_traces_endpoint() == "https://trace.example/path"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "invalid")
+    with pytest.raises(ValueError):
+        config.get_otel_traces_endpoint()
+    assert config.get_otel_metrics_endpoint() == "https://base.example/v1/metrics"
     monkeypatch.setenv("XAGENT_RUNTIME_TELEMETRY_ENABLED", "false")
     assert config.get_runtime_telemetry_enabled() is False
 

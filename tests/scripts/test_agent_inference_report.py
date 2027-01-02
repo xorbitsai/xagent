@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from scripts.benchmarks.agent_inference_report import reports, warmup_report
 
 
@@ -144,6 +146,11 @@ def test_warmups_use_latest_valid_snapshot_per_actor():
         sample,
         dict(sample, sequence=1, reread_pages=0),
         dict(sample, sequence=3, reread_pages=3),
+        dict(sample, sequence=4, read_pages=4, read_bytes=1),
+        dict(sample, sequence=5, attempts=True, read_bytes=1),
+        dict(sample, sequence=6, read_us=-1, read_bytes=1),
+        dict(sample, sequence=7, actor_id=""),
+        dict(sample, sequence="8"),
         dict(sample, actor_id="b", reread_pages=0),
     ]
     result = warmup_report("agent_inference " + json.dumps(row) for row in rows)
@@ -151,3 +158,12 @@ def test_warmups_use_latest_valid_snapshot_per_actor():
     assert result["read_bytes"] == 8192
     assert result["reread_percent"] == 25
     assert warmup_report([])["reread_percent"] is None
+
+
+@pytest.mark.parametrize("bad", [-1, float("nan"), float("inf"), True, "5", None])
+def test_hint_duration_ignores_invalid_values_and_via_chat(bad):
+    hint = dict(stage="cache_hint", run_id="r", phase="active", status="accepted")
+    rows = [dict(hint, duration_ms=bad), dict(hint, status="via_chat", duration_ms=5)]
+    (report,) = reports("agent_inference " + json.dumps(row) for row in rows)
+    assert report["cache_hint_timed_attempts"] == 0
+    assert report["cache_hint_total_ms"] is None

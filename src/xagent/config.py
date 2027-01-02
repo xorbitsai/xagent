@@ -209,6 +209,7 @@ OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOIN
 OTEL_EXPORT_INTERVAL_MILLISECONDS = "XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS"
 OTEL_SERVICE_NAME = "XAGENT_OTEL_SERVICE_NAME"
 _STANDARD_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+_STANDARD_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _STANDARD_OTEL_EXPORTER_OTLP_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _STANDARD_OTEL_METRIC_EXPORT_INTERVAL = "OTEL_METRIC_EXPORT_INTERVAL"
 _STANDARD_OTEL_SERVICE_NAME = "OTEL_SERVICE_NAME"
@@ -998,7 +999,7 @@ def get_otel_metrics_endpoint() -> str | None:
 
 def get_otel_traces_endpoint() -> str | None:
     """Use a trace endpoint or the shared OTLP base, never a metrics URL."""
-    endpoint = _normalized_http_env_url("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    endpoint = _normalized_http_env_url(_STANDARD_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT)
     if endpoint is not None:
         return endpoint
     base = _normalized_http_env_url(_STANDARD_OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -1011,7 +1012,7 @@ def get_inference_diagnostics_enabled() -> bool:
 
 
 def get_runtime_telemetry_enabled() -> bool:
-    """Whether runtime metrics should export through OpenTelemetry.
+    """Whether to attempt runtime metrics or trace export through OpenTelemetry.
 
     An explicit XAgent flag is authoritative. Otherwise, configuring any
     supported OTLP endpoint enables export automatically.
@@ -1019,9 +1020,15 @@ def get_runtime_telemetry_enabled() -> bool:
 
     if os.getenv(RUNTIME_TELEMETRY_ENABLED) is not None:
         return _get_bool_env(RUNTIME_TELEMETRY_ENABLED, False)
-    return (
-        get_otel_metrics_endpoint() is not None
-        or get_otel_traces_endpoint() is not None
+    # Each signal validates its own URL during startup.
+    return any(
+        os.getenv(name, "").strip()
+        for name in (
+            OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+            _STANDARD_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+            _STANDARD_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            _STANDARD_OTEL_EXPORTER_OTLP_ENDPOINT,
+        )
     )
 
 

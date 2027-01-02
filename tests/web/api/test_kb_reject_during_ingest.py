@@ -58,6 +58,8 @@ def session_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[sessionmaker[Se
     KBWebRecrawlSchedule.__table__.create(engine)  # type: ignore[attr-defined]
     factory = sessionmaker(bind=engine)
     monkeypatch.setattr(kb_recrawl, "get_session_local", lambda: factory)
+    # Rename ends in a session of its own.
+    monkeypatch.setattr(kb_module, "get_session_local", lambda: factory)
     yield factory
     engine.dispose()
 

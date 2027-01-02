@@ -441,10 +441,10 @@ async def test_recheck_sees_a_job_created_before_the_row_was_deleted(SessionLoca
     add_row(SessionLocal, "kb")
     real = kb_recrawl.delete_recrawl_schedule
 
-    def scan_commits_a_round_first(collection, *, storage_user_id):
+    def scan_commits_a_round_first(db, collection, *, storage_user_id):
         # A scan created a job after the first check and before the delete.
         add_job(SessionLocal, "kb", "pending")
-        real(collection, storage_user_id=storage_user_id)
+        real(db, collection, storage_user_id=storage_user_id)
 
     db = SessionLocal()
     try:
@@ -465,8 +465,8 @@ async def test_recheck_sees_a_job_created_before_the_row_was_deleted(SessionLoca
         db.close()
     assert exc.value.status_code == 409
     mocks["hook"].assert_not_called()
-    # The known window: the row is already gone when the second check refuses.
-    assert get_row(SessionLocal, "kb") is None
+    # The refusal rolls the row's delete back with the request.
+    assert get_row(SessionLocal, "kb") is not None
 
 
 async def test_rename_removes_the_row_of_the_old_name(SessionLocal):
@@ -497,7 +497,7 @@ async def test_caller_scoped_delete_keeps_the_row(SessionLocal):
     assert get_row(SessionLocal, "kb") is not None
 
 
-async def test_hook_writes_are_rolled_back_but_schedule_removal_stays(
+async def test_failed_delete_rolls_back_hook_writes_and_schedule_removal(
     SessionLocal,
 ):
     add_row(SessionLocal, "kb")
@@ -521,6 +521,6 @@ async def test_hook_writes_are_rolled_back_but_schedule_removal_stays(
             )
     finally:
         db.close()
-    assert get_row(SessionLocal, "kb") is None
+    assert get_row(SessionLocal, "kb") is not None
     with SessionLocal() as check:
         assert check.query(BackgroundJob).count() == 0

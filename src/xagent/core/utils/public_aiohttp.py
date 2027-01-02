@@ -1,6 +1,6 @@
 """Public-only aiohttp clients for user-configured model API endpoints."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urljoin
@@ -141,6 +141,7 @@ def create_public_aiohttp_session(
     *,
     proxy_url: str | None = None,
     _policy: HttpDestinationPolicy | None = None,
+    _traceparent: Callable[[str], str | None] | None = None,
     **kwargs: Any,
 ) -> aiohttp.ClientSession:
     if proxy_url and URL(proxy_url).scheme not in {"http", "https"}:
@@ -179,6 +180,12 @@ def create_public_aiohttp_session(
             super().__init__(
                 method, url, trusted_proxy=proxy_url, _policy=_policy, **options
             )
+            # Apply to each validated request copy, never shared session
+            # headers. Recheck the destination after redirects.
+            if _traceparent is not None and method == "POST":
+                parent = _traceparent(str(url))
+                if parent:
+                    self.headers.setdefault("traceparent", parent)
 
     return aiohttp.ClientSession(
         connector=PublicTCPConnector(

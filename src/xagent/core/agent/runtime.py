@@ -945,7 +945,8 @@ class PatternRuntime:
                 sample.finish(call)
             return call
 
-        task: asyncio.Future[Any] = self._cache_session.create_task(call)
+        with sample.scope() if sample else nullcontext():
+            task: asyncio.Future[Any] = self._cache_session.create_task(call)
         self._active_llm_tasks.add(task)
         if preemptible:
             self._preemptible_llm_tasks.add(task)
@@ -1031,7 +1032,8 @@ class PatternRuntime:
                 sample.finish()
             return call
 
-        task: asyncio.Future[Any] = asyncio.ensure_future(call)
+        with sample.scope() if sample else nullcontext():
+            task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
         tool_name = tool_call.get("name") if tool_call is not None else None
         wait_cancelled = False
@@ -1351,7 +1353,8 @@ class PatternRuntime:
                 self._raise_if_live_input_pending()
             return await consume_stream()
 
-        task: asyncio.Future[Any] = self._cache_session.create_task(send_stream())
+        with sample.scope() if sample else nullcontext():
+            task: asyncio.Future[Any] = self._cache_session.create_task(send_stream())
         self._active_llm_tasks.add(task)
         if preemptible:
             self._preemptible_llm_tasks.add(task)

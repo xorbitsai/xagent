@@ -1,4 +1,4 @@
-"""OpenTelemetry metrics for runtime performance hot paths.
+"""OpenTelemetry metrics for runtime performance and private agent tracing.
 
 The module owns a private ``MeterProvider`` when OTLP export is enabled.  With
 no exporter configured it keeps a no-op meter, so instrumentation remains safe
@@ -28,11 +28,14 @@ from opentelemetry.sdk.metrics.view import (
     View,
 )
 from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import Tracer
 
 from ..config import (
     get_otel_export_interval_milliseconds,
     get_otel_metrics_endpoint,
     get_otel_service_name,
+    get_otel_traces_endpoint,
     get_runtime_telemetry_enabled,
 )
 
@@ -125,6 +128,7 @@ _ROW_BUCKETS = (
 
 _DURATION_METRICS = frozenset(
     {
+        "xagent.cache.hint.duration",
         "xagent.auth.login.password_verify.duration",
         "xagent.auth.login.token_creation.duration",
         "xagent.auth.login.total.duration",
@@ -351,10 +355,35 @@ def _histogram_views() -> list[View]:
 runtime_performance = RuntimePerformanceTelemetry()
 _provider_lock = threading.Lock()
 _meter_provider: MeterProvider | None = None
+_trace_provider: TracerProvider | None = None
+
+
+def agent_tracer() -> Tracer | None:
+    provider = _trace_provider
+    return provider.get_tracer("xagent.agent") if provider else None
+
+
+def _start_tracing(resource: Resource) -> None:
+    global _trace_provider
+    try:
+        endpoint = get_otel_traces_endpoint()
+        if not endpoint or _trace_provider is not None:
+            return
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter,
+        )
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        processor = BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint))
+        provider = TracerProvider(resource=resource, shutdown_on_exit=False)
+        provider.add_span_processor(processor)
+        _trace_provider = provider
+    except Exception:
+        logger.warning("Could not start agent trace export")
 
 
 def initialize_runtime_performance_telemetry() -> bool:
-    """Configure OTLP/HTTP metrics export when explicitly enabled."""
+    """Configure OTLP/HTTP export for the configured signals."""
 
     global _meter_provider
     try:
@@ -365,15 +394,23 @@ def initialize_runtime_performance_telemetry() -> bool:
         # Do not echo an endpoint that may contain credentials or query data.
         logger.warning("Invalid OTLP metrics endpoint; runtime telemetry is disabled")
         return False
-    if endpoint is None:
-        logger.warning(
-            "Runtime telemetry is enabled but no OTLP metrics endpoint is configured"
-        )
-        return False
-
     with _provider_lock:
         if _meter_provider is not None:
             return True
+
+        resource = Resource.create(
+            {
+                SERVICE_NAME: get_otel_service_name(),
+                SERVICE_INSTANCE_ID: f"{socket.gethostname()}:{os.getpid()}",
+            }
+        )
+        _start_tracing(resource)
+        if endpoint is None:
+            if _trace_provider is None:
+                logger.warning(
+                    "Runtime telemetry is enabled but no OTLP endpoint is configured"
+                )
+            return _trace_provider is not None
 
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
             OTLPMetricExporter,
@@ -383,12 +420,6 @@ def initialize_runtime_performance_telemetry() -> bool:
         reader = PeriodicExportingMetricReader(
             exporter,
             export_interval_millis=get_otel_export_interval_milliseconds(),
-        )
-        resource = Resource.create(
-            {
-                SERVICE_NAME: get_otel_service_name(),
-                SERVICE_INSTANCE_ID: f"{socket.gethostname()}:{os.getpid()}",
-            }
         )
         provider = MeterProvider(
             metric_readers=[reader],
@@ -405,11 +436,15 @@ def initialize_runtime_performance_telemetry() -> bool:
 def shutdown_runtime_performance_telemetry() -> None:
     """Flush and stop the owned provider without affecting application shutdown."""
 
-    global _meter_provider
+    global _meter_provider, _trace_provider
     with _provider_lock:
+        tracing, _trace_provider = _trace_provider, None
         provider = _meter_provider
         _meter_provider = None
         runtime_performance.disable()
+    if tracing is not None:
+        with suppress(Exception):
+            tracing.shutdown()
     if provider is None:
         return
     try:

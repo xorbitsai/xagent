@@ -113,3 +113,35 @@ tracks up to 4096 pages and credits only the last warmup once per page.
 Pending reads and tracking evictions can lower this share. Other sessions
 can use a shared page. A later read may still require disk access, so use
 engine token counts to measure actual prompt reuse.
+
+## Monitor agent cache outcomes with OpenTelemetry
+
+For the Xagent web or execution worker, set `OTEL_EXPORTER_OTLP_ENDPOINT`
+to the OTLP/HTTP collector base URL. The standard signal-specific
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+can also be set independently. A metrics-only URL enables only metrics.
+`XAGENT_RUNTIME_TELEMETRY_ENABLED=false` disables both exports.
+
+Use Xinference's existing OTel setup (`xinference[otel]`,
+`XINFERENCE_ENABLE_OTEL=true`, `XINFERENCE_OTLP_BASE_ENDPOINT`). For multiple
+processes, configure distinct service instances in the collector or OTEL
+resource attributes. The local diagnostics flags only affect log output.
+
+Use rates of counter increments over the same interval. Sum across processes
+before dividing. Leave results undefined when there is no denominator.
+
+| Measurement | OTLP instruments |
+| --- | --- |
+| Tool return inside the predicted window | `xagent.cache.tool.returns` with `outcome=within` divided by all outcomes |
+| Notification latency and errors | `xagent.cache.hint.duration` histogram in ms and `xagent.cache.hint.attempts` by `state` and `outcome`. Count `error` and `timeout` separately from a rejected hint. |
+| Observed post-wait reuse | `xinference.agent.cache.cached_tokens` divided by `xinference.agent.cache.input_tokens`. Check `measured_resumes` against `resumes` under the same prefix by `window`. Only a confirmed transition with valid response usage contributes tokens. |
+| Later demand for warmed pages | `xinference.agent.cache.warmup.reread_pages` divided by `read_pages` under the same prefix. Short intervals may include demand for earlier warmups. |
+| Background work | `xinference.agent.cache.warmup.*` also exposes `attempts`, `skipped`, `errors`, `requested_pages`, `read_us` and `read_bytes`. |
+
+Search for `xagent.run` spans and their `xagent.tool` and `xagent.llm` children.
+When local diagnostics are enabled, match the span's random `xagent.run_id`
+to the report's `run_id` or the LLM start event's `inference_run_id`.
+Native chat calls to approved cache-lifecycle API roots propagate only the
+W3C `traceparent` header. A proxy must forward that header for the sampled
+Xinference HTTP span to share the trace. The existing Xinference sampler
+still applies. No prompt text, tool arguments or task identifiers are added.

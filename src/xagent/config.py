@@ -996,6 +996,15 @@ def get_otel_metrics_endpoint() -> str | None:
     return f"{base_endpoint}/v1/metrics"
 
 
+def get_otel_traces_endpoint() -> str | None:
+    """Use a trace endpoint or the shared OTLP base, never a metrics URL."""
+    endpoint = _normalized_http_env_url("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    if endpoint is not None:
+        return endpoint
+    base = _normalized_http_env_url(_STANDARD_OTEL_EXPORTER_OTLP_ENDPOINT)
+    return f"{base}/v1/traces" if base else None
+
+
 def get_inference_diagnostics_enabled() -> bool:
     """Emit content-free Agent and inference timing records in local logs."""
     return _get_bool_env(INFERENCE_DIAGNOSTICS, True)
@@ -1010,7 +1019,10 @@ def get_runtime_telemetry_enabled() -> bool:
 
     if os.getenv(RUNTIME_TELEMETRY_ENABLED) is not None:
         return _get_bool_env(RUNTIME_TELEMETRY_ENABLED, False)
-    return get_otel_metrics_endpoint() is not None
+    return (
+        get_otel_metrics_endpoint() is not None
+        or get_otel_traces_endpoint() is not None
+    )
 
 
 def get_community_telemetry_enabled() -> bool:

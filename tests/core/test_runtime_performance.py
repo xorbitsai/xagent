@@ -395,3 +395,82 @@ def test_every_metric_attribute_key_in_source_is_exported() -> None:
         if key not in runtime_metrics._ALLOWED_ATTRIBUTE_KEYS
     }
     assert unlisted == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log", [False, True])
+async def test_agent_cache_metrics_and_trace_survive_log_opt_out(
+    monkeypatch, otel_backend, caplog, log
+):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from xagent.core.agent import PatternRuntime
+    from xagent.core.agent import inference_diagnostics as diag
+    from xagent.core.model.chat import xinference_compat
+    from xagent.core.model.public_xinference import _chat_traceparent
+
+    meter, reader = otel_backend
+    monkeypatch.setattr(runtime_metrics, "runtime_performance", meter)
+    monkeypatch.setattr(diag, "runtime_performance", meter)
+    provider = TracerProvider(shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(runtime_metrics, "_trace_provider", provider)
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1" if log else "0")
+    monkeypatch.setattr(xinference_compat, "_hosts", {"https://private.example/v1"})
+    caplog.set_level("INFO", logger=diag.__name__)
+    parents = []
+
+    class Model:
+        async def chat(self, **kwargs):
+            parents.append(
+                _chat_traceparent("https://private.example/v1/chat/completions")
+            )
+            assert (
+                _chat_traceparent("https://other.example/v1/chat/completions") is None
+            )
+            return {"id": "private-reply", "content": "private-result"}
+
+    original = trace.get_current_span()
+    token = diag.start_run()
+    run_id = diag.run_id()
+    try:
+        rt = PatternRuntime()
+        await rt.run_tool_call(
+            lambda: asyncio.sleep(0, result="private-tool"),
+            expected_wait_ms=100,
+            wait_window_ms=(0, 30000),
+        )
+        await rt.run_llm_call(Model())
+        diag.cache_hint("active", "via_chat", None)
+        diag.cache_hint("waiting", "error", 502, 25)
+        diag.cache_hint("finished", "accepted", None, 10)
+    finally:
+        diag.finish_run(token)
+        provider.shutdown()
+    assert ("agent_inference " in caplog.text) is log
+    assert trace.get_current_span() is original
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    run = spans["xagent.run"]
+    assert run.attributes.get("xagent.run_id") == run_id
+    llm = spans["xagent.llm"]
+    assert spans["xagent.tool"].parent == llm.parent == run.context
+    assert parents == [
+        f"00-{run.context.trace_id:032x}-{llm.context.span_id:016x}-{llm.context.trace_flags:02x}"
+    ]
+    assert "private" not in str([s.attributes for s in spans.values()])
+    metrics = _metrics(reader)
+    returns = metrics["xagent.cache.tool.returns"].data.data_points
+    assert [(p.attributes["outcome"], p.value) for p in returns] == [("within", 1)]
+    attempts = metrics["xagent.cache.hint.attempts"].data.data_points
+    assert {p.attributes["outcome"]: p.value for p in attempts} == {
+        "accepted": 1,
+        "error": 1,
+    }
+    durations = metrics["xagent.cache.hint.duration"].data.data_points
+    assert sum(p.sum for p in durations) == 35

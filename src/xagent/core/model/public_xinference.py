@@ -193,6 +193,29 @@ def native_provider_key(
     return base_url, model_uid, sha256(auth.encode()).digest()
 
 
+def _chat_traceparent(url: str) -> str | None:
+    """Only propagate W3C traceparent to an operator-approved native chat URL."""
+    if not url.endswith("/v1/chat/completions"):
+        return None
+    try:
+        from opentelemetry.trace.propagation.tracecontext import (
+            TraceContextTextMapPropagator,
+        )
+
+        from ..runtime_performance import agent_tracer
+        from .chat.xinference_compat import cache_lifecycle_host_allowed
+
+        if agent_tracer() is not None and cache_lifecycle_host_allowed(
+            url.removesuffix("/chat/completions")
+        ):
+            carrier: dict[str, str] = {}
+            TraceContextTextMapPropagator().inject(carrier)
+            return carrier.get("traceparent")
+    except Exception:
+        logger.debug("Skipped native chat trace propagation")
+    return None
+
+
 class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimported]  # SDK is untyped
     def __init__(self, base_url: str, api_key: str | None = None) -> None:
         self.session: Any = None
@@ -331,6 +354,8 @@ class PublicAsyncXinferenceClient(AsyncClient):  # type: ignore[no-any-unimporte
     async def _guard_model_handle(self, handle: Any) -> Any:
         await handle.session.close()
         handle.session = create_public_model_aiohttp_session(
-            timeout=handle.timeout, raise_for_status=_raise_for_api_error
+            timeout=handle.timeout,
+            raise_for_status=_raise_for_api_error,
+            _traceparent=_chat_traceparent,
         )
         return handle

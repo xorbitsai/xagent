@@ -47,6 +47,7 @@ from .chat_history_service import (
     withdraw_pending_user_message_delivery_no_commit,
 )
 from .db_runtime import run_db_io_cancellation_safe
+from .result_turn import ReservedTurnIdError, is_result_turn
 from .task_command_transport import LIVE_INPUT_COMMAND_PREFIX, ClaimedTaskCommand
 from .task_events import publish_task_event
 from .turn_settlement import settlement_turn_for_run
@@ -564,6 +565,13 @@ async def execute_live_input_command(
     if payload is None:
         logger.error("Malformed live input command %s", command.command_id)
         return _done("malformed")
+    try:
+        is_result_turn(payload.turn_id, None)
+    except ReservedTurnIdError:
+        # The claim could not store it either, but would report the run as ended,
+        # which the sender may answer by sending the message again.
+        _publish_in_background(payload.task_id, payload.turn_id, "refused")
+        return _done("refused")
     host = registered_live_input_host()
     if host is None:
         _publish_in_background(payload.task_id, payload.turn_id, "unavailable")

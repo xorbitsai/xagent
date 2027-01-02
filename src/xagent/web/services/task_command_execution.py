@@ -165,6 +165,7 @@ from .message_metadata import (
     is_display_none_metadata,
     validate_server_message_metadata,
 )
+from .result_turn import ReservedTurnIdError, is_result_turn
 from .sdk_task_cancel import SDK_COMMAND_SCOPE, cancel_sdk_task_unserialized
 from .task_actor_resume import (
     ACTOR_POLICY_MISMATCH,
@@ -1803,9 +1804,12 @@ async def handle_task_message(
             message_metadata = validate_server_message_metadata(
                 message_data.get("message_metadata")
             )
+            # The transcript refuses such an id too; refused here, the sender
+            # learns that the message is invalid and the task is not touched.
+            is_result_turn(turn_id, message_metadata)
         except ValueError as exc:
             raise ClientVisibleValidationError(
-                "Invalid message metadata",
+                "Invalid message metadata or message id",
                 error_code=ClientErrorCode.INVALID_MESSAGE,
             ) from exc
         authorized_task_id: int | None = None
@@ -5084,7 +5088,12 @@ async def _execute_durable_task_command(
                 f"{scope_value!r}, which has no execution core",
                 reason="unsupported_scope",
             )
-        return await execute_external_task_input_command(command)
+        try:
+            return await execute_external_task_input_command(command)
+        except ReservedTurnIdError as exc:
+            # The host reads the turn id from its own payload. No retry can store
+            # this one.
+            raise TaskCommandRejected(str(exc), reason="reserved_turn_id") from exc
 
     reply = command_reply(command.command_id, command.task_id)
     message_data = dict(command.payload)

@@ -159,6 +159,7 @@ from ..services.release_hold import (
     WritersRetired,
     release_hold,
 )
+from ..services.result_turn import RESULT_TURN_PREFIX
 from ..services.task_auto_recovery import (
     current_auto_recovery_view,
     is_auto_resume_command_id,
@@ -2628,6 +2629,13 @@ async def _enqueue_websocket_task_command(
         # host's settle fail on a payload mismatch.
         raise ClientVisibleValidationError(
             "Command ids starting with 'settle:' are reserved",
+            error_code=ClientErrorCode.INVALID_MESSAGE,
+        )
+    if resolved_command_id.strip().startswith(RESULT_TURN_PREFIX):
+        # The transport refuses the prefix too; this check answers the sender
+        # with a precise error code.
+        raise ClientVisibleValidationError(
+            f"Command ids starting with '{RESULT_TURN_PREFIX}' are reserved",
             error_code=ClientErrorCode.INVALID_MESSAGE,
         )
     if kind == TaskCommandKind.MESSAGE:

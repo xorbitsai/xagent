@@ -3220,10 +3220,14 @@ def test_respond_rejects_an_idempotency_key_that_is_not_url_safe(_respond_db) ->
         )
 
 
-@pytest.mark.parametrize("key", ["auto-resume:7:1:run-1", " auto-resume:x"])
-def test_respond_refuses_the_auto_resume_command_id_namespace(_respond_db, key) -> None:
-    # respond() stages its key as a RESUME command id; the sweeper's prefix
-    # would let a person's answer pass for an automatic resume.
+@pytest.mark.parametrize(
+    "key",
+    ["auto-resume:7:1:run-1", " auto-resume:x", "subagent-batch:9:0"],
+)
+def test_respond_refuses_reserved_command_id_namespaces(_respond_db, key) -> None:
+    # respond() stages its key as a RESUME command id. The sweeper's prefix
+    # would let a person's answer pass for an automatic resume; a result turn's
+    # id would take the place of that turn's START.
     user_id, task_id = _waiting_task(_respond_db)
     interaction_id = _active_row_ready_for_respond(_respond_db, task_id=task_id)
     with _asserts_no_side_effects(

@@ -116,6 +116,7 @@ from .mcp_runtime import (
 )
 from .message_metadata import is_display_none_metadata, new_run_message_metadata
 from .release_hold import release_hold
+from .result_turn import ReservedTurnIdError, is_result_turn
 from .sdk_task_cancel import sdk_cancel_result_fact, sdk_cancel_settlement_text
 from .task_auto_recovery import (
     InterruptionDecision,
@@ -1337,6 +1338,14 @@ def _lock_status_only_append_no_commit(db: Session, task_id: int) -> Task | None
     return locked
 
 
+def _is_result_turn(payload: TaskTurnPayload) -> bool:
+    """``is_result_turn`` for a turn, with its refusal as a ``TaskTurnError``."""
+    try:
+        return is_result_turn(payload.turn_id, payload.message_metadata)
+    except ReservedTurnIdError as exc:
+        raise TaskTurnError("reserved_turn_id") from exc
+
+
 def _accept_turn_no_commit(
     db: Session,
     task_id: int,
@@ -1347,6 +1356,7 @@ def _accept_turn_no_commit(
 ) -> _AcceptedTurn:
     """Stage turn acceptance without a lease; the caller owns the transaction."""
 
+    _is_result_turn(payload)
     if kind == TurnKind.APPEND and _task_requires_actor_policy(
         db,
         task_id,

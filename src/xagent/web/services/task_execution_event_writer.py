@@ -25,6 +25,7 @@ from ...core.agent.context.execution import (
 from ..models.chat_message import TaskChatMessage
 from ..models.task import Task, TaskStatus
 from ..models.task_execution_event import TaskExecutionEvent
+from .result_turn import is_result_turn
 from .task_execution_event_store import (
     MAX_EXECUTION_EVENT_PAGE_SIZE,
     _append_task_execution_event_no_commit,
@@ -237,7 +238,17 @@ def load_event_chat_message(
 def stage_chat_message_no_commit(
     db: Session, message: TaskChatMessage
 ) -> TaskChatMessage:
-    """Commit the message fact first, then materialize its old-protocol row."""
+    """Commit the message fact first, then materialize its old-protocol row.
+
+    Every user row is staged here, so this is where a turn id reserved for result
+    turns is refused, whichever way the message arrived. Raises
+    :class:`ReservedTurnIdError` before anything is written.
+    """
+    if message.role == "user":
+        is_result_turn(
+            cast(str | None, message.turn_id),
+            cast(dict[str, Any] | None, message.message_metadata),
+        )
     if not uses_execution_events(db, int(message.task_id)):
         db.add(message)
         return message

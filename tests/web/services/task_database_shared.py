@@ -1,13 +1,16 @@
 """Shared SQLite/PostgreSQL engine and persisted task fixtures."""
 
+from unittest.mock import MagicMock
+
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.postgres_disposable import disposable_database_factory
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task
 from xagent.web.models.user import User
+from xagent.web.services import task_event_bridge, task_existing_command
 
 
 @pytest.fixture(
@@ -41,3 +44,24 @@ def task_id(engine):
         db.add(task)
         db.commit()
         return task.id
+
+
+@pytest.fixture(name="factory")
+def factory_fixture(engine, monkeypatch: pytest.MonkeyPatch) -> sessionmaker:
+    """Sessions of ``engine``, which is also the application's database."""
+    Base.metadata.create_all(engine)
+    result = sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr("xagent.web.models.database._SessionLocal", result)
+    monkeypatch.setattr("xagent.web.models.database._engine", engine)
+    monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "false")
+    for module in (task_event_bridge, task_existing_command):
+        monkeypatch.setattr(module, "get_task_event_bridge", MagicMock())
+    return result
+
+
+@pytest.fixture(name="shared", params=["shared", "local"])
+def shared_fixture(request, factory, monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Run the test with and without shared task execution."""
+    is_shared = request.param == "shared"
+    monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", str(is_shared).lower())
+    return is_shared

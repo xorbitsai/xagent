@@ -56,6 +56,7 @@ from .db_runtime import (
     run_db_io_cancellation_safe,
 )
 from .release_hold import release_hold, wait_until
+from .result_turn import is_result_turn
 from .task_admission_execution import (
     AdmissionWaiting,
     admission_execution,
@@ -523,7 +524,8 @@ def stage_task_command(
     every other caller leaves it False, so no ingress can stage one.
     ``handover`` does the same for a release hand-over's pause ids
     (``release_handover``), and ``reserved_live`` for the ids of live input
-    commands.
+    commands. An id reserved for result turns is admitted only for the START of
+    one; any other command with it raises :class:`ReservedTurnIdError`.
 
     Never calls ``db.commit()``, ``db.rollback()``, or the dispatcher notify --
     the caller owns the transaction boundary and decides what durability means
@@ -586,6 +588,15 @@ def stage_task_command(
     )
     if not handover and normalized_id.startswith(HANDOVER_COMMAND_PREFIX):
         raise ValueError(f"command_id prefix {HANDOVER_COMMAND_PREFIX!r} is reserved")
+    # A command id is unique per task, and a result turn's START takes its turn id
+    # as one. Any other command holding that id, even a rejected one, would keep
+    # the result turn from ever starting. This protects the id only; the transcript
+    # has its own check of the turn id a message is stored under, which a command
+    # may carry in its payload instead.
+    is_result_turn(
+        normalized_id,
+        payload.get("message_metadata") if kind is TaskCommandKind.START else None,
+    )
     resolved_task_id = int(task_id)
 
     try:

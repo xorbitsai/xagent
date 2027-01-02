@@ -143,6 +143,7 @@ from .ops_signals import (
     INTERACTION_READ_PROTOCOL_UNRECOGNIZED,
     register_degradation,
 )
+from .result_turn import RESULT_TURN_PREFIX
 from .task_command_transport import (
     TaskCommandConflictKind,
     TaskCommandKind,
@@ -3459,6 +3460,10 @@ def respond(
     try:
         normalized_key = _normalize_command_id(envelope.idempotency_key)
     except ValueError:
+        return RespondValidationRejected(reason="malformed_idempotency_key")
+    if normalized_key.startswith(RESULT_TURN_PREFIX):
+        # The key becomes a command id, and a result turn's START uses its turn
+        # id as one; the two must not collide.
         return RespondValidationRejected(reason="malformed_idempotency_key")
     if not isinstance(envelope.values, dict):
         return RespondValidationRejected(reason="invalid_values")

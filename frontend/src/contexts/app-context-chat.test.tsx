@@ -16010,4 +16010,20 @@ describe("trusted visualization markers", () => {
     expect(screen.getByTestId("processing").textContent).toBe("true")
     expect(screen.getByTestId("waiting-interactions").textContent).toBe("[]")
   })
+
+  it("degrades a live visualization containing DEL to its fallback text", () => {
+    mount()
+    visualizationFrame("viz-del-title", {
+      message: "DEL fallback",
+      metadata: { visualization: { ...VISUALIZATION, title: "bad\u007ftitle" } },
+    })
+
+    expect(messages()).toEqual([
+      expect.objectContaining({
+        role: "assistant",
+        content: "DEL fallback",
+        visualization: null,
+      }),
+    ])
+  })
 })

@@ -535,6 +535,7 @@ describe("the response shape", () => {
   it.each([
     ["an unsupported version", { ...VALID_VISUALIZATION, version: 2 }],
     ["a malformed payload", { ...VALID_VISUALIZATION, rows: "not rows" }],
+    ["DEL in the title", { ...VALID_VISUALIZATION, title: "bad\u007ftitle" }],
   ])("keeps the row and fallback text when the visualization has %s", async (_label, visualization) => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {
       messages: [{ ...MESSAGES_BODY.messages[1], visualization }],

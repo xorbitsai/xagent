@@ -65,6 +65,7 @@ from ..final_answer_stream import (
     ToolCallStringFieldStreamer,
 )
 from ..react import ReActPattern
+from ..react.nul_characters import strip_nul_from_tool_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -1036,7 +1037,8 @@ class AutoPattern(AgentPattern):
             ):
                 try:
                     arguments = self._coerce_arguments(
-                        function_payload.get("arguments", {})
+                        function_payload.get("arguments", {}),
+                        tool_name=LOAD_SKILL_TOOL_NAME,
                     )
                 except (AutoDecisionArgumentsError, TypeError) as exc:
                     attempt += 1
@@ -1635,11 +1637,13 @@ class AutoPattern(AgentPattern):
             attempts=attempts,
             user_message=AUTO_DECISION_REQUIRED_TOOL_MESSAGE,
         )
-        return self._coerce_arguments(arguments)
+        return self._coerce_arguments(arguments, tool_name=tool_name)
 
-    def _coerce_arguments(self, arguments: Any) -> dict[str, Any]:
+    def _coerce_arguments(
+        self, arguments: Any, *, tool_name: str | None = None
+    ) -> dict[str, Any]:
         if isinstance(arguments, dict):
-            return arguments
+            return strip_nul_from_tool_arguments(arguments, tool_name=tool_name)
         if not isinstance(arguments, str):
             raise TypeError("Tool call arguments must be an object or JSON string.")
         try:
@@ -1654,7 +1658,7 @@ class AutoPattern(AgentPattern):
                 "Tool call arguments must decode to an object.",
                 arguments=arguments,
             )
-        return payload
+        return strip_nul_from_tool_arguments(payload, tool_name=tool_name)
 
     def _repair_json_arguments(
         self,

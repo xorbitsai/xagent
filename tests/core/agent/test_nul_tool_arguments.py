@@ -16,14 +16,20 @@ from typing import Any
 import pytest
 
 from xagent.core.agent import (
+    AutoPattern,
     DAGPattern,
     ExecutionContext,
+    LLMPlanGenerator,
     PatternRuntime,
+    PlanGenerationRequest,
     ReActPattern,
 )
+from xagent.core.agent.pattern.auto.auto import DECISION_TOOL_NAME
 from xagent.core.agent.pattern.react.nul_characters import strip_nul_from_tool_arguments
 
-from .test_dag import completion_assessment_response
+from .test_auto import FakeLLM as AutoFakeLLM
+from .test_auto import decision_tool_response
+from .test_dag import PlanLLM, completion_assessment_response, plan_tool_response
 from .test_react import FakeLLM, FakeTool, final_answer_response
 
 _LOGGER_NAME = "xagent.core.agent.pattern.react.nul_characters"
@@ -168,3 +174,66 @@ def test_dag_completion_answer_carries_no_nul() -> None:
     )
 
     assert assessment.answer == "Signal created for the carer."
+
+
+@pytest.mark.asyncio
+async def test_auto_direct_final_answer_carries_no_nul_into_the_output() -> None:
+    # The routing decision's answer becomes the run's output directly.
+    llm = AutoFakeLLM(
+        [
+            decision_tool_response(
+                "final_answer",
+                "Greeting only.",
+                answer="Signal created for the carer\x00.",
+            )
+        ]
+    )
+    context = ExecutionContext()
+    context.add_user_message("hi")
+
+    result = await AutoPattern().run(
+        context=context, tools=[], llm=llm, runtime=PatternRuntime()
+    )
+
+    assert result["success"] is True
+    assert result["output"] == "Signal created for the carer."
+
+
+def test_auto_decision_arguments_already_decoded_lose_their_nul() -> None:
+    # Some providers hand the arguments over already decoded.
+    arguments = AutoPattern()._coerce_arguments(
+        {"answer": "done\x00"}, tool_name=DECISION_TOOL_NAME
+    )
+
+    assert arguments == {"answer": "done"}
+
+
+@pytest.mark.asyncio
+async def test_dag_plan_steps_carry_no_nul() -> None:
+    context = ExecutionContext(execution_id="dag-plan-nul")
+    context.add_user_message("Create the signal")
+    llm = PlanLLM(
+        plan_tool_response(
+            [
+                {
+                    "id": "create",
+                    "task": "Create the \x00medium\x00 signal",
+                    "dependencies": [],
+                    "termination_condition": "Stop after the signal exists.",
+                    "completion_evidence": "The tool returned the signal id.",
+                    "tool_names": [],
+                }
+            ]
+        )
+    )
+
+    plan = await LLMPlanGenerator().generate_plan(
+        request=PlanGenerationRequest(
+            context=context,
+            execution_id="dag-plan-nul",
+            available_tool_names=[],
+        ),
+        llm=llm,
+    )
+
+    assert [step.task for step in plan.steps] == ["Create the medium signal"]

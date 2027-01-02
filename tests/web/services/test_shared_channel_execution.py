@@ -133,21 +133,14 @@ async def test_stop_cannot_target_replacement_run(selected):
         assert db.query(TaskExecutionCommand).count() == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("storage_version", [1, 2])
-@pytest.mark.parametrize(
-    "status,outcome",
-    [("completed", outcome) for outcome in ("completed", "partial", "blocked", None)]
-    + [("waiting_for_user", "partial")],
-)
-async def test_worker_handoff_and_channel_result_commit_atomically(
-    selected, monkeypatch, status, outcome, storage_version
-):
+async def _run_channel_worker(
+    selected, monkeypatch, execution_result, storage_version
+) -> SimpleNamespace:
+    """Run one channel START through the worker with ``execution_result``."""
     import asyncio
     from unittest.mock import AsyncMock, Mock
 
     from tests.web.services.coordinator_command_shared import claim_task_command
-    from xagent.web.models.task_execution_event import TaskExecutionEvent
     from xagent.web.services import (
         agent_service_manager,
         task_command_execution,
@@ -183,12 +176,6 @@ async def test_worker_handoff_and_channel_result_commit_atomically(
         set_execution_context_messages=Mock(),
         set_recovered_skill_context=Mock(),
     )
-    execution_result = {
-        "success": True,
-        "status": status,
-        "output": "Worker answer",
-        "completion_outcome": outcome,
-    }
     manager = SimpleNamespace(
         get_agent_for_task=AsyncMock(return_value=service),
         execute_task=AsyncMock(return_value=execution_result),
@@ -258,6 +245,40 @@ async def test_worker_handoff_and_channel_result_commit_atomically(
     finally:
         await task_coordinator_runtime.close_task_coordinators()
         await task_execution.background_task_manager.shutdown()
+    return SimpleNamespace(
+        command=command,
+        manager=manager,
+        tracer=tracer,
+        bridge=bridge,
+        delivered=delivered,
+        registered_file_infos=registered_file_infos,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_version", [1, 2])
+@pytest.mark.parametrize(
+    "status,outcome",
+    [("completed", outcome) for outcome in ("completed", "partial", "blocked", None)]
+    + [("waiting_for_user", "partial")],
+)
+async def test_worker_handoff_and_channel_result_commit_atomically(
+    selected, monkeypatch, status, outcome, storage_version
+):
+    from xagent.web.models.task_execution_event import TaskExecutionEvent
+
+    execution_result = {
+        "success": True,
+        "status": status,
+        "output": "Worker answer",
+        "completion_outcome": outcome,
+    }
+    run = await _run_channel_worker(
+        selected, monkeypatch, execution_result, storage_version
+    )
+    command, manager, tracer = run.command, run.manager, run.tracer
+    bridge, delivered = run.bridge, run.delivered
+    registered_file_infos = run.registered_file_infos
     assert (
         manager.execute_task.await_args.kwargs["task_lease"].run_id == selected.run_id
     )
@@ -304,6 +325,52 @@ async def test_worker_handoff_and_channel_result_commit_atomically(
     tracer.remove_handler.assert_called_once_with(tracer.add_handler.call_args.args[0])
     assert delivered == [{"event": "A"}, {"event": "B"}, {"event": "C"}]
     bridge.discard_command.assert_called_with(command.command_id, command.task_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_version", [1, 2])
+@pytest.mark.parametrize(
+    "channel_fields",
+    [
+        pytest.param({"output": "Worker\x00answer"}, id="nul-in-output"),
+        pytest.param(
+            {"chat_response": {"message": "Worker\x00answer", "interactions": []}},
+            id="nul-in-chat-response",
+        ),
+        pytest.param({"output": "Worker\ud800answer"}, id="surrogate-in-output"),
+    ],
+)
+async def test_worker_keeps_unstorable_model_text_out_of_the_channel_result(
+    selected, monkeypatch, channel_fields, storage_version
+):
+    """PostgreSQL text holds neither NUL nor a lone surrogate, so either one in
+    a successful answer would fail the commit and the task with it (#4270)."""
+    execution_result = {
+        "success": True,
+        "status": "completed",
+        "completion_outcome": "completed",
+        **channel_fields,
+    }
+
+    run = await _run_channel_worker(
+        selected, monkeypatch, execution_result, storage_version
+    )
+
+    command = run.command
+    with get_session_local()() as db:
+        task = db.get(Task, command.task_id)
+        assert task.status == TaskStatus.COMPLETED
+        assert task.output == "Worker\ufffdanswer"
+        assert [
+            message.content
+            for message in db.query(TaskChatMessage).filter_by(
+                task_id=task.id, role="assistant"
+            )
+        ] == ["Worker\ufffdanswer"]
+    channel_result = shared._read_channel_result(command.id, selected.run_id)
+    assert channel_result["status"] == "completed"
+    assert channel_result["output"] == "Worker\ufffdanswer"
+    assert channel_result["chat_response"]["message"] == "Worker\ufffdanswer"
 
 
 @pytest.mark.parametrize(

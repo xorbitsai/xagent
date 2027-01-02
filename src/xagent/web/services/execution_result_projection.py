@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from ...core.agent.execution_adapter import INTERRUPTED_USER_MESSAGE
 from ...core.agent.result import COMPLETION_OUTCOMES, normalize_tool_failure_code
 from ..models.task import TaskStatus
+from ..utils.json_payload_sanitizer import sanitize_json_payload
 from .assistant_history_safety import (
     ASSISTANT_RESPONSE_MESSAGE_TYPE,
     INPUT_REVIEW_REJECTED_MESSAGE_TYPE,
@@ -199,7 +200,9 @@ def project_execution_result_for_channel(
     for callers that compare against it.
     """
     status = str(result.get("status") or "")
-    chat_response = result.get("chat_response")
+    # The transcript and the durable channel result are written to PostgreSQL
+    # text, which cannot hold NUL or a lone surrogate from model output (#4270).
+    chat_response = sanitize_json_payload(result.get("chat_response"))
     chat_message = ""
     interactions: list[dict[str, Any]] = []
 
@@ -209,7 +212,7 @@ def project_execution_result_for_channel(
         if isinstance(raw_interactions, list):
             interactions = [item for item in raw_interactions if isinstance(item, dict)]
 
-    output = str(result.get("output") or "")
+    output = sanitize_json_payload(str(result.get("output") or ""))
     base_text = chat_message or output
     transcript_content = base_text
     task_status = _project_task_status(result, status)

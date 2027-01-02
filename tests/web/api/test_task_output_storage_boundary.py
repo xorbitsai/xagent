@@ -1597,3 +1597,96 @@ async def test_resume_output_staging_finishes_while_heartbeat_is_still_active() 
         assert not heartbeat_task.done()
         allow_stage.set()
         await asyncio.wait_for(resume_task, timeout=3)
+
+
+def _assistant_contents(task_id: int) -> list[str]:
+    from xagent.web.models.chat_message import TaskChatMessage
+
+    db = _direct_db_session()
+    try:
+        return [
+            str(content)
+            for (content,) in db.query(TaskChatMessage.content)
+            .filter(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.role == "assistant",
+            )
+            .order_by(TaskChatMessage.id)
+            .all()
+        ]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("channel", ["output", "chat_response"])
+def test_finalizer_keeps_nul_out_of_the_persisted_output(channel: str) -> None:
+    """PostgreSQL text cannot hold NUL, so a model answer carrying one would
+    fail the flush after the run's tool side effects already happened (#4270)."""
+    run_id = f"nul-run-{channel}"
+    task_id, user_id = _seed_running_task(runner_id="nul-runner", run_id=run_id)
+    answer = "Signal created for the carer\x00."
+    result: dict[str, Any] = {"success": True, "status": "completed"}
+    if channel == "output":
+        result["output"] = answer
+    else:
+        result["chat_response"] = {"message": answer, "interactions": []}
+
+    finalized = task_execution_service._finalize_task_execution_result_isolated(
+        task_id=task_id,
+        task_user_id=user_id,
+        pre_run_status=TaskStatus.RUNNING,
+        result=result,
+        expected_run_id=run_id,
+        task_lease=TaskLease(
+            attempt_id="test-attempt",
+            task_id=task_id,
+            runner_id="nul-runner",
+            run_id=run_id,
+        ),
+        resolved_scope_segments=(),
+        prepared_outputs=task_execution_service._PreparedTaskFileOutputs((), (), ()),
+    )
+
+    assert finalized.terminal_state_committed
+    assert "\x00" not in str(finalized.ai_response)
+    db = _direct_db_session()
+    try:
+        task = db.get(Task, task_id)
+        assert task.status == TaskStatus.COMPLETED
+        assert task.output == "Signal created for the carer�."
+    finally:
+        db.close()
+    assert _assistant_contents(task_id) == ["Signal created for the carer\ufffd."]
+
+
+def test_resumed_finalizer_keeps_nul_out_of_the_persisted_output() -> None:
+    task_id, user_id = _seed_running_task(
+        runner_id="nul-resume-runner",
+        run_id="nul-resume-run",
+    )
+    answer = "Signal created for the carer\x00."
+
+    finalized = task_execution_service._finalize_resumed_task(
+        task_id,
+        status="completed",
+        success=True,
+        output=answer,
+        task_owner_user_id=user_id,
+        result={"success": True, "output": answer, "file_outputs": []},
+        task_lease=TaskLease(
+            attempt_id="test-attempt",
+            task_id=task_id,
+            runner_id="nul-resume-runner",
+            run_id="nul-resume-run",
+        ),
+        prepared_outputs=task_execution_service._PreparedTaskFileOutputs((), (), ()),
+    )
+
+    assert finalized["final_status"] == TaskStatus.COMPLETED.value
+    assert "\x00" not in finalized["output"]
+    db = _direct_db_session()
+    try:
+        assert db.get(Task, task_id).output == "Signal created for the carer�."
+    finally:
+        db.close()
+    assert _assistant_contents(task_id) == ["Signal created for the carer\ufffd."]

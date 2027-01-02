@@ -2406,13 +2406,16 @@ def _finalize_task_execution_result_isolated(
     cleanup_claims: tuple[SupersededObjectCleanupClaim, ...] = ()
     try:
         default_response = "Task completed" if result.get("success", False) else ""
-        chat_response = result.get("chat_response")
+        # Backstop for every pattern: model output can decode to NUL or a lone
+        # surrogate, which PostgreSQL text cannot hold, and the flush below
+        # would then fail the task after its tool side effects ran (#4270).
+        chat_response = sanitize_json_payload(result.get("chat_response"))
         if isinstance(chat_response, dict):
-            ai_response = chat_response.get("message") or result.get(
-                "output", default_response
+            ai_response = chat_response.get("message") or sanitize_json_payload(
+                result.get("output", default_response)
             )
         else:
-            ai_response = result.get("output", default_response)
+            ai_response = sanitize_json_payload(result.get("output", default_response))
 
         task_query = finalize_db.query(Task).filter(Task.id == task_id)
         if task_lease is not None:
@@ -3752,6 +3755,8 @@ def _finalize_resumed_task(
     )
     from .task_orchestrator import sync_trigger_run_status
 
+    # Same persistence backstop as ``_finalize_task_execution_result_isolated``.
+    output = sanitize_json_payload(output)
     finalized: dict[str, Any] = {
         "task_title": None,
         "task_description": None,

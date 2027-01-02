@@ -31,6 +31,7 @@ from ..base import (
     extract_required_tool_arguments,
     truncate_prompt_preview,
 )
+from ..react.nul_characters import strip_nul_from_tool_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -879,11 +880,13 @@ class LLMPlanGenerator(PlanGenerator):
             attempts=attempts,
             user_message=PLAN_GENERATION_REQUIRED_TOOL_MESSAGE,
         )
-        return self._coerce_arguments(arguments)
+        return self._coerce_arguments(arguments, tool_name=tool_name)
 
-    def _coerce_arguments(self, arguments: Any) -> dict[str, Any]:
+    def _coerce_arguments(
+        self, arguments: Any, *, tool_name: str | None = None
+    ) -> dict[str, Any]:
         if isinstance(arguments, dict):
-            return arguments
+            return strip_nul_from_tool_arguments(arguments, tool_name=tool_name)
         if not isinstance(arguments, str):
             raise PlanToolArgumentsError(
                 "Tool call arguments must be an object or JSON string."
@@ -900,7 +903,7 @@ class LLMPlanGenerator(PlanGenerator):
                 "Tool call arguments must decode to an object.",
                 arguments=arguments,
             )
-        return payload
+        return strip_nul_from_tool_arguments(payload, tool_name=tool_name)
 
 
 def normalize_tool_names(data: dict[str, Any]) -> list[str]:

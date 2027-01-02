@@ -22,9 +22,12 @@ fallback for a cooldown (``XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS``, per
 process). A stream fails over
 only before its first chunk. Every configured Auto call has a total deadline
 (``auto_deadline``) unless disabled. A slow model is cut early only if the
-call can move on. A failure the request itself caused (context
-length, an invalid request, a tool-protocol violation, a refusal that names
-the output budget) never fails over.
+call can move on. If a later candidate starts with less than half the primary
+limit remaining and the call's total deadline cuts it off, the call still
+reports a timeout, but the candidate stays eligible for the next call; a
+timeout raised by the provider still starts the cooldown. A failure the
+request itself caused (context length, an invalid request, a tool-protocol
+violation, a refusal that names the output budget) never fails over.
 
 A configured fallback is held in reserve: while the Auto model has other
 candidates, routing chooses only between those, and the fallback serves a call
@@ -1323,7 +1326,10 @@ class _ResolvedRouterLLM(BaseLLM):
                     failure.error,
                 )
         failure_code = _failover_code(error) if self._fallback_models else None
-        if failure_code is not None:
+        # A model the call's total cut well before its own share ran out
+        # started too late to say anything about it: move, no cooldown.
+        cut_short = isinstance(error, AutoCallDeadlineExceeded) and error.cut_short
+        if failure_code is not None and not cut_short:
             self._router._start_cooldown(self._downstream, failure_code)
         # Last: other calls must not wait for the report to see the cooldown.
         if failure is not None:
